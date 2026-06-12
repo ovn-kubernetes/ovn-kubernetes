@@ -272,15 +272,15 @@ set_common_default_params() {
   ENABLE_NO_OVERLAY=${ENABLE_NO_OVERLAY:-false}
   ENABLE_NO_OVERLAY_OUTBOUND_SNAT=${ENABLE_NO_OVERLAY_OUTBOUND_SNAT:-false}
   ENABLE_NO_OVERLAY_MANAGED_ROUTING=${ENABLE_NO_OVERLAY_MANAGED_ROUTING:-false}
-  if [ "$ENABLE_NO_OVERLAY" == true ] && [ "$ENABLE_ROUTE_ADVERTISEMENTS" != true ]; then
-    echo "No-overlay mode requires route advertisement to be enabled (-rae)"
-    exit 1
-  fi
-  if [ "$ENABLE_NO_OVERLAY" == true ] && [ "$ADVERTISE_DEFAULT_NETWORK" != true ] && [ "$ENABLE_NO_OVERLAY_MANAGED_ROUTING" != true ]; then
-    echo "No-overlay mode requires advertise the default network (-adv) in unmanaged routing mode"
-    exit 1
-  fi
   if [ "$ENABLE_NO_OVERLAY" == true ]; then
+    if [ "$ENABLE_ROUTE_ADVERTISEMENTS" != true ] && ! is_default_network_unmanaged_no_overlay_without_ra; then
+      echo "No-overlay mode requires RouteAdvertisements (-rae), except for unmanaged no-overlay with no default-network advertisement"
+      exit 1
+    fi
+    if is_default_network_unmanaged_no_overlay_without_ra && [ "${DPU_MODE:-none}" != "none" ]; then
+      echo "Unmanaged no-overlay without RouteAdvertisements is not supported with --dpu-mode: its static routes need the external FRR router and the pod subnets of a single cluster"
+      exit 1
+    fi
     # Set default MTU for no-overlay mode (1500) if not already set
     OVN_MTU=${OVN_MTU:-1500}
   else
@@ -1387,36 +1387,272 @@ kind_get_nodes() {
   kind get nodes --name "${KIND_CLUSTER_NAME}" | grep -v external-load-balancer
 }
 
-configure_pod_subnet_routes_on_runner_host() {
-  # Add routes for pod networks dynamically into the host for return traffic to pass back
-  if [ "$ADVERTISE_DEFAULT_NETWORK" != "true" ]; then
+is_default_network_unmanaged_no_overlay_without_ra() {
+  [ "${ENABLE_NO_OVERLAY}" = true ] &&
+    [ "${ENABLE_NO_OVERLAY_MANAGED_ROUTING}" != true ] &&
+    [ "${ADVERTISE_DEFAULT_NETWORK}" != true ]
+}
+
+needs_host_pod_subnet_routes() {
+  [ "${ADVERTISE_DEFAULT_NETWORK}" = true ] || is_default_network_unmanaged_no_overlay_without_ra
+}
+
+needs_external_frr_router() {
+  if [ "${DPU_MODE:-none}" == "host" ]; then
+    return 1
+  fi
+  if [ "$ENABLE_ROUTE_ADVERTISEMENTS" == true ] && [ "$ENABLE_NO_OVERLAY_MANAGED_ROUTING" != true ]; then
+    return 0
+  fi
+  is_default_network_unmanaged_no_overlay_without_ra
+}
+
+# Cache of per-node InternalIPs and default-network pod subnets, shared by the
+# route-configuration helpers below to avoid repeated kubectl round trips.
+NODE_POD_SUBNET_INFO_COLLECTED=""
+declare -A NODE_IPV4S NODE_IPV6S NODE_POD_SUBNETS
+
+# Fill NODE_IPV4S, NODE_IPV6S and NODE_POD_SUBNETS (space-separated subnets),
+# keyed by node name. Waits up to a minute for every node to carry the
+# k8s.ovn.org/node-subnets annotation, which ovnkube may not have set yet on a
+# freshly deployed cluster. Nodes still missing it get an empty subnet list,
+# which the route helpers skip: the DPU-simulator flow deploys kind-helm.sh
+# against the DPU-side cluster too, whose node only hosts the ovnkube
+# components managing the host cluster and has no pod network of its own.
+collect_node_pod_subnet_info() {
+  if [ -n "$NODE_POD_SUBNET_INFO_COLLECTED" ]; then
     return
   fi
 
-  echo "Adding routes for Kubernetes pod networks to the host..."
-  local nodes
+  local nodes node node_ips subnet_json pending
   nodes=$(kubectl get nodes -o jsonpath='{.items[*].metadata.name}')
-  echo "Found nodes: $nodes"
-  for node in $nodes; do
-    local node_ips node_ipv4 node_ipv6 subnet_json subnets subnet
-    node_ips=$(kubectl get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
-    node_ipv4=$(echo "$node_ips" | tr ' ' '\n' | grep -v ':' | head -n 1 || true)
-    node_ipv6=$(echo "$node_ips" | tr ' ' '\n' | grep ':' | head -n 1 || true)
-    subnet_json=$(kubectl get node "$node" -o jsonpath='{.metadata.annotations.k8s\.ovn\.org/node-subnets}')
-    subnets=$(echo "$subnet_json" | jq -r '.default[]?')
-
-    for subnet in $subnets; do
-      if [[ "$subnet" == *:* ]]; then
-        if [ -n "$node_ipv6" ]; then
-          echo "Adding IPv6 route for $node ($node_ipv6): $subnet"
-          sudo ip -6 route replace "$subnet" via "$node_ipv6"
-        fi
-      elif [ -n "$node_ipv4" ]; then
-        echo "Adding IPv4 route for $node ($node_ipv4): $subnet"
-        sudo ip route replace "$subnet" via "$node_ipv4"
+  for _ in $(seq 30); do
+    pending=""
+    for node in $nodes; do
+      subnet_json=$(kubectl get node "$node" -o jsonpath='{.metadata.annotations.k8s\.ovn\.org/node-subnets}')
+      if [ -z "$subnet_json" ]; then
+        pending="$pending $node"
+        NODE_POD_SUBNETS[$node]=""
+        continue
       fi
+      NODE_POD_SUBNETS[$node]=$(echo "$subnet_json" | jq -r '.default[]?' | tr '\n' ' ')
+    done
+    [ -z "$pending" ] && break
+    sleep 2
+  done
+  for node in $nodes; do
+    if [ -z "${NODE_POD_SUBNETS[$node]}" ]; then
+      echo "warning: node $node has no k8s.ovn.org/node-subnets annotation, skipping"
+    fi
+    node_ips=$(kubectl get node "$node" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+    NODE_IPV4S[$node]=$(echo "$node_ips" | tr ' ' '\n' | grep -v ':' | head -n 1 || true)
+    NODE_IPV6S[$node]=$(echo "$node_ips" | tr ' ' '\n' | grep ':' | head -n 1 || true)
+  done
+  NODE_POD_SUBNET_INFO_COLLECTED=1
+  echo "Found nodes: ${!NODE_POD_SUBNETS[*]}"
+}
+
+# Echo the InternalIP of the given node in the address family of the subnet.
+node_ip_for_subnet() {
+  if [[ "$2" == *:* ]]; then
+    echo "${NODE_IPV6S[$1]}"
+  else
+    echo "${NODE_IPV4S[$1]}"
+  fi
+}
+
+# Route every node pod subnet via that node's InternalIP, running ip with the
+# given command prefix, and add the number of routes to the caller's
+# configured_routes.
+add_pod_subnet_routes_via_nodes() {
+  local node subnet next_hop
+  for node in "${!NODE_POD_SUBNETS[@]}"; do
+    for subnet in ${NODE_POD_SUBNETS[$node]}; do
+      next_hop=$(node_ip_for_subnet "$node" "$subnet")
+      if [ -z "$next_hop" ]; then
+        continue
+      fi
+      echo "Adding route for $node: $subnet via $next_hop"
+      "$@" ip route replace "$subnet" via "$next_hop"
+      configured_routes=$((configured_routes + 1))
     done
   done
+}
+
+configure_pod_subnet_routes_on_runner_host() {
+  if ! needs_host_pod_subnet_routes; then
+    return
+  fi
+
+  # Add routes for pod networks dynamically into the host for return traffic to pass back.
+  # This is needed when pod IPs are externally visible, either because
+  # the default network is advertised through BGP or because unmanaged no-overlay
+  # without RAs relies on static underlay routes instead of RouteAdvertisements.
+  echo "Adding routes for Kubernetes pod networks to the host..."
+  collect_node_pod_subnet_info
+  local configured_routes=0
+  add_pod_subnet_routes_via_nodes sudo
+}
+
+# In unmanaged no-overlay without RAs, the default network is not advertised through BGP.
+# The external FRR container still acts as the underlay next hop, so it needs
+# static routes for each node pod subnet pointing at that node's InternalIP.
+# Only called from configure_no_overlay_unmanaged_no_ra_static_routes, which
+# checks the mode.
+configure_no_overlay_unmanaged_no_ra_frr_static_routes() {
+  if ! $OCI_BIN ps --format '{{.Names}}' | grep -Fxq "${FRR_CONTAINER_NAME}"; then
+    echo "error: unmanaged no-overlay without RAs static route setup requires the external frr container ${FRR_CONTAINER_NAME}"
+    exit 1
+  fi
+
+  echo "Configuring static pod-subnet routes on external FRR for unmanaged no-overlay without RAs..."
+  collect_node_pod_subnet_info
+  local configured_routes=0
+  add_pod_subnet_routes_via_nodes "$OCI_BIN" exec "${FRR_CONTAINER_NAME}"
+
+  if [ "$configured_routes" -eq 0 ]; then
+    echo "error: no unmanaged no-overlay without RAs static pod-subnet routes were configured on external FRR"
+    exit 1
+  fi
+
+  $OCI_BIN exec "${FRR_CONTAINER_NAME}" ip route || true
+  $OCI_BIN exec "${FRR_CONTAINER_NAME}" ip -6 route || true
+}
+
+# In local-gateway no-overlay, pod traffic leaves OVN through the management
+# port source route and then uses the node host routing table. In RA-backed
+# setups BGP installs more-specific remote pod-subnet routes there. This kind
+# setup does not learn those routes without RAs, so install equivalent routes
+# on every kind node.
+# Only called from configure_no_overlay_unmanaged_no_ra_static_routes, which
+# checks the mode.
+configure_no_overlay_unmanaged_no_ra_node_static_routes() {
+  echo "Configuring static remote pod-subnet routes on kind nodes for unmanaged no-overlay without RAs..."
+  collect_node_pod_subnet_info
+
+  local configured_routes=0
+  local local_node remote_node subnet next_hop
+  for local_node in "${!NODE_POD_SUBNETS[@]}"; do
+    if [ -z "${NODE_POD_SUBNETS[$local_node]}" ]; then
+      continue
+    fi
+    # Host-originated traffic to remote pods must be sourced from the local
+    # management-port IP, not the node underlay IP: primary-UDN pods only
+    # route cluster subnets on their default-network interface, so they
+    # cannot reply to underlay node IPs (e.g. the open-default-ports
+    # hostNetwork e2e coverage).
+    local mp0_ipv4 mp0_ipv6 src_ipv4 src_ipv6 src
+    mp0_ipv4=$($OCI_BIN exec "$local_node" ip -4 -o addr show ovn-k8s-mp0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+    mp0_ipv6=$($OCI_BIN exec "$local_node" ip -6 -o addr show ovn-k8s-mp0 scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)
+    src_ipv4=""
+    src_ipv6=""
+    [ -n "$mp0_ipv4" ] && src_ipv4="src $mp0_ipv4"
+    [ -n "$mp0_ipv6" ] && src_ipv6="src $mp0_ipv6"
+
+    for remote_node in "${!NODE_POD_SUBNETS[@]}"; do
+      if [ "$remote_node" == "$local_node" ]; then
+        continue
+      fi
+
+      for subnet in ${NODE_POD_SUBNETS[$remote_node]}; do
+        next_hop=$(node_ip_for_subnet "$remote_node" "$subnet")
+        if [ -z "$next_hop" ]; then
+          echo "Skipping kind-node route on $local_node for $remote_node: no InternalIP for $subnet"
+          continue
+        fi
+        src="$src_ipv4"
+        if [[ "$subnet" == *:* ]]; then
+          src="$src_ipv6"
+        fi
+        echo "Adding kind-node route on $local_node for $remote_node: $subnet via $next_hop $src"
+        # no explicit dev: let the kernel derive it from the next hop, the
+        # gateway bridge is not always named breth0 (e.g. -dgb uses br-ex)
+        # shellcheck disable=SC2086
+        $OCI_BIN exec "$local_node" ip route replace "$subnet" via "$next_hop" $src
+        configured_routes=$((configured_routes + 1))
+      done
+    done
+
+    echo "Kind node routes on $local_node:"
+    $OCI_BIN exec "$local_node" ip route || true
+    $OCI_BIN exec "$local_node" ip -6 route || true
+  done
+
+  # A single-node cluster has no remote pod subnets to route.
+  if [ "$configured_routes" -eq 0 ] && [ "${#NODE_POD_SUBNETS[@]}" -gt 1 ]; then
+    echo "error: no unmanaged no-overlay without RAs static pod-subnet routes were configured on kind nodes"
+    exit 1
+  fi
+}
+
+# Unmanaged no-overlay kind without RAs does not advertise pod subnets, so
+# routeimport has no BGP routes to mirror into OVN. Program equivalent remote
+# pod-subnet routes on each node GR for gateway-router-routed paths.
+# Only called from configure_no_overlay_unmanaged_no_ra_static_routes, which
+# checks the mode.
+configure_no_overlay_unmanaged_no_ra_gr_static_routes() {
+  echo "Configuring static pod-subnet routes on OVN gateway routers for unmanaged no-overlay without RAs..."
+  collect_node_pod_subnet_info
+
+  local configured_routes=0
+  local local_node remote_node subnet next_hop
+  for local_node in "${!NODE_POD_SUBNETS[@]}"; do
+    if [ -z "${NODE_POD_SUBNETS[$local_node]}" ]; then
+      # no pod network, no gateway router
+      continue
+    fi
+    local nb_pod gr output_port
+    nb_pod=$(kubectl -n ovn-kubernetes get pods -l app=ovnkube-node \
+      --field-selector "spec.nodeName=${local_node}" \
+      -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+    if [ -z "$nb_pod" ]; then
+      echo "error: failed to find ovnkube-node pod on node $local_node for unmanaged no-overlay without RAs gateway route setup"
+      exit 1
+    fi
+
+    gr="GR_${local_node}"
+    output_port="rtoe-${gr}"
+
+    for remote_node in "${!NODE_POD_SUBNETS[@]}"; do
+      if [ "$remote_node" == "$local_node" ]; then
+        continue
+      fi
+
+      for subnet in ${NODE_POD_SUBNETS[$remote_node]}; do
+        next_hop=$(node_ip_for_subnet "$remote_node" "$subnet")
+        if [ -z "$next_hop" ]; then
+          echo "Skipping gateway route for $remote_node: no InternalIP for $subnet"
+          continue
+        fi
+
+        echo "Adding OVN gateway route on $local_node ($gr) for $remote_node: $subnet via $next_hop"
+        kubectl -n ovn-kubernetes exec "$nb_pod" -c nb-ovsdb -- \
+          ovn-nbctl --if-exists lr-route-del "$gr" "$subnet" -- \
+          lr-route-add "$gr" "$subnet" "$next_hop" "$output_port"
+        configured_routes=$((configured_routes + 1))
+      done
+    done
+
+    echo "Gateway router routes on $local_node ($gr):"
+    kubectl -n ovn-kubernetes exec "$nb_pod" -c nb-ovsdb -- ovn-nbctl lr-route-list "$gr" || true
+  done
+
+  # A single-node cluster has no remote pod subnets to route.
+  if [ "$configured_routes" -eq 0 ] && [ "${#NODE_POD_SUBNETS[@]}" -gt 1 ]; then
+    echo "error: no unmanaged no-overlay without RAs static pod-subnet routes were configured on OVN gateway routers"
+    exit 1
+  fi
+}
+
+configure_no_overlay_unmanaged_no_ra_static_routes() {
+  if ! is_default_network_unmanaged_no_overlay_without_ra; then
+    return
+  fi
+
+  configure_pod_subnet_routes_on_runner_host
+  configure_no_overlay_unmanaged_no_ra_frr_static_routes
+  configure_no_overlay_unmanaged_no_ra_node_static_routes
+  configure_no_overlay_unmanaged_no_ra_gr_static_routes
 }
 
 set_dnsnameresolver_images() {
@@ -1717,10 +1953,14 @@ clone_frr() {
 deploy_frr_external_container() {
   echo "Deploying FRR external container ..."
   clone_frr
- 
-  pushd "$FRR_TMP_DIR" || exit 1
-  run_kubectl apply -f frr-k8s/charts/frr-k8s/charts/crds/templates/
-  popd || exit 1
+
+  # the in-cluster frr-k8s CRDs are only consumed when the RouteAdvertisements
+  # feature is enabled; the external FRR container does not need them
+  if [ "$ENABLE_ROUTE_ADVERTISEMENTS" == true ]; then
+    pushd "$FRR_TMP_DIR" || exit 1
+    run_kubectl apply -f frr-k8s/charts/frr-k8s/charts/crds/templates/
+    popd || exit 1
+  fi
  
   # apply the demo which will deploy an external FRR container that the cluster
   # can peer with acting as BGP (reflector) external gateway
@@ -1849,18 +2089,8 @@ deploy_bgp_external_server() {
     echo "FRR bgp network IPv6: ${bgp_network_frr_v6}"
     $OCI_BIN exec "${BGP_SERVER_NAME}" ip -6 route replace default via "$bgp_network_frr_v6"
   fi
-  if [ "$ADVERTISED_UDN_ISOLATION_MODE" == "loose" ]; then
-    kind_network_frr_v4=$($OCI_BIN inspect -f '{{with index .NetworkSettings.Networks "kind"}}{{.IPAddress}}{{end}}' "${FRR_CONTAINER_NAME}")
-    echo "FRR kind network IPv4: ${kind_network_frr_v4}"
-    # If UDN isolation is in loose disabled, we need to set the default gateway for the nodes in the cluster
-    # to the FRR router so that cross-UDN traffic can be routed back to the pods in the cluster in the loose mode.
-    echo "Setting default gateway for nodes in the cluster to FRR router IPv4: ${kind_network_frr_v4}"
-    set_nodes_default_gw "$kind_network_frr_v4"
-    if  [ "$PLATFORM_IPV6_SUPPORT" == true ] ; then
-      kind_network_frr_v6=$($OCI_BIN inspect -f '{{with index .NetworkSettings.Networks "kind"}}{{.GlobalIPv6Address}}{{end}}' "${FRR_CONTAINER_NAME}")
-      echo "FRR kind network IPv6: ${kind_network_frr_v6}"
-      set_nodes_default_gw "$kind_network_frr_v6"
-    fi
+  if nodes_default_gw_is_frr; then
+    set_nodes_default_gw_to_frr
   else
     # disable the default route to make sure the container only routes across
     # directly connected or learnt networks (doing this at the very end since
@@ -1869,6 +2099,27 @@ deploy_bgp_external_server() {
     $OCI_BIN exec "${FRR_CONTAINER_NAME}" ip route
     $OCI_BIN exec "${FRR_CONTAINER_NAME}" ip -6 route delete default
     $OCI_BIN exec "${FRR_CONTAINER_NAME}" ip -6 route
+  fi
+}
+
+# If UDN isolation is in loose mode, the default gateway of the nodes in the
+# cluster must be the FRR router so that cross-UDN traffic can be routed back
+# to the pods in the cluster. Unmanaged no-overlay without RAs uses the same
+# default-gateway path for pod traffic.
+nodes_default_gw_is_frr() {
+  [ "$ADVERTISED_UDN_ISOLATION_MODE" == "loose" ] || is_default_network_unmanaged_no_overlay_without_ra
+}
+
+# Also run after --add-nodes: set_nodes_default_gw covers every current node.
+set_nodes_default_gw_to_frr() {
+  local kind_network_frr_v4 kind_network_frr_v6
+  kind_network_frr_v4=$($OCI_BIN inspect -f '{{with index .NetworkSettings.Networks "kind"}}{{.IPAddress}}{{end}}' "${FRR_CONTAINER_NAME}")
+  echo "Setting default gateway for nodes in the cluster to FRR router IPv4: ${kind_network_frr_v4}"
+  set_nodes_default_gw "$kind_network_frr_v4"
+  if  [ "$PLATFORM_IPV6_SUPPORT" == true ] ; then
+    kind_network_frr_v6=$($OCI_BIN inspect -f '{{with index .NetworkSettings.Networks "kind"}}{{.GlobalIPv6Address}}{{end}}' "${FRR_CONTAINER_NAME}")
+    echo "Setting default gateway for nodes in the cluster to FRR router IPv6: ${kind_network_frr_v6}"
+    set_nodes_default_gw "$kind_network_frr_v6"
   fi
 }
 
@@ -2312,7 +2563,7 @@ delete() {
   if [ "$KIND_INSTALL_METALLB" == true ]; then
     destroy_metallb
   fi
-  if [ "$ENABLE_ROUTE_ADVERTISEMENTS" == true ]; then
+  if needs_external_frr_router; then
     destroy_bgp
   fi
   timeout 5 kubectl --kubeconfig "${KUBECONFIG}" delete namespace ovn-kubernetes || true
