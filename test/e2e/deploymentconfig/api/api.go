@@ -14,6 +14,10 @@ const (
 	L3UDNMultiSubnetConfig Config = "L3UDNMultiSubnet"
 	// UDNARPNDPFloodDisabled indicates wheter disabling UDN ARP/NDP flood setting is set true
 	UDNARPNDPFloodDisabled Config = "UDNARPNDPFloodDisabled"
+	// RouteAdvertisementsConfig indicates whether the RouteAdvertisements feature is enabled
+	RouteAdvertisementsConfig Config = "RouteAdvertisements"
+	// LoadBalancerProviderConfig indicates whether a LoadBalancer Service provider (MetalLB) is deployed
+	LoadBalancerProviderConfig Config = "LoadBalancerProvider"
 )
 
 type ImageID int
