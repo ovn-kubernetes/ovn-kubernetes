@@ -48,6 +48,7 @@ var (
 	NetworkConnect                = New("NetworkConnect")
 	Metrics                       = New("Metrics")
 	MACSecurity                   = New("MACSecurity")
+	UDNVIPLoadBalancer            = New("UDNVIPLoadBalancer")
 )
 
 func New(name string) ginkgo.Labels {
