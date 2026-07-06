@@ -107,15 +107,15 @@ since GDB needs the same binary and shared libraries to resolve symbols.
 
 1. **Identify the image that produced the coredump.** Check the CI job logs for the
    `docker run` command that started the crashed process. For example, the external
-   FRR container may use `quay.io/frrouting/frr:9.1.0` (deployed via
-   `contrib/kind-common.sh`).
+   FRR container may use `quay.io/frrouting/frr:10.6.2` (deployed via
+   `contrib/setup-bgp-peer.sh`).
 
 2. **Run the same image with the coredumps mounted:**
 
    ```bash
    docker run --platform linux/amd64 -it \
      -v /path/to/coredumps:/coredumps \
-     quay.io/frrouting/frr:9.1.0 sh
+     quay.io/frrouting/frr:10.6.2 sh
    ```
 
    Using `--platform linux/amd64` is important if the coredump was generated on
@@ -150,7 +150,7 @@ since GDB needs the same binary and shared libraries to resolve symbols.
 6. **Troubleshooting missing symbols.** If the backtrace shows `??` for most frames:
    - Run `info sharedlibrary` in GDB. Lines marked `(*)` are missing debug info.
    - Verify you are using the exact same image tag that produced the coredump.
-     Floating tags (like `latest` or even `9.1.0`) may have been rebuilt with updated
+     Floating tags (like `latest` or even `10.6.2`) may have been rebuilt with updated
      packages. If the shared library versions don't match (GDB will print warnings
      about missing `.so` files), you need the exact image digest from CI.
    - Install additional `-dbg` packages for libraries that appear in the backtrace.
