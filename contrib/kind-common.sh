@@ -83,6 +83,12 @@ set_image_default_params() {
 
 set_common_default_params() {
   set_image_default_params
+  if [ "${KIND_DELETE:-false}" != true ] && [ "${OCI_BIN}" == podman ] && \
+    [ -n "${KIND_EXPERIMENTAL_DOCKER_NETWORK:-}" ] && \
+    [ "${KIND_EXPERIMENTAL_DOCKER_NETWORK}" != kind ]; then
+    echo "KIND_EXPERIMENTAL_DOCKER_NETWORK is not supported by Kind's Podman provider; use the default kind network" >&2
+    return 1
+  fi
   # KIND/cluster params
   KIND_CREATE=${KIND_CREATE:-true}
   KIND_IMAGE=${KIND_IMAGE:-kindest/node}
@@ -93,6 +99,9 @@ set_common_default_params() {
   KIND_LOCAL_REGISTRY=${KIND_LOCAL_REGISTRY:-false}
   KIND_LOCAL_REGISTRY_NAME=${KIND_LOCAL_REGISTRY_NAME:-kind-registry}
   KIND_LOCAL_REGISTRY_PORT=${KIND_LOCAL_REGISTRY_PORT:-5000}
+  if [ "${KIND_LOCAL_REGISTRY}" == true ]; then
+    validate_local_registry_config || return 1
+  fi
   KIND_INSTALL_INGRESS=${KIND_INSTALL_INGRESS:-false}
   KIND_INSTALL_METALLB=${KIND_INSTALL_METALLB:-false}
   KIND_INSTALL_PLUGINS=${KIND_INSTALL_PLUGINS:-false}
@@ -101,7 +110,9 @@ set_common_default_params() {
   # Setup KUBECONFIG patch based on cluster-name
   export KUBECONFIG=${KUBECONFIG:-${HOME}/${KIND_CLUSTER_NAME}.conf}
   # Scrub any existing kubeconfigs at the path
-  if [ "${KIND_CREATE}" == true ]; then
+  if [ "${KIND_CREATE}" == true ] && \
+    [ "${KIND_ADD_NODES:-false}" != true ] && \
+    [ "${KIND_ADD_CONTROL_PLANES:-false}" != true ]; then
     rm -f "${KUBECONFIG}"
   fi
 
@@ -183,6 +194,9 @@ set_common_default_params() {
   LIBOVSDB_CLIENT_LOGFILE=${LIBOVSDB_CLIENT_LOGFILE:-""}
   OVN_ISOLATED=${OVN_ISOLATED:-false}
   KIND_ADD_NODES=${KIND_ADD_NODES:-false}
+  KIND_ADD_CONTROL_PLANES=${KIND_ADD_CONTROL_PLANES:-false}
+  KIND_NUM_CONTROL_PLANES=${KIND_NUM_CONTROL_PLANES:-1}
+  KIND_SCALE_PARALLEL=${KIND_SCALE_PARALLEL:-false}
   # Log levels
   MASTER_LOG_LEVEL=${MASTER_LOG_LEVEL:-4}
   NODE_LOG_LEVEL=${NODE_LOG_LEVEL:-4}
@@ -300,31 +314,85 @@ set_common_default_params() {
 set_ovn_image() {
   local ovn_image_repo="ovn-daemonset-${OVN_IMAGE_FAMILY}"
   if [ "${KIND_LOCAL_REGISTRY:-false}" == true ]; then
-    OVN_IMAGE="localhost:5000/${ovn_image_repo}:latest"
+    OVN_IMAGE="localhost:${KIND_LOCAL_REGISTRY_PORT}/${ovn_image_repo}:latest"
   else
     OVN_IMAGE="localhost/${ovn_image_repo}:dev"
   fi
 }
 
+validate_local_registry_config() {
+    local port
+    if ! [[ "${KIND_LOCAL_REGISTRY_NAME}" =~ ^[[:alnum:]][[:alnum:]_.-]*$ ]]; then
+      echo "Invalid KIND_LOCAL_REGISTRY_NAME: use letters, digits, dots, underscores, and hyphens" >&2
+      return 1
+    fi
+    if ! [[ "${KIND_LOCAL_REGISTRY_PORT}" =~ ^[0-9]{1,5}$ ]]; then
+      echo "Invalid KIND_LOCAL_REGISTRY_PORT: expected a port from 1 to 65535" >&2
+      return 1
+    fi
+    port=$((10#${KIND_LOCAL_REGISTRY_PORT}))
+    if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+      echo "Invalid KIND_LOCAL_REGISTRY_PORT: expected a port from 1 to 65535" >&2
+      return 1
+    fi
+}
+
 create_local_registry() {
+    validate_local_registry_config || return 1
+    local -a network_args=()
+    local registry_running registry_networks
+    if [ "${OCI_BIN}" == podman ]; then
+      # Podman's default pasta network cannot be attached to Kind's network later.
+      network_args=(--network podman)
+    fi
     # create registry container unless it already exists
-    if [ "$($OCI_BIN inspect -f '{{.State.Running}}' "${KIND_LOCAL_REGISTRY_NAME}" 2>/dev/null || true)" != 'true' ]; then
-      $OCI_BIN run \
+    registry_running=$("$OCI_BIN" inspect -f '{{.State.Running}}' "${KIND_LOCAL_REGISTRY_NAME}" 2>/dev/null || true)
+    if [ "$registry_running" != 'true' ]; then
+      "$OCI_BIN" run "${network_args[@]}" \
         -d --restart=always -p "127.0.0.1:${KIND_LOCAL_REGISTRY_PORT}:5000" --name "${KIND_LOCAL_REGISTRY_NAME}" \
         registry:2
+    elif [ "${OCI_BIN}" == podman ]; then
+      registry_networks=$("$OCI_BIN" inspect -f '{{json .NetworkSettings.Networks}}' "${KIND_LOCAL_REGISTRY_NAME}") || {
+        echo "Failed to inspect existing Podman local registry ${KIND_LOCAL_REGISTRY_NAME}" >&2
+        return 1
+      }
+      if [ -z "$registry_networks" ] || [ "$registry_networks" = null ] || [ "$registry_networks" = '{}' ]; then
+        echo "Existing Podman local registry ${KIND_LOCAL_REGISTRY_NAME} has no attachable bridge network; recreate it on the podman network before creating the Kind cluster" >&2
+        return 1
+      fi
     fi
 }
 
 connect_local_registry() {
+    validate_local_registry_config || return 1
+    local kind_network=${KIND_EXPERIMENTAL_DOCKER_NETWORK:-kind}
+    local registry_network nodes failed=0
     # connect the registry to the cluster network if not already connected
-    if [ "$($OCI_BIN inspect -f='{{json .NetworkSettings.Networks.kind}}' "${KIND_LOCAL_REGISTRY_NAME}")" = 'null' ]; then
-      $OCI_BIN network connect "kind" "${KIND_LOCAL_REGISTRY_NAME}"
+    registry_network=$("$OCI_BIN" inspect -f "{{json (index .NetworkSettings.Networks \"${kind_network}\")}}" "${KIND_LOCAL_REGISTRY_NAME}") || {
+      echo "Failed to inspect local registry ${KIND_LOCAL_REGISTRY_NAME}" >&2
+      return 1
+    }
+    if [ "$registry_network" = 'null' ]; then
+      "$OCI_BIN" network connect --alias "${KIND_LOCAL_REGISTRY_NAME}" "$kind_network" "${KIND_LOCAL_REGISTRY_NAME}" || {
+        echo "Failed to connect local registry ${KIND_LOCAL_REGISTRY_NAME} to the Kind network" >&2
+        return 1
+      }
+    elif [ "${OCI_BIN}" == podman ]; then
+      local registry_aliases
+      registry_aliases=$("$OCI_BIN" inspect -f "{{json (index .NetworkSettings.Networks \"${kind_network}\").Aliases}}" "${KIND_LOCAL_REGISTRY_NAME}") || {
+        echo "Failed to inspect local registry aliases on the Kind network" >&2
+        return 1
+      }
+      if ! grep -Fq "\"${KIND_LOCAL_REGISTRY_NAME}\"" <<< "$registry_aliases"; then
+        echo "Podman local registry is attached to ${kind_network} without the ${KIND_LOCAL_REGISTRY_NAME} DNS alias; reconnect it with that alias" >&2
+        return 1
+      fi
     fi
 
     # Reference docs for local registry:
     # - https://kind.sigs.k8s.io/docs/user/local-registry/
     # - https://github.com/kubernetes/enhancements/tree/master/keps/sig-cluster-lifecycle/generic/1755-communicating-a-local-registry
-    cat <<EOF | kubectl apply -f -
+    if ! cat <<EOF | kubectl apply -f -
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -335,14 +403,35 @@ data:
     host: "localhost:${KIND_LOCAL_REGISTRY_PORT}"
     help: "https://kind.sigs.k8s.io/docs/user/local-registry/"
 EOF
+    then
+      echo "Failed to publish local registry configuration" >&2
+      return 1
+    fi
 
-    # Configure containerd hosts.toml for the local registry (containerd 2.x)
-    local registry_dir="/etc/containerd/certs.d/localhost:${KIND_LOCAL_REGISTRY_PORT}"
-    for node in $(kind get nodes --name "${KIND_CLUSTER_NAME}"); do
-        $OCI_BIN exec "${node}" mkdir -p "${registry_dir}"
-        $OCI_BIN exec "${node}" sh -c \
-            "printf '[host.\"http://${KIND_LOCAL_REGISTRY_NAME}:${KIND_LOCAL_REGISTRY_PORT}\"]\n' > ${registry_dir}/hosts.toml"
+    # Configure every node, including nodes added after cluster creation.
+    nodes=$(kind_get_nodes) || {
+      echo "Failed to list Kind nodes while configuring the local registry" >&2
+      return 1
+    }
+    for node in $nodes; do
+        if ! configure_local_registry_node "${node}"; then
+            echo "Failed to configure the local registry on ${node}" >&2
+            failed=1
+        fi
     done
+    return "$failed"
+}
+
+configure_local_registry_node() {
+    validate_local_registry_config || return 1
+    local node=$1
+    local registry_dir="/etc/containerd/certs.d/localhost:${KIND_LOCAL_REGISTRY_PORT}"
+    local registry_host="${KIND_LOCAL_REGISTRY_NAME}:5000"
+
+    "$OCI_BIN" exec "$node" mkdir -p "$registry_dir" || return 1
+    "$OCI_BIN" exec "$node" sh -c \
+        'printf "[host.\"http://%s\"]\n" "$1" > "$2/hosts.toml"' \
+        sh "$registry_host" "$registry_dir" || return 1
 }
 
 build_ovn_image() {
@@ -366,7 +455,7 @@ build_ovn_image() {
     fi
   # We should push to local registry if image is not remote
   elif [[ -n "${OVN_IMAGE}" && "${KIND_LOCAL_REGISTRY}" == true && "${OVN_IMAGE}" != */* ]]; then
-    local local_registry_ovn_image="localhost:5000/${OVN_IMAGE}"
+    local local_registry_ovn_image="localhost:${KIND_LOCAL_REGISTRY_PORT}/${OVN_IMAGE}"
     $OCI_BIN tag "$OVN_IMAGE" $local_registry_ovn_image
     OVN_IMAGE=$local_registry_ovn_image
     $OCI_BIN push $push_args "$OVN_IMAGE"
@@ -438,19 +527,42 @@ detect_apiserver_url() {
   # Detect API_URL used for in-cluster communication
   #
   # This will return apiserver address in format https://<node-name>:<port>
-  DNS_NAME_URL=$(kind get kubeconfig --internal --name "${KIND_CLUSTER_NAME}" | grep server | awk '{ print $2 }')
+  local dns_name_url cp_node node_ip kind_network=${KIND_EXPERIMENTAL_DOCKER_NETWORK:-kind}
+  dns_name_url=$(kind get kubeconfig --internal --name "${KIND_CLUSTER_NAME}" | awk '$1 == "server:" { print $2; exit }') || {
+    echo "Failed to get the internal API server URL for ${KIND_CLUSTER_NAME}" >&2
+    return 1
+  }
+  if [ -z "$dns_name_url" ]; then
+    echo "Internal API server URL is empty for ${KIND_CLUSTER_NAME}" >&2
+    return 1
+  fi
   # cut https:// from the URL
-  CP_NODE=${DNS_NAME_URL#*//}
+  cp_node=${dns_name_url#*//}
   # cut port from the URL
-  CP_NODE=${CP_NODE%:*}
+  cp_node=${cp_node%:*}
   # find node IP address in the kind network
   if [ "$PLATFORM_IPV4_SUPPORT" == false ] && [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
-    NODE_IP="[$($OCI_BIN inspect -f '{{.NetworkSettings.Networks.kind.GlobalIPv6Address}}' $CP_NODE)]"
+    node_ip=$("$OCI_BIN" inspect -f "{{(index .NetworkSettings.Networks \"${kind_network}\").GlobalIPv6Address}}" "$cp_node") || {
+      echo "Failed to get the IPv6 address of ${cp_node} on ${kind_network}" >&2
+      return 1
+    }
+    if [ -z "$node_ip" ] || [ "$node_ip" = '<no value>' ]; then
+      echo "Control-plane container ${cp_node} has no IPv6 address on ${kind_network}" >&2
+      return 1
+    fi
+    node_ip="[$node_ip]"
   else
-    NODE_IP=$($OCI_BIN inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' "$CP_NODE")
+    node_ip=$("$OCI_BIN" inspect -f "{{(index .NetworkSettings.Networks \"${kind_network}\").IPAddress}}" "$cp_node") || {
+      echo "Failed to get the IPv4 address of ${cp_node} on ${kind_network}" >&2
+      return 1
+    }
+    if [ -z "$node_ip" ] || [ "$node_ip" = '<no value>' ]; then
+      echo "Control-plane container ${cp_node} has no IPv4 address on ${kind_network}" >&2
+      return 1
+    fi
   fi
   # replace node name with node IP address
-  API_URL=${DNS_NAME_URL/$CP_NODE/$NODE_IP}
+  API_URL=${dns_name_url/$cp_node/$node_ip}
 }
 
 docker_disable_ipv6() {
@@ -488,14 +600,19 @@ kind_connect_extra_network() {
 
 docker_create_second_interface() {
   echo "adding second interfaces to nodes"
+  local nodes n failed=0
 
   # Create the network as dual stack, regardless of the type of the deployment. Ignore if already exists.
   "$OCI_BIN" network create --ipv6 --driver=bridge xgw --subnet=172.19.0.0/16 --subnet=fc00:f853:ccd:e798::/64 || true
 
-  KIND_NODES=$(kind get nodes --name "${KIND_CLUSTER_NAME}")
-  for n in $KIND_NODES; do
-    kind_connect_extra_network xgw "$n"
+  nodes=$(kind_get_nodes) || return 1
+  for n in $nodes; do
+    if ! kind_connect_extra_network xgw "$n"; then
+      echo "Failed to add the second interface to ${n}" >&2
+      failed=1
+    fi
   done
+  return "$failed"
 }
 
 kind_uplink_network_value() {
@@ -526,7 +643,7 @@ validate_uplink_network_subnets() {
 
   if ! existing_subnets=$(oci_network_subnets "$network" | sort -u); then
     echo "failed to inspect OCI network ${network}" >&2
-    exit 1
+    return 1
   fi
 
   for subnet in "${OVN_UPLINK_NETWORK_IPV4}" "${OVN_UPLINK_NETWORK_IPV6}"; do
@@ -549,14 +666,14 @@ validate_uplink_network_subnets() {
     echo "OCI network ${network} subnets do not match expected Uplink subnets" >&2
     echo "Expected subnets: ${OVN_UPLINK_NETWORK_IPV4} ${OVN_UPLINK_NETWORK_IPV6}" >&2
     echo "Existing subnets: ${existing_subnets}" >&2
-    exit 1
+    return 1
   fi
 }
 
 ensure_uplink_network() {
   if "$OCI_BIN" network inspect "${OVN_UPLINK_NETWORK_NAME}" >/dev/null 2>&1; then
-    validate_uplink_network_subnets "${OVN_UPLINK_NETWORK_NAME}"
-    return
+    validate_uplink_network_subnets "${OVN_UPLINK_NETWORK_NAME}" || return 1
+    return 0
   fi
 
   "$OCI_BIN" network create --ipv6 --driver=bridge "${OVN_UPLINK_NETWORK_NAME}" \
@@ -566,15 +683,23 @@ ensure_uplink_network() {
 
 docker_create_uplink_interface() {
   echo "adding Uplink interfaces to nodes"
+  local nodes n address failed=0
 
-  ensure_uplink_network
+  ensure_uplink_network || return 1
 
-  KIND_NODES=$(kind_get_nodes)
-  for n in $KIND_NODES; do
-    if [ -z "$(kind_uplink_network_value "$n" IPAddress)" ]; then
-      kind_connect_extra_network "${OVN_UPLINK_NETWORK_NAME}" "$n"
+  nodes=$(kind_get_nodes) || return 1
+  for n in $nodes; do
+    address=$(kind_uplink_network_value "$n" IPAddress) || {
+      echo "Failed to inspect Uplink address on ${n}" >&2
+      failed=1
+      continue
+    }
+    if [ -z "$address" ] && ! kind_connect_extra_network "${OVN_UPLINK_NETWORK_NAME}" "$n"; then
+      echo "Failed to add the Uplink interface to ${n}" >&2
+      failed=1
     fi
   done
+  return "$failed"
 }
 
 disable_bridge_netfilter() {
@@ -620,15 +745,15 @@ find_kind_uplink_interface() {
 
 configure_kind_uplink_bridge() {
   echo "configuring unmanaged Uplink bridge ${OVN_UPLINK_BRIDGE_NAME}"
+  local nodes n iface pod existing_iface
 
-  KIND_NODES=$(kind_get_nodes)
-  for n in $KIND_NODES; do
-    local iface pod
-    iface=$(find_kind_uplink_interface "$n")
+  nodes=$(kind_get_nodes) || return 1
+  for n in $nodes; do
+    iface=$(find_kind_uplink_interface "$n") || return 1
     pod=$(kubectl -n ovn-kubernetes get pod \
       -l app=ovnkube-node \
       --field-selector "spec.nodeName=${n}" \
-      -o jsonpath='{.items[0].metadata.name}')
+      -o jsonpath='{.items[0].metadata.name}') || return 1
     if [ -z "$pod" ]; then
       echo "failed to find ovnkube-node pod on ${n}" >&2
       return 1
@@ -640,12 +765,12 @@ configure_kind_uplink_bridge() {
       iface=$existing_iface
     fi
     kubectl -n ovn-kubernetes exec "$pod" -c ovn-controller -- \
-      ovs-vsctl --may-exist add-br "${OVN_UPLINK_BRIDGE_NAME}"
+      ovs-vsctl --may-exist add-br "${OVN_UPLINK_BRIDGE_NAME}" || return 1
     kubectl -n ovn-kubernetes exec "$pod" -c ovn-controller -- \
-      ovs-vsctl --may-exist add-port "${OVN_UPLINK_BRIDGE_NAME}" "$iface"
+      ovs-vsctl --may-exist add-port "${OVN_UPLINK_BRIDGE_NAME}" "$iface" || return 1
     kubectl -n ovn-kubernetes exec "$pod" -c ovn-controller -- \
-      ovs-vsctl br-set-external-id "${OVN_UPLINK_BRIDGE_NAME}" bridge-uplink "$iface"
-    "$OCI_BIN" exec "$n" sh -c 'bridge=$1; iface=$2; ip link set dev "$bridge" up;
+      ovs-vsctl br-set-external-id "${OVN_UPLINK_BRIDGE_NAME}" bridge-uplink "$iface" || return 1
+    "$OCI_BIN" exec "$n" sh -c 'set -e; bridge=$1; iface=$2; ip link set dev "$bridge" up;
       for addr in $(ip -o -4 addr show dev "$iface" scope global | awk "{print \$4}"); do
         ip addr add "$addr" dev "$bridge" 2>/dev/null || true;
         ip addr del "$addr" dev "$iface" 2>/dev/null || true;
@@ -653,7 +778,7 @@ configure_kind_uplink_bridge() {
       for addr in $(ip -o -6 addr show dev "$iface" scope global | awk "{print \$4}"); do
         ip addr add "$addr" dev "$bridge" 2>/dev/null || true;
         ip addr del "$addr" dev "$iface" 2>/dev/null || true;
-      done' sh "${OVN_UPLINK_BRIDGE_NAME}" "$iface"
+      done' sh "${OVN_UPLINK_BRIDGE_NAME}" "$iface" || return 1
     echo "Uplink nodeConfig: node=${n} hostInterfaceName=${OVN_UPLINK_BRIDGE_NAME} bridge=${OVN_UPLINK_BRIDGE_NAME} bridgeUplink=${iface}"
   done
 }
@@ -1141,7 +1266,7 @@ kubectl_wait_pods() {
   OVN_TIMEOUT=${KIND_HELM_OVN_TIMEOUT:-300}
   if ! [[ "${OVN_TIMEOUT}" =~ ^[0-9]+$ ]]; then
     echo "Invalid KIND_HELM_OVN_TIMEOUT: ${OVN_TIMEOUT}"
-    exit 1
+    return 1
   fi
   if [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
     OVN_TIMEOUT=${KIND_HELM_OVN_TIMEOUT:-480}
@@ -1152,16 +1277,16 @@ kubectl_wait_pods() {
 
   case "${DPU_MODE:-none}" in
     dpu)
-      wait_for_ovn_daemonset ovnkube-node-dpu true ${endtime}
+      wait_for_ovn_daemonset ovnkube-node-dpu true ${endtime} || return 1
       ;;
     host)
-      wait_for_ovn_daemonset ovnkube-node-dpu-host true ${endtime}
-      wait_for_ovn_daemonset ovnkube-node false ${endtime}
-      wait_for_ovn_daemonset ovs-node false ${endtime}
+      wait_for_ovn_daemonset ovnkube-node-dpu-host true ${endtime} || return 1
+      wait_for_ovn_daemonset ovnkube-node false ${endtime} || return 1
+      wait_for_ovn_daemonset ovs-node false ${endtime} || return 1
       ;;
     *)
-      wait_for_ovn_daemonset ovnkube-node true ${endtime}
-      wait_for_ovn_daemonset ovs-node true ${endtime}
+      wait_for_ovn_daemonset ovnkube-node true ${endtime} || return 1
+      wait_for_ovn_daemonset ovs-node true ${endtime} || return 1
       ;;
   esac
 
@@ -1170,23 +1295,23 @@ kubectl_wait_pods() {
     name=ovnkube-control-plane
     timeout=$(calculate_timeout ${endtime})
     echo "Waiting for k8s to create ${name} pods (timeout ${timeout})..."
-    kubectl wait pods -n ovn-kubernetes -l name=${name} --for condition=Ready --timeout=${timeout}s
+    kubectl wait pods -n ovn-kubernetes -l name=${name} --for condition=Ready --timeout=${timeout}s || return 1
   fi
 
-  restart_dpu_sim_multus_after_ovnk
+  restart_dpu_sim_multus_after_ovnk || return 1
 
   if [ "${OVN_ENABLE_DNSNAMERESOLVER:-false}" == true ]; then
     # Make sure the custom CoreDNS image rollout completed before checking the
     # kube-system pods, so the check below covers the new replicas.
     timeout=$(calculate_timeout "${endtime}")
     echo "Waiting for the CoreDNS deployment rollout (timeout ${timeout})..."
-    kubectl -n kube-system rollout status deployment/coredns --timeout "${timeout}s"
+    kubectl -n kube-system rollout status deployment/coredns --timeout "${timeout}s" || return 1
   fi
 
   if ! kubectl_wait_namespace_pods_ready kube-system ${endtime}; then
     echo "some pods in the system are not running"
     kubectl get pods -A -o wide || true
-    exit 1
+    return 1
   fi
 }
 
@@ -1350,6 +1475,7 @@ install_ipamclaim_crd() {
 docker_create_second_disconnected_interface() {
   echo "adding second interfaces to nodes"
   local bridge_name="${1:-xgw}"
+  local nodes n failed=0
   echo "bridge: $bridge_name"
 
   if [ "${OCI_BIN}" = "podman" ]; then
@@ -1366,10 +1492,14 @@ docker_create_second_disconnected_interface() {
   # Create the network without subnets; ignore if already exists.
   "$OCI_BIN" network create --driver=bridge ${podman_params-} "$bridge_name" || true
 
-  KIND_NODES=$(kind_get_nodes)
-  for n in $KIND_NODES; do
-    kind_connect_extra_network "$bridge_name" "$n"
+  nodes=$(kind_get_nodes) || return 1
+  for n in $nodes; do
+    if ! kind_connect_extra_network "$bridge_name" "$n"; then
+      echo "Failed to add ${bridge_name} interface to ${n}" >&2
+      failed=1
+    fi
   done
+  return "$failed"
 }
 
 enable_multi_net() {
@@ -1389,8 +1519,8 @@ kind_get_nodes() {
 
 set_dnsnameresolver_images() {
   if [ "$KIND_LOCAL_REGISTRY" == true ];then
-    COREDNS_WITH_OCP_DNSNAMERESOLVER="localhost:5000/coredns-with-ocp-dnsnameresolver:latest"
-    DNSNAMERESOLVER_OPERATOR="localhost:5000/dnsnameresolver-operator:latest"
+    COREDNS_WITH_OCP_DNSNAMERESOLVER="localhost:${KIND_LOCAL_REGISTRY_PORT}/coredns-with-ocp-dnsnameresolver:latest"
+    DNSNAMERESOLVER_OPERATOR="localhost:${KIND_LOCAL_REGISTRY_PORT}/dnsnameresolver-operator:latest"
   else
     COREDNS_WITH_OCP_DNSNAMERESOLVER="localhost/coredns-with-ocp-dnsnameresolver:dev"
     DNSNAMERESOLVER_OPERATOR="localhost/dnsnameresolver-operator:dev"
@@ -1535,8 +1665,10 @@ install_image() {
 }
 
 install_dnsnameresolver_images() {
-  install_image ${COREDNS_WITH_OCP_DNSNAMERESOLVER}
-  install_image ${DNSNAMERESOLVER_OPERATOR}
+  local failed=0
+  install_image "${COREDNS_WITH_OCP_DNSNAMERESOLVER}" || failed=1
+  install_image "${DNSNAMERESOLVER_OPERATOR}" || failed=1
+  return "$failed"
 }
 
 install_dnsnameresolver_operator() {
@@ -2377,20 +2509,544 @@ set_openssl_binary() {
   fi
 }
 
+kind_scale_node() {
+  local node_name=$1
+  local node_role=$2
+  local node_image=$3
+  shift 3
+  local -a join_args=("$@")
+  local network=${KIND_EXPERIMENTAL_DOCKER_NETWORK:-kind}
+  local attempt=0
+  local created=false
+
+  if "$OCI_BIN" inspect "$node_name" >/dev/null 2>&1; then
+    echo "Container ${node_name} already exists; refusing to overwrite it" >&2
+    return 1
+  fi
+
+  echo "Creating ${node_role} ${node_name}"
+  if ! "$OCI_BIN" run --detach --tty --name "$node_name" \
+    --hostname "$node_name" \
+    --label "io.x-k8s.kind.role=${node_role}" \
+    --label "io.x-k8s.kind.cluster=${KIND_CLUSTER_NAME}" \
+    --privileged \
+    --security-opt seccomp=unconfined \
+    --security-opt apparmor=unconfined \
+    --tmpfs /tmp --tmpfs /run \
+    --volume /var --volume /lib/modules:/lib/modules:ro \
+    --env KIND_EXPERIMENTAL_CONTAINERD_SNAPSHOTTER \
+    --network "$network" \
+    --restart=on-failure:1 --init=false \
+    "$node_image" >/dev/null; then
+    echo "Failed to create ${node_role} container ${node_name}" >&2
+    return 1
+  fi
+  created=true
+
+  until "$OCI_BIN" exec "$node_name" crictl info >/dev/null 2>&1; do
+    if [ "$attempt" -ge 30 ]; then
+      echo "Container runtime did not become ready in ${node_name}" >&2
+      if [ "$created" == true ] && ! "$OCI_BIN" rm -f "$node_name"; then
+        echo "Failed to remove ${node_name} after its runtime failed to start" >&2
+      fi
+      return 1
+    fi
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+
+  if [ "$KIND_LOCAL_REGISTRY" == true ]; then
+    if ! configure_local_registry_node "$node_name"; then
+      if [ "$created" == true ] && ! "$OCI_BIN" rm -f "$node_name"; then
+        echo "Failed to remove ${node_name} after registry configuration failed" >&2
+      fi
+      return 1
+    fi
+  fi
+
+  echo "Joining ${node_role} ${node_name} to Kubernetes"
+  if ! "$OCI_BIN" exec "$node_name" kubeadm "${join_args[@]}"; then
+    echo "Failed to join ${node_role} ${node_name}" >&2
+    return 1
+  fi
+}
+
+kind_verify_active_context() {
+  local target_kubeconfig target_server active_server target_ca active_ca
+  target_kubeconfig=$(mktemp) || return 1
+  if ! KIND_EXPERIMENTAL_PROVIDER="$OCI_BIN" kind get kubeconfig --name "$KIND_CLUSTER_NAME" > "$target_kubeconfig"; then
+    rm -f "$target_kubeconfig"
+    echo "Failed to read kubeconfig for Kind cluster ${KIND_CLUSTER_NAME}" >&2
+    return 1
+  fi
+  target_server=$(kubectl config view --kubeconfig "$target_kubeconfig" --minify -o jsonpath='{.clusters[0].cluster.server}') || {
+    rm -f "$target_kubeconfig"
+    echo "Failed to read API server for Kind cluster ${KIND_CLUSTER_NAME}" >&2
+    return 1
+  }
+  active_server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}') || {
+    rm -f "$target_kubeconfig"
+    echo "Failed to read the active Kubernetes API server" >&2
+    return 1
+  }
+  target_ca=$(kubectl config view --raw --kubeconfig "$target_kubeconfig" --minify \
+    -o jsonpath='{.clusters[0].cluster.certificate-authority-data}') || {
+    rm -f "$target_kubeconfig"
+    echo "Failed to read the CA for Kind cluster ${KIND_CLUSTER_NAME}" >&2
+    return 1
+  }
+  active_ca=$(kubectl config view --raw --minify \
+    -o jsonpath='{.clusters[0].cluster.certificate-authority-data}') || {
+    rm -f "$target_kubeconfig"
+    echo "Failed to read the active Kubernetes CA" >&2
+    return 1
+  }
+  rm -f "$target_kubeconfig"
+  if [ -z "$target_server" ] || [ -z "$active_server" ]; then
+    echo "Active kubeconfig does not point to Kind cluster ${KIND_CLUSTER_NAME}; refusing to scale" >&2
+    return 1
+  fi
+  # --run-in-container rewrites the endpoint but keeps the cluster CA.
+  if [ -z "$target_ca" ] || [ -z "$active_ca" ] || [ "$target_ca" != "$active_ca" ]; then
+    echo "Active kubeconfig does not point to Kind cluster ${KIND_CLUSTER_NAME}; refusing to scale" >&2
+    return 1
+  fi
+}
+
+kind_normalize_shell_integer() {
+  local value=$1 max_value=9223372036854775807 LC_ALL=C
+  if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  while [[ "$value" == 0* && "$value" != 0 ]]; do
+    value=${value#0}
+  done
+  if [ "${#value}" -gt "${#max_value}" ] || \
+    { [ "${#value}" -eq "${#max_value}" ] && [[ "$value" > "$max_value" ]]; }; then
+    return 1
+  fi
+  printf '%s' "$value"
+}
+
+validate_kind_scale_options() {
+  if [ "$KIND_SCALE_PARALLEL" != true ] && [ "$KIND_SCALE_PARALLEL" != false ]; then
+    echo "KIND_SCALE_PARALLEL must be true or false" >&2
+    return 1
+  fi
+  if [ "$KIND_ADD_CONTROL_PLANES" == true ] && [ "$KIND_SCALE_PARALLEL" == true ]; then
+    echo "Control-plane nodes must be added sequentially; omit -p and KIND_SCALE_PARALLEL" >&2
+    return 1
+  fi
+}
+
+kind_scale_nodes() {
+  local node_role=$1 count=$2
+  local control_plane="${KIND_CLUSTER_NAME}-control-plane"
+  local role_prefix="${KIND_CLUSTER_NAME}-${node_role}"
+  local kind_nodes api_nodes node suffix index highest=0 start end join_command node_image token cert_output cert_key failed=0
+  local i batch offset missing_nodes=0 registration_deadline index_value max_scale_count=100
+  local current_kind_nodes current_api_nodes registered_kind_nodes="" registered_api_nodes="" listing_error=""
+  local -a join_parts join_args planned_nodes batch_pids batch_nodes joined_nodes
+  KIND_SCALED_NODES=()
+  KIND_SCALE_NEW_NODES=()
+
+  if [ "$node_role" != worker ] && [ "$node_role" != control-plane ]; then
+    echo "Unsupported Kind node role: ${node_role}" >&2
+    return 1
+  fi
+  if ! [[ "$count" =~ ^[0-9]+$ ]]; then
+    echo "Node count must be a positive integer" >&2
+    return 1
+  fi
+  if ! count=$(kind_normalize_shell_integer "$count"); then
+    echo "Node count exceeds the supported integer range" >&2
+    return 1
+  fi
+  if [ "$count" -eq 0 ]; then
+    echo "Node count must be a positive integer" >&2
+    return 1
+  fi
+  if [ "$count" -gt "$max_scale_count" ]; then
+    echo "Node count must not exceed ${max_scale_count} per scaling request" >&2
+    return 1
+  fi
+
+  if ! kind_verify_active_context; then
+    return 1
+  fi
+
+  if ! kind_nodes=$(KIND_EXPERIMENTAL_PROVIDER="$OCI_BIN" kind get nodes --name "$KIND_CLUSTER_NAME"); then
+    echo "Failed to list Kind nodes for cluster ${KIND_CLUSTER_NAME}" >&2
+    return 1
+  fi
+  if ! api_nodes=$(kubectl --request-timeout=5s get nodes --no-headers -o custom-columns=NAME:.metadata.name); then
+    echo "Failed to list Kubernetes nodes; refusing to scale" >&2
+    return 1
+  fi
+  if ! grep -Fxq "$control_plane" <<< "$api_nodes"; then
+    echo "Kubernetes context does not contain Kind control-plane node ${control_plane}; refusing to scale" >&2
+    return 1
+  fi
+
+  # Remove only numbered nodes of the requested role that the API confirms are orphans.
+  for node in $kind_nodes; do
+    if [ "$node_role" == control-plane ]; then
+      [ "$node" == "$role_prefix" ] && continue
+      suffix=${node#"$role_prefix"}
+    else
+      suffix=${node#"$role_prefix"}
+    fi
+    if ! [[ "$node" == "$role_prefix"* && "$suffix" =~ ^[0-9]+$ ]]; then continue; fi
+    if ! grep -Fxq "$node" <<< "$api_nodes"; then
+      if [ "$node_role" == control-plane ]; then
+        echo "Found control-plane container ${node} without a Kubernetes Node; refusing automatic removal because etcd membership is unknown" >&2
+        return 1
+      fi
+      echo "Removing orphaned ${node_role} container ${node}"
+      if ! "$OCI_BIN" rm -f "$node"; then
+        echo "Failed to remove orphaned ${node_role} container ${node}" >&2
+        return 1
+      fi
+    fi
+  done
+
+  if ! kind_nodes=$(KIND_EXPERIMENTAL_PROVIDER="$OCI_BIN" kind get nodes --name "$KIND_CLUSTER_NAME"); then
+    echo "Failed to refresh Kind node list for cluster ${KIND_CLUSTER_NAME}" >&2
+    return 1
+  fi
+  registered_kind_nodes=$kind_nodes
+  registered_api_nodes=$api_nodes
+  # Reconfigure registered role nodes so nodes that appeared after an earlier
+  # registration timeout are picked up by the next scaling request.
+  for node in $kind_nodes; do
+    suffix=${node#"$role_prefix"}
+    if [[ "$node" == "$role_prefix"* && "$suffix" =~ ^[0-9]+$ ]] && \
+      grep -Fxq "$node" <<< "$api_nodes"; then
+      KIND_SCALED_NODES+=("$node")
+    fi
+  done
+
+  for node in $kind_nodes $api_nodes; do
+    if [ "$node_role" == control-plane ] && [ "$node" == "$role_prefix" ]; then
+      highest=1
+      continue
+    fi
+    suffix=${node#"$role_prefix"}
+    if [[ "$node" == "$role_prefix"* && "$suffix" =~ ^[0-9]+$ ]]; then
+      if ! index_value=$(kind_normalize_shell_integer "$suffix"); then
+        echo "Kind node ${node} has an index outside the supported integer range" >&2
+        return 1
+      fi
+      index=$((index_value))
+      if [ "$index" -gt "$highest" ]; then
+        highest=$index
+      fi
+    fi
+  done
+
+  if [ "$highest" -ge 9223372036854775807 ] || \
+    [ "$count" -gt "$((9223372036854775807 - highest))" ]; then
+    echo "Requested node count exceeds the supported node index range" >&2
+    return 1
+  fi
+  start=$((highest + 1))
+  end=$((highest + count))
+  for ((i=start; ; i++)); do
+    planned_nodes+=("${role_prefix}${i}")
+    if [ "$i" -eq "$end" ]; then
+      break
+    fi
+  done
+
+  node_image=$("$OCI_BIN" inspect --format '{{.Config.Image}}' "$control_plane") || {
+    echo "Failed to inspect Kind node image from ${control_plane}" >&2
+    return 1
+  }
+  if [ -z "$node_image" ]; then
+    echo "Kind node image is empty on ${control_plane}" >&2
+    return 1
+  fi
+
+  echo "Generating a short-lived kubeadm join command"
+  if ! join_command=$("$OCI_BIN" exec "$control_plane" kubeadm token create --ttl 30m --print-join-command); then
+    echo "Failed to generate kubeadm join command" >&2
+    return 1
+  fi
+  read -r -a join_parts <<< "$join_command"
+  if [ "${#join_parts[@]}" -lt 7 ] || \
+    [ "${join_parts[0]}" != kubeadm ] || [ "${join_parts[1]}" != join ] || \
+    [ "${join_parts[3]}" != --token ] || \
+    [ "${join_parts[5]}" != --discovery-token-ca-cert-hash ]; then
+    echo "Unexpected kubeadm join command format" >&2
+    if [ "${#join_parts[@]}" -gt 4 ] && [ "${join_parts[0]}" == kubeadm ] && \
+      [ "${join_parts[1]}" == join ] && [ "${join_parts[3]}" == --token ]; then
+      "$OCI_BIN" exec "$control_plane" kubeadm token delete "${join_parts[4]}" >/dev/null 2>&1 || true
+    fi
+    return 1
+  fi
+  token=${join_parts[4]}
+  join_args=("${join_parts[@]:1}" --ignore-preflight-errors=SystemVerification)
+
+  if [ "$node_role" == control-plane ]; then
+    echo "Uploading control-plane certificates"
+    if ! cert_output=$("$OCI_BIN" exec "$control_plane" kubeadm init phase upload-certs --upload-certs); then
+      echo "Failed to upload control-plane certificates" >&2
+      "$OCI_BIN" exec "$control_plane" kubeadm token delete "$token" >/dev/null 2>&1 || true
+      return 1
+    fi
+    cert_key=${cert_output##*$'\n'}
+    cert_key=${cert_key//$'\r'/}
+    if ! [[ "$cert_key" =~ ^[[:xdigit:]]{64}$ ]]; then
+      echo "Unexpected kubeadm certificate-key output" >&2
+      "$OCI_BIN" exec "$control_plane" kubeadm token delete "$token" >/dev/null 2>&1 || true
+      return 1
+    fi
+    join_args+=(--control-plane --certificate-key "$cert_key")
+  fi
+
+  if [ "$KIND_SCALE_PARALLEL" == true ]; then
+    for ((batch=0; batch<${#planned_nodes[@]}; batch+=2)); do
+      batch_pids=()
+      batch_nodes=()
+      for ((offset=batch; offset<batch+2 && offset<${#planned_nodes[@]}; offset++)); do
+        node=${planned_nodes[offset]}
+        kind_scale_node "$node" "$node_role" "$node_image" "${join_args[@]}" &
+        batch_pids+=("$!")
+        batch_nodes+=("$node")
+      done
+      for ((offset=0; offset<${#batch_pids[@]}; offset++)); do
+        if ! wait "${batch_pids[offset]}"; then
+          echo "Failed to scale ${node_role} ${batch_nodes[offset]}" >&2
+          failed=1
+        else
+          joined_nodes+=("${batch_nodes[offset]}")
+        fi
+      done
+    done
+  else
+    for node in "${planned_nodes[@]}"; do
+      if ! kind_scale_node "$node" "$node_role" "$node_image" "${join_args[@]}"; then
+        failed=1
+      else
+        joined_nodes+=("$node")
+      fi
+    done
+  fi
+
+  if ! "$OCI_BIN" exec "$control_plane" kubeadm token delete "$token" >/dev/null 2>&1; then
+    echo "Warning: kubeadm bootstrap token cleanup failed; token expires automatically" >&2
+  fi
+
+  if [ "${#joined_nodes[@]}" -gt 0 ]; then
+    missing_nodes=1
+    registration_deadline=$((SECONDS + 120))
+    while (( SECONDS < registration_deadline )); do
+      if ! current_kind_nodes=$(KIND_EXPERIMENTAL_PROVIDER="$OCI_BIN" kind get nodes --name "$KIND_CLUSTER_NAME"); then
+        listing_error="Kind node listing failed"
+        sleep 1
+        continue
+      fi
+      if ! current_api_nodes=$(kubectl --request-timeout=5s get nodes --no-headers -o custom-columns=NAME:.metadata.name); then
+        listing_error="Kubernetes Node listing failed"
+        sleep 1
+        continue
+      fi
+      registered_kind_nodes=$current_kind_nodes
+      registered_api_nodes=$current_api_nodes
+      listing_error=""
+      missing_nodes=0
+      for node in "${joined_nodes[@]}"; do
+        if grep -Fxq "$node" <<< "$registered_kind_nodes" && grep -Fxq "$node" <<< "$registered_api_nodes"; then
+          if ! printf '%s\n' "${KIND_SCALED_NODES[@]}" | grep -Fxq "$node"; then
+            KIND_SCALED_NODES+=("$node")
+          fi
+          if ! printf '%s\n' "${KIND_SCALE_NEW_NODES[@]}" | grep -Fxq "$node"; then
+            KIND_SCALE_NEW_NODES+=("$node")
+          fi
+        else
+          missing_nodes=1
+        fi
+      done
+      if [ "$missing_nodes" -eq 0 ]; then
+        break
+      fi
+      sleep 1
+    done
+    if [ "$missing_nodes" -ne 0 ]; then
+      if [ -n "$listing_error" ]; then
+        echo "Timed out verifying newly scaled ${node_role} nodes: ${listing_error}" >&2
+      fi
+      for node in "${joined_nodes[@]}"; do
+        if ! grep -Fxq "$node" <<< "$registered_kind_nodes" || ! grep -Fxq "$node" <<< "$registered_api_nodes"; then
+          echo "Timed out waiting for ${node_role} node ${node} to register in Kind and Kubernetes" >&2
+        fi
+      done
+      failed=1
+    fi
+  fi
+
+  return "$failed"
+}
+
+kind_configure_scaled_nodes() {
+  local node_role=$1
+  local failed=0
+  local node ovs_container attempt ready_timeout ovs_ready expected_bridge node_taints
+
+  if [ "${#KIND_SCALED_NODES[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  ready_timeout=${KIND_HELM_OVN_TIMEOUT:-300}
+  if ! [[ "$ready_timeout" =~ ^[0-9]+$ ]]; then
+    echo "Invalid KIND_HELM_OVN_TIMEOUT: ${ready_timeout}" >&2
+    return 1
+  fi
+  if [ "${PLATFORM_IPV6_SUPPORT:-false}" == true ]; then
+    ready_timeout=${KIND_HELM_OVN_TIMEOUT:-480}
+  fi
+
+  for node in "${KIND_SCALED_NODES[@]}"; do
+    if [ "$node_role" == control-plane ] && [ "$KIND_REMOVE_TAINT" == true ]; then
+      if ! node_taints=$(kubectl --request-timeout=5s get "node/${node}" -o jsonpath='{range .spec.taints[*]}{.key}:{.effect}{"\n"}{end}'); then
+        echo "Failed to read taints from ${node}" >&2
+        failed=1
+        continue
+      fi
+      if grep -Fxq 'node-role.kubernetes.io/control-plane:NoSchedule' <<< "$node_taints" && \
+        ! kubectl taint node "$node" node-role.kubernetes.io/control-plane:NoSchedule-; then
+        echo "Failed to remove the control-plane NoSchedule taint from ${node}" >&2
+        failed=1
+        continue
+      fi
+    fi
+    if [ "${DPU_MODE:-none}" == none ]; then
+      ovs_ready=false
+      expected_bridge=breth0
+      if [ "${OVN_DUMMY_GATEWAY_BRIDGE:-false}" == true ]; then
+        expected_bridge=br-ex
+      fi
+      for ((attempt=0; attempt<60; attempt++)); do
+        ovs_container=$("$OCI_BIN" exec "$node" crictl ps --name ovs-daemons -q 2>/dev/null) || ovs_container=""
+        if [ -n "$ovs_container" ] && \
+          "$OCI_BIN" exec "$node" crictl exec "$ovs_container" ovs-vsctl br-exists "$expected_bridge" >/dev/null 2>&1; then
+          if [ "$expected_bridge" == br-ex ] || \
+            "$OCI_BIN" exec "$node" crictl exec "$ovs_container" ovs-vsctl list-ports breth0 2>/dev/null | grep -Fxq eth0 || \
+            "$OCI_BIN" exec "$node" crictl exec "$ovs_container" ovs-vsctl --may-exist add-port breth0 eth0; then
+            ovs_ready=true
+            break
+          fi
+        fi
+        sleep 1
+      done
+      if [ "$ovs_ready" != true ]; then
+        echo "OVS bridge ${expected_bridge} did not become ready on ${node}" >&2
+        failed=1
+        continue
+      fi
+    fi
+
+    if ! kubectl wait --for=condition=Ready "node/${node}" --timeout="${ready_timeout}s"; then
+      echo "${node_role} ${node} did not become Ready" >&2
+      failed=1
+      continue
+    fi
+    if [ "$node_role" == worker ]; then
+      if ! kubectl label node "$node" node-role.kubernetes.io/worker="" --overwrite=true; then
+        echo "Failed to label ${node} as a worker" >&2
+        failed=1
+      fi
+    fi
+  done
+  return "$failed"
+}
+
 scale_kind_cluster() {
-  echo "Scaling cluster to ${KIND_NUM_WORKER} workers..."
-  rm -rf /tmp/kindscaler
-  # change this to https://github.com/lobuhi/kindscaler once PR https://github.com/lobuhi/kindscaler/pull/1 is accepted
-  git clone https://github.com/trozet/kindscaler /tmp/kindscaler
-  /tmp/kindscaler/kindscaler.sh ${KIND_CLUSTER_NAME} -r worker -c ${KIND_NUM_WORKER}
+  local lock_file="${TMPDIR:-/tmp}/ovn-kind-scale-${KIND_CLUSTER_NAME}.lock"
+  local lock_ready lock_pid lock_read_fd lock_write_fd scale_status=0
+  if ! command_exists flock; then
+    echo "Dependency not met: flock is required to serialize cluster scaling" >&2
+    return 1
+  fi
+
+  coproc KIND_SCALE_LOCKER {
+    flock -x -o "${lock_file}" bash -c \
+      'printf "acquired\\n"; while kill -0 "$1" 2>/dev/null; do if IFS= read -r -t 1 release; then exit 0; fi; done' \
+      kind-scale-lock "$$"
+  }
+  lock_pid=$KIND_SCALE_LOCKER_PID
+  lock_read_fd=${KIND_SCALE_LOCKER[0]}
+  lock_write_fd=${KIND_SCALE_LOCKER[1]}
+  if ! IFS= read -r lock_ready <&"${lock_read_fd}" || [ "${lock_ready}" != acquired ]; then
+    wait "${lock_pid}" || true
+    echo "Failed to acquire the scaling lock for Kind cluster ${KIND_CLUSTER_NAME}" >&2
+    return 1
+  fi
+
+  kind_scale_cluster_locked
+  scale_status=$?
+  printf 'release\n' >&"${lock_write_fd}" || true
+  exec {lock_write_fd}>&-
+  exec {lock_read_fd}<&-
+  wait "${lock_pid}" || true
+  unset KIND_SCALE_LOCKER KIND_SCALE_LOCKER_PID
+  return "${scale_status}"
+}
+
+kind_scale_cluster_locked() {
+  local failed=0 node_role=worker node_count=$KIND_NUM_WORKER
+  KIND_SCALED_NODES=()
+  KIND_SCALE_NEW_NODES=()
+  KIND_SCALE_SETUP_REQUIRED=false
+  if ! validate_kind_scale_options; then
+    return 1
+  fi
+  if [ "$KIND_LOCAL_REGISTRY" == true ] && ! validate_local_registry_config; then
+    return 1
+  fi
+  if [ "$KIND_ADD_CONTROL_PLANES" == true ]; then
+    node_role=control-plane
+    node_count=$KIND_NUM_CONTROL_PLANES
+  fi
+  echo "Scaling cluster by ${node_count} ${node_role} nodes..."
+  if ! kind_scale_nodes "$node_role" "$node_count"; then
+    if [ "${#KIND_SCALE_NEW_NODES[@]}" -eq 0 ]; then
+      return 1
+    fi
+    failed=1
+  fi
+  KIND_SCALE_SETUP_REQUIRED=true
+  if [ "$OVN_ISOLATED" == true ] && [ "${#KIND_SCALED_NODES[@]}" -gt 0 ] && \
+    ! kind_apply_isolation_to_scaled_nodes; then
+    failed=1
+  fi
   if [ "$OVN_IMAGE" == local ]; then
-    set_ovn_image
+    set_ovn_image || failed=1
   fi
-  install_ovn_image
+  if ! install_ovn_image; then
+    echo "Failed to install OVN image on the Kind cluster" >&2
+    failed=1
+  fi
   if [ "$OVN_ENABLE_DNSNAMERESOLVER" == true ]; then
-    set_dnsnameresolver_images
-    install_dnsnameresolver_images
+    if ! set_dnsnameresolver_images || ! install_dnsnameresolver_images; then
+      echo "Failed to install DNSNameResolver images on the Kind cluster" >&2
+      failed=1
+    fi
   fi
+  if [ "$OVN_SECOND_BRIDGE" == true ]; then
+    if ! docker_create_second_interface; then
+      failed=1
+    fi
+  fi
+  if [ "$ENABLE_MULTI_NET" == true ]; then
+    if ! docker_create_second_disconnected_interface underlay; then
+      failed=1
+    fi
+  fi
+  if ! kind_configure_scaled_nodes "$node_role"; then
+    failed=1
+  fi
+  return "$failed"
 }
 
 # install_ipsec sets up IPsec once the ovn-ipsec DaemonSet is deployed by the helm chart
@@ -2443,15 +3099,28 @@ install_ipsec() {
 # and makes sure the control-plane node is reachable by substituting 127.0.0.1
 # with the control-plane container's IP.
 run_script_in_container() {
-  local master_ip
+  local master_ip kind_network=${KIND_EXPERIMENTAL_DOCKER_NETWORK:-kind}
   if [ "$PLATFORM_IPV4_SUPPORT" == true ]; then
-    master_ip=$("$OCI_BIN" inspect -f '{{ (index .NetworkSettings.Networks "kind").IPAddress }}' "${KIND_CLUSTER_NAME}-control-plane")
-    sed -i -- "s/server: .*/server: https:\/\/$master_ip:6443/g" "$KUBECONFIG"
+    master_ip=$("$OCI_BIN" inspect -f "{{ (index .NetworkSettings.Networks \"${kind_network}\").IPAddress }}" "${KIND_CLUSTER_NAME}-control-plane") || {
+      echo "Failed to read the control-plane container IPv4 address" >&2
+      return 1
+    }
+    if [ -z "$master_ip" ]; then
+      echo "Control-plane container has no IPv4 address on the Kind network" >&2
+      return 1
+    fi
+    sed -i -- "s/server: .*/server: https:\/\/$master_ip:6443/g" "$KUBECONFIG" || return 1
   else
-    master_ip=$("$OCI_BIN" inspect -f '{{ (index .NetworkSettings.Networks "kind").GlobalIPv6Address }}' "${KIND_CLUSTER_NAME}-control-plane")
-    sed -i -- "s/server: .*/server: https:\/\/[$master_ip]:6443/g" "$KUBECONFIG"
+    master_ip=$("$OCI_BIN" inspect -f "{{ (index .NetworkSettings.Networks \"${kind_network}\").GlobalIPv6Address }}" "${KIND_CLUSTER_NAME}-control-plane") || {
+      echo "Failed to read the control-plane container IPv6 address" >&2
+      return 1
+    }
+    if [ -z "$master_ip" ]; then
+      echo "Control-plane container has no IPv6 address on the Kind network" >&2
+      return 1
+    fi
+    sed -i -- "s/server: .*/server: https:\/\/[$master_ip]:6443/g" "$KUBECONFIG" || return 1
   fi
-  chmod a+r "$KUBECONFIG"
 }
 
 # fixup_kubeconfig_names ensures kind clusters are named based off provided
@@ -2471,16 +3140,101 @@ remove_default_route() {
 }
 
 add_dns_hostnames() {
-  local entries=""
-  KIND_NODES=$(kind get nodes --name "${KIND_CLUSTER_NAME}")
-  for n in $KIND_NODES; do
-    local v4 v6
-    v4=$("$OCI_BIN" container inspect -f '{{ .NetworkSettings.Networks.kind.IPAddress }}' "$n")
-    v6=$("$OCI_BIN" container inspect -f '{{ .NetworkSettings.Networks.kind.GlobalIPv6Address }}' "$n")
+  local entries="" nodes n v4 v6
+  local network=${KIND_EXPERIMENTAL_DOCKER_NETWORK:-kind}
+  nodes=$(kind_get_nodes) || return 1
+  for n in $nodes; do
+    v4=$("$OCI_BIN" container inspect -f "{{ (index .NetworkSettings.Networks \"${network}\").IPAddress }}" "$n") || return 1
+    v6=$("$OCI_BIN" container inspect -f "{{ (index .NetworkSettings.Networks \"${network}\").GlobalIPv6Address }}" "$n") || return 1
     [ -n "$v4" ] && entries+=$(printf '%s %s\n' "$v4" "$n")$'\n'
     [ -n "$v6" ] && entries+=$(printf '%s %s\n' "$v6" "$n")$'\n'
   done
-  for n in $KIND_NODES; do
+  for n in $nodes; do
     printf '%s' "$entries" | "$OCI_BIN" exec -i "$n" bash -c 'cat >> /etc/hosts'
   done
+}
+
+kind_apply_isolation_to_scaled_nodes() {
+  local node scaled_node v4 v6 entries_for_node is_scaled default_routes
+  local kind_nodes network all_entries="" new_entries="" failed=0
+  local -a addressed_scaled_nodes=()
+
+  if [ "${#KIND_SCALED_NODES[@]}" -eq 0 ]; then
+    return 0
+  fi
+  if ! kind_nodes=$(kind_get_nodes); then
+    echo "Failed to list Kind nodes while isolating newly scaled nodes" >&2
+    return 1
+  fi
+  network=${KIND_EXPERIMENTAL_DOCKER_NETWORK:-kind}
+
+  for node in $kind_nodes; do
+    if ! v4=$("$OCI_BIN" inspect -f "{{ (index .NetworkSettings.Networks \"${network}\").IPAddress }}" "$node") || \
+      ! v6=$("$OCI_BIN" inspect -f "{{ (index .NetworkSettings.Networks \"${network}\").GlobalIPv6Address }}" "$node"); then
+      echo "Failed to read network addresses for Kind node ${node}" >&2
+      return 1
+    fi
+    is_scaled=false
+    for scaled_node in "${KIND_SCALED_NODES[@]}"; do
+      if [ "$scaled_node" == "$node" ]; then
+        is_scaled=true
+        break
+      fi
+    done
+    if [ -n "$v4" ]; then
+      all_entries+=$(printf '%s %s\n' "$v4" "$node")$'\n'
+      if [ "$is_scaled" == true ]; then
+        new_entries+=$(printf '%s %s\n' "$v4" "$node")$'\n'
+      fi
+    fi
+    if [ -n "$v6" ]; then
+      all_entries+=$(printf '%s %s\n' "$v6" "$node")$'\n'
+      if [ "$is_scaled" == true ]; then
+        new_entries+=$(printf '%s %s\n' "$v6" "$node")$'\n'
+      fi
+    fi
+    if [ "$is_scaled" == true ] && { [ -n "$v4" ] || [ -n "$v6" ]; }; then
+      addressed_scaled_nodes+=("$node")
+    fi
+  done
+
+  for scaled_node in "${KIND_SCALED_NODES[@]}"; do
+    if ! printf '%s\n' "${addressed_scaled_nodes[@]}" | grep -Fxq "$scaled_node"; then
+      echo "Failed to find a Kind network address for scaled node ${scaled_node}" >&2
+      return 1
+    fi
+    if ! default_routes=$("$OCI_BIN" exec "$scaled_node" ip route show default); then
+      echo "Failed to inspect default routes on ${scaled_node}" >&2
+      failed=1
+    elif [ -n "$default_routes" ] && ! "$OCI_BIN" exec "$scaled_node" ip route delete default; then
+      echo "Failed to remove the default route from isolated node ${scaled_node}" >&2
+      failed=1
+    fi
+  done
+
+  for node in $kind_nodes; do
+    is_scaled=false
+    for scaled_node in "${KIND_SCALED_NODES[@]}"; do
+      if [ "$scaled_node" == "$node" ]; then
+        is_scaled=true
+        break
+      fi
+    done
+    entries_for_node=$new_entries
+    if [ "$is_scaled" == true ]; then
+      entries_for_node=$all_entries
+    fi
+    if [ -z "$entries_for_node" ]; then
+      continue
+    fi
+    if ! printf '%s' "$entries_for_node" | "$OCI_BIN" exec -i "$node" sh -c '
+      while IFS= read -r entry; do
+        [ -z "$entry" ] && continue
+        grep -Fqx "$entry" /etc/hosts || printf "%s\n" "$entry" >> /etc/hosts
+      done'; then
+      echo "Failed to update isolated-cluster host entries on ${node}" >&2
+      failed=1
+    fi
+  done
+  return "$failed"
 }
