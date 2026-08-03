@@ -205,11 +205,6 @@ jobs:
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run_ci != 'false') }}
     name: Build-PR
     runs-on: ubuntu-24.04
-    env:
-      PR_IMAGE_FAMILY: fedora
-      PR_IMAGE: ovn-daemonset-fedora:pr
-      PR_IMAGE_TARGET: fedora-image
-      PR_IMAGE_ARTIFACT: test-image-pr
     steps:
     - name: Verify changed-file check succeeded
       env:
@@ -221,104 +216,37 @@ jobs:
       env:
         CACHE_RESULT: ${{ needs.go-cache.result }}
       run: test "$CACHE_RESULT" = success
-    # These anchored steps are shared with build-pr-ubuntu below.
-    - &restore_pr_image_cache
-      name: Restore PR image cache
-      uses: actions/cache@v4
-      with:
-        path: |
-          ${{ env.CI_IMAGE_CACHE }}
-        key: ${{ github.run_id }}-image-cache-pr-${{ env.PR_IMAGE_FAMILY }}
 
-    - &check_pr_image_build
-      name: Check if PR image build is needed
-      id: is_pr_image_build_needed
-      continue-on-error: true
-      run: |
-        set -x
-        mkdir -p "${CI_DIST_IMAGES_OUTPUT}"
-        if [ -f "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}.gz" ]; then
-            cp "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}.gz" "${CI_DIST_IMAGES_OUTPUT}/${CI_IMAGE_PR_TAR}.gz"
-            gunzip "${CI_DIST_IMAGES_OUTPUT}/${CI_IMAGE_PR_TAR}.gz"
-            echo "PR_IMAGE_RESTORED=true" >> "$GITHUB_OUTPUT"
-        fi
-
-    # only run the following steps if the PR image was not found in the cache
-    - &checkout_pr_image_source
-      name: Check out code into the Go module directory - from current pr branch
-      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
+    - name: Check out code
       uses: actions/checkout@v6
 
-    - &setup_pr_image_go
-      name: Set up Go
-      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
-      uses: ./.github/actions/setup-go
-      id: go
-
-    - name: Build - from current pr branch
-      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
-      run: |
-        set -x
-        pushd go-controller
-           # exit early if there are formatting, go mod / vendor, or license tree issues
-           make gofmt CONTAINER_RUNNABLE=1
-           make verify-go-mod-vendor
-           make verify-third-party-licenses
-           make
-           make windows
-        popd
-
-    - &build_pr_image
-      name: Build PR image - from current pr branch
-      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
-      run: |
-        pushd dist/images
-          make IMAGE="${PR_IMAGE}" \
-            OVN_REPO="${OVN_REPO}" \
-            OVN_GITREF="${OVN_GITREF}" \
-            "${PR_IMAGE_TARGET}"
-          mkdir -p _output
-          docker save "${PR_IMAGE}" -o "_output/${CI_IMAGE_PR_TAR}"
-        popd
-
-    - &cache_pr_image
-      name: Cache PR image
-      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
-      continue-on-error: true
-      run: |
-        set -x
-        mkdir -p "${CI_IMAGE_CACHE}"
-        rm -f "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}" "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}.gz"
-        cp "${CI_DIST_IMAGES_OUTPUT}/${CI_IMAGE_PR_TAR}" "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}"
-        gzip -f "${CI_IMAGE_CACHE}/${CI_IMAGE_PR_TAR}"
-
-    # run the following if none of the previous steps failed
-    - &upload_pr_image
-      name: Upload PR image
-      uses: actions/upload-artifact@v7
+    - name: Build OVN-Kubernetes Fedora image
+      uses: ./.github/actions/build-ovnk-image
       with:
-        name: ${{ env.PR_IMAGE_ARTIFACT }}
-        path: ${{ env.CI_DIST_IMAGES_OUTPUT }}/${{ env.CI_IMAGE_PR_TAR }}
+        image-family: fedora
+        image-name: ovn-daemonset-fedora:pr
+        image-target: fedora-image
+        artifact-name: test-image-pr
+        go-build: "true"
 
   build-pr-ubuntu:
     needs: [ changes, go-cache ]
     if: needs.changes.outputs.run_ci == 'true'
     name: Build-PR (Ubuntu)
     runs-on: ubuntu-24.04
-    env:
-      PR_IMAGE_FAMILY: ubuntu
-      PR_IMAGE: ovn-daemonset-ubuntu:pr
-      PR_IMAGE_TARGET: ubuntu-image
-      PR_IMAGE_ARTIFACT: test-image-pr-ubuntu
-      CI_IMAGE_PR_TAR: image-pr-ubuntu.tar
     steps:
-    - *restore_pr_image_cache
-    - *check_pr_image_build
-    - *checkout_pr_image_source
-    - *setup_pr_image_go
-    - *build_pr_image
-    - *cache_pr_image
-    - *upload_pr_image
+    - name: Check out code
+      uses: actions/checkout@v6
+
+    - name: Build OVN-Kubernetes Ubuntu image
+      uses: ./.github/actions/build-ovnk-image
+      with:
+        image-family: ubuntu
+        image-name: ovn-daemonset-ubuntu:pr
+        image-target: ubuntu-image
+        artifact-name: test-image-pr-ubuntu
+        image-tar: image-pr-ubuntu.tar
+        go-build: "false"
 
   test-pr:
     needs: [ changes, go-cache ]
