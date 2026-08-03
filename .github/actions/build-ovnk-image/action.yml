@@ -1,0 +1,103 @@
+name: Build OVN-Kubernetes Image
+description: >
+  Build (or restore from cache) an OVN-Kubernetes container image for CI,
+  upload the result as a workflow artifact. The calling job must check out
+  the repository first.
+
+inputs:
+  image-family:
+    description: Image family label used in the cache key (e.g. "fedora", "ubuntu")
+    required: true
+  image-name:
+    description: Docker image name:tag to build (e.g. "ovn-daemonset-fedora:pr")
+    required: true
+  image-target:
+    description: Make target for dist/images (e.g. "fedora-image", "ubuntu-image")
+    required: true
+  artifact-name:
+    description: Name of the uploaded artifact (e.g. "test-image-pr")
+    required: true
+  image-tar:
+    description: Filename for the saved image tar (defaults to "image-pr.tar")
+    required: false
+    default: image-pr.tar
+  go-build:
+    description: >
+      When "true", run Go build and verification steps (gofmt, vendor, licenses)
+      before building the Docker image. Set to "false" for secondary image
+      builds that reuse the same source checkout.
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Restore PR image cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ env.CI_IMAGE_CACHE }}
+        key: ${{ github.run_id }}-image-cache-pr-${{ inputs.image-family }}
+
+    - name: Check if PR image build is needed
+      id: is_pr_image_build_needed
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -x
+        mkdir -p "${CI_DIST_IMAGES_OUTPUT}"
+        if [ -f "${CI_IMAGE_CACHE}/${{ inputs.image-tar }}.gz" ]; then
+            cp "${CI_IMAGE_CACHE}/${{ inputs.image-tar }}.gz" "${CI_DIST_IMAGES_OUTPUT}/${{ inputs.image-tar }}.gz"
+            gunzip "${CI_DIST_IMAGES_OUTPUT}/${{ inputs.image-tar }}.gz"
+            echo "PR_IMAGE_RESTORED=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up Go
+      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
+      uses: ./.github/actions/setup-go
+
+    - name: Build and verify Go code
+      if: >-
+        steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true'
+        && inputs.go-build == 'true'
+        && success()
+      shell: bash
+      run: |
+        set -x
+        pushd go-controller
+           make gofmt CONTAINER_RUNNABLE=1
+           make verify-go-mod-vendor
+           make verify-third-party-licenses
+           make
+           make windows
+        popd
+
+    - name: Build PR image - from current pr branch
+      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
+      shell: bash
+      run: |
+        pushd dist/images
+          make IMAGE="${{ inputs.image-name }}" \
+            OVN_REPO="${OVN_REPO}" \
+            OVN_GITREF="${OVN_GITREF}" \
+            "${{ inputs.image-target }}"
+          mkdir -p _output
+          docker save "${{ inputs.image-name }}" -o "_output/${{ inputs.image-tar }}"
+        popd
+
+    - name: Cache PR image
+      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -x
+        mkdir -p "${CI_IMAGE_CACHE}"
+        rm -f "${CI_IMAGE_CACHE}/${{ inputs.image-tar }}" "${CI_IMAGE_CACHE}/${{ inputs.image-tar }}.gz"
+        cp "${CI_DIST_IMAGES_OUTPUT}/${{ inputs.image-tar }}" "${CI_IMAGE_CACHE}/${{ inputs.image-tar }}"
+        gzip -f "${CI_IMAGE_CACHE}/${{ inputs.image-tar }}"
+
+    - name: Upload PR image
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ env.CI_DIST_IMAGES_OUTPUT }}/${{ inputs.image-tar }}
