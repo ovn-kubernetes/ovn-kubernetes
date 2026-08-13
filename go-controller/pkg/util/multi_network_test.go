@@ -3229,3 +3229,32 @@ func TestGetUDNVRFName(t *testing.T) {
 	g.Expect(GetUDNVRFName(ovntypes.InvalidID)).To(gomega.BeEmpty(),
 		"the name can't be derived while the network ID is unknown")
 }
+
+func TestMayAdvertisePodNetworks(t *testing.T) {
+	tests := []struct {
+		name                string
+		multiNetwork        bool
+		routeAdvertisements bool
+		networkSegmentation bool
+		transport           string
+		expected            bool
+	}{
+		{name: "overlay without multi-network"},
+		{name: "overlay with multi-network only", multiNetwork: true},
+		{name: "RouteAdvertisements without multi-network is ineffective", routeAdvertisements: true},
+		{name: "RouteAdvertisements", multiNetwork: true, routeAdvertisements: true, expected: true},
+		{name: "network segmentation without RouteAdvertisements", multiNetwork: true, networkSegmentation: true, expected: true},
+		{name: "no-overlay default network without RouteAdvertisements", transport: ovntypes.NetworkTransportNoOverlay, expected: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			config.OVNKubernetesFeature.EnableMultiNetwork = tc.multiNetwork
+			config.OVNKubernetesFeature.EnableRouteAdvertisements = tc.routeAdvertisements
+			config.OVNKubernetesFeature.EnableNetworkSegmentation = tc.networkSegmentation
+			config.Default.Transport = tc.transport
+			g.Expect(MayAdvertisePodNetworks()).To(gomega.Equal(tc.expected))
+		})
+	}
+}
