@@ -109,6 +109,19 @@ Use existing fixtures, fakes, and harnesses to construct valid objects, and keep
 test-only helpers in test files. New production injection points or abstractions
 must have a design justification beyond making a particular test easier to write.
 
+## Upgrades
+
+Clusters are upgraded one release at a time while workloads keep running, in a
+fixed order: `ovnkube-identity`, then `ovnkube-node` on every node, then
+`ovnkube-control-plane`. See `docs/design/upgrades.md` for the model and rules.
+
+When a change touches state that outlives a pod restart or is shared between
+components, go through the
+[checklist for authors and reviewers](docs/design/upgrades.md#checklist-for-authors-and-reviewers).
+This includes OVN database objects, host-side OpenFlow, routes and nftables
+rules, annotations on Nodes, Pods and NetworkAttachmentDefinitions, and the
+identity webhook rules.
+
 ## OKEPs (Enhancement Proposals)
 
 New features require an OKEP in `docs/okeps/`. See `docs/okeps/okep-4368-template.md` for the
