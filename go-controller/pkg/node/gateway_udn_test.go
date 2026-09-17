@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1012,6 +1013,153 @@ func TestGetDefaultRouteDoesNotFallBackForUplinkWithoutNextHops(t *testing.T) {
 	}
 	if len(routes) != 0 {
 		t.Fatalf("expected no default routes, got %v", routes)
+	}
+}
+
+// prepareUplinkGatewayRouteTest resets the test config for a dual-stack Uplink
+// route programming test and restores it afterwards.
+func prepareUplinkGatewayRouteTest(t *testing.T) {
+	t.Helper()
+	if err := config.PrepareTestConfig(); err != nil {
+		t.Fatalf("failed to prepare test config: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = config.PrepareTestConfig()
+	})
+	config.IPv4Mode, config.IPv6Mode = true, true
+	config.Gateway.Mode = config.GatewayModeShared
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+	config.OVNKubernetesFeature.EnableUplink = true
+}
+
+// uplinkLayer3NetInfo returns the NetInfo of a dual-stack layer 3 primary
+// network backed by the given Uplink.
+func uplinkLayer3NetInfo(t *testing.T, networkName, uplinkName string) util.NetInfo {
+	t.Helper()
+	netInfo, err := util.ParseNADInfo(generateUplinkNAD(networkName, networkName+"-nad", "test",
+		types.Layer3Topology, "10.200.0.0/16/24,2001:db8:100::/60/64", types.NetworkRolePrimary, uplinkName))
+	if err != nil {
+		t.Fatalf("failed to parse NAD: %v", err)
+	}
+	return netInfo
+}
+
+func TestUplinkDefaultRoutesPreserveMultipleNextHops(t *testing.T) {
+	prepareUplinkGatewayRouteTest(t)
+	netInfo := uplinkLayer3NetInfo(t, "blue", "uplink1")
+	g := NewWithT(t)
+	udng := &UserDefinedNetworkGateway{
+		NetInfo: netInfo, gwInterfaceIndex: 7, vrfTableId: 1005,
+		nextHops: ovntest.MustParseIPs("192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2", "192.0.2.1"),
+	}
+	routes, err := udng.getDefaultRoute()
+	g.Expect(err).NotTo(HaveOccurred(), "failed to compute the default routes of two gateways per family")
+	g.Expect(routes).To(HaveLen(2), "expected one default route per IP family")
+	for i, prefix := range []string{"0.0.0.0/0", "::/0"} {
+		g.Expect(routes[i].Dst.String()).To(Equal(prefix), "unexpected destination of default route %d", i)
+		g.Expect(routes[i].Table).To(Equal(1005), "default route %s is not in the VRF table", prefix)
+		g.Expect(routes[i].Gw).To(BeNil(), "multipath default route %s must not have a gateway of its own", prefix)
+		g.Expect(routes[i].LinkIndex).To(BeZero(), "multipath default route %s must not have a link index of its own", prefix)
+		g.Expect(routes[i].Flags).To(BeZero(), "multipath default route %s must not have route-level flags", prefix)
+		g.Expect(routes[i].MultiPath).To(HaveLen(2), "default route %s must have one next hop per gateway", prefix)
+		for j, nextHop := range routes[i].MultiPath {
+			g.Expect(nextHop.LinkIndex).To(Equal(7), "next hop %d of default route %s is not on the gateway interface", j, prefix)
+			g.Expect(nextHop.Flags).To(Equal(unix.RTNH_F_ONLINK), "next hop %d of default route %s is not onlink", j, prefix)
+			g.Expect(nextHop.Gw.Equal(udng.nextHops[2*i+j])).To(BeTrue(), "next hop %d of default route %s goes over %s", j, prefix, nextHop.Gw)
+		}
+	}
+	udng.nextHops = ovntest.MustParseIPs("192.0.2.2", "2001:db8::2")
+	routes, err = udng.getDefaultRoute()
+	g.Expect(err).NotTo(HaveOccurred(), "failed to compute the default routes of one gateway per family")
+	g.Expect(routes).To(HaveLen(2), "expected one default route per IP family")
+	for i, route := range routes {
+		g.Expect(route.MultiPath).To(BeEmpty(), "default route %d of a single gateway must not be multipath", i)
+		g.Expect(route.LinkIndex).To(Equal(7), "default route %d is not on the gateway interface", i)
+		g.Expect(route.Flags).To(Equal(unix.RTNH_F_ONLINK), "default route %d is not onlink", i)
+		g.Expect(route.Gw.Equal(udng.nextHops[i])).To(BeTrue(), "default route %d goes over %s", i, route.Gw)
+	}
+}
+
+func TestRemoveManagedMultipathDefaultRoutes(t *testing.T) {
+	prepareUplinkGatewayRouteTest(t)
+	g := NewWithT(t)
+	netInfo := uplinkLayer3NetInfo(t, "blue", "uplink1")
+	vrfName := util.GetNetworkVRFName(netInfo)
+	netlinkOps := utilmocks.NewNetLinkOps(t)
+	util.SetNetLinkOpMockInst(netlinkOps)
+	t.Cleanup(util.ResetNetLinkOpMockInst)
+	link := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: vrfName, Index: 9, OperState: netlink.OperUp}, Table: 1005}
+	netlinkOps.On("LinkByName", vrfName).Return(link, nil)
+	netlinkOps.On("IsLinkNotFoundError", nil).Return(false)
+	netlinkOps.On("RouteReplace", mock.Anything).Return(nil)
+	vrfm := vrfmanager.NewController(routemanager.NewController())
+	var routes []netlink.Route
+	for _, gateway := range ovntest.MustParseIPs("192.0.2.1", "2001:db8::1") {
+		prefix, family := "0.0.0.0/0", netlink.FAMILY_V4
+		if gateway.To4() == nil {
+			prefix, family = "::/0", netlink.FAMILY_V6
+		}
+		routes = append(routes, netlink.Route{
+			Table: 1005, Dst: ovntest.MustParseIPNet(prefix), Family: family,
+			Protocol:  types.OVNKProtocol,
+			MultiPath: []*netlink.NexthopInfo{{LinkIndex: 7, Gw: gateway}},
+		})
+	}
+	g.Expect(vrfm.AddVRF(vrfName, "", 1005, routes)).To(Succeed(), "failed to add VRF %s with its multipath default routes", vrfName)
+	for _, route := range routes {
+		netlinkOps.On("RouteDel", mock.MatchedBy(func(got *netlink.Route) bool {
+			return got.Table == route.Table && got.Dst.String() == route.Dst.String() &&
+				got.Protocol == types.OVNKProtocol && len(got.MultiPath) == 1
+		})).Return(nil).Once()
+	}
+	// The kernel dump shows the IPv4 default with a zero destination and,
+	// as netlink may also report it, the IPv6 default with none at all.
+	dumped := slices.Clone(routes)
+	dumped[1].Dst = nil
+	// Neither an unmanaged default nor a managed non-default route belongs to this cleanup.
+	dumped = append(dumped,
+		netlink.Route{Table: 1005, Gw: net.ParseIP("192.0.2.9"), Protocol: unix.RTPROT_STATIC},
+		netlink.Route{Table: 1005, Dst: ovntest.MustParseIPNet("192.0.2.0/24"), Gw: net.ParseIP("192.0.2.9"), Protocol: types.OVNKProtocol},
+	)
+	netlinkOps.On("RouteListFiltered", netlink.FAMILY_ALL, &netlink.Route{Table: 1005}, uint64(netlink.RT_FILTER_TABLE)).Return(dumped, nil)
+	udng := &UserDefinedNetworkGateway{NetInfo: netInfo, vrfManager: vrfm, vrfTableId: 1005}
+	g.Expect(udng.removeManagedDefaultRoutesFromVRF()).To(Succeed(), "failed to remove the managed default routes of VRF %s", vrfName)
+	netlinkOps.AssertNumberOfCalls(t, "RouteDel", 2)
+}
+
+// A family that loses all its gateways gets its ECMP default removed from the
+// VRF and is not handed it back by the next VRF sync.
+func TestUplinkDefaultGatewaysUpdateRemovesECMPDefaultOfEmptiedFamily(t *testing.T) {
+	prepareUplinkGatewayRouteTest(t)
+	g := NewWithT(t)
+	netInfo := uplinkLayer3NetInfo(t, "blue", "uplink1")
+	vrfName := util.GetNetworkVRFName(netInfo)
+	netlinkOps := utilmocks.NewNetLinkOps(t)
+	util.SetNetLinkOpMockInst(netlinkOps)
+	t.Cleanup(util.ResetNetLinkOpMockInst)
+	link := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: vrfName, Index: 9, OperState: netlink.OperUp}, Table: 1005}
+	netlinkOps.On("LinkByName", vrfName).Return(link, nil)
+	netlinkOps.On("IsLinkNotFoundError", nil).Return(false)
+	var installed []netlink.Route
+	netlinkOps.On("RouteReplace", mock.Anything).Run(func(args mock.Arguments) {
+		installed = append(installed, *args.Get(0).(*netlink.Route))
+	}).Return(nil)
+	netlinkOps.On("RouteDel", mock.Anything).Return(nil)
+	vrfm := vrfmanager.NewController(routemanager.NewController())
+	udng := &UserDefinedNetworkGateway{
+		NetInfo: netInfo, vrfManager: vrfm, gwInterfaceIndex: 7, vrfTableId: 1005,
+		nextHops: ovntest.MustParseIPs("192.0.2.1", "192.0.2.2", "2001:db8::1"),
+	}
+	routes, err := udng.getDefaultRoute()
+	g.Expect(err).NotTo(HaveOccurred(), "failed to compute the default routes of the initial gateways")
+	g.Expect(vrfm.AddVRF(vrfName, "", 1005, routes)).To(Succeed(), "failed to add VRF %s with its default routes", vrfName)
+
+	installed = nil
+	resolved := &resolvedUplinkGateway{defaultGateways: ovntest.MustParseIPs("2001:db8::1")}
+	g.Expect(udng.updateUplinkDefaultGateways(resolved, "uid", uplinkGatewayFingerprint{})).To(Succeed(), "failed to update the Uplink default gateways to IPv6 only")
+	for _, route := range installed {
+		g.Expect(route.MultiPath).To(BeEmpty(), "the IPv4 ECMP default was installed again: %v", route)
 	}
 }
 
