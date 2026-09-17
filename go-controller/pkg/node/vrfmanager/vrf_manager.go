@@ -450,12 +450,7 @@ func (vrfm *Controller) DeleteVRFRoutes(name string, routes []netlink.Route) err
 	if !ok {
 		return fmt.Errorf("failed to find VRF %s", name)
 	}
-	type route struct {
-		LinkIndex int
-		Dst       string
-		Table     int
-	}
-	deletedRoutes := sets.New[route]()
+	var deletedRoutes []netlink.Route
 	for _, r := range routes {
 		// Delete the explicitly requested kernel route even when it is not
 		// present in the tracked VRF routes, e.g. a route discovered in the
@@ -464,20 +459,18 @@ func (vrfm *Controller) DeleteVRFRoutes(name string, routes []netlink.Route) err
 		if err = vrfm.routeManager.Del(r); err != nil {
 			break
 		}
-		deletedRoutes.Insert(route{
-			LinkIndex: r.LinkIndex,
-			Dst:       r.Dst.String(),
-			Table:     r.Table,
-		})
+		deletedRoutes = append(deletedRoutes, r)
 	}
 
-	vrf.routes = slices.DeleteFunc(vrf.routes, func(r netlink.Route) bool {
-		routeKey := route{
-			LinkIndex: r.LinkIndex,
-			Dst:       r.Dst.String(),
-			Table:     r.Table,
-		}
-		return deletedRoutes.Has(routeKey)
+	// Untrack by the route manager key, as routeManager.Del does: a default
+	// route deleted through one gateway also untracks the ECMP default of
+	// that table, which has no link index or gateway of its own. The
+	// unreachable default of a CUDN VRF (see computeRoutesForUDN) has its
+	// own metric and stays tracked.
+	vrf.routes = slices.DeleteFunc(vrf.routes, func(tracked netlink.Route) bool {
+		return slices.ContainsFunc(deletedRoutes, func(deleted netlink.Route) bool {
+			return routemanager.SameKey(tracked, deleted)
+		})
 	})
 	vrfm.vrfs[vrfLink.Attrs().Index] = vrf
 	return err
