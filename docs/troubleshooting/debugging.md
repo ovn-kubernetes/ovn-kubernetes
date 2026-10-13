@@ -90,6 +90,19 @@ for any errors with the OVN database and northd setup.
 
 ## Runtime issues
 
+### Stale local chassis ownership after a Node rename
+
+In Interconnect mode, a host can rejoin under a new Kubernetes Node name while
+keeping its OVS system ID and local Southbound database (SBDB). If the local
+chassis row still records the old Node name, the controller updates the owner
+after verifying the local OVS system ID and confirming through the Kubernetes
+API that the old Node no longer exists.
+
+If the controller reports that the chassis belongs to another Node, check
+whether the old Node is still registered and whether the affected host kept
+the same OVS system ID and local SBDB. If the Kubernetes API cannot confirm
+that the old Node is gone, the controller leaves the recorded owner in place.
+
 ### Check the watcher's log file.
 
 On the master, check whether ovnkube is running by:
