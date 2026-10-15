@@ -157,7 +157,7 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 				}
 				if isIPv6Supported(f.ClientSet) {
 					ipVer := " -6"
-					nodeIPv6LLA, err := GetNodeIPv6LinkLocalAddressForEth0(routerContainerName)
+					nodeIPv6LLA, err := GetExternalContainerIPv6LinkLocalAddress(infraapi.ExternalContainer{Name: routerContainerName})
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					bgpRouteCommand := strings.Split(fmt.Sprintf("ip%s route show %s", ipVer, externalServerV6CIDR), " ")
 					framework.Logf("Checking for server's route in node %s", node.Name)
@@ -276,7 +276,7 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 				}
 				if isIPv6Supported(f.ClientSet) {
 					ipVer := " -6"
-					nodeIPv6LLA, err := GetNodeIPv6LinkLocalAddressForEth0(routerContainerName)
+					nodeIPv6LLA, err := GetExternalContainerIPv6LinkLocalAddress(infraapi.ExternalContainer{Name: routerContainerName})
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					bgpRouteCommand := strings.Split(fmt.Sprintf("ip%s route show %s", ipVer, externalServerV6CIDR), " ")
 					framework.Logf("Checking for server's route in node %s", node.Name)
@@ -739,7 +739,7 @@ func expectNodesNotAdvertisedInFRR(nodes []corev1.Node, activeNodeName, v4CIDR, 
 			routeCmd: []string{"ip", "-6", "route", "show", "root", v6CIDR},
 			nextHop: func(node corev1.Node) string {
 				// BGP uses the link-local address as the IPv6 nexthop
-				lla, err := GetNodeIPv6LinkLocalAddressForEth0(node.Name)
+				lla, err := GetNodeIPv6LinkLocalAddress(node.Name)
 				if err != nil {
 					return ""
 				}
@@ -920,7 +920,7 @@ var _ = ginkgo.Describe("BGP: Pod to external server when CUDN network is advert
 			var frrIPv6LLA string
 			if isIPv6Supported(f.ClientSet) {
 				var err error
-				frrIPv6LLA, err = GetNodeIPv6LinkLocalAddressForEth0(routerContainerName)
+				frrIPv6LLA, err = GetExternalContainerIPv6LinkLocalAddress(infraapi.ExternalContainer{Name: routerContainerName})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			}
 			for _, node := range nodes.Items {
@@ -1467,28 +1467,20 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 			ginkgo.BeforeAll(func(ctx ginkgo.SpecContext) {
 				ginkgo.By("Configuring primary UDN namespaces")
 				var err error
-				// Create namespaces directly via the API instead of f.CreateNamespace()
-				// to avoid framework cleaning them up in AfterEach
-				udnNamespaceA, err = f.ClientSet.CoreV1().Namespaces().Create(context.TODO(), &corev1.Namespace{
-					ObjectMeta: metav1.ObjectMeta{
-						GenerateName: f.BaseName + "-",
-						Labels: map[string]string{
-							"e2e-framework":           f.BaseName,
-							RequiredUDNNamespaceLabel: "",
-						},
-					},
-				}, metav1.CreateOptions{})
+				// Create the namespaces outside of f.CreateNamespace() so that the
+				// framework does not clean them up in AfterEach; they have to
+				// survive every spec in this ordered container and are deleted in
+				// AfterAll instead. They still go through the framework's namespace
+				// hook so that deployment specific setup is applied, which the host
+				// networked pods created below depend on.
+				nsLabels := map[string]string{
+					"e2e-framework":           f.BaseName,
+					RequiredUDNNamespaceLabel: "",
+				}
+				udnNamespaceA, err = createLongLivedTestingNamespace(ctx, f, f.BaseName, nsLabels)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				f.Namespace = udnNamespaceA
-				udnNamespaceB, err = f.ClientSet.CoreV1().Namespaces().Create(context.TODO(), &corev1.Namespace{
-					ObjectMeta: metav1.ObjectMeta{
-						GenerateName: f.BaseName + "-",
-						Labels: map[string]string{
-							"e2e-framework":           f.BaseName,
-							RequiredUDNNamespaceLabel: "",
-						},
-					},
-				}, metav1.CreateOptions{})
+				udnNamespaceB, err = createLongLivedTestingNamespace(ctx, f, f.BaseName, nsLabels)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 				ginkgo.By("Configuring networks")
@@ -1562,11 +1554,14 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 					hostNetPods = append(hostNetPods, e2epod.NewPodClient(f).Create(context.TODO(), p))
 				}
 
+				// The specs below compare the /hostname answer of a pod with its
+				// own name, so the name has to stay within the 63 characters a
+				// hostname holds.
 				podNetASpecs := []*corev1.Pod{
-					e2epod.NewAgnhostPod(udnNamespaceA.Name, fmt.Sprintf("pod-1-%s-net-%s", nodes.Items[0].Name, cudnA.Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec"),
-					e2epod.NewAgnhostPod(udnNamespaceA.Name, fmt.Sprintf("pod-2-%s-net-%s", nodes.Items[0].Name, cudnA.Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec"),
-					e2epod.NewAgnhostPod(udnNamespaceA.Name, fmt.Sprintf("pod-3-%s-net-%s", nodes.Items[1].Name, cudnA.Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec"),
-					e2epod.NewAgnhostPod(udnNamespaceA.Name, fmt.Sprintf("pod-4-%s-net-%s", nodes.Items[2].Name, cudnA.Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec"),
+					e2epod.NewAgnhostPod(udnNamespaceA.Name, fmt.Sprintf("pod-1-%s-net-%s", shortNodeName(nodes.Items[0].Name), cudnA.Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec"),
+					e2epod.NewAgnhostPod(udnNamespaceA.Name, fmt.Sprintf("pod-2-%s-net-%s", shortNodeName(nodes.Items[0].Name), cudnA.Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec"),
+					e2epod.NewAgnhostPod(udnNamespaceA.Name, fmt.Sprintf("pod-3-%s-net-%s", shortNodeName(nodes.Items[1].Name), cudnA.Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec"),
+					e2epod.NewAgnhostPod(udnNamespaceA.Name, fmt.Sprintf("pod-4-%s-net-%s", shortNodeName(nodes.Items[2].Name), cudnA.Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec"),
 				}
 				for _, p := range podNetASpecs {
 					p.Spec.NodeName = nodes.Items[0].Name
@@ -1578,11 +1573,11 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 				podNetASpecs[3].Labels[nodePortBackendLabel] = nodePortNodeBackend
 				podNetASpecs[1].Labels[nodePortBackendLabel] = clientNodeBackend
 
-				podNetBSpec := e2epod.NewAgnhostPod(udnNamespaceB.Name, fmt.Sprintf("pod-1-%s-net-%s", nodes.Items[1].Name, cudnB.Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec")
+				podNetBSpec := e2epod.NewAgnhostPod(udnNamespaceB.Name, fmt.Sprintf("pod-1-%s-net-%s", shortNodeName(nodes.Items[1].Name), cudnB.Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec")
 				podNetBSpec.Spec.NodeName = nodes.Items[1].Name
 				podNetBSpec.Labels = map[string]string{"network": cudnB.Name}
 
-				podNetDefaultSpec := e2epod.NewAgnhostPod("default", fmt.Sprintf("pod-1-%s-net-default", nodes.Items[1].Name), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec")
+				podNetDefaultSpec := e2epod.NewAgnhostPod("default", fmt.Sprintf("pod-1-%s-net-default", shortNodeName(nodes.Items[1].Name)), nil, nil, []corev1.ContainerPort{{ContainerPort: 8080}}, "netexec")
 				podNetDefaultSpec.Spec.NodeName = nodes.Items[1].Name
 				podNetDefaultSpec.Labels = map[string]string{"network": "default"}
 
@@ -4644,36 +4639,49 @@ func checkL2NodePodRoute(node corev1.Node, serverContainerIP, routerContainerNam
 
 // checkRouteInFRR verifies that a route for a given podCIDR exists in the specified FRR container,
 // with the correct node as its nexthop.
+//
+// Which address names the node as the nexthop of an IPv6 route depends on how the session with it
+// is configured: peering over the interface, as kind does, makes FRR install the node's link-local
+// address, while peering over a global address makes it install that global address. Both identify
+// the same node, so either is accepted.
 func checkRouteInFRR(node corev1.Node, podCIDR, routerContainerName string, isIPv6 bool) {
-	var (
-		ipVer  string
-		nodeIP []string
-		err    error
-	)
-
+	var nodeIPs []string
+	routeCommand := []string{"ip", "--json", "route", "show", podCIDR}
 	if isIPv6 {
-		ipVer = " -6"
-		// BGP uses the link-local address as the nexthop for IPv6 routes by default.
-		var nodeIPv6LLA string
-		nodeIPv6LLA, err = GetNodeIPv6LinkLocalAddressForEth0(node.Name)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		nodeIP = []string{nodeIPv6LLA}
+		routeCommand = []string{"ip", "-6", "--json", "route", "show", podCIDR}
+		nodeIPs = e2enode.GetAddressesByTypeAndFamily(&node, corev1.NodeInternalIP, corev1.IPv6Protocol)
+		// Only relevant on an unnumbered session, so a node whose link-local address cannot be
+		// read is still checked against its global addresses instead of failing the spec.
+		if nodeIPv6LLA, err := GetNodeIPv6LinkLocalAddress(node.Name); err != nil {
+			framework.Logf("Failed to get the IPv6 link-local address of node %s, accepting only its global addresses as nexthops: %v",
+				node.Name, err)
+		} else {
+			nodeIPs = append(nodeIPs, nodeIPv6LLA)
+		}
 	} else {
-		nodeIP = e2enode.GetAddressesByTypeAndFamily(&node, corev1.NodeInternalIP, corev1.IPv4Protocol)
+		nodeIPs = e2enode.GetAddressesByTypeAndFamily(&node, corev1.NodeInternalIP, corev1.IPv4Protocol)
 	}
-	gomega.Expect(len(nodeIP)).To(gomega.BeNumerically(">", 0), "must find a valid nexthop IP for node %s", node.Name)
-	framework.Logf("Using nexthop %s for node %s", nodeIP[0], node.Name)
+	gomega.Expect(nodeIPs).NotTo(gomega.BeEmpty(), "must find a valid nexthop IP for node %s", node.Name)
 
 	externalContainer := infraapi.ExternalContainer{Name: routerContainerName}
-	bgpRouteCommand := strings.Split(fmt.Sprintf("ip%s route show %s", ipVer, podCIDR), " ")
-	framework.Logf("Checking on router %s for node %s's route to pod subnet %s", routerContainerName, node.Name, podCIDR)
+	framework.Logf("Checking on router %s for node %s's route to pod subnet %s via any of %v", routerContainerName, node.Name, podCIDR, nodeIPs)
 
-	gomega.Eventually(func() bool {
-		routes, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, bgpRouteCommand)
-		framework.ExpectNoError(err, "failed to get BGP routes from intermediary router")
-		framework.Logf("Routes in FRR for %s: %s", podCIDR, routes)
-		return strings.Contains(routes, nodeIP[0])
-	}, 30*time.Second).Should(gomega.BeTrue(), "route for %s via %s not found on %s", podCIDR, nodeIP[0], routerContainerName)
+	gomega.Eventually(func() (bool, error) {
+		out, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, routeCommand)
+		if err != nil {
+			return false, fmt.Errorf("failed to get BGP routes from intermediary router %s: %w", routerContainerName, err)
+		}
+		routes := []kernelRoute{}
+		if err := json.Unmarshal([]byte(out), &routes); err != nil {
+			return false, fmt.Errorf("failed to parse routes from router %s: %w; output: %s", routerContainerName, err, out)
+		}
+		for _, route := range routes {
+			if routeHasGateway(route, nodeIPs...) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}, 30*time.Second).Should(gomega.BeTrue(), "route for %s via any of %v not found on %s", podCIDR, nodeIPs, routerContainerName)
 }
 
 func hasRouteInCUDNVRF(node corev1.Node, cudnName, cidr string, nextHops ...string) (bool, error) {
