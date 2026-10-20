@@ -19,6 +19,10 @@ const (
 	// NetworkSegmentationConfig indicates whether user defined network segmentation is enabled.
 	// The UDN CRDs are always installed, so their presence cannot be used to detect it.
 	NetworkSegmentationConfig Config = "NetworkSegmentation"
+	// NoOverlay indicates whether the default network uses the no-overlay transport
+	NoOverlay Config = "NoOverlay"
+	// LinkLocalForwardingDisabled indicates whether the disable-link-local-forwarding gateway option is set
+	LinkLocalForwardingDisabled Config = "LinkLocalForwardingDisabled"
 )
 
 type ImageID int
