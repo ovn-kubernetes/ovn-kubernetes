@@ -750,8 +750,8 @@ func shouldAddUDNServiceMarkRules(netInfo util.NetInfo, nodeName string) bool {
 		return false
 	}
 	// Use the same transport-aware decision as the gateway's default route
-	// and IP rules. In particular, EVPN always uses a non-default VRF, and
-	// an empty no-overlay mapping does not imply an unadvertised fallback.
+	// and IP rules: EVPN always uses a non-default VRF, and a no-overlay
+	// network with no advertised VRFs routes through the default VRF.
 	return !util.IsPodNetworkAdvertisedAtNode(netInfo, nodeName) ||
 		util.IsPodNetworkAdvertisedAtNodeDefaultVRF(netInfo, nodeName)
 }
