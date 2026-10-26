@@ -56,6 +56,8 @@ type BridgeUDNConfiguration struct {
 	OutboundSNAT string
 	// UplinkName is the name of the uplink associated with the UDN configuration
 	UplinkName string
+	// Read live advertisement state at the start of each flow rebuild.
+	isAdvertised func() bool
 }
 
 func (netConfig *BridgeUDNConfiguration) ShallowCopy() *BridgeUDNConfiguration {
@@ -566,6 +568,9 @@ func (b *BridgeConfiguration) AddNetworkConfig(nInfo util.NetInfo, nodeSubnets, 
 			OutboundSNAT:  nInfo.OutboundSNAT(),
 			UplinkName:    nInfo.Uplink(),
 		}
+		if !nInfo.IsDefault() {
+			netConfig.isAdvertised = func() bool { return util.IsPodNetworkAdvertisedAtNode(nInfo, b.nodeName) }
+		}
 		netConfig.Advertised.Store(util.IsPodNetworkAdvertisedAtNode(nInfo, b.nodeName))
 		if len(b.netConfig) == 0 {
 			b.sourceNetConfigName = netName
@@ -628,7 +633,18 @@ func (b *BridgeConfiguration) HasNetworkConfigs() bool {
 	return len(b.netConfig) > 0
 }
 
-// must be called with mutex held
+// refreshAdvertisementState snapshots each UDN's advertisement before a flow
+// rebuild. The default network is updated by its gateway.
+// Caller holds b.mutex.
+func (b *BridgeConfiguration) refreshAdvertisementState() {
+	for _, netConfig := range b.netConfig {
+		if netConfig.isAdvertised != nil {
+			netConfig.Advertised.Store(netConfig.isAdvertised())
+		}
+	}
+}
+
+// Caller holds b.mutex.
 func (b *BridgeConfiguration) patchedNetConfigs() []*BridgeUDNConfiguration {
 	result := make([]*BridgeUDNConfiguration, 0, len(b.netConfig))
 	for _, netConfig := range b.netConfig {

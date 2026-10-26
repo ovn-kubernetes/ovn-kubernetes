@@ -6,6 +6,7 @@ package bridgeconfig
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	uplinkv1alpha1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/generator/udn"
 	ovsops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
@@ -44,6 +46,64 @@ func (c *blockingListOVSClient) List(ctx context.Context, result interface{}) er
 		<-c.releaseFirst
 	}
 	return c.Client.List(ctx, result)
+}
+
+func TestBridgeFlowRebuildRefreshesAdvertisement(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	t.Cleanup(func() { _ = config.PrepareTestConfig() })
+	config.IPv4Mode = true
+	config.Gateway.Mode = config.GatewayModeShared
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
+
+	nodeName := "node-a"
+	nad := ovntest.GenerateNAD("bluenet", "rednad", "greennamespace",
+		ovntypes.Layer2Topology, "10.1.0.0/16", ovntypes.NetworkRolePrimary)
+	netInfo, err := util.ParseNADInfo(nad)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	mutableNetInfo := util.NewMutableNetInfo(netInfo)
+
+	b := &BridgeConfiguration{
+		ovsClient:  newBridgeFlowTestOVSClient(t, "breth0"),
+		bridgeName: "breth0",
+		nodeName:   nodeName,
+		macAddress: mustParseMAC(t, "62:41:d0:54:3d:64"),
+		ips:        []*net.IPNet{mustParseIPNet(t, "172.18.0.3/24")},
+		ofPortPhys: "6",
+		ofPortHost: "LOCAL",
+		netConfig:  map[string]*BridgeUDNConfiguration{},
+	}
+	subnet := mustParseIPNet(t, "10.1.0.0/16")
+	masqIPs := &udn.MasqueradeIPs{
+		GatewayRouter:  mustParseIPNet(t, "169.254.0.11/32"),
+		ManagementPort: mustParseIPNet(t, "169.254.0.12/32"),
+	}
+	g.Expect(b.AddNetworkConfig(mutableNetInfo, []*net.IPNet{subnet}, nil, 4, 0, nil, masqIPs)).To(gomega.Succeed())
+	b.netConfig[mutableNetInfo.GetNetworkName()].OfPortPatch = "5"
+	const ingress = "priority=300, table=0, in_port=6, ip, ip_dst=10.1.0.0/16, actions=output:5"
+	const egress = "priority=104, in_port=5, dl_src=62:41:d0:54:3d:64, ip, ip_src=10.1.0.0/16, actions=output:6"
+	assertFlows := func(advertised bool) {
+		t.Helper()
+		flows, err := b.ExternalBridgeFlows(nil)
+		g.Expect(err).NotTo(gomega.HaveOccurred(), "render the bridge flows")
+		for _, rule := range []string{ingress, egress} {
+			if advertised {
+				g.Expect(strings.Join(flows, "\n")).To(gomega.ContainSubstring(rule))
+			} else {
+				g.Expect(strings.Join(flows, "\n")).NotTo(gomega.ContainSubstring(rule))
+			}
+		}
+	}
+	assertFlows(false)
+	// A service-triggered rebuild can run before the gateway reconciles.
+	mutableNetInfo.SetPodNetworkAdvertisedVRFs(map[string][]string{
+		nodeName: {ovntypes.DefaultNetworkName},
+	})
+	assertFlows(true)
+	mutableNetInfo.SetPodNetworkAdvertisedVRFs(nil)
+	assertFlows(false)
 }
 
 func TestBridgedGatewayNodeSetupSerializesBridgeMappingUpdates(t *testing.T) {
