@@ -2388,7 +2388,7 @@ var _ = Describe("UserDefinedNetworkGateway", func() {
 
 			flowMap = udnGateway.gateway.openflowManager.defaultBridge.flowCache
 			udnDefaultFlows := 22
-			advertisedFlows := 3
+			advertisedFlows := 5
 			packetMarkFlows := 5
 			Expect(flowMap["DEFAULT"]).To(HaveLen(baseFlowCount + udnDefaultFlows + advertisedFlows + packetMarkFlows))
 			Expect(udnGateway.openflowManager.defaultBridge.GetNetConfigLen()).To(Equal(2)) // default network + UDN network
