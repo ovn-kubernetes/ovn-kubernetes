@@ -807,7 +807,12 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 		return frrGenerationResult{err: fmt.Errorf("%w: invalid nodeSelector: %w", errConfig, err)}
 	}
 	if !nodeSelector.Empty() && advertisements.Has(ratypes.PodNetwork) {
-		return frrGenerationResult{err: fmt.Errorf("%w: node selector has to select all nodes if pod network is advertised", errConfig)}
+		for _, network := range selectedNetworks.networks {
+			transport := selectedNetworks.networkInfo[network].Transport()
+			if transport == types.NetworkTransportNoOverlay || transport == types.NetworkTransportEVPN {
+				return frrGenerationResult{err: fmt.Errorf("%w: nodeSelector is not supported for PodNetwork when selected networks use %s transport", errConfig, transport)}
+			}
+		}
 	}
 	allNodes, err := c.nodeLister.List(labels.Everything())
 	if err != nil {
@@ -1029,7 +1034,12 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 		var podPrefixes map[string][]string
 		var subnetErr error
 		if len(valid) > 0 && advertisements.Has(ratypes.PodNetwork) {
-			podPrefixes, subnetErr = selectedNetworks.podPrefixesForNode(node, nodeNetworks)
+			if !nodeSelector.Empty() {
+				// gateway node: advertise host subnets for all cluster nodes
+				podPrefixes, subnetErr = selectedNetworks.podPrefixesForNodes(allNodes, nodeNetworks)
+			} else {
+				podPrefixes, subnetErr = selectedNetworks.podPrefixesForNode(node, nodeNetworks)
+			}
 			if subnetErr != nil {
 				result.nodeErrors = append(result.nodeErrors, fmt.Errorf("node %q: %w", nodeName, subnetErr))
 				// A shared target imports every selected network. In auto mode
@@ -1125,6 +1135,44 @@ func (s *selectedNetworks) podPrefixesForNode(node *corev1.Node, networks []stri
 		}
 		for name, subnets := range hostSubnets {
 			prefixes[name] = util.StringSlice(subnets)
+		}
+	}
+	return prefixes, errors.Join(errs...)
+}
+
+// podPrefixesForNodes collects pod prefixes across multiple nodes. Used for
+// gateway nodes that advertise host subnets for all nodes in the cluster.
+func (s *selectedNetworks) podPrefixesForNodes(nodes []*corev1.Node, networks []string) (map[string][]string, error) {
+	prefixes := make(map[string][]string, len(networks))
+	var layer3 []string
+	var errs []error
+	for _, name := range networks {
+		if s.networkInfo[name].TopologyType() == types.Layer3Topology {
+			layer3 = append(layer3, name)
+			continue
+		}
+		if len(s.networkSubnets[name]) == 0 {
+			errs = append(errs, fmt.Errorf("%w: no layer2 subnets found for network %q", errConfig, name))
+			continue
+		}
+		prefixes[name] = s.networkSubnets[name]
+	}
+	if len(layer3) > 0 {
+		for _, node := range nodes {
+			hostSubnets, err := util.ParseNodeHostSubnetsForNetworks(node, layer3)
+			if err != nil {
+				// node may not have subnet annotation yet, skip it
+				continue
+			}
+			for name, subnets := range hostSubnets {
+				prefixes[name] = append(prefixes[name], util.StringSlice(subnets)...)
+			}
+		}
+		// verify at least one node had subnets
+		for _, name := range layer3 {
+			if len(prefixes[name]) == 0 {
+				errs = append(errs, fmt.Errorf("%w: waiting for subnet annotation for network %q", errNodeNotReady, name))
+			}
 		}
 	}
 	return prefixes, errors.Join(errs...)
