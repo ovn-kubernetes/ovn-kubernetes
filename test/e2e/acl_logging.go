@@ -6,7 +6,6 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"os"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -959,7 +958,6 @@ func makeDenyAllPolicy(f *framework.Framework, ns string, policyName string) (*k
 }
 
 func makeAdminNetworkPolicy(anpName, priority, anpSubjectNS, restrictedPeerNS, openPeerNS, unknownPeerNS string) error {
-	anpYaml := "anp.yaml"
 	var anpConfig = fmt.Sprintf(`apiVersion: policy.networking.k8s.io/v1alpha1
 kind: AdminNetworkPolicy
 metadata:
@@ -991,22 +989,11 @@ spec:
           kubernetes.io/metadata.name: %s
 `, anpName, priority, anpSubjectNS, restrictedPeerNS, openPeerNS, unknownPeerNS)
 
-	if err := os.WriteFile(anpYaml, []byte(anpConfig), 0644); err != nil {
-		framework.Failf("Unable to write CRD config to disk: %v", err)
-	}
-
-	defer func() {
-		if err := os.Remove(anpYaml); err != nil {
-			framework.Logf("Unable to remove the CRD config from disk: %v", err)
-		}
-	}()
-
-	_, err := e2ekubectl.RunKubectl("default", "create", "-f", anpYaml)
+	_, err := e2ekubectl.RunKubectlInput("default", anpConfig, "create", "-f", "-")
 	return err
 }
 
 func makeBaselineAdminNetworkPolicy(banpSubjectNS, restrictedPeerNS, unknownPeerNS string) error {
-	banpYaml := "banp.yaml"
 	var banpConfig = fmt.Sprintf(`apiVersion: policy.networking.k8s.io/v1alpha1
 kind: BaselineAdminNetworkPolicy
 metadata:
@@ -1031,17 +1018,7 @@ spec:
           kubernetes.io/metadata.name: %s
 `, banpSubjectNS, restrictedPeerNS, unknownPeerNS)
 
-	if err := os.WriteFile(banpYaml, []byte(banpConfig), 0644); err != nil {
-		framework.Failf("Unable to write CRD config to disk: %v", err)
-	}
-
-	defer func() {
-		if err := os.Remove(banpYaml); err != nil {
-			framework.Logf("Unable to remove the CRD config from disk: %v", err)
-		}
-	}()
-
-	_, err := e2ekubectl.RunKubectl("default", "create", "-f", banpYaml)
+	_, err := e2ekubectl.RunKubectlInput("default", banpConfig, "create", "-f", "-")
 	return err
 }
 
