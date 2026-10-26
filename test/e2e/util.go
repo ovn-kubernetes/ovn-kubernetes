@@ -840,9 +840,16 @@ func ExecCommandInContainerWithFullOutput(f *framework.Framework, namespace, pod
 	return e2epod.Exec(f.TContext(context.TODO()), options)
 }
 
+// ovnControllerACLLogLines returns ovn-controller log lines that contain acl_log for the given node.
+func ovnControllerACLLogLines(targetNodeName string) (string, error) {
+	logPath := deploymentconfig.Get().OVNControllerLogPath()
+	script := fmt.Sprintf("grep acl_log '%s' || [ $? -eq 1 ]", logPath)
+	return infraprovider.Get().ExecK8NodeCommand(targetNodeName, []string{"sh", "-c", script})
+}
+
 func assertACLLogs(targetNodeName string, policyNameRegex string, expectedACLVerdict string, expectedACLSeverity string) (bool, error) {
 	framework.Logf("collecting the ovn-controller logs for node: %s", targetNodeName)
-	targetNodeLog, err := infraprovider.Get().ExecK8NodeCommand(targetNodeName, []string{"grep", "acl_log", deploymentconfig.Get().OVNControllerLogPath()})
+	targetNodeLog, err := ovnControllerACLLogLines(targetNodeName)
 	if err != nil {
 		return false, fmt.Errorf("error accessing logs in node %s: %v", targetNodeName, err)
 	}
@@ -1141,7 +1148,7 @@ func countACLLogs(targetNodeName string, policyNameRegex string, expectedACLVerd
 	count := 0
 
 	framework.Logf("collecting the ovn-controller logs for node: %s", targetNodeName)
-	targetNodeLog, err := infraprovider.Get().ExecK8NodeCommand(targetNodeName, []string{"cat", deploymentconfig.Get().OVNControllerLogPath()})
+	targetNodeLog, err := ovnControllerACLLogLines(targetNodeName)
 	if err != nil {
 		return 0, fmt.Errorf("error accessing logs in node %s: %v", targetNodeName, err)
 	}
