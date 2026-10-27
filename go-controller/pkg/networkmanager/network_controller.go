@@ -708,7 +708,12 @@ func (c *networkController) setAdvertisements(network util.MutableNetInfo, previ
 					return nil, err
 				}
 				if !ready {
-					continue
+					// For BGP nodeSelector RAs, gateway nodes advertise pod routes
+					// for all cluster nodes. Disable SNAT on non-gateway nodes even
+					// without local FRRConfiguration readiness.
+					if !c.isNonGatewayBGPNodeSelectorNode(raName, node) {
+						continue
+					}
 				}
 			}
 			vrf := intent.TargetVRF
@@ -724,6 +729,28 @@ func (c *networkController) setAdvertisements(network util.MutableNetInfo, previ
 	network.SetPodNetworkAdvertisedVRFs(podAdvertisements)
 	network.SetEgressIPAdvertisedVRFs(eipAdvertisements)
 	return legacy, nil
+}
+
+// isNonGatewayBGPNodeSelectorNode returns true if the given RA uses a non-empty
+// nodeSelector (BGP nodeSelector mode) and the local node is a source node
+// selected by that nodeSelector. The RA nodeSelector picks source nodes whose
+// pods are advertised; the FRRConfiguration nodeSelector picks the separate
+// gateway nodes that do the BGP peering. Source nodes without a local
+// FRRConfiguration still need SNAT disabled so return traffic routed through
+// gateway nodes reaches them with the original pod IP intact.
+func (c *networkController) isNonGatewayBGPNodeSelectorNode(raName string, node *corev1.Node) bool {
+	ra, err := c.legacyRALister.Get(raName)
+	if err != nil {
+		return false
+	}
+	if !slices.Contains(ra.Spec.Advertisements, ratypes.PodNetwork) {
+		return false
+	}
+	nodeSelector, err := metav1.LabelSelectorAsSelector(&ra.Spec.NodeSelector)
+	if err != nil || nodeSelector.Empty() {
+		return false
+	}
+	return nodeSelector.Matches(labels.Set(node.Labels))
 }
 
 // During migration, one NAD can already carry blue's new intent while red
