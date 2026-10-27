@@ -18,19 +18,17 @@ in the governance docs.
   ```
 * GitHub automatically assigns reviewers from the listed owners when a PR
   touches files matching the area's patterns.
-* Area Maintainers can merge PRs that **exclusively** touch files within their
-  area by commenting `/area-maintainer-approved` on the PR. The merge bot
+* Area Maintainers can request a merge by commenting `/area-maintainer-approved`
+  on a PR that **exclusively** touches files within their area. The merge bot
   (`.github/workflows/area-merge.yml`) verifies file scope, CI status, and
-  authorization before merging.
+  authorization before merging or adding the PR to the queue.
 * PRs that touch files across multiple areas require a repo Maintainer to merge.
 
 ## Merge Bot (ovn-kubernetes-merge-bot)
 
-The area merge workflow uses a dedicated GitHub App called
-**ovn-kubernetes-merge-bot** to perform merges. This is required because the
-repository's branch protection rules restrict who can push to `master`. The
-app is added to the branch protection allow-list, enabling it to merge PRs on
-behalf of area maintainers once all checks pass.
+The area merge workflow uses the **ovn-kubernetes-merge-bot** GitHub App
+to act on behalf of area maintainers. Branch protection restricts who can
+push to `master`, so the app is on the branch's allow-list.
 
 **Configuration:**
 
@@ -46,11 +44,18 @@ The workflow generates a short-lived installation token via
 at the start of each run. No long-lived access tokens are used during workflow execution.
 
 If CI is still running when `/area-maintainer-approved` is issued, the bot
-posts a waiting comment for the PR's current head commit and merges once CI
-passes. It rechecks when the `ovn-ci` workflow completes for that commit,
-including after a retest and for PRs from forks, so no second approval is
-needed. After new commits are pushed, a new `/area-maintainer-approved` is
-required.
+posts a waiting comment for the PR's current head commit. It rechecks when
+`ovn-ci` or `DPU Offload` finishes, including after a retest and for PRs from
+forks. New commits require a new `/area-maintainer-approved` command.
+
+Once checks pass, the bot merges directly on branches without a merge queue.
+On branches with a queue, it enqueues the PR with the approved head SHA.
+GitHub validates the combined changes and merges the PR when the queue's
+requirements are met.
+
+If the queue lookup or enqueue request fails, the bot stops. If the PR leaves
+the queue without merging, investigate the cause and issue the command again.
+See [merge queue checks and retries](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/.github/MERGE_QUEUE.md#area-maintainer-commands-and-retries).
 
 ## Current Areas
 
