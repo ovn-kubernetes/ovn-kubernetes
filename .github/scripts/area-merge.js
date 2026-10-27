@@ -1,12 +1,10 @@
-// Area Maintainer Merge Bot
-//
-// Parses CODEOWNERS to determine area maintainer authorization, then verifies
-// file scope and CI status before merging PRs via /area-maintainer-approved.
-//
-// Called from .github/workflows/area-merge.yml via actions/github-script.
-
 const fs = require('fs');
 
+/**
+ * Handle /area-maintainer-approved and resume pending approvals after CI.
+ * Verify file ownership and checks for the approved head before merging
+ * directly or submitting it to the target branch's merge queue.
+ */
 module.exports = async ({ github, context, core }) => {
   // Comments created by this workflow are posted under the GitHub App
   // identity (e.g. "ovn-kubernetes-merge-bot[bot]"), NOT "github-actions[bot]".
@@ -34,6 +32,8 @@ module.exports = async ({ github, context, core }) => {
     commenter = comment.user.login.toLowerCase();
   } else if (context.eventName === 'check_suite' || context.eventName === 'workflow_run') {
     const source = context.payload[context.eventName];
+    // Queue checks validate the combined candidate. Only PR checks can resume an approval.
+    if (source.head_branch?.startsWith('gh-readonly-queue/')) return;
     for (const pr of (source.pull_requests || [])) {
       pullNumbers.push(pr.number);
     }
@@ -133,7 +133,7 @@ module.exports = async ({ github, context, core }) => {
   }
 
   // --- Process each PR ---
-  let rechecked = false;
+  let recheckSHA;
   for (const prNumber of pullNumbers) {
     core.info(`Processing PR #${prNumber}`);
 
@@ -145,6 +145,13 @@ module.exports = async ({ github, context, core }) => {
 
     if (pr.state !== 'open') {
       core.info(`PR #${prNumber} is ${pr.state}, skipping`);
+      continue;
+    }
+
+    // A push while the bot posts its waiting comment must not transfer
+    // the approval to the new head during the immediate recheck.
+    if (recheckSHA && pr.head.sha !== recheckSHA) {
+      core.info(`PR #${prNumber} changed while waiting for CI, skipping`);
       continue;
     }
 
@@ -163,21 +170,18 @@ module.exports = async ({ github, context, core }) => {
     }
 
     // For CI completion retries, find who previously ran /area-maintainer-approved
-    let requester = commenter;
+    let requestComment = context.payload.comment;
     let allComments = null;
-    if (!requester) {
+    if (!commenter) {
       allComments = await fetchAllComments(prNumber);
-      const mergeComment = [...allComments]
+      requestComment = [...allComments]
         .reverse()
         .find(c => c.body.trim().startsWith('/area-maintainer-approved') &&
                    c.user.type !== 'Bot' &&
                    c.user.login.toLowerCase() !== prAuthor);
-      if (mergeComment) {
-        requester = mergeComment.user.login.toLowerCase();
-      }
     }
 
-    if (!requester) {
+    if (!requestComment) {
       core.info(`No /area-maintainer-approved request found for PR #${prNumber}, skipping`);
       continue;
     }
@@ -198,6 +202,7 @@ module.exports = async ({ github, context, core }) => {
       }
     }
 
+    const requester = requestComment.user.login.toLowerCase();
     core.info(`/area-maintainer-approved requested by: ${requester}`);
 
     // Get changed files (paginate for large PRs)
@@ -212,16 +217,24 @@ module.exports = async ({ github, context, core }) => {
         page: page,
       });
       if (files.length === 0) break;
-      changedFiles.push(...files.map(f => f.filename));
+      changedFiles.push(...files);
       if (files.length < 100) break;
       page++;
     }
 
-    core.info(`Changed files (${changedFiles.length}): ${changedFiles.join(', ')}`);
+    // GitHub caps the file list at 3,000 entries. Only authorize a PR
+    // when we can verify the full diff, including both paths of a rename.
+    if (changedFiles.length !== pr.changed_files) {
+      core.setFailed(`Cannot verify all changed files for PR #${prNumber}`);
+      continue;
+    }
+    const paths = changedFiles.flatMap(f =>
+      f.previous_filename ? [f.previous_filename, f.filename] : [f.filename]);
+    core.info(`Changed paths (${paths.length}): ${paths.join(', ')}`);
 
     // Check authorization: requester must be an area maintainer for ALL changed files
     const unauthorizedFiles = [];
-    for (const file of changedFiles) {
+    for (const file of paths) {
       const maintainers = findAreaMaintainers(file);
       if (!maintainers || !maintainers.includes(requester)) {
         unauthorizedFiles.push(file);
@@ -240,6 +253,51 @@ module.exports = async ({ github, context, core }) => {
           `\n\nOnly area maintainers (listed in the \`Area Maintainer:\` section header in CODEOWNERS) can trigger merges. ` +
           `A repo maintainer from \`ovn-kubernetes-committers\` is required to merge this PR.`,
       });
+      continue;
+    }
+
+    // A failed lookup must never select the direct-merge path.
+    let queueEnabled;
+    let queuePR;
+    try {
+      const { repository } = await github.graphql(`
+        query($owner: String!, $repo: String!, $branch: String!, $number: Int!) {
+          repository(owner: $owner, name: $repo) {
+            mergeQueue(branch: $branch) { id }
+            pullRequest(number: $number) {
+              id
+              headRefOid
+              baseRefName
+              mergeQueueEntry { id }
+              timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+                nodes {
+                  ... on AddedToMergeQueueEvent { createdAt }
+                  ... on RemovedFromMergeQueueEvent { createdAt }
+                }
+              }
+            }
+          }
+        }
+      `, { ...context.repo, branch: pr.base.ref, number: prNumber });
+      queueEnabled = repository.mergeQueue !== null;
+      queuePR = repository.pullRequest;
+      if (queuePR.headRefOid !== pr.head.sha || queuePR.baseRefName !== pr.base.ref) {
+        throw new Error('PR head or target branch changed; run /area-maintainer-approved again');
+      }
+    } catch (e) {
+      core.setFailed(`Cannot determine merge queue state for PR #${prNumber}: ${e.message}`);
+      continue;
+    }
+
+    if (queuePR.mergeQueueEntry) {
+      core.info(`PR #${prNumber} is already queued`);
+      continue;
+    }
+    // A waiting comment authorizes the initial enqueue only. A later CI event
+    // must not requeue a PR that failed validation or was deliberately removed.
+    const lastQueueEvent = queuePR.timelineItems.nodes[0];
+    if (lastQueueEvent && new Date(lastQueueEvent.createdAt) >= new Date(requestComment.created_at)) {
+      core.info(`PR #${prNumber} needs a new /area-maintainer-approved request after leaving the queue`);
       continue;
     }
 
@@ -264,8 +322,11 @@ module.exports = async ({ github, context, core }) => {
     // Deduplicate check runs by name, keeping only the most recent per name.
     // GitHub returns all runs for a SHA including stale ones from earlier
     // workflow invocations (e.g. cancelled runs before a close/reopen retry).
+    const summaries = ['CI Summary', 'DPU CI Summary'];
     const latestByName = new Map();
     for (const run of allCheckRuns) {
+      // Staged summaries must not count as evidence that CI has started.
+      if (!queueEnabled && summaries.includes(run.name)) continue;
       const existing = latestByName.get(run.name);
       const runTime = new Date(run.started_at || run.created_at || 0).getTime();
       const existingTime = existing ? new Date(existing.started_at || existing.created_at || 0).getTime() : 0;
@@ -284,8 +345,21 @@ module.exports = async ({ github, context, core }) => {
     const pendingChecks = [];
     const failedChecks = [];
 
+    // A summary can be absent until its dependencies finish. Even docs-only
+    // PRs must report both summaries before entering the queue.
+    if (queueEnabled) {
+      for (const name of summaries) {
+        const run = latestByName.get(name);
+        if (run?.app?.slug !== 'github-actions' || run.status !== 'completed') {
+          pendingChecks.push(name);
+        } else if (run.conclusion !== 'success') {
+          failedChecks.push(name);
+        }
+      }
+    }
+
     for (const run of checkRuns) {
-      if (run.name === 'area-merge') continue;
+      if (run.name === 'area-merge' || summaries.includes(run.name)) continue;
       if (run.status !== 'completed') {
         pendingChecks.push(run.name);
       } else if (run.conclusion !== 'success' && run.conclusion !== 'neutral' && run.conclusion !== 'skipped') {
@@ -359,50 +433,68 @@ module.exports = async ({ github, context, core }) => {
           repo: context.repo.repo,
           issue_number: prNumber,
           body: `${shaMarker}\nArea maintainer @${requester} has approved this PR via \`/area-maintainer-approved\`. ` +
-            `Waiting on CI checks to complete — will merge automatically when all checks pass.\n\n` +
+            `Waiting on CI checks to complete — will ${queueEnabled ? 'enqueue' : 'merge'} automatically when all checks pass.\n\n` +
             `Pending checks:\n` +
             pendingChecks.map(c => `- \`${c}\``).join('\n'),
         });
         // CI may have completed while this comment was not visible yet; the
         // completion retry then skipped the PR and nothing else will merge
         // it. Process the PR once more now that the comment exists.
-        if (!rechecked) {
-          rechecked = true;
+        if (!recheckSHA) {
+          recheckSHA = ref;
           pullNumbers.push(prNumber);
         }
       }
       continue;
     }
 
-    // All checks passed, authorized — merge!
-    core.info(`All checks passed. Merging PR #${prNumber}`);
+    // All checks passed and the requester is authorized. GitHub still enforces
+    // branch protections, including native review requirements, at this step.
+    const operation = queueEnabled ? 'enqueue' : 'merge';
+    core.info(`All checks passed. Will ${operation} PR #${prNumber}`);
     try {
-      await github.rest.pulls.merge({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        pull_number: prNumber,
-        sha: ref,
-        merge_method: 'merge',
-        commit_title: `Merge pull request #${prNumber} (/area-maintainer-approved by @${requester})`,
-      });
-
-      await github.rest.issues.createComment({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        issue_number: prNumber,
-        body: `PR merged by area maintainer @${requester} via \`/area-maintainer-approved\`.`,
-      });
-
-      core.info(`Successfully merged PR #${prNumber}`);
+      if (queueEnabled) {
+        const { enqueuePullRequest } = await github.graphql(`
+          mutation($id: ID!, $sha: GitObjectID!) {
+            enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $sha}) {
+              mergeQueueEntry { id }
+            }
+          }
+        `, { id: queuePR.id, sha: ref });
+        if (!enqueuePullRequest?.mergeQueueEntry) {
+          throw new Error('GitHub did not return a merge queue entry');
+        }
+      } else {
+        await github.rest.pulls.merge({
+          owner: context.repo.owner,
+          repo: context.repo.repo,
+          pull_number: prNumber,
+          sha: ref,
+          merge_method: 'merge',
+          commit_title: `Merge pull request #${prNumber} (/area-maintainer-approved by @${requester})`,
+        });
+      }
     } catch (e) {
-      core.setFailed(`Failed to merge PR #${prNumber}: ${e.message}`);
+      core.setFailed(`Failed to ${operation} PR #${prNumber}: ${e.message}`);
       await github.rest.issues.createComment({
         owner: context.repo.owner,
         repo: context.repo.repo,
         issue_number: prNumber,
-        body: `Failed to merge this PR: \`${e.message}\`\n\n` +
-          `A repo maintainer may need to merge manually.`,
+        body: `Failed to ${operation} this PR: \`${e.message}\`\n\n` +
+          `A repo maintainer may need to investigate.`,
       });
+      continue;
     }
+
+    core.info(`Successfully ${queueEnabled ? 'queued' : 'merged'} PR #${prNumber}`);
+    await github.rest.issues.createComment({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      issue_number: prNumber,
+      body: queueEnabled
+        ? `PR queued by area maintainer @${requester} via \`/area-maintainer-approved\`. ` +
+          `GitHub will merge it after queue validation passes. If it is removed, investigate and run the command again.`
+        : `PR merged by area maintainer @${requester} via \`/area-maintainer-approved\`.`,
+    });
   }
 };
