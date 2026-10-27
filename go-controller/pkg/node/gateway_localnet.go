@@ -24,7 +24,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
-func initLocalGateway(ctx context.Context, hostSubnets []*net.IPNet, mgmtPort managementport.Interface) error {
+func initLocalGateway(ctx context.Context, mgmtPort managementport.Interface, advertised bool) error {
 	if config.IsModeDPU() {
 		return nil
 	}
@@ -37,27 +37,21 @@ func initLocalGateway(ctx context.Context, hostSubnets []*net.IPNet, mgmtPort ma
 		return fmt.Errorf("failed to configure local forwarding rules for: %s, err: %v", ifName, err)
 	}
 
-	// Set up nftables masquerade rules for this node's subnets.
-	var allCIDRs []*net.IPNet
-	for _, hostSubnet := range hostSubnets {
-		// local gateway mode uses mp0 as default path for all ingress traffic into OVN
-		nextHop, err := util.MatchFirstIPNetFamily(utilnet.IsIPv6CIDR(hostSubnet), mgmtPort.GetAddresses())
-		if err != nil {
-			return fmt.Errorf("failed to find management port address: %w", err)
-		}
-
-		cidr := nextHop.IP.Mask(nextHop.Mask)
-		cidrNet := &net.IPNet{IP: cidr, Mask: nextHop.Mask}
-		allCIDRs = append(allCIDRs, cidrNet)
-	}
-
+	allCIDRs := getLocalGatewaySNATSubnets()
 	if len(allCIDRs) > 0 {
-		if err := initLocalGatewayNFTNATRules(ctx, allCIDRs...); err != nil {
+		if err := initLocalGatewayNFTNATRules(ctx, advertised, allCIDRs...); err != nil {
 			return fmt.Errorf("failed to setup nftables masquerade rules: %w", err)
 		}
 	}
 
 	return nil
+}
+
+// getLocalGatewaySNATSubnets includes retained VM addresses from other nodes in
+// local gateway mode. It is used only by the default network gateway;
+// UDN management-port SNAT keeps its existing scope.
+func getLocalGatewaySNATSubnets() []*net.IPNet {
+	return util.GetAllClusterSubnetsFromEntries(config.Default.ClusterSubnets)
 }
 
 func getGatewayFamilyAddrs(gatewayIfAddrs []*net.IPNet) (string, string) {
