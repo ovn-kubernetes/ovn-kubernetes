@@ -100,6 +100,7 @@ type Controller struct {
 	frrLister         frrlisters.FRRConfigurationLister
 	nadLister         nadlisters.NetworkAttachmentDefinitionLister
 	nodeLister        corelisters.NodeLister
+	podLister         corelisters.PodLister
 	raLister          ralisters.RouteAdvertisementsLister
 	namespaceLister   corelisters.NamespaceLister
 	uplinkStateLister uplinklisters.UplinkStateLister
@@ -113,6 +114,7 @@ type Controller struct {
 	frrController         controllerutil.Controller
 	nadController         controllerutil.Controller
 	nodeController        controllerutil.Controller
+	podController         controllerutil.Controller
 	raController          controllerutil.Controller
 	nsController          controllerutil.Controller
 	uplinkStateController controllerutil.Controller
@@ -179,6 +181,7 @@ func NewController(
 		frrLister:       wf.FRRConfigurationsInformer().Lister(),
 		nadLister:       wf.NADInformer().Lister(),
 		nodeLister:      wf.NodeCoreInformer().Lister(),
+		podLister:       wf.PodCoreInformer().Lister(),
 		raLister:        wf.RouteAdvertisementsInformer().Lister(),
 		namespaceLister: wf.NamespaceInformer().Lister(),
 		frrClient:       ovnClient.FRRClient,
@@ -234,6 +237,16 @@ func NewController(
 		ObjNeedsUpdate: nodeNeedsUpdate,
 	}
 	c.nodeController = controllerutil.NewController("clustermanager routeadvertisements node controller", nodeConfig)
+
+	podConfig := &controllerutil.ControllerConfig[corev1.Pod]{
+		RateLimiter:    workqueue.DefaultTypedControllerRateLimiter[string](),
+		Reconcile:      func(_ context.Context, _ string) error { c.raController.ReconcileAll(); return nil },
+		Threadiness:    1,
+		Informer:       wf.PodCoreInformer().Informer(),
+		Lister:         wf.PodCoreInformer().Lister().List,
+		ObjNeedsUpdate: podNeedsUpdate,
+	}
+	c.podController = controllerutil.NewController("clustermanager routeadvertisements pod controller", podConfig)
 
 	if util.IsUplinkEnabled() {
 		uplinkStateConfig := &controllerutil.ControllerConfig[uplinkv1alpha1.UplinkState]{
@@ -300,6 +313,7 @@ func (c *Controller) Start() error {
 		c.frrController,
 		c.nadController,
 		c.nodeController,
+		c.podController,
 		c.raController,
 	}
 	if util.IsUplinkEnabled() {
@@ -317,6 +331,7 @@ func (c *Controller) Stop() {
 		c.frrController,
 		c.nadController,
 		c.nodeController,
+		c.podController,
 		c.raController,
 	}
 	if util.IsUplinkEnabled() {
@@ -1035,8 +1050,29 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 		var subnetErr error
 		if len(valid) > 0 && advertisements.Has(ratypes.PodNetwork) {
 			if !nodeSelector.Empty() {
-				// gateway node: advertise host subnets for all cluster nodes
-				podPrefixes, subnetErr = selectedNetworks.podPrefixesForNodes(allNodes, nodeNetworks)
+				// gateway node: advertise host subnets for all cluster nodes;
+				// for L2 networks use per-pod IPs instead of the full subnet.
+				var l3Networks []string
+				for _, name := range nodeNetworks {
+					if selectedNetworks.networkInfo[name].TopologyType() != types.Layer2Topology {
+						l3Networks = append(l3Networks, name)
+					}
+				}
+				podPrefixes = make(map[string][]string)
+				if len(l3Networks) > 0 {
+					podPrefixes, subnetErr = selectedNetworks.podPrefixesForNodes(allNodes, l3Networks)
+				}
+				for _, name := range nodeNetworks {
+					if selectedNetworks.networkInfo[name].TopologyType() != types.Layer2Topology {
+						continue
+					}
+					l2Prefixes, err := c.l2PodPrefixesForBGPNodeSelector(name)
+					if err != nil {
+						subnetErr = errors.Join(subnetErr, fmt.Errorf("network %q: %w", name, err))
+					} else {
+						podPrefixes[name] = l2Prefixes
+					}
+				}
 			} else {
 				podPrefixes, subnetErr = selectedNetworks.podPrefixesForNode(node, nodeNetworks)
 			}
@@ -1176,6 +1212,38 @@ func (s *selectedNetworks) podPrefixesForNodes(nodes []*corev1.Node, networks []
 		}
 	}
 	return prefixes, errors.Join(errs...)
+}
+
+// l2PodPrefixesForBGPNodeSelector returns per-pod /32 (or /128) IP prefixes for
+// an L2 network when BGP nodeSelector is active. Gateway nodes advertise individual
+// pod IPs rather than the full L2 subnet, ensuring only actually present pods are
+// reachable via the selected gateway nodes.
+func (c *Controller) l2PodPrefixesForBGPNodeSelector(networkName string) ([]string, error) {
+	nadKeys := c.nm.GetNADKeysForNetwork(networkName)
+	if len(nadKeys) == 0 {
+		return nil, fmt.Errorf("%w: no NAD keys found for network %q", errConfig, networkName)
+	}
+	var prefixes []string
+	for _, nadKey := range nadKeys {
+		ns, _, err := cache.SplitMetaNamespaceKey(nadKey)
+		if err != nil {
+			return nil, fmt.Errorf("invalid NAD key %q: %w", nadKey, err)
+		}
+		pods, err := c.podLister.Pods(ns).List(labels.Everything())
+		if err != nil {
+			return nil, err
+		}
+		for _, pod := range pods {
+			if pod.Status.Phase != corev1.PodRunning || pod.Spec.HostNetwork {
+				continue
+			}
+			podIPs := util.GetPodCIDRsWithFullMaskOfNetwork(pod, nadKey)
+			for _, ipNet := range podIPs {
+				prefixes = append(prefixes, ipNet.String())
+			}
+		}
+	}
+	return prefixes, nil
 }
 
 // vtepClaimsByRA collects claims only from nodes selected by an EVPN RA with
@@ -2869,6 +2937,16 @@ func nodeNeedsUpdate(oldObj, newObj *corev1.Node) bool {
 		util.NodeL3GatewayAnnotationChanged(oldObj, newObj) ||
 		util.NodeChassisIDAnnotationChanged(oldObj, newObj) ||
 		util.NodeVTEPsAnnotationChanged(oldObj, newObj)
+}
+
+func podNeedsUpdate(oldObj, newObj *corev1.Pod) bool {
+	// Reconcile on pod add/delete, phase transitions, and pod-networks annotation changes
+	// (which carry the IPs used for /32 advertisements).
+	if oldObj == nil || newObj == nil {
+		return true
+	}
+	return oldObj.Status.Phase != newObj.Status.Phase ||
+		oldObj.Annotations[types.OvnPodAnnotationName] != newObj.Annotations[types.OvnPodAnnotationName]
 }
 
 func uplinkStateNeedsUpdate(oldObj, newObj *uplinkv1alpha1.UplinkState) bool {
