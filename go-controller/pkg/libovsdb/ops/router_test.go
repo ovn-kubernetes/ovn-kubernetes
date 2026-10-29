@@ -4,6 +4,7 @@
 package ops
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -12,11 +13,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/onsi/gomega"
+	"github.com/stretchr/testify/require"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
 // TestCreateOrUpdateLogicalRouterPolicyWithPredicateOps checks that policy creation and
@@ -27,41 +31,51 @@ func TestCreateOrUpdateLogicalRouterPolicyWithPredicateOps(t *testing.T) {
 	// Apply both requests twice, then check that the original row was reused, no
 	// duplicate was created, and the other router's policy was left unchanged.
 	// Start each request without a UUID to exercise predicate lookup and reuse.
-	g := gomega.NewWithT(t)
-	existing := &nbdb.LogicalRouterPolicy{
-		UUID: uuid.NewString(), Priority: 100, Match: "ip4.src == 10.0.0.0/24", Action: nbdb.LogicalRouterPolicyActionDrop,
-	}
-	other := existing.DeepCopy()
-	other.UUID = uuid.NewString()
-	router := &nbdb.LogicalRouter{UUID: uuid.NewString(), Name: "router", Policies: []string{existing.UUID}}
-	otherRouter := &nbdb.LogicalRouter{UUID: uuid.NewString(), Name: "other-router", Policies: []string{other.UUID}}
-	nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{
-		router, otherRouter, existing, other,
-	}}, nil)
-	g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to set up router policy test database")
-	t.Cleanup(cleanup.Cleanup)
+	for _, tc := range []struct {
+		name string
+		ids  map[string]string
+	}{
+		{name: "predicate only"},
+		{name: "shared primary ID", ids: map[string]string{types.PrimaryIDKey: "shared"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			existing := &nbdb.LogicalRouterPolicy{
+				UUID: uuid.NewString(), Priority: 100, ExternalIDs: tc.ids, Match: "ip4.src == 10.0.0.0/24", Action: nbdb.LogicalRouterPolicyActionDrop,
+			}
+			other := existing.DeepCopy()
+			other.UUID = uuid.NewString()
+			router := &nbdb.LogicalRouter{UUID: uuid.NewString(), Name: "router", Policies: []string{existing.UUID}}
+			otherRouter := &nbdb.LogicalRouter{UUID: uuid.NewString(), Name: "other-router", Policies: []string{other.UUID}}
+			nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{
+				router, otherRouter, existing, other,
+			}}, nil)
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to set up router policy test database")
+			t.Cleanup(cleanup.Cleanup)
 
-	policies := []*nbdb.LogicalRouterPolicy{
-		{Priority: 100, Match: existing.Match, Action: nbdb.LogicalRouterPolicyActionAllow},
-		{Priority: 100, Match: "ip4.src == 10.1.0.0/24", Action: nbdb.LogicalRouterPolicyActionAllow},
-	}
-	for _, policy := range policies {
-		// Apply twice to check both creation/update and idempotency.
-		for attempt := range 2 {
-			policy.UUID = ""
-			ops, err := CreateOrUpdateLogicalRouterPolicyWithPredicateOps(nbClient, nil, router.Name, policy, func(item *nbdb.LogicalRouterPolicy) bool {
-				return item.Priority == policy.Priority && item.Match == policy.Match
-			})
-			g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build operations for policy %q on router %q (attempt %d)", policy.Match, router.Name, attempt+1)
-			_, err = TransactAndCheck(nbClient, ops)
-			g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to apply policy %q on router %q (attempt %d)", policy.Match, router.Name, attempt+1)
-		}
-	}
+			policies := []*nbdb.LogicalRouterPolicy{
+				{Priority: 100, ExternalIDs: tc.ids, Match: existing.Match, Action: nbdb.LogicalRouterPolicyActionAllow},
+				{Priority: 100, ExternalIDs: tc.ids, Match: "ip4.src == 10.1.0.0/24", Action: nbdb.LogicalRouterPolicyActionAllow},
+			}
+			for _, policy := range policies {
+				// Apply twice to check both creation/update and idempotency.
+				for attempt := range 2 {
+					policy.UUID = ""
+					ops, err := CreateOrUpdateLogicalRouterPolicyWithPredicateOps(nbClient, nil, router.Name, policy, func(item *nbdb.LogicalRouterPolicy) bool {
+						return item.Priority == policy.Priority && item.Match == policy.Match
+					})
+					g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build operations for policy %q on router %q (attempt %d)", policy.Match, router.Name, attempt+1)
+					_, err = TransactAndCheck(nbClient, ops)
+					g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to apply policy %q on router %q (attempt %d)", policy.Match, router.Name, attempt+1)
+				}
+			}
 
-	g.Expect(policies[0].UUID).To(gomega.Equal(existing.UUID), "updating policy %q should reuse its UUID", existing.Match)
-	router.Policies = []string{policies[0].UUID, policies[1].UUID}
-	g.Expect(nbClient).To(libovsdbtest.HaveDataExact(router, otherRouter, policies[0], policies[1], other),
-		"expected exactly two policies on router %q and no changes to router %q or its policy", router.Name, otherRouter.Name)
+			g.Expect(policies[0].UUID).To(gomega.Equal(existing.UUID), "updating policy %q should reuse its UUID", existing.Match)
+			router.Policies = []string{policies[0].UUID, policies[1].UUID}
+			g.Expect(nbClient).To(libovsdbtest.HaveDataExact(router, otherRouter, policies[0], policies[1], other),
+				"expected exactly two policies on router %q and no changes to router %q or its policy", router.Name, otherRouter.Name)
+		})
+	}
 }
 
 // TestDeleteLogicalRouterPolicyWithPredicateOps checks that delete operations
@@ -875,4 +889,127 @@ func TestDeleteLogicalRouterStaticRoutes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLogicalRouterPolicyIndexedLookup(t *testing.T) {
+	policies := []*nbdb.LogicalRouterPolicy{
+		{UUID: uuid.NewString(), Priority: 102, Match: "ip4.src == 10.0.0.0/24", Action: "allow", ExternalIDs: map[string]string{types.PrimaryIDKey: "shared"}},
+		{UUID: uuid.NewString(), Priority: 102, Match: "ip4.src == 10.0.1.0/24", Action: "allow", ExternalIDs: map[string]string{types.PrimaryIDKey: "shared"}},
+		{UUID: uuid.NewString(), Priority: 102, Match: "ip6", Action: "allow", ExternalIDs: map[string]string{types.PrimaryIDKey: "unique"}},
+		{UUID: uuid.NewString(), Priority: 90, Match: "ip", Action: "allow"},
+	}
+	router := &nbdb.LogicalRouter{UUID: uuid.NewString(), Name: "router"}
+	data := []libovsdbtest.TestData{router}
+	for _, policy := range policies {
+		router.Policies = append(router.Policies, policy.UUID)
+		data = append(data, policy)
+	}
+	client, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: data}, nil)
+	require.NoError(t, err, "failed to set up router policy lookup")
+	t.Cleanup(cleanup.Cleanup)
+	m := newModelClient(client)
+
+	for _, tt := range []struct {
+		name      string
+		model     *nbdb.LogicalRouterPolicy
+		predicate bool
+		match     string
+		want      []*nbdb.LogicalRouterPolicy
+		visited   int
+		wantErr   error
+	}{
+		{name: "exact ID without predicate", model: &nbdb.LogicalRouterPolicy{ExternalIDs: map[string]string{types.PrimaryIDKey: "unique"}}, want: policies[2:3]},
+		{name: "shared ID retains match filter", model: &nbdb.LogicalRouterPolicy{ExternalIDs: map[string]string{types.PrimaryIDKey: "shared"}}, predicate: true, match: policies[1].Match, want: policies[1:2], visited: 2},
+		{name: "shared ID without disambiguation fails", model: &nbdb.LogicalRouterPolicy{ExternalIDs: map[string]string{types.PrimaryIDKey: "shared"}}, wantErr: errMultipleResults},
+		{name: "missing ID never scans unrelated policies", model: &nbdb.LogicalRouterPolicy{ExternalIDs: map[string]string{types.PrimaryIDKey: "missing"}}, predicate: true, match: policies[3].Match, wantErr: libovsdbclient.ErrNotFound},
+		{name: "index hit rejected by predicate", model: &nbdb.LogicalRouterPolicy{ExternalIDs: map[string]string{types.PrimaryIDKey: "shared"}}, predicate: true, match: policies[3].Match, visited: 2, wantErr: libovsdbclient.ErrNotFound},
+		{name: "legacy policy uses predicate", model: &nbdb.LogicalRouterPolicy{}, predicate: true, match: policies[3].Match, want: policies[3:], visited: 4},
+		{name: "empty ID uses predicate", model: &nbdb.LogicalRouterPolicy{ExternalIDs: map[string]string{types.PrimaryIDKey: ""}}, predicate: true, match: policies[3].Match, want: policies[3:], visited: 4},
+		{name: "UUID takes precedence", model: &nbdb.LogicalRouterPolicy{UUID: policies[0].UUID, ExternalIDs: map[string]string{types.PrimaryIDKey: "unique"}}, predicate: true, match: policies[2].Match, want: policies[:1]},
+		{name: "missing UUID ignores matching primary ID and predicate", model: &nbdb.LogicalRouterPolicy{UUID: uuid.NewString(), ExternalIDs: policies[2].ExternalIDs}, predicate: true, match: policies[2].Match, wantErr: libovsdbclient.ErrNotFound},
+		{name: "missing UUID ignores unindexed policies", model: &nbdb.LogicalRouterPolicy{UUID: uuid.NewString()}, wantErr: libovsdbclient.ErrNotFound},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var found []*nbdb.LogicalRouterPolicy
+			visited := 0
+			op := operationModel{Model: tt.model, ExistingResult: &found, ErrNotFound: true, FilterIndexedResults: true}
+			if tt.predicate {
+				op.ModelPredicate = func(policy *nbdb.LogicalRouterPolicy) bool {
+					visited++
+					return policy.Match == tt.match
+				}
+			}
+			requestedUUID := tt.model.UUID
+			err := m.Lookup(op)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr, "unexpected policy lookup error")
+				if requestedUUID != "" {
+					require.Equal(t, requestedUUID, tt.model.UUID, "a lookup miss must preserve the requested UUID")
+				}
+			} else {
+				require.NoError(t, err, "failed to look up router policy")
+				require.Equal(t, tt.want, found, "unexpected router policies")
+				require.Equal(t, tt.want[0].UUID, tt.model.UUID, "lookup did not select the expected UUID")
+			}
+			require.Equal(t, tt.visited, visited, "unexpected number of predicate calls")
+		})
+	}
+
+	t.Run("policy lookups require an ID or predicate", func(t *testing.T) {
+		_, err := CreateOrUpdateLogicalRouterPolicyOps(client, nil, router.Name, &nbdb.LogicalRouterPolicy{})
+		require.ErrorContains(t, err, "requires a UUID or primary ID", "indexed upsert must reject a policy without an ID")
+		_, err = CreateOrUpdateLogicalRouterPolicyWithPredicateOps(client, nil, router.Name, policies[2], nil)
+		require.ErrorContains(t, err, "missing logical router policy predicate", "policy upsert must reject a nil predicate")
+		_, err = CreateOrAddNextHopsToLogicalRouterPolicyWithPredicateOps(client, nil, router.Name, policies[2], nil)
+		require.ErrorContains(t, err, "missing logical router policy predicate", "adding next hops must reject a nil predicate")
+	})
+
+	t.Run("stale UUID takes the create path", func(t *testing.T) {
+		missing := policies[2].DeepCopy()
+		missing.UUID = uuid.NewString()
+		missing.Match = "ip6.mcast"
+		requested := missing.UUID
+		ops, err := CreateOrUpdateLogicalRouterPolicyOps(client, nil, router.Name, missing)
+		require.NoError(t, err, "failed to build operations for a missing policy")
+		require.Equal(t, requested, missing.UUID, "upsert selected another policy by primary ID")
+		for _, op := range ops {
+			if op.Table == nbdb.LogicalRouterPolicyTable && op.Op == ovsdb.OperationInsert {
+				require.Equal(t, requested, op.UUID, "insert must use the requested UUID")
+				return
+			}
+		}
+		t.Fatalf("expected an insert for missing policy %s, got %v", requested, ops)
+	})
+
+	// Reconcile one subnet-pair policy and then add a new pair sharing its ID.
+	// Existing pairs must retain their identities and actions.
+	const newMatch = "ip4.src == 10.0.2.0/24"
+	for _, match := range []string{policies[1].Match, newMatch} {
+		policy := &nbdb.LogicalRouterPolicy{Priority: 102, Match: match, Action: "drop",
+			ExternalIDs: map[string]string{types.PrimaryIDKey: "shared"}}
+		err := CreateOrUpdateLogicalRouterPolicyWithPredicate(client, router.Name, policy,
+			func(item *nbdb.LogicalRouterPolicy) bool {
+				return item.ExternalIDs[types.PrimaryIDKey] == "shared" && item.Match == match
+			})
+		require.NoError(t, err, "failed to reconcile policy matching %q", match)
+	}
+	var found []nbdb.LogicalRouterPolicy
+	require.NoError(t, client.List(context.Background(), &found), "failed to list reconciled policies")
+	require.Len(t, found, 5, "only the new subnet pair should create a policy")
+	for _, original := range policies {
+		want := *original
+		if original.UUID == policies[1].UUID {
+			want.Action = "drop"
+		}
+		require.Contains(t, found, want, "unexpected change to policy %q", original.Match)
+	}
+	added, err := FindALogicalRouterPoliciesWithPredicate(client, router.Name, func(p *nbdb.LogicalRouterPolicy) bool {
+		return p.Match == newMatch
+	})
+	require.NoError(t, err, "failed to read the new subnet-pair policy on %s", router.Name)
+	require.Len(t, added, 1, "router %s must reference exactly one policy for %q", router.Name, newMatch)
+	require.Equal(t, &nbdb.LogicalRouterPolicy{
+		UUID: added[0].UUID, Priority: 102, Match: newMatch, Action: "drop",
+		ExternalIDs: map[string]string{types.PrimaryIDKey: "shared"},
+	}, added[0], "the new subnet-pair policy must drop traffic and share the existing primary ID")
 }
