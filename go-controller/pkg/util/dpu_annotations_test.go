@@ -26,6 +26,10 @@ var _ = Describe("DPU Annotations test", func() {
 		Context("Default network", func() {
 			It("Get correct Pod annotation for the legacy default network pod annotation", func() {
 				annot[DPUConnectionDetailsAnnot] = legacyAnnot
+				allDetails, err := UnmarshalPodDPUConnDetailsAllNetworks(annot)
+				gomega.Expect(err).ToNot(gomega.HaveOccurred(), "decode legacy DPU connection details")
+				gomega.Expect(allDetails).To(gomega.Equal(map[string]DPUConnectionDetails{"default": defaultCD}),
+					"legacy fields must not become spurious NAD entries")
 				pcd, err := UnmarshalPodDPUConnDetails(annot, "default")
 				gomega.Expect(err).ToNot(gomega.HaveOccurred())
 				gomega.Expect(pcd.PfId).To(gomega.Equal(defaultCD.PfId))

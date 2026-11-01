@@ -77,7 +77,8 @@ func UnmarshalPodDPUConnDetailsAllNetworks(annotations map[string]string) (map[s
 			// DPU connection details annotation could be in the legacy format
 			var legacyScd DPUConnectionDetails
 			if err := json.Unmarshal([]byte(ovnAnnotation), &legacyScd); err == nil {
-				podDcds[types.DefaultNetworkName] = legacyScd
+				// Discard entries left by the failed map decode.
+				podDcds = map[string]DPUConnectionDetails{types.DefaultNetworkName: legacyScd}
 			} else {
 				return nil, fmt.Errorf("failed to unmarshal OVN pod %s annotation %q: %v",
 					DPUConnectionDetailsAnnot, annotations, err)

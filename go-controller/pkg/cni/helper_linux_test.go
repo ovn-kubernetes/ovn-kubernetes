@@ -14,6 +14,7 @@ import (
 	cnitypes "github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/containernetworking/plugins/pkg/ns"
+	"github.com/containernetworking/plugins/pkg/testutils"
 	"github.com/k8snetworkplumbingwg/sriovnet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -40,6 +41,76 @@ import (
 	util_mocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/mocks"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/vswitchd"
 )
+
+// TestDPUCleanupMissingNamespace keeps repeated DEL requests safe after sandbox teardown.
+func TestDPUCleanupMissingNamespace(t *testing.T) {
+	for _, netnsPath := range []string{"", t.TempDir() + "/already-removed"} {
+		t.Run(netnsPath, func(t *testing.T) {
+			pr := &PodRequest{
+				PodNamespace: "namespace", PodName: "pod", SandboxID: "old-sandbox", IfName: "eth0", Netns: netnsPath,
+				CNIConf: &ovncnitypes.NetConf{DeviceID: "0000:05:00.4"},
+			}
+			err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, nil, &PodInterfaceInfo{IsDPUHostMode: true}, nil, nil)
+			require.NoError(t, err, "an already-removed DPU sandbox needs no further interface cleanup")
+		})
+	}
+}
+
+func TestDPUSecondaryCleanupRetriesRenamedDevice(t *testing.T) {
+	if ovntest.NoRoot() {
+		t.Skip("test requires network namespace privileges")
+	}
+	netns, err := testutils.NewNS()
+	require.NoError(t, err, "create the sandbox namespace")
+	t.Cleanup(func() {
+		require.NoError(t, netns.Close())
+		require.NoError(t, testutils.UnmountNS(netns))
+	})
+	pr := &PodRequest{
+		PodNamespace: "namespace", PodName: "pod", SandboxID: "old-sandbox", IfName: "net1", Netns: netns.Path(),
+		netName: "secondary", CNIConf: &ovncnitypes.NetConf{DeviceID: "eth0-5"},
+	}
+	info := &PodInterfaceInfo{IsDPUHostMode: true, IsSimulatedDPU: true, NetdevName: pr.CNIConf.DeviceID}
+	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: pr.IfName, Index: 4}}
+	inSandbox := true
+	moveAttempts := 0
+	netlinkOps := new(util_mocks.NetLinkOps)
+	original := util.GetNetLinkOps()
+	util.SetNetLinkOpMockInst(netlinkOps)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(original) })
+	netlinkOps.On("LinkByName", mock.Anything).Return(func(name string) (netlink.Link, error) {
+		if inSandbox && name == link.Name {
+			return link, nil
+		}
+		return nil, netlink.LinkNotFoundError{}
+	})
+	netlinkOps.On("IsLinkNotFoundError", mock.Anything).Return(func(err error) bool {
+		_, missing := err.(netlink.LinkNotFoundError)
+		return missing
+	})
+	netlinkOps.On("LinkSetDown", link).Return(nil)
+	netlinkOps.On("LinkSetName", link, info.NetdevName).Run(func(mock.Arguments) {
+		link.Name = info.NetdevName
+	}).Return(nil).Once()
+	netlinkOps.On("LinkSetNsFd", link, mock.Anything).Return(func(netlink.Link, int) error {
+		moveAttempts++
+		if moveAttempts == 1 {
+			return fmt.Errorf("injected namespace move failure")
+		}
+		inSandbox = false
+		return nil
+	})
+	cleanup := &defaultPodRequestInterfaceOps{}
+	require.ErrorContains(t, cleanup.UnconfigureInterface(pr, nil, info, nil, nil), "injected namespace move failure")
+	require.Equal(t, info.NetdevName, link.Name, "the failed DEL already renamed the device")
+	require.True(t, inSandbox, "the failed move must leave the device in the sandbox")
+	require.NoError(t, cleanup.UnconfigureInterface(pr, nil, info, nil, nil), "retry must find the renamed device")
+	require.False(t, inSandbox, "a successful retry must return the device to the host")
+	require.NoError(t, cleanup.UnconfigureInterface(pr, nil, info, nil, nil), "another DEL after cleanup must be a no-op")
+	require.Equal(t, 2, moveAttempts, "do not move an already-returned device again")
+	netlinkOps.AssertNotCalled(t, "LinkList")
+	netlinkOps.AssertExpectations(t)
+}
 
 func TestRenameLink(t *testing.T) {
 	mockNetLinkOps := new(util_mocks.NetLinkOps)
