@@ -16,6 +16,7 @@ import (
 	"k8s.io/klog/v2"
 
 	egressfirewall "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressfirewall/v1"
+	egressipv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressip/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics/recorders"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
@@ -91,10 +92,20 @@ func (h *baseNetworkControllerEventHandler) areResourcesEqual(objType reflect.Ty
 		}
 		return reflect.DeepEqual(oldEgressFirewall.Spec, newEgressFirewall.Spec), nil
 
-	case factory.EgressIPType,
-		factory.EgressIPNamespaceType,
+	case factory.EgressIPType:
+		before, after := obj1.(*egressipv1.EgressIP), obj2.(*egressipv1.EgressIP)
+		// Ignore condition writes before they reach dataplane reconciliation.
+		return !apiequality.Semantic.DeepEqual(before.Status.Conditions, after.Status.Conditions) &&
+			before.UID == after.UID &&
+			apiequality.Semantic.DeepEqual(before.Spec, after.Spec) &&
+			apiequality.Semantic.DeepEqual(before.Status.Items, after.Status.Items) &&
+			apiequality.Semantic.DeepEqual(before.Annotations, after.Annotations) &&
+			apiequality.Semantic.DeepEqual(before.Labels, after.Labels) &&
+			apiequality.Semantic.DeepEqual(before.DeletionTimestamp, after.DeletionTimestamp), nil
+
+	case factory.EgressIPNamespaceType,
 		factory.EgressNodeType:
-		// force update path for EgressIP resource.
+		// force update path for EgressIP namespaces and nodes.
 		return false, nil
 
 	case factory.NamespaceType:
