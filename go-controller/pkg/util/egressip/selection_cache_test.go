@@ -128,6 +128,61 @@ func TestPodTrafficSelectionCache(t *testing.T) {
 	wg.Wait()
 }
 
+func TestPodTrafficSelectionMemo(t *testing.T) {
+	owners, classes := trafficBenchmarkInputs(2, 1, 1, true)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "client"}}}
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"env": "production"}}}
+	var cache PodTrafficSelectionCache
+	var memo PodTrafficSelectionMemo
+	_, selected, err := cache.ResolveForPod(owners, classes, pod, namespace, &memo)
+	loser := owners[1].Name
+	if err != nil || len(selected) != 2 || selected[loser] == nil {
+		t.Fatalf("expected two candidates and a conflict for %s, got %v, %v", loser, selected, err)
+	}
+	_, repeated, err := cache.ResolveForPod([]*eipv1.EgressIP{owners[1], owners[0]}, classes, pod, namespace, &memo)
+	if err != nil || repeated[loser] != selected[loser] {
+		t.Fatalf("expected to reuse the conflict result after reordering owners, got %v, %v", repeated, err)
+	}
+
+	changedOwner := owners[0].DeepCopy()
+	changedOwner.Spec.PodSelector.MatchLabels["app"] = "other"
+	changedClass := classes[0].DeepCopy()
+	changedClass.Labels["traffic"] = "other"
+	changedPod := pod.DeepCopy()
+	changedPod.Labels["app"] = "other"
+	changedNamespace := namespace.DeepCopy()
+	changedNamespace.Labels["env"] = "other"
+	for _, tc := range []struct {
+		name      string
+		owners    []*eipv1.EgressIP
+		classes   []*trafficv1.TrafficClass
+		pod       *corev1.Pod
+		namespace *corev1.Namespace
+		eligible  []string
+	}{
+		{"owner selector edit", []*eipv1.EgressIP{changedOwner, owners[1]}, classes, pod, namespace, []string{loser}},
+		{"class label edit", owners, []*trafficv1.TrafficClass{changedClass}, pod, namespace, nil},
+		{"pod label edit", owners, classes, changedPod, namespace, nil},
+		{"namespace label edit", owners, classes, pod, changedNamespace, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, got, err := cache.ResolveForPod(tc.owners, tc.classes, tc.pod, tc.namespace, &memo)
+			if err != nil || len(got) != len(tc.eligible) {
+				t.Fatalf("expected eligible owners %v, got %v, %v", tc.eligible, got, err)
+			}
+			for _, name := range tc.eligible {
+				if conflict, found := got[name]; !found || conflict != nil {
+					t.Fatalf("owner %s should be eligible, got %v", name, got)
+				}
+			}
+			_, selected, err := cache.ResolveForPod(owners, classes, pod, namespace, &memo)
+			if err != nil || len(selected) != 2 || selected[loser] == nil {
+				t.Fatalf("expected the original conflict after restoring inputs, got %v, %v", selected, err)
+			}
+		})
+	}
+}
+
 func requireTrafficDestination(t *testing.T, selection PodTrafficSelection, owner string) *Destination {
 	t.Helper()
 	destinations := selection.DestinationsFor(owner)
