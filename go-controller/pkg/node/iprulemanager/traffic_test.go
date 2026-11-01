@@ -195,3 +195,108 @@ func checkWildcardKernelRule(rule IPRule) error {
 	}
 	return nil
 }
+
+// A wildcard delete must leave a more specific rule installed even when Linux
+// encounters the specific rule first, including during the initial stale sweep.
+func TestDeleteOverlappingTrafficRules(t *testing.T) {
+	if ovntest.NoRoot() {
+		t.Skip("requires root privileges")
+	}
+	testNS := newRuleTestNS(t)
+	for _, family := range []struct {
+		name, src, dst string
+		family         int
+	}{
+		{"IPv4", "10.128.0.2/32", "192.0.2.0/24", netlink.FAMILY_V4},
+		{"IPv6", "fd00::2/128", "::/0", netlink.FAMILY_V6},
+	} {
+		base := IPRule{Priority: 6000, Family: family.family, Table: 1007, Src: netip.MustParsePrefix(family.src), Dst: netip.MustParsePrefix(family.dst)}
+		tcp := base
+		tcp.IPProto = unix.IPPROTO_TCP
+		https := tcp
+		https.Dport = PortRange{RulePortRange: netlink.RulePortRange{Start: 443, End: 443}, Set: true}
+		both := https
+		both.Sport = PortRange{RulePortRange: netlink.RulePortRange{Start: 1024, End: 2048}, Set: true}
+		for _, tc := range []struct {
+			name         string
+			remove, keep IPRule
+		}{
+			{"protocol", base, https},
+			{"destination", tcp, https},
+			{"source", https, both},
+		} {
+			for _, mode := range []string{"live", "reverse", "restart", "absent", "deferred", "metadata"} {
+				t.Run(family.name+"/"+tc.name+"/"+mode, func(t *testing.T) {
+					err := testNS.Do(func(ns.NetNS) error {
+						return checkOverlappingDelete(tc.remove, tc.keep, mode)
+					})
+					if err != nil {
+						t.Fatalf("delete %s rule and preserve %s: %v", tc.remove, tc.keep, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func checkOverlappingDelete(remove, keep IPRule, mode string) error {
+	c := NewController(true, true)
+	if mode == "reverse" {
+		if err := c.Add(remove); err != nil {
+			return err
+		}
+	}
+	peer := keep
+	peer.IPProto = unix.IPPROTO_UDP
+	if err := c.Add(keep); err != nil {
+		return err
+	}
+	if err := c.Add(peer); err != nil {
+		return err
+	}
+	if err := c.AddWithMetadata(remove, "retiring"); err != nil {
+		return err
+	}
+	defer func() { _ = NewController(true, true).OwnPriority(keep.Priority) }()
+	var err error
+	switch mode {
+	case "restart":
+		err = NewController(true, true).OwnPriority(keep.Priority, keep, peer)
+	case "metadata":
+		err = c.DeleteWithMetadata("retiring")
+	case "deferred":
+		c.rules[remove.normalized()] = ruleState{deletion: deleteOnReconcile}
+		err = c.reconcile()
+	case "absent":
+		// Simulate an external removal without relying on wildcard delete order.
+		if err = netlink.RuleDel(keep.toNetlinkRule()); err != nil {
+			return err
+		}
+		if err = netlink.RuleDel(peer.toNetlinkRule()); err != nil {
+			return err
+		}
+		if err = netlink.RuleDel(remove.toNetlinkRule()); err != nil {
+			return err
+		}
+		if err = netlink.RuleAdd(keep.toNetlinkRule()); err != nil {
+			return err
+		}
+		if err = netlink.RuleAdd(peer.toNetlinkRule()); err != nil {
+			return err
+		}
+		err = c.Delete(remove)
+	default:
+		err = c.DeleteWithoutRetry(remove)
+	}
+	if err != nil {
+		return err
+	}
+	rules, err := netlink.RuleListFiltered(keep.Family, &netlink.Rule{Priority: keep.Priority}, netlink.RT_FILTER_PRIORITY)
+	if err != nil {
+		return err
+	}
+	if len(rules) != 2 || !isRuleInSlice(rules, keep.normalized()) || !isRuleInSlice(rules, peer.normalized()) {
+		return fmt.Errorf("after removing %s, want %s and %s, got %v", remove, keep, peer, rules)
+	}
+	return nil
+}
