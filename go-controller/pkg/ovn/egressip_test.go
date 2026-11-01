@@ -193,8 +193,6 @@ var _ = ginkgo.Describe("EgressIP network registration", func() {
 						egressIPName: {egressStatuses: egressStatuses{make(statusMap)}, podIPs: podIPs, network: ni},
 					},
 					standbyEgressIPNames: sets.New(egressIP2Name),
-					podIPs:               podIPs,
-					network:              ni,
 				})
 				gomega.Expect(e.podAssignment.DoWithLock(podKey, func(string) error {
 					return e.deletePodEgressIPAssignments(ni, egressIPName, nil, pod, true)
@@ -7494,7 +7492,7 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 				// recreate pod with same name immediately; simulating handler race (pods v/s egressip) condition,
 				// so instead of proper pod create, we try out egressIP pod setup which will be a no-op since pod doesn't exist
 				ginkgo.By("should not add egress IP setup for a deleted pod whose entry exists in logicalPortCache")
-				err = fakeOvn.controller.eIPC.addPodEgressIPAssignments(fakeOvn.controller, egressIPName, eIP.Status.Items, util.EgressIPMark{}, &egressPod1)
+				err = fakeOvn.controller.eIPC.addPodEgressIPAssignments(fakeOvn.controller, egressIPName, eIP.Status.Items, util.EgressIPMark{}, &egressPod1, false)
 				gomega.Expect(err).To(gomega.HaveOccurred())
 				// pod is gone but logicalPortCache holds the entry for 60seconds
 				egressPodPortInfo, err = fakeOvn.controller.logicalPortCache.get(&egressPod1, types.DefaultNetworkName)
