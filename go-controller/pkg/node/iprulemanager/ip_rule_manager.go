@@ -23,8 +23,10 @@ import (
 type Interface interface {
 	Run(stopCh <-chan struct{}, syncPeriod time.Duration)
 	Add(rule IPRule) error
+	EnsureRules(rules ...IPRule) error
 	AddWithMetadata(rule IPRule, metadata string) error
 	Delete(rule IPRule) error
+	DeleteWithoutRetry(rule IPRule) error
 	DeleteWithMetadata(metadata string) error
 	OwnPriority(priority int, installed ...IPRule) error
 }
@@ -219,8 +221,48 @@ func (rm *Controller) AddWithMetadata(rule IPRule, metadata string) error {
 	return nil
 }
 
+// EnsureRules confirms the requested rules are installed even if the store
+// already tracks them. Read the kernel inventory once for the whole batch.
+func (rm *Controller) EnsureRules(rules ...IPRule) error {
+	if len(rules) == 0 {
+		return nil
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+
+	existing, err := netlink.RuleList(netlink.FAMILY_ALL)
+	if err != nil {
+		return fmt.Errorf("list installed IP rules: %w", err)
+	}
+	installed := make(map[IPRule]struct{}, len(existing))
+	for _, rule := range existing {
+		installed[IPRuleFromNetlinkRule(&rule)] = struct{}{}
+	}
+	for _, rule := range rules {
+		rule = rule.normalized()
+		if _, ok := installed[rule]; !ok {
+			if err := netlink.RuleAdd(rule.toNetlinkRule()); err != nil {
+				return fmt.Errorf("install missing IP rule (%s): %w", rule.String(), err)
+			}
+			installed[rule] = struct{}{}
+		}
+		rm.rules[rule] = ruleState{}
+	}
+	return nil
+}
+
 // Delete stops managed an IP rule and ensures its deleted
 func (rm *Controller) Delete(rule IPRule) error {
+	return rm.delete(rule, true)
+}
+
+// DeleteWithoutRetry leaves a failed deletion to the caller, which owns the
+// other dataplane state that must remain installed while the rule is active.
+func (rm *Controller) DeleteWithoutRetry(rule IPRule) error {
+	return rm.delete(rule, false)
+}
+
+func (rm *Controller) delete(rule IPRule, retry bool) error {
 	rule = rule.normalized()
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
@@ -229,7 +271,9 @@ func (rm *Controller) Delete(rule IPRule) error {
 	}
 
 	if err := netlink.RuleDel(rule.toNetlinkRule()); err != nil && !errors.Is(err, syscall.ENOENT) {
-		rm.rules[rule] = ruleState{metadata: rm.rules[rule].metadata, delete: true}
+		if retry {
+			rm.rules[rule] = ruleState{metadata: rm.rules[rule].metadata, delete: true}
+		}
 		return fmt.Errorf("failed to delete IP rule (%s): %w", rule.String(), err)
 	}
 	delete(rm.rules, rule)
