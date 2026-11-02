@@ -4,7 +4,7 @@ metadata:
   name: curl-tester-2
   namespace: blue
 spec:
-  nodeName: ovn-worker2
+  nodeName: ovn-worker
   containers:
   - name: curl
     image: curlimages/curl:8.10.1

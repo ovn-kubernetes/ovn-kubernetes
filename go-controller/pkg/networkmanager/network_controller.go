@@ -17,6 +17,7 @@ import (
 	nadtypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	nadlisters "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/listers/k8s.cni.cncf.io/v1"
 	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
+	frrlisters "github.com/metallb/frr-k8s/pkg/client/listers/api/v1beta1"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -80,6 +81,7 @@ func newNetworkController(name, node string, cm ControllerManager, wf watchFacto
 		}
 		nc.nodeLister = wf.NodeCoreInformer().Lister()
 		nc.frrIndexer = wf.FRRConfigurationsInformer().Informer().GetIndexer()
+		nc.frrLister = wf.FRRConfigurationsInformer().Lister()
 		nc.lastLegacyIntents = make(map[string]advertisementIntents)
 		nc.legacyRALister = wf.RouteAdvertisementsInformer().Lister()
 		nc.legacyRAController = controller.NewController(nc.name+" legacy RA", &controller.ControllerConfig[ratypes.RouteAdvertisements]{
@@ -154,6 +156,7 @@ type networkController struct {
 	nodeLister                   corelisters.NodeLister
 	frrIndexer                   cache.Indexer
 	frrController                controller.Controller
+	frrLister                    frrlisters.FRRConfigurationLister
 	legacyRALister               ralisters.RouteAdvertisementsLister
 	legacyRAController           controller.Controller
 	getNADsForRouteAdvertisement func(raName string) ([]*nadtypes.NetworkAttachmentDefinition, error)
@@ -691,43 +694,101 @@ func (c *networkController) setAdvertisements(network util.MutableNetInfo, previ
 		for name := range intents {
 			legacyRefs.Delete(name)
 		}
-		legacy, err = c.getLegacyRAIntents(legacyRefs, previousLegacy)
-		if err != nil {
-			return nil, err
+	}
+	legacy, err = c.getLegacyRAIntents(legacyRefs, previousLegacy)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(intents, legacy)
+	for raName, intent := range intents {
+		if conflicts.Has(raName) {
+			continue
 		}
-		maps.Copy(intents, legacy)
-		for raName, intent := range intents {
-			if conflicts.Has(raName) {
-				continue
+		// No-overlay and EVPN keep their routing domain while the node
+		// is degraded. Only overlay can fall back to normal external SNAT.
+		if !legacyRefs.Has(raName) && network.Transport() != types.NetworkTransportNoOverlay && network.Transport() != types.NetworkTransportEVPN {
+			ready, err := c.nodeAdvertisementsReady(raName, intent, network, node)
+			if err != nil {
+				return nil, err
 			}
-			// No-overlay and EVPN keep their routing domain while the node
-			// is degraded. Only overlay can fall back to normal external SNAT.
-			if !legacyRefs.Has(raName) && network.Transport() != types.NetworkTransportNoOverlay && network.Transport() != types.NetworkTransportEVPN {
-				ready, err := c.nodeAdvertisementsReady(raName, intent, network, node)
-				if err != nil {
-					return nil, err
+			if !ready {
+				// For BGP nodeSelector RAs, gateway nodes advertise pod routes
+				// for all cluster nodes. Disable SNAT on non-gateway nodes even
+				// without local FRRConfiguration readiness.
+				if !c.isNonGatewayBGPNodeSelectorNode(raName, node) {
+					continue
 				}
-				if !ready {
-					// For BGP nodeSelector RAs, gateway nodes advertise pod routes
-					// for all cluster nodes. Disable SNAT on non-gateway nodes even
-					// without local FRRConfiguration readiness.
-					if !c.isNonGatewayBGPNodeSelectorNode(raName, node) {
+			}
+		}
+		vrf := intent.TargetVRF
+		if vrf == "" {
+			vrf = types.DefaultNetworkName
+		}
+		podAdvertisements[c.node] = append(podAdvertisements[c.node], vrf)
+		if intent.EgressIP {
+			eipAdvertisements[c.node] = append(eipAdvertisements[c.node], vrf)
+		}
+	}
+
+	// BGP gateway detection: check if this node is a BGP gateway for RAs
+	// that use nodeSelector mode (gateway nodes advertise for all cluster nodes).
+	var frrConfigSelectors []labels.Selector
+	for raName := range intents {
+		if conflicts.Has(raName) {
+			continue
+		}
+		ra, err := c.legacyRALister.Get(raName)
+		if err != nil {
+			continue
+		}
+		if !slices.Contains(ra.Spec.Advertisements, ratypes.PodNetwork) {
+			continue
+		}
+		nodeSelector, err := metav1.LabelSelectorAsSelector(&ra.Spec.NodeSelector)
+		if err != nil || nodeSelector.Empty() {
+			continue
+		}
+		nodes, err := c.nodeLister.List(nodeSelector)
+		if err != nil || len(nodes) == 0 {
+			continue
+		}
+		frrSelector, err := metav1.LabelSelectorAsSelector(&ra.Spec.FRRConfigurationSelector)
+		if err == nil {
+			frrConfigSelectors = append(frrConfigSelectors, frrSelector)
+		}
+	}
+
+	// Determine if this node is a BGP gateway: not RA-selected but
+	// matched by an FRRConfiguration's nodeSelector.
+	bgpGateway := false
+	if c.node != "" && len(podAdvertisements) == 0 && len(frrConfigSelectors) > 0 {
+		localNode, err := c.nodeLister.Get(c.node)
+		if err == nil {
+			for _, frrSelector := range frrConfigSelectors {
+				frrConfigs, err := c.frrLister.List(frrSelector)
+				if err != nil {
+					continue
+				}
+				for _, frrConfig := range frrConfigs {
+					frrNodeSelector, err := metav1.LabelSelectorAsSelector(&frrConfig.Spec.NodeSelector)
+					if err != nil {
 						continue
 					}
+					if frrNodeSelector.Matches(labels.Set(localNode.Labels)) {
+						bgpGateway = true
+						break
+					}
 				}
-			}
-			vrf := intent.TargetVRF
-			if vrf == "" {
-				vrf = types.DefaultNetworkName
-			}
-			podAdvertisements[c.node] = append(podAdvertisements[c.node], vrf)
-			if intent.EgressIP {
-				eipAdvertisements[c.node] = append(eipAdvertisements[c.node], vrf)
+				if bgpGateway {
+					break
+				}
 			}
 		}
 	}
+
 	network.SetPodNetworkAdvertisedVRFs(podAdvertisements)
 	network.SetEgressIPAdvertisedVRFs(eipAdvertisements)
+	network.SetBGPGateway(bgpGateway)
 	return legacy, nil
 }
 
