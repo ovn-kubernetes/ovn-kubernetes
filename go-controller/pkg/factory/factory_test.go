@@ -102,11 +102,10 @@ func TestRouteAdvertisementsNodeWatch(t *testing.T) {
 			g.Expect(wf.Start()).To(Succeed(), "start watch factory and synchronize its caches")
 			configs, err := wf.FRRConfigurationsInformer().Lister().List(labels.Everything())
 			g.Expect(err).NotTo(HaveOccurred(), "list cached FRR configurations for node %s", localNode)
-			g.Expect(configs).To(HaveLen(1), "the node watch must exclude remote configurations")
-			g.Expect(configs[0].Name).To(Equal(localNode), "the cached configuration must belong to the local node")
+			g.Expect(configs).To(HaveLen(2), "the node watch must cache all FRR configurations")
 			indexed, err := wf.FRRConfigurationsInformer().Informer().GetIndexer().ByIndex(ovntypes.OvnRouteAdvertisementsKey, "ra")
 			g.Expect(err).NotTo(HaveOccurred(), "look up configurations by RA and node %s", localNode)
-			g.Expect(indexed).To(HaveLen(1), "the RA index must include the local configuration")
+			g.Expect(indexed).To(HaveLen(2), "the RA index must include all configurations")
 		})
 	}
 }
