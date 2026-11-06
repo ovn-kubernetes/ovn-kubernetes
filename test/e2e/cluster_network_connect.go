@@ -24,6 +24,7 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
+	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	e2eservice "k8s.io/kubernetes/test/e2e/framework/service"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
@@ -504,10 +505,21 @@ func runOVNNBCTL(f *framework.Framework, cs clientset.Interface, args ...string)
 	if err != nil {
 		return "", err
 	}
+	return runOVNNBCTLOnPod(context.TODO(), f, dbPod, args...)
+}
+
+func runOVNNBCTLOnPod(ctx context.Context, f *framework.Framework, dbPod *corev1.Pod, args ...string) (string, error) {
 	cmd := append([]string{"ovn-nbctl"}, args...)
-	stdout, stderr, err := ExecCommandInContainerWithFullOutput(f, ovnNamespace, dbPod.Name, "nb-ovsdb", cmd...)
+	stdout, stderr, err := e2epod.Exec(f.TContext(ctx), e2epod.ExecOptions{
+		Command:       cmd,
+		Namespace:     dbPod.Namespace,
+		PodName:       dbPod.Name,
+		ContainerName: "nb-ovsdb",
+		CaptureStdout: true,
+		CaptureStderr: true,
+	})
 	if err != nil {
-		return stdout, fmt.Errorf("failed running ovn-nbctl %v on %s/%s: %w, stderr: %s", args, ovnNamespace, dbPod.Name, err, stderr)
+		return stdout, fmt.Errorf("failed running ovn-nbctl %v on %s/%s: %w, stderr: %s", args, dbPod.Namespace, dbPod.Name, err, stderr)
 	}
 	return strings.TrimSpace(stdout), nil
 }

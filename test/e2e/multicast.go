@@ -11,9 +11,11 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
 
 	v1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/kubernetes/test/e2e/framework"
@@ -66,6 +68,89 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 		})
 		ginkgo.It("should be able to receive multicast IGMP query", func() {
 			testMulticastIGMPQuery(fr, clientNodeInfo, serverNodeInfo)
+		})
+		ginkgo.It("should preserve namespace and policy port-group membership when a pod is recreated", func(ctx ginkgo.SpecContext) {
+			const podName = "recreated-pod"
+			const policyName = "deny-recreated-pod"
+			const pollTimeout = 60 * time.Second
+			const pollInterval = time.Second
+			namespace := fr.Namespace.Name
+			ovnNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
+			// Use a schedulable node for both incarnations and inspect its local NBDB.
+			apiCtx, cancel := context.WithTimeout(ctx, pollTimeout)
+			dbPods, err := fr.ClientSet.CoreV1().Pods(ovnNamespace).List(apiCtx, metav1.ListOptions{
+				LabelSelector: "app=ovnkube-node",
+				FieldSelector: "spec.nodeName=" + clientNodeInfo.name,
+			})
+			cancel()
+			framework.ExpectNoError(err, "find the NBDB on node %s", clientNodeInfo.name)
+			gomega.Expect(dbPods.Items).To(gomega.HaveLen(1), "expected one ovnkube-node pod on %s", clientNodeInfo.name)
+			dbPod := &dbPods.Items[0]
+			runNBCTL := func(pollCtx context.Context, args ...string) (string, error) {
+				queryCtx, cancel := context.WithTimeout(pollCtx, 10*time.Second)
+				defer cancel()
+				return runOVNNBCTLOnPod(queryCtx, fr, dbPod, append([]string{"--timeout=10"}, args...)...)
+			}
+			findGroup := func(pollCtx context.Context, ownerType, name, column string) (string, error) {
+				return runNBCTL(pollCtx, "--data=bare", "--no-heading", "--columns="+column, "find", "Port_Group",
+					"external_ids:k8s.ovn.org/owner-controller=default-network-controller",
+					"external_ids:k8s.ovn.org/owner-type="+ownerType, fmt.Sprintf("external_ids:k8s.ovn.org/name=%q", name))
+			}
+			apiCtx, cancel = context.WithTimeout(ctx, pollTimeout)
+			_, err = fr.ClientSet.NetworkingV1().NetworkPolicies(namespace).Create(apiCtx, &networkingv1.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: policyName},
+				Spec: networkingv1.NetworkPolicySpec{
+					PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": podName}},
+					PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
+				},
+			}, metav1.CreateOptions{})
+			cancel()
+			framework.ExpectNoError(err, "create the policy before either pod incarnation")
+			pollCtx, cancelPoll := context.WithTimeout(ctx, pollTimeout)
+			defer cancelPoll()
+			gomega.Eventually(pollCtx, func() (string, error) {
+				return findGroup(pollCtx, "NetworkPolicy", namespace+":"+policyName, "_uuid")
+			}).WithPolling(pollInterval).ShouldNot(gomega.BeEmpty(), "wait for the selecting policy to be applied")
+			cancelPoll()
+
+			create := func() *v1.Pod {
+				createCtx, cancel := context.WithTimeout(ctx, framework.PodStartTimeout)
+				defer cancel()
+				pod := newAgnhostPodOnNode(podName, dbPod.Spec.NodeName, map[string]string{"app": podName}, "/agnhost", "pause")
+				return e2epod.NewPodClient(fr).CreateSync(createCtx, pod)
+			}
+			assertMembership := func(pod *v1.Pod, staleUUID string) string {
+				ginkgo.GinkgoHelper()
+				// Cancel in-flight queries when the whole membership poll expires.
+				pollCtx, cancel := context.WithTimeout(ctx, pollTimeout)
+				defer cancel()
+				var portUUID string
+				gomega.Eventually(pollCtx, func(g gomega.Gomega) {
+					var err error
+					portUUID, err = runNBCTL(pollCtx, "--data=bare", "--no-heading", "--columns=_uuid", "find", "Logical_Switch_Port",
+						"name="+namespace+"_"+podName, "options:iface-id-ver="+string(pod.UID))
+					g.Expect(err).NotTo(gomega.HaveOccurred(), "query the LSP belonging to pod UID %s", pod.UID)
+					g.Expect(portUUID).NotTo(gomega.BeEmpty(), "the LSP must belong to the current pod UID")
+					for ownerType, name := range map[string]string{"Namespace": namespace, "NetworkPolicy": namespace + ":" + policyName} {
+						ports, lookupErr := findGroup(pollCtx, ownerType, name, "ports")
+						g.Expect(lookupErr).NotTo(gomega.HaveOccurred(), "query %s port-group membership", ownerType)
+						g.Expect(ports).To(gomega.ContainSubstring(portUUID), "%s must contain the current port", ownerType)
+						if staleUUID != "" && staleUUID != portUUID {
+							g.Expect(ports).NotTo(gomega.ContainSubstring(staleUUID), "%s must not retain the deleted port", ownerType)
+						}
+					}
+				}).WithPolling(pollInterval).Should(gomega.Succeed(), "reconcile namespace and policy membership for pod UID %s", pod.UID)
+				return portUUID
+			}
+			oldPod := create()
+			oldPortUUID := assertMembership(oldPod, "")
+			deleteCtx, cancel := context.WithTimeout(ctx, e2epod.PodDeleteTimeout)
+			err = e2epod.DeletePodWithWait(deleteCtx, fr.ClientSet, oldPod)
+			cancel()
+			framework.ExpectNoError(err, "delete the original pod")
+			newPod := create()
+			gomega.Expect(newPod.UID).NotTo(gomega.Equal(oldPod.UID), "the recreated pod must have a different UID to exercise replacement cleanup")
+			assertMembership(newPod, oldPortUUID)
 		})
 	})
 })
