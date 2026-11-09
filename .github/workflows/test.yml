@@ -895,7 +895,7 @@ jobs:
         if [ "${{ matrix.target }}" == "multi-homing" ]; then
           run_junit_suite control-plane --report-label multi-homing WHAT="Multi Homing"
         elif [ "${{ matrix.target }}" == "no-uplink" ]; then
-          run_junit_suite shard-network
+          run_junit_suite control-plane --report-label "local gateway without an uplink"
         elif [ "${{ matrix.target }}" == "node-ip-mac-migration" ]; then
           run_junit_suite control-plane --report-label node-ip-mac-migration WHAT="Node IP and MAC address migration"
         elif [ "${{ matrix.target }}" == "external-gateway" ]; then
