@@ -5,6 +5,7 @@ package util
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -713,12 +714,28 @@ func GetOFFlows(bridgeName string) ([]string, error) {
 	return flows, nil
 }
 
-// GetOpenFlowPorts names or numbers for a given bridge
-func GetOpenFlowPorts(bridgeName string, namedPorts bool) ([]string, error) {
-	stdout, stderr, err := RunOVSOfctl("show", bridgeName)
+// Bound queries that can hold up Service replay or patch recovery.
+func queryOVSOfctl(args ...string) (*bytes.Buffer, *bytes.Buffer, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), ovsCommandTimeout*time.Second)
+	defer cancel()
+	cmd := runner.exec.CommandContext(ctx, runner.ofctlPath, args...)
+	return runCmd(cmd, runner.ofctlPath, args...)
+}
+
+// GetOpenFlowGroups returns the current group descriptions on a bridge.
+func GetOpenFlowGroups(bridgeName string) ([]string, error) {
+	stdout, stderr, err := queryOVSOfctl("-O", "OpenFlow13", "dump-groups", bridgeName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get list of ports on bridge %q:, stderr: %q, error: %v",
-			bridgeName, stderr, err)
+		return nil, fmt.Errorf("failed to get groups on bridge %q, stderr: %s: %w", bridgeName, stderr, err)
+	}
+	return strings.Split(stdout.String(), "\n"), nil
+}
+
+// GetOpenFlowPorts returns port names or numbers for a given bridge.
+func GetOpenFlowPorts(bridgeName string, namedPorts bool) ([]string, error) {
+	stdout, stderr, err := queryOVSOfctl("show", bridgeName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get ports on bridge %q, stderr: %s: %w", bridgeName, stderr, err)
 	}
 
 	index := 0
@@ -727,7 +744,7 @@ func GetOpenFlowPorts(bridgeName string, namedPorts bool) ([]string, error) {
 	}
 	var ports []string
 	re := regexp.MustCompile("[(|)]")
-	for _, line := range strings.Split(stdout, "\n") {
+	for _, line := range strings.Split(stdout.String(), "\n") {
 		if strings.Contains(line, "addr:") {
 			port := strings.TrimSpace(
 				re.Split(line, -1)[index],

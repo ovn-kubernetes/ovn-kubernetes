@@ -624,14 +624,14 @@ func TestPatchPortWaitsForTargetBridge(t *testing.T) {
 
 	// The localnet name can change before the bridge mapping. OVN first
 	// creates the new-named port on the old bridge, then recreates it.
-	g.Expect(bridge.SetNetworkOfPatchPort("blue")).NotTo(gomega.Succeed(),
+	g.Expect(bridge.SetNetworkOfPatchPort("blue", false)).NotTo(gomega.Succeed(),
 		"must not use the old bridge's ofport")
 	g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty())
 	g.Expect(bridge.IsGatewayReady()).To(gomega.BeFalse())
 	g.Expect(bridge.ConfigureBridgePorts()).NotTo(gomega.Succeed())
 
 	g.Expect(ovsops.DeletePortWithInterfaces(c, "br-old", "patch-br-new")).To(gomega.Succeed())
-	g.Expect(bridge.SetNetworkOfPatchPort("blue")).NotTo(gomega.Succeed(),
+	g.Expect(bridge.SetNetworkOfPatchPort("blue", false)).NotTo(gomega.Succeed(),
 		"must retry while OVN recreates the patch port")
 	g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", "patch-br-new",
 		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch"})).To(gomega.Succeed())
@@ -643,7 +643,7 @@ func TestPatchPortWaitsForTargetBridge(t *testing.T) {
 		g.Expect(err).NotTo(gomega.HaveOccurred())
 		_, err = ovsops.TransactAndCheck(c, operations)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
-		g.Expect(bridge.SetNetworkOfPatchPort("blue")).NotTo(gomega.Succeed(),
+		g.Expect(bridge.SetNetworkOfPatchPort("blue", false)).NotTo(gomega.Succeed(),
 			"must wait for ovs-vswitchd to assign the new ofport")
 		g.Expect(bridge.IsGatewayReady()).To(gomega.BeFalse())
 		g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty())
@@ -655,22 +655,100 @@ func TestPatchPortWaitsForTargetBridge(t *testing.T) {
 	_, err = ovsops.TransactAndCheck(c, operations)
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Expect(bridge.IsGatewayReady()).To(gomega.BeTrue())
-	g.Expect(bridge.SetNetworkOfPatchPort("blue")).To(gomega.Succeed())
+	g.Expect(bridge.SetNetworkOfPatchPort("blue", false)).To(gomega.Succeed())
 	g.Expect(netConfig.OfPortPatch).To(gomega.Equal("2"))
 	g.Expect(bridge.ConfigureBridgePorts()).To(gomega.Succeed())
 }
 
+func TestRefreshUDNPatchPortsWaitsForTargetBridge(t *testing.T) {
+	g := gomega.NewWithT(t)
+	c, bridge, netConfig := newPatchPortMoveHarness(t)
+	netConfig.OfPortPatch = "3"
+	bridge.netConfig["green"] = &BridgeUDNConfiguration{PatchPort: "patch-green"}
+	g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", "patch-green",
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(8)})).
+		To(gomega.Succeed(), "create another network's ready patch port")
+
+	client := &replacingPatchPortClient{Client: c}
+	bridge.ovsClient = client
+	changed, err := bridge.RefreshUDNPatchPorts()
+	g.Expect(client.bridgeReads).To(gomega.Equal(1), "index the target bridge once for both patches")
+	g.Expect(client.readsBeforeBridge).To(gomega.Equal(2), "check membership after reading both patch interfaces")
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "a port on the old bridge is temporarily unassigned")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": "3", "green": ""}), "discard the old bridge's cached ofport")
+	g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty(), "do not use an ofport from another bridge")
+	g.Expect(bridge.netConfig["green"].OfPortPatch).To(gomega.Equal("8"), "continue refreshing other networks")
+
+	g.Expect(ovsops.DeletePortWithInterfaces(c, "br-old", "patch-br-new")).To(gomega.Succeed(), "remove old patch")
+	g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", "patch-br-new",
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(2)})).
+		To(gomega.Succeed(), "recreate the patch on its target bridge")
+	changed, err = bridge.RefreshUDNPatchPorts()
+	g.Expect(client.bridgeReads).To(gomega.Equal(2), "read fresh membership after the patch moves")
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "refresh the moved port")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": ""}), "recover the moved network")
+	g.Expect(netConfig.OfPortPatch).To(gomega.Equal("2"), "use the target bridge's ofport")
+}
+
+func TestRefreshUDNPatchPortsRejectsDuplicateOfports(t *testing.T) {
+	g := gomega.NewWithT(t)
+	c, bridge, blue := newPatchPortMoveHarness(t)
+	g.Expect(ovsops.DeletePortWithInterfaces(c, "br-old", blue.PatchPort)).To(gomega.Succeed(), "detach the old blue patch")
+	blue.OfPortPatch = "9"
+	bridge.netConfig["green"] = &BridgeUDNConfiguration{PatchPort: "patch-green", OfPortPatch: "8"}
+	bridge.netConfig["red"] = &BridgeUDNConfiguration{PatchPort: "patch-red", OfPortPatch: "6"}
+	setPatch := func(name string, port int) {
+		t.Helper()
+		g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", name, &vswitchd.Port{},
+			&vswitchd.Interface{Type: "patch", Ofport: ptr.To(port)})).To(gomega.Succeed(), "set %s to ofport %d", name, port)
+	}
+	// The two interface reads straddle a move of port 9 from blue to green.
+	setPatch(blue.PatchPort, 9)
+	setPatch("patch-green", 9)
+	setPatch("patch-red", 7)
+	changed, err := bridge.RefreshUDNPatchPorts()
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("duplicate ofport 9")), "report the conflicting port")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": "9", "green": "8", "red": "6"}), "retire both old owners and refresh the healthy patch")
+	g.Expect(blue.OfPortPatch).To(gomega.BeEmpty(), "withdraw the old owner even though its lookup was unchanged")
+	g.Expect(bridge.netConfig["green"].OfPortPatch).To(gomega.BeEmpty(), "withhold the new owner while the port is ambiguous")
+	g.Expect(bridge.netConfig["red"].OfPortPatch).To(gomega.Equal("7"), "preserve unrelated forwarding")
+
+	iface, err := ovsops.GetOVSInterface(c, blue.PatchPort)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "find blue for the new ofport assignment")
+	iface.Ofport = ptr.To(11)
+	operations, err := c.Where(iface).Update(iface, &iface.Ofport)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "build the new port assignment")
+	_, err = ovsops.TransactAndCheck(c, operations)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "assign the new ofport to blue")
+	changed, err = bridge.RefreshUDNPatchPorts()
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "accept distinct port assignments on the next refresh")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": "", "green": ""}), "restore only the withdrawn networks")
+	g.Expect(blue.OfPortPatch).To(gomega.Equal("11"), "publish blue on its new port")
+	g.Expect(bridge.netConfig["green"].OfPortPatch).To(gomega.Equal("9"), "publish green as the sole owner of port 9")
+}
+
 type replacingPatchPortClient struct {
 	libovsdbclient.Client
-	replace func()
+	replace           func()
+	readErr           error
+	bridgeReads       int
+	interfaceReads    int
+	readsBeforeBridge int
 }
 
 func (c *replacingPatchPortClient) Where(models ...libovsdbmodel.Model) libovsdbclient.ConditionalAPI {
+	if _, ok := models[0].(*vswitchd.Bridge); ok {
+		c.bridgeReads++
+		c.readsBeforeBridge = c.interfaceReads
+	}
+	if _, ok := models[0].(*vswitchd.Interface); ok {
+		c.interfaceReads++
+	}
 	api := c.Client.Where(models...)
-	if iface, ok := models[0].(*vswitchd.Interface); ok && iface.Name == "patch-br-new" && c.replace != nil {
+	if iface, ok := models[0].(*vswitchd.Interface); ok && iface.Name == "patch-br-new" && (c.replace != nil || c.readErr != nil) {
 		replace := c.replace
 		c.replace = nil
-		return &afterPatchPortRead{ConditionalAPI: api, replace: replace}
+		return &afterPatchPortRead{ConditionalAPI: api, replace: replace, readErr: c.readErr}
 	}
 	return api
 }
@@ -678,9 +756,13 @@ func (c *replacingPatchPortClient) Where(models ...libovsdbmodel.Model) libovsdb
 type afterPatchPortRead struct {
 	libovsdbclient.ConditionalAPI
 	replace func()
+	readErr error
 }
 
 func (c *afterPatchPortRead) List(ctx context.Context, result interface{}) error {
+	if c.readErr != nil {
+		return c.readErr
+	}
 	err := c.ConditionalAPI.List(ctx, result)
 	if err == nil {
 		c.replace()
@@ -698,9 +780,73 @@ func TestPatchPortRejectsReplacedInterface(t *testing.T) {
 		g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", "patch-br-new",
 			&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(2)})).To(gomega.Succeed())
 	}}
-	g.Expect(bridge.SetNetworkOfPatchPort("blue")).NotTo(gomega.Succeed(),
+	g.Expect(bridge.SetNetworkOfPatchPort("blue", false)).NotTo(gomega.Succeed(),
 		"must not pair the old interface's ofport with the new port's membership")
 	g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty())
-	g.Expect(bridge.SetNetworkOfPatchPort("blue")).To(gomega.Succeed())
+	g.Expect(bridge.SetNetworkOfPatchPort("blue", false)).To(gomega.Succeed())
 	g.Expect(netConfig.OfPortPatch).To(gomega.Equal("2"))
+}
+
+func TestRefreshUDNPatchPortsRejectsReplacedInterface(t *testing.T) {
+	g := gomega.NewWithT(t)
+	c, bridge, netConfig := newPatchPortMoveHarness(t)
+	netConfig.OfPortPatch = "3"
+	bridge.ovsClient = &replacingPatchPortClient{Client: c, replace: func() {
+		g.Expect(ovsops.DeletePortWithInterfaces(c, "br-old", "patch-br-new")).To(gomega.Succeed(), "remove old interface")
+		g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", "patch-br-new",
+			&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(2)})).
+			To(gomega.Succeed(), "replace the interface between lookups")
+	}}
+	changed, err := bridge.RefreshUDNPatchPorts()
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "interface replacement is transient")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": "3"}), "retire the replaced interface's ofport")
+	g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty(), "do not combine old interface with new port membership")
+	changed, err = bridge.RefreshUDNPatchPorts()
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "retry after replacement")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": ""}), "report the replacement on retry")
+	g.Expect(netConfig.OfPortPatch).To(gomega.Equal("2"), "use the new interface's ofport")
+}
+
+func TestRefreshUDNPatchPortsRejectsConcurrentRenumber(t *testing.T) {
+	g := gomega.NewWithT(t)
+	c, bridge, blue := newPatchPortMoveHarness(t)
+	g.Expect(ovsops.DeletePortWithInterfaces(c, "br-old", blue.PatchPort)).To(gomega.Succeed(), "remove the old patch")
+	g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", blue.PatchPort,
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(3)})).To(gomega.Succeed(), "install blue on the target bridge")
+	g.Expect(bridge.SetNetworkOfPatchPort("blue", false)).To(gomega.Succeed(), "record the original ofport")
+	bridge.ovsClient = &replacingPatchPortClient{Client: c, replace: func() {
+		iface, err := ovsops.GetOVSInterface(c, blue.PatchPort)
+		g.Expect(err).NotTo(gomega.HaveOccurred(), "read the current interface")
+		iface.Ofport = ptr.To(8)
+		operations, err := c.Where(iface).Update(iface, &iface.Ofport)
+		g.Expect(err).NotTo(gomega.HaveOccurred(), "prepare a renumber without replacing the interface")
+		_, err = ovsops.TransactAndCheck(c, operations)
+		g.Expect(err).NotTo(gomega.HaveOccurred(), "renumber between the interface and bridge reads")
+	}}
+	changed, err := bridge.RefreshUDNPatchPorts()
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "an in-flight renumber is transient")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": "3"}), "retire the old number during this pass")
+	g.Expect(blue.OfPortPatch).To(gomega.BeEmpty(), "withhold the unstable assignment")
+	g.Expect(bridge.SetNetworkOfPatchPort("blue", true)).NotTo(gomega.Succeed(), "a setup retry cannot hide a withdrawn patch")
+	changed, err = bridge.RefreshUDNPatchPorts()
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "read the stable assignment")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": ""}), "report the return for bypass replay")
+	g.Expect(blue.OfPortPatch).To(gomega.Equal("8"), "use the new number")
+	g.Expect(bridge.SetNetworkOfPatchPort("blue", true)).To(gomega.Succeed(), "resume setup after refresh")
+}
+
+func TestRefreshUDNPatchPortsContinuesAfterLookupError(t *testing.T) {
+	g := gomega.NewWithT(t)
+	c, bridge, netConfig := newPatchPortMoveHarness(t)
+	netConfig.OfPortPatch = "3"
+	bridge.netConfig["green"] = &BridgeUDNConfiguration{PatchPort: "patch-green"}
+	g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", "patch-green",
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(8)})).To(gomega.Succeed(), "create a healthy patch alongside the failed lookup")
+	bridge.ovsClient = &replacingPatchPortClient{Client: c, readErr: fmt.Errorf("injected interface read failure")}
+
+	changed, err := bridge.RefreshUDNPatchPorts()
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("injected interface read failure")), "report the failed interface lookup")
+	g.Expect(changed).To(gomega.Equal(map[string]string{"blue": "3", "green": ""}), "report withdrawals even if a lookup fails")
+	g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty(), "retire the unverifiable port")
+	g.Expect(bridge.netConfig["green"].OfPortPatch).To(gomega.Equal("8"), "refresh the other network")
 }

@@ -372,6 +372,23 @@ the same `Uplink` but be active on different nodes.
 For a CUDN that does not set `spec.uplinks`, `UplinksReady=True` and existing
 gateway behavior is preserved.
 
+### Patch port recovery
+
+OVS can assign a different OpenFlow port number when OVN recreates a CUDN
+patch on an existing bridge. The node watches for bridge membership and
+interface port changes. It also checks periodically and before requested
+flow updates. Traffic can be interrupted until the patch is ready and the
+replacement rules are installed.
+
+The node verifies that the patch belongs to the expected bridge and
+withdraws forwarding to the old number. When the static rules rebuild
+successfully, other networks on the same Uplink keep their Service rules
+and groups. If the rebuild fails, the node installs a drop rule on that
+Uplink and reports a gateway programming failure on attempts to sync it.
+Other bridges continue to reconcile.
+After installing the replacement rules, the node queues Service updates
+for networks on the Uplink. Failed updates are retried.
+
 ### Gateway Lifecycle and Configuration Changes
 
 OVN-Kubernetes keeps gateway programming for active CUDNs synchronized with

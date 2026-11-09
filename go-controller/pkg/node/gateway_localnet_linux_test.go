@@ -32,6 +32,7 @@ import (
 	nodeipt "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/iptables"
 	nodenft "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/nftables"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/syncmap"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/mocks"
@@ -54,10 +55,11 @@ func initFakeNodePortWatcher() *nodePortWatcher {
 	defaultBridge.SetMAC(gwMACParsed)
 
 	fNPW := nodePortWatcher{
-		ofportPhys:  "eth0",
-		gatewayIPv4: v4localnetGatewayIP,
-		gatewayIPv6: v6localnetGatewayIP,
-		serviceInfo: make(map[k8stypes.NamespacedName]*serviceConfig),
+		ofportPhys:       "eth0",
+		gatewayIPv4:      v4localnetGatewayIP,
+		gatewayIPv6:      v6localnetGatewayIP,
+		serviceInfo:      make(map[k8stypes.NamespacedName]*serviceConfig),
+		serviceFlowLocks: syncmap.NewSyncMapComparableKey[k8stypes.NamespacedName, struct{}](),
 		ofm: &openflowManager{
 			defaultBridge: newOpenflowBridge(defaultBridge),
 			uplinkBridges: map[string]*openflowBridge{},
@@ -365,9 +367,8 @@ var _ = Describe("Node Operations", func() {
 		It("inits nftables rules with ExternalIP", func() {
 			app.Action = func(*cli.Context) error {
 				externalIP := "1.1.1.1"
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-				})
+				// Both the initial sync and the Add event look up bypass ports.
+				fExec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0"}, 2)
 
 				service := *newService("service1", "namespace1", "10.129.0.2",
 					[]corev1.ServicePort{
@@ -579,14 +580,10 @@ var _ = Describe("Node Operations", func() {
 			app.Action = func(*cli.Context) error {
 				externalIP := "1.1.1.1"
 				config.Gateway.Mode = config.GatewayModeLocal
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
+				fExec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{
+					Cmd:    "ovs-ofctl show breth0",
+					Output: " LOCAL(breth0): addr:00:00:00:00:00:01\n",
+				}, 2)
 				service := *newService("service1", "namespace1", "10.129.0.2",
 					[]corev1.ServicePort{
 						{
@@ -662,18 +659,10 @@ var _ = Describe("Node Operations", func() {
 			app.Action = func(*cli.Context) error {
 				externalIP := "1.1.1.1"
 				config.Gateway.Mode = config.GatewayModeLocal
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
+				fExec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{
+					Cmd:    "ovs-ofctl show breth0",
+					Output: " LOCAL(breth0): addr:00:00:00:00:00:01\n",
+				}, 3)
 				svcPortName := "http"
 				service := *newServiceWithoutNodePortAllocation("service1", "namespace1", "10.129.0.2",
 					[]corev1.ServicePort{
@@ -882,14 +871,10 @@ var _ = Describe("Node Operations", func() {
 			app.Action = func(*cli.Context) error {
 				externalIP := "1.1.1.1"
 				config.Gateway.Mode = config.GatewayModeLocal
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
+				fExec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{
+					Cmd:    "ovs-ofctl show breth0",
+					Output: " LOCAL(breth0): addr:00:00:00:00:00:01\n",
+				}, 2)
 				service := *newService("service1", "namespace1", "10.129.0.2",
 					[]corev1.ServicePort{
 						{
@@ -961,14 +946,10 @@ var _ = Describe("Node Operations", func() {
 			app.Action = func(*cli.Context) error {
 				externalIP := "1.1.1.1"
 				config.Gateway.Mode = config.GatewayModeShared
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
+				fExec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{
+					Cmd:    "ovs-ofctl show breth0",
+					Output: " LOCAL(breth0): addr:00:00:00:00:00:01\n",
+				}, 2)
 				service := *newService("service1", "namespace1", "10.129.0.2",
 					[]corev1.ServicePort{
 						{
@@ -1063,14 +1044,10 @@ var _ = Describe("Node Operations", func() {
 				svcPort := int32(8080)
 				externalIP := "1.1.1.1"
 				svcStatusIP := "5.5.5.5"
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
+				fExec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{
+					Cmd:    "ovs-ofctl show breth0",
+					Output: " LOCAL(breth0): addr:00:00:00:00:00:01\n",
+				}, 2)
 				service := *newService("service1", "namespace1", "10.129.0.2",
 					[]corev1.ServicePort{
 						{
@@ -1590,6 +1567,8 @@ var _ = Describe("Node Operations", func() {
 
 		It("deletes conntrack entries for UDP when ExternalIP changes", func() {
 			app.Action = func(*cli.Context) error {
+				// Sync the initial Service, handle its Add event, then update the IP.
+				fExec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0"}, 3)
 				externalIP1 := "1.1.1.1"
 				service := *newService("service1", "namespace1", "10.129.0.2",
 					[]corev1.ServicePort{
@@ -1655,6 +1634,8 @@ var _ = Describe("Node Operations", func() {
 
 		It("deletes conntrack entries for UDP when LoadBalancer IP changes", func() {
 			app.Action = func(*cli.Context) error {
+				// Sync the initial Service, handle its Add event, then update the IP.
+				fExec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0"}, 3)
 				lbIP1 := "1.1.1.1"
 				service := *newService("service1", "namespace1", "10.129.0.2",
 					[]corev1.ServicePort{
@@ -1861,18 +1842,10 @@ var _ = Describe("Node Operations", func() {
 				externalIP := "1.1.1.1"
 				externalIP2 := "1.1.1.2"
 				config.Gateway.Mode = config.GatewayModeLocal
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
-				fExec.AddFakeCmd(&ovntest.ExpectedCmd{
-					Cmd: "ovs-ofctl show breth0",
-					Err: fmt.Errorf("deliberate error to fall back to output:LOCAL"),
-				})
+				fExec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{
+					Cmd:    "ovs-ofctl show breth0",
+					Output: " LOCAL(breth0): addr:00:00:00:00:00:01\n",
+				}, 3)
 				service := *newService("service1", "namespace1", "10.129.0.2",
 					[]corev1.ServicePort{
 						{

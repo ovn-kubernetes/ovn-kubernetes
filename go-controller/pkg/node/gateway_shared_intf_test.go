@@ -217,8 +217,8 @@ func TestHostNetworkServiceOpenFlowsUsesGroupForMultipleHostNetworkTargetPorts(t
 
 	groupID := hostNetworkServiceGroupID(key)
 	expectedGroup := fmt.Sprintf("group_id=%d,type=select,"+
-		"bucket=actions=ct(commit,zone=64003,nat(dst=10.244.0.1:9090),table=6),"+
-		"bucket=actions=ct(commit,zone=64003,nat(dst=10.244.0.1:10090),table=6)", groupID)
+		"bucket=actions=ct(commit,table=6,zone=64003,nat(dst=10.244.0.1:9090)),"+
+		"bucket=actions=ct(commit,table=6,zone=64003,nat(dst=10.244.0.1:10090))", groupID)
 	if len(groups) != 1 || groups[0] != expectedGroup {
 		t.Fatalf("unexpected groups: %#v", groups)
 	}
@@ -506,6 +506,58 @@ var _ = Describe("DeleteEndpointSlice", func() {
 
 	AfterEach(func() {
 		watcher.Shutdown()
+	})
+
+	It("keeps surviving ARP and ND destinations on a failed Service update lookup", func() {
+		config.Gateway.Mode = config.GatewayModeShared
+		npw.dpuMode = true
+		fexec := ovntest.NewFakeExec()
+		fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Output: " 9(other): addr:00:00:00:00:00:09\n LOCAL(breth0): addr:00:00:00:00:00:01\n"})
+		fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Err: context.DeadlineExceeded})
+		fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Output: " 12(other): addr:00:00:00:00:00:12\n LOCAL(breth0): addr:00:00:00:00:00:01\n"})
+		Expect(util.SetExec(fexec)).To(Succeed(), "install the port lookup fake")
+		svc := newService(testService, testNamespace, "10.96.0.2",
+			[]corev1.ServicePort{{Protocol: corev1.ProtocolTCP, Port: 80, NodePort: 32001}},
+			corev1.ServiceTypeLoadBalancer, []string{"192.0.2.10", "192.0.2.11"}, corev1.ServiceStatus{}, false, false)
+		svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "2001:db8::42"}}
+		Expect(npw.AddService(svc)).To(Succeed(), "install both address families")
+		updated := svc.DeepCopy()
+		updated.Spec.Ports[0].NodePort = 32002
+		updated.Spec.ExternalIPs = []string{"192.0.2.10"}
+		Expect(npw.UpdateService(svc, updated)).To(MatchError(ContainSubstring("context deadline exceeded")), "retry the failed lookup")
+		const arp = "External_test-namespace_test-service_192.0.2.10_80"
+		const nd = "Ingress_test-namespace_test-service_2001:db8::42_80"
+		Expect(npw.ofm.getFlowsByKey(arp)).To(ContainElement(ContainSubstring("arp_tpa=192.0.2.10, actions=output:9,LOCAL")), "preserve ARP")
+		Expect(npw.ofm.getFlowsByKey(nd)).To(ContainElement(ContainSubstring("nd_target=2001:db8::42, actions=output:9,LOCAL")), "preserve ND")
+		Expect(npw.ofm.getFlowsByKey("External_test-namespace_test-service_192.0.2.11_80")).To(BeEmpty(), "remove the retired VIP")
+		Expect(npw.ofm.getFlowsByKey("NodePort_test-namespace_test-service_tcp_32001")).To(BeEmpty(), "remove the old NodePort")
+		Expect(npw.ofm.getFlowsByKey("NodePort_test-namespace_test-service_tcp_32002")).NotTo(BeEmpty(), "install the new NodePort")
+		Expect(npw.AddService(updated)).To(Succeed(), "retry as a Service add")
+		for _, key := range []string{arp, nd} {
+			Expect(npw.ofm.getFlowsByKey(key)).To(ContainElement(ContainSubstring("actions=output:12,LOCAL")), "refresh destinations on retry")
+		}
+		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
+	})
+
+	It("keeps first-add steering while retrying a timed-out port lookup", func() {
+		config.Gateway.Mode = config.GatewayModeShared
+		Expect(nft.(*knftables.Fake).ParseDump(nftablesRulesBase+nftablesRulesGatewayServices)).To(Succeed(), "initialize gateway sets")
+		fexec := ovntest.NewFakeExec()
+		fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Err: context.DeadlineExceeded})
+		fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Output: " 9(other): addr:00:00:00:00:00:09\n LOCAL(breth0): addr:00:00:00:00:00:01\n"})
+		Expect(util.SetExec(fexec)).To(Succeed(), "install the port lookup fake")
+		svc := newService(testService, testNamespace, "10.96.0.2",
+			[]corev1.ServicePort{{Protocol: corev1.ProtocolTCP, Port: 80, NodePort: 32001}},
+			corev1.ServiceTypeNodePort, []string{"192.0.2.10"}, corev1.ServiceStatus{}, false, false)
+		Expect(npw.AddService(svc)).To(MatchError(context.DeadlineExceeded), "signal the retry without deleting the new Service")
+		const external = "External_test-namespace_test-service_192.0.2.10_80"
+		const nodePort = "NodePort_test-namespace_test-service_tcp_32001"
+		Expect(npw.ofm.getFlowsByKey(nodePort)).To(ContainElement(ContainSubstring("tp_dst=32001, actions=output:patch-breth0_ov")), "install NodePort steering immediately")
+		Expect(npw.ofm.getFlowsByKey(external)).To(ContainElement(ContainSubstring("tp_dst=80, actions=output:patch-breth0_ov")), "install ExternalIP steering immediately")
+		Expect(npw.ofm.getFlowsByKey(external)).To(ContainElement(ContainSubstring("arp_tpa=192.0.2.10, actions=output:LOCAL")), "deliver requests locally until the retry")
+		Expect(npw.AddService(svc)).To(Succeed(), "fill in the missing bypass destinations on retry")
+		Expect(npw.ofm.getFlowsByKey(external)).To(ContainElement(ContainSubstring("arp_tpa=192.0.2.10, actions=output:9,LOCAL")), "restore complete ARP delivery")
+		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 
 	DescribeTable("preserves Service steering across endpoint changes", func(mode config.GatewayMode, serviceType corev1.ServiceType, nodePort bool, etpLocal, itpLocal, udn bool) {
@@ -863,10 +915,10 @@ var _ = Describe("DeleteEndpointSlice", func() {
 			return err
 		}).Should(Succeed())
 		fexec := ovntest.NewFakeExec()
-		// Two ports at initial setup, adding host backends, and four slice changes.
-		fexec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0"}, 12)
-		Expect(util.SetExec(fexec)).To(Succeed())
-		Expect(npw.AddService(svc)).To(Succeed())
+		// One port lookup per Service update at setup, adding host backends, and four slice changes.
+		fexec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0"}, 6)
+		Expect(util.SetExec(fexec)).To(Succeed(), "set up one bridge lookup per multi-port Service update")
+		Expect(npw.AddService(svc)).To(Succeed(), "program both Service ports before adding host backends")
 		normalFlows := make(map[string][]string)
 		for key, flows := range npw.ofm.defaultBridge.flowCache {
 			normalFlows[key] = flows
@@ -905,7 +957,20 @@ var _ = Describe("DeleteEndpointSlice", func() {
 		for key, groups := range npw.ofm.defaultBridge.groupCache {
 			hostGroups[key] = groups
 		}
-		Expect(hostGroups).NotTo(BeEmpty())
+		metricsKeys := []string{
+			"External_test-namespace_test-service_192.0.2.10_81",
+			"External_test-namespace_test-service_2001:db8::10_81",
+			"Ingress_test-namespace_test-service_192.0.2.20_81",
+			"Ingress_test-namespace_test-service_2001:db8::20_81",
+		}
+		if withNodePorts {
+			metricsKeys = append(metricsKeys, "NodePort_test-namespace_test-service_tcp_32002", "NodePort_test-namespace_test-service_tcp6_32002")
+		}
+		for _, key := range metricsKeys {
+			id := hostNetworkServiceGroupID(key)
+			Expect(hostFlows[key]).To(ContainElement(ContainSubstring(fmt.Sprintf("actions=group:%d", id))), "steer metrics traffic through its group for %s", key)
+			Expect(hostGroups[key]).To(ContainElement(ContainSubstring(fmt.Sprintf("group_id=%d,", id))), "program the metrics group for %s", key)
+		}
 		for _, ep := range httpSlices {
 			if deleteSlices {
 				Expect(fakeClient.KubeClient.DiscoveryV1().EndpointSlices(testNamespace).Delete(context.Background(), ep.Name, metav1.DeleteOptions{})).To(Succeed())
@@ -1078,6 +1143,47 @@ var _ = Describe("SyncServices", func() {
 
 	AfterEach(func() {
 		watcher.Shutdown()
+	})
+
+	It("allows registration when the initial bypass lookup fails and repairs it on add", func() {
+		config.Gateway.Mode = config.GatewayModeShared
+		npw.dpuMode = true
+		fexec := ovntest.NewFakeExec()
+		failure := &ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Err: context.DeadlineExceeded}
+		fexec.AddRepeatedFakeCmd(failure, 2)
+		fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Output: " 9(other): addr:00:00:00:00:00:09\n LOCAL(breth0): addr:00:00:00:00:00:01\n"})
+		fexec.AddFakeCmd(failure)
+		Expect(util.SetExec(fexec)).To(Succeed(), "install the port lookup fake")
+		svc := newService(testService, testNamespace, "10.96.0.2",
+			[]corev1.ServicePort{{Protocol: corev1.ProtocolTCP, Port: 80, NodePort: 32001}},
+			corev1.ServiceTypeNodePort, []string{"192.0.2.10"}, corev1.ServiceStatus{}, false, false)
+		slice := &discovery.EndpointSlice{
+			ObjectMeta:  metav1.ObjectMeta{Name: "web", Namespace: testNamespace, Labels: map[string]string{discovery.LabelServiceName: testService}},
+			AddressType: discovery.AddressTypeIPv4,
+		}
+		Expect(watcher.EndpointSliceInformer().GetStore().Add(slice)).To(Succeed(), "make the Service eligible for startup sync")
+		Expect(watcher.ServiceInformer().GetStore().Add(svc)).To(Succeed(), "register with a pre-existing Service")
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		defer func() {
+			close(stop)
+			wg.Wait()
+		}()
+		gw := &gateway{watchFactory: watcher, nodePortWatcher: npw, stopChan: stop, wg: &wg}
+		gw.servicesRetryFramework = gw.newRetryFrameworkNode(factory.ServiceForGatewayType)
+		_, err := gw.servicesRetryFramework.WatchResource()
+		Expect(err).NotTo(HaveOccurred(), "allow Service handler registration")
+		const key = "External_test-namespace_test-service_192.0.2.10_80"
+		Expect(npw.ofm.getFlowsByKey(key)).To(ContainElement(ContainSubstring("arp_tpa=192.0.2.10, actions=output:LOCAL")), "deliver ARP locally during startup")
+		Expect(npw.ofm.getFlowsByKey(key)).To(ContainElement(ContainSubstring("tp_dst=80, actions=output:patch-breth0_ov")), "install steering during startup")
+		requested, err := gw.servicesRetryFramework.RequestRetryObjWithNoBackoff(svc)
+		Expect(err).NotTo(HaveOccurred(), "request the queued retry")
+		Expect(requested).To(BeTrue(), "the watch factory's initial add must queue an individual retry")
+		Eventually(func() []string { return npw.ofm.getFlowsByKey(key) }, 3*time.Second, 10*time.Millisecond).
+			Should(ContainElement(ContainSubstring("arp_tpa=192.0.2.10, actions=output:9,LOCAL")), "refresh the bypass after OVS recovers")
+		Expect(npw.SyncServices([]interface{}{svc})).To(Succeed(), "tolerate a repeat startup sync")
+		Expect(npw.ofm.getFlowsByKey(key)).To(ContainElement(ContainSubstring("arp_tpa=192.0.2.10, actions=output:9,LOCAL")), "keep working destinations on a repeat sync")
+		Expect(fexec.CalledMatchesExpected()).To(BeTrue(), fexec.ErrorDesc)
 	})
 
 	Context("when namespace has invalid primary network", func() {

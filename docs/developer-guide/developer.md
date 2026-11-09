@@ -81,6 +81,24 @@ harness. It waits for the emulator to exit, but does not create Linux devices
 or install flows. Use the existing netlink and OpenFlow test fixtures for those
 effects.
 
+### Gateway Service retries
+
+For ExternalIPs and LoadBalancer ingress IPs, the node reads the bridge ports
+to build ARP and IPv6 neighbor discovery rules. If the first lookup fails,
+the node keeps the new Service's forwarding rules and delivers neighbor
+requests to the host until the Service retry fills in the destinations.
+A failed lookup during a Service update keeps the destinations for VIPs
+that remain on the same network and bridge. During startup, each existing
+Service gets an add event after the initial sync. This lets the node retry
+individual lookups without blocking handler registration. Other failures
+during the initial Service add still remove the partial installation.
+
+During patch recovery, a failed group update can leave the bridge with
+different backends than the Service expects. The node reuses a group only
+when both the last successful update and the live group description match
+the desired buckets.
+Otherwise it drops traffic for that match until the group update succeeds.
+
 ## Generating CRD yamls using codegen
 
 In order to generate the latest yaml files for a given CRD or to add a new CRD, once
