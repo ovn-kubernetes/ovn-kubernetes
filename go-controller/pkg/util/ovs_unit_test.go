@@ -5,6 +5,7 @@ package util
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -822,7 +823,6 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0
 		expectedOut             []string
 		portNumbers             bool
 		onRetArgsExecUtilsIface *ovntest.TestifyMockHelper
-		onRetArgsKexecIface     *ovntest.TestifyMockHelper
 	}{
 		{
 			desc:        "Get port numbers",
@@ -835,12 +835,6 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0
 				OnCallMethodArgType: []string{"*mocks.Cmd", "string", "[]string", "string", "string"},
 				// ovs-ofctl show breth0 will return stdout=ofctlOutput, stderr="", err=nil
 				RetArgList: []interface{}{bytes.NewBuffer([]byte(ofctlOutput)), bytes.NewBuffer([]byte("")), nil},
-			},
-			// match arguments [ "", "show", "breth0" ] -> "string", "string", "string"
-			onRetArgsKexecIface: &ovntest.TestifyMockHelper{
-				OnCallMethodName:    "Command",
-				OnCallMethodArgType: []string{"string", "string", "string"},
-				RetArgList:          []interface{}{mockCmd},
 			},
 		},
 		{
@@ -855,12 +849,6 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0
 				// ovs-ofctl show breth0 will return stdout=ofctlOutput, stderr="", err=nil
 				RetArgList: []interface{}{bytes.NewBuffer([]byte(ofctlOutput)), bytes.NewBuffer([]byte("")), nil},
 			},
-			// match arguments [ "", "show", "breth0" ] -> "string", "string", "string"
-			onRetArgsKexecIface: &ovntest.TestifyMockHelper{
-				OnCallMethodName:    "Command",
-				OnCallMethodArgType: []string{"string", "string", "string"},
-				RetArgList:          []interface{}{mockCmd},
-			},
 		},
 	}
 
@@ -868,7 +856,11 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0
 	for i, tc := range tests {
 		t.Run(fmt.Sprintf("%d:%s", i, tc.desc), func(t *testing.T) {
 			ovntest.ProcessMockFn(&mockExecRunner.Mock, *tc.onRetArgsExecUtilsIface)
-			ovntest.ProcessMockFn(&mockKexecIface.Mock, *tc.onRetArgsKexecIface)
+			mockKexecIface.On("CommandContext", mock.MatchedBy(func(ctx context.Context) bool {
+				deadline, ok := ctx.Deadline()
+				remaining := time.Until(deadline)
+				return ok && ctx.Err() == nil && remaining > 0 && remaining <= ovsCommandTimeout*time.Second
+			}), "", "show", "breth0").Return(mockCmd).Once()
 
 			ports, err := GetOpenFlowPorts("breth0", tc.portNumbers)
 

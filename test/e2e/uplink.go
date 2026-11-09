@@ -702,6 +702,42 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 		waitForCUDNUplinksReady(ctx, f, networkName)
 	})
 
+	ginkgo.It("recovers an existing NodePort when an Uplink patch changes ofport", func(ctx ginkgo.SpecContext) {
+		env := provisionUplinkWithActiveCUDN(ctx, f, ictx, ipFamilySet, testSuffix, "upof")
+		node := env.node.Name
+		server := createUplinkServicePod(ctx, f, env.pod.Namespace, "server-"+env.networkName, node)
+		svc := createUplinkNodePortService(ctx, f, server.Namespace, server.Labels)
+		client, err := ictx.CreateExternalContainer(infraapi.ExternalContainer{
+			Name: "upofclient" + testSuffix, Image: images.AgnHost(), Network: env.uplinkNetwork,
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "create the external NodePort client")
+		iface := env.nodeIfaces[node]
+		checkService := func() {
+			ginkgo.GinkgoHelper()
+			for _, family := range ipFamilySet.UnsortedList() {
+				ip := getFirstIPStringOfFamily(family, []string{iface.IPv4, iface.IPv6})
+				gomega.Expect(ip).NotTo(gomega.BeEmpty(), "resolve the Uplink address for the requested IP family")
+				uplinkExternalToNodePortAndExpect(ctx, client, ip, svc.Spec.Ports[0].NodePort, server.Name)
+			}
+		}
+
+		ginkgo.By("checking the Service through the Uplink before renumbering")
+		checkService()
+		before, err := ovnkubeNodeRestarts(ctx, f)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "read node restart counts before patch renumbering")
+		pods, err := uplinkOVSPodsByNode(ctx, f)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "find the OVS pods running on the nodes")
+		pod, ok := pods[node]
+		gomega.Expect(ok).To(gomega.BeTrue(), "locate the OVS pod on the Uplink node")
+		patch := util.GetPatchPortName(env.bridgeName, util.GetUserDefinedNetworkPrefix(ovntypes.CUDNPrefix+env.networkName)+node)
+		ginkgo.By("changing only the OpenFlow port on the test's dedicated bridge")
+		renumberTestPatch(ctx, pod, patch)
+
+		ginkgo.By("checking new connections to the same Service without restarting ovnkube-node")
+		checkService()
+		gomega.Expect(expectSameOvnkubeNodeRestarts(ctx, f, before)).To(gomega.Succeed(), "recover Service traffic without restarting ovnkube-node")
+	})
+
 	// Uplink bridges are admin-owned and may disappear under an active CUDN.
 	// ovnkube-node must degrade the UplinkState and keep running, and the
 	// CUDN must still be cleaned up once deleted.
@@ -3990,6 +4026,8 @@ func waitForUplinkStateGatewayConditionOnNodes(ctx context.Context, f *framework
 }
 
 func uplinkOVSPodsByNode(ctx context.Context, f *framework.Framework) (map[string]corev1.Pod, error) {
+	ctx, cancel := context.WithTimeout(ctx, uplinkShortTimeout)
+	defer cancel()
 	pods, err := f.ClientSet.CoreV1().Pods(deploymentconfig.Get().OVNKubernetesNamespace()).List(
 		ctx,
 		metav1.ListOptions{LabelSelector: "app=ovnkube-node"},
@@ -4046,6 +4084,30 @@ func expectSameOvnkubeNodeRestarts(ctx context.Context, f *framework.Framework, 
 		}
 	}
 	return nil
+}
+
+// renumberTestPatch moves a test network's patch to a high ofport without
+// touching the default network or relying on OVS to pick a different number.
+func renumberTestPatch(ctx context.Context, pod corev1.Pod, patch string) string {
+	ginkgo.GinkgoHelper()
+	ofport := func() (string, error) {
+		out, err := e2epodoutput.RunHostCmd(pod.Namespace, pod.Name,
+			fmt.Sprintf("ovs-vsctl --timeout=15 get Interface %s ofport", patch))
+		return strings.TrimSpace(out), err
+	}
+	old, err := ofport()
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "read the original ofport for %s", patch)
+	gomega.Expect(old).To(gomega.MatchRegexp("^[1-9][0-9]*$"), "require an assigned ofport for %s", patch)
+	const requested = "32001"
+	gomega.Expect(old).NotTo(gomega.Equal(requested), "ensure renumbering changes the ofport of %s", patch)
+	ginkgo.DeferCleanup(func() error {
+		return runOVSCommand(pod, "ovs-vsctl --timeout=15 --if-exists clear Interface %s ofport_request", patch)
+	})
+	gomega.Expect(runOVSCommand(pod, "ovs-vsctl --timeout=15 set Interface %s ofport_request=%s", patch, requested)).
+		To(gomega.Succeed(), "request a new ofport for %s", patch)
+	gomega.Eventually(ctx, ofport).WithTimeout(uplinkShortTimeout).WithPolling(uplinkPoll).
+		Should(gomega.Equal(requested), "wait for OVS to renumber %s", patch)
+	return requested
 }
 
 func runOVSCommand(pod corev1.Pod, format string, args ...any) error {
