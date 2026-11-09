@@ -9,11 +9,15 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/require"
 
+	"k8s.io/utils/exec"
+	fakeexec "k8s.io/utils/exec/testing"
 	"k8s.io/utils/ptr"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
@@ -21,6 +25,7 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/generator/udn"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/bridgeconfig"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
@@ -29,6 +34,353 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/vswitchd"
 )
+
+type uplinkRefreshFixture struct {
+	ofm       *openflowManager
+	bridge    *openflowBridge
+	netInfo   util.NetInfo
+	patchName string
+	ips       []*net.IPNet
+	resyncs   map[string]int
+	resyncErr error
+}
+
+func newUplinkRefreshFixture(t *testing.T) *uplinkRefreshFixture {
+	t.Helper()
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "initialize configuration")
+	t.Cleanup(func() { _ = config.PrepareTestConfig() })
+	config.IPv4Mode, config.IPv6Mode = true, true
+	config.Gateway.Mode = config.GatewayModeShared
+	config.Gateway.V4MasqueradeSubnet = "169.254.0.0/17"
+	config.Gateway.V6MasqueradeSubnet = "fd69::/112"
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+	config.OVNKubernetesFeature.EnableUplink = true
+	ovsClient, cleanup, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
+		OVSData: []libovsdbtest.TestData{
+			&vswitchd.OpenvSwitch{UUID: "ovs-root", Bridges: []string{"default-bridge"}},
+			&vswitchd.Bridge{UUID: "default-bridge", Name: "breth0", Ports: []string{"default-physical", "default-patch"}},
+			&vswitchd.Port{UUID: "default-physical", Name: "eth0", Interfaces: []string{"eth0"}},
+			&vswitchd.Interface{UUID: "eth0", Name: "eth0", Ofport: ptr.To(1)},
+			&vswitchd.Port{UUID: "default-patch", Name: "defaultpatch", Interfaces: []string{"defaultpatch"}},
+			&vswitchd.Interface{UUID: "defaultpatch", Name: "defaultpatch", Type: "patch", Ofport: ptr.To(2)},
+		},
+	})
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "create OVS harness")
+	t.Cleanup(cleanup.Cleanup)
+	f := &uplinkRefreshFixture{
+		ips:     ovntest.MustParseIPNets("172.28.0.3/24", "fd28::3/64"),
+		resyncs: map[string]int{},
+	}
+	t.Cleanup(util.SetProcSysNetForTesting(t.TempDir()))
+	g.Expect(util.SetExec(ovntest.NewFakeExec())).To(gomega.Succeed(), "install command fake")
+	t.Cleanup(util.ResetRunner)
+	defaultBridge := bridgeconfig.TestDefaultBridgeConfigWithOVSClient(ovsClient, f.ips,
+		ovntest.MustParseMAC("62:41:d0:54:3d:64"))
+	defaultBridge.GetNetworkConfig(types.DefaultNetworkName).PatchPort = "defaultpatch"
+	g.Expect(defaultBridge.ConfigureBridgePorts()).To(gomega.Succeed(), "configure default bridge ports")
+	f.ofm = &openflowManager{
+		defaultBridge:    newOpenflowBridge(defaultBridge),
+		uplinkBridges:    map[string]*openflowBridge{},
+		ovsClient:        ovsClient,
+		flowChan:         make(chan struct{}, 1),
+		localnetPortChan: make(chan struct{}, 1),
+	}
+	f.ofm.resyncServices = func(bridge *bridgeconfig.BridgeConfiguration) error {
+		f.resyncs[bridge.GetBridgeName()]++
+		g.Expect(f.ofm.staticFlowsMu.TryLock()).To(gomega.BeTrue(), "enqueue outside the static-flow lock")
+		f.ofm.staticFlowsMu.Unlock()
+		return f.resyncErr
+	}
+	f.bridge, f.netInfo, f.patchName = f.addBridge(t, "br-uplink", "blue", "eth1", f.ips)
+	g.Expect(f.ofm.updateBridgeFlowCache(nil, nil)).To(gomega.Succeed(), "initialize bridge flows")
+	f.ofm.updateBridgePMTUDFlowCache("PMTUD_test-node", []string{"172.28.0.8", "fd28::8"})
+	return f
+}
+
+func (f *uplinkRefreshFixture) addBridge(t *testing.T, bridgeName, network, physical string, ips []*net.IPNet) (*openflowBridge, util.NetInfo, string) {
+	t.Helper()
+	g := gomega.NewWithT(t)
+	c := f.ofm.ovsClient
+	netInfo, err := util.ParseNADInfo(generateUplinkNAD(network, network, "test",
+		types.Layer3Topology, "100.128.0.0/16/24,fd00:100::/48/64", types.NetworkRolePrimary, bridgeName))
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "parse uplink network")
+	patchName := netInfo.GetNetworkScopedPatchPortName(bridgeName, "node-a")
+	g.Expect(ops.CreateOrUpdateBridge(c, bridgeName, vswitchd.BridgeFailModeStandalone, 1400)).
+		To(gomega.Succeed(), "create uplink bridge")
+	row, err := ops.GetBridge(c, bridgeName)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "get uplink bridge")
+	row.ExternalIDs = map[string]string{"bridge-uplink": physical}
+	operations, err := c.Where(row).Update(row, &row.ExternalIDs)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "build uplink metadata")
+	_, err = ops.TransactAndCheck(c, operations)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "set uplink metadata")
+	g.Expect(ops.CreateOrUpdateOVSPort(c, bridgeName, physical, &vswitchd.Port{},
+		&vswitchd.Interface{Type: "system", Ofport: ptr.To(1)})).To(gomega.Succeed(), "create physical port")
+	g.Expect(ops.CreateOrUpdateOVSPort(c, bridgeName, patchName, &vswitchd.Port{},
+		&vswitchd.Interface{Type: "patch", Ofport: ptr.To(3)})).To(gomega.Succeed(), "create patch port")
+	bridge, err := bridgeconfig.NewUnmanagedBridgeConfiguration(c, bridgeName, bridgeName,
+		"node-a", "physnet-"+network, ips, ovntest.MustParseMAC("62:41:d0:54:3d:64"), nil)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "create bridge configuration")
+	g.Expect(bridge.ConfigureBridgePorts()).To(gomega.Succeed(), "configure bridge ports")
+	expectForwardingSysctls(g, bridgeName)
+	masqIPs, err := udn.AllocateV4MasqueradeIPs(3)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "allocate IPv4 masquerade addresses")
+	masqIPsV6, err := udn.AllocateV6MasqueradeIPs(3)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "allocate IPv6 masquerade addresses")
+	g.Expect(bridge.AddNetworkConfig(netInfo, ovntest.MustParseIPNets("100.128.0.0/24", "fd00:100::/64"),
+		ovntest.MustParseIPNets("100.128.0.2/24", "fd00:100::2/64"), 4, 0x1001, masqIPsV6, masqIPs)).
+		To(gomega.Succeed(), "add network configuration")
+	g.Expect(bridge.SetNetworkOfPatchPort(netInfo.GetNetworkName())).To(gomega.Succeed(), "cache initial patch port")
+	uplink := newOpenflowBridge(bridge)
+	f.ofm.uplinkBridges[bridgeName] = uplink
+	return uplink, netInfo, patchName
+}
+
+func (f *uplinkRefreshFixture) changePort(t *testing.T, patchName string, ofport *int) {
+	t.Helper()
+	g := gomega.NewWithT(t)
+	c := f.ofm.ovsClient
+	iface, err := ops.GetOVSInterface(c, patchName)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "get patch interface")
+	iface.Ofport = ofport
+	operations, err := c.Where(iface).Update(iface, &iface.Ofport)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "build ofport update")
+	_, err = ops.TransactAndCheck(c, operations)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "update patch ofport")
+	g.Eventually(func(g gomega.Gomega) {
+		current, err := ops.GetOVSInterface(c, patchName)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(current.Ofport).To(gomega.Equal(ofport))
+	}, 3*time.Second, 10*time.Millisecond).Should(gomega.Succeed(), "observe the new patch ofport")
+}
+
+func TestOpenFlowManagerRefreshesUplinkPatchPort(t *testing.T) {
+	for _, refreshStatic := range []bool{true, false} {
+		mode := "on-demand"
+		if refreshStatic {
+			mode = "periodic"
+		}
+		t.Run(mode, func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				ofport  *int
+				missing bool
+				want    string
+			}{
+				{name: "renumbered", ofport: ptr.To(2), want: "2"},
+				{name: "unassigned"},
+				{name: "invalid", ofport: ptr.To(-1)},
+				{name: "missing", missing: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					g := gomega.NewWithT(t)
+					f := newUplinkRefreshFixture(t)
+					defaultFlows := f.ofm.getFlowsByKey("DEFAULT")
+					f.bridge.updateFlowCacheEntry("stale-service", []string{"actions=output:3"})
+					f.bridge.updateGroupCacheEntry("stale-service", []string{"group_id=100,type=select,bucket=actions=output:3"})
+					if tc.missing {
+						g.Expect(ops.DeletePortWithInterfaces(f.ofm.ovsClient, "br-uplink", f.patchName)).
+							To(gomega.Succeed(), "remove the patch port")
+					} else {
+						f.changePort(t, f.patchName, tc.ofport)
+					}
+
+					f.resyncErr = errors.New("service enqueue failed")
+					_, err := f.ofm.refreshBridgeFlowCache(refreshStatic)
+					g.Expect(err).To(gomega.MatchError(f.resyncErr), "report failed Service enqueue")
+					f.resyncErr = nil
+					changed, err := f.ofm.refreshBridgeFlowCache(refreshStatic)
+					g.Expect(err).NotTo(gomega.HaveOccurred(), "retry Service enqueue")
+					g.Expect(changed).To(gomega.BeTrue(), "retain pending replay after failure")
+					g.Expect(f.resyncs["br-uplink"]).To(gomega.Equal(2), "retry only the failed enqueue")
+					g.Expect(f.bridge.GetNetworkConfig(f.netInfo.GetNetworkName()).OfPortPatch).
+						To(gomega.Equal(tc.want), "publish the current ofport")
+					g.Expect(f.bridge.getFlowsByKey("stale-service")).To(gomega.BeEmpty(), "discard stale Service flows")
+					g.Expect(f.bridge.getGroupsByKey("stale-service")).To(gomega.BeEmpty(), "discard stale Service groups")
+					flows := strings.Join(f.bridge.getFlowsByKey("DEFAULT"), "\n")
+					g.Expect(flows).NotTo(gomega.ContainSubstring("in_port=3,"), "remove old patch matches")
+					g.Expect(flows).NotTo(gomega.ContainSubstring("output:3"), "remove old patch actions")
+					if tc.want != "" {
+						g.Expect(flows).To(gomega.ContainSubstring("in_port="+tc.want+","), "match the new patch port")
+						g.Expect(flows).To(gomega.ContainSubstring("output:"+tc.want), "output to the new patch port")
+						for _, flow := range f.bridge.getFlowsByKey("PMTUD_test-node") {
+							g.Expect(flow).To(gomega.ContainSubstring("in_port="+tc.want+","), "refresh PMTUD matches")
+						}
+						g.Expect(f.bridge.getFlowsByKey("PMTUD_test-node")).To(gomega.HaveLen(2), "preserve both PMTUD families")
+					} else {
+						g.Expect(f.bridge.GetActiveNetworkBridgeConfigCopy(f.netInfo.GetNetworkName())).
+							To(gomega.BeNil(), "do not expose an unready network")
+						g.Expect(f.bridge.getFlowsByKey("PMTUD_test-node")).To(gomega.BeEmpty(), "remove unready PMTUD matches")
+						if tc.missing {
+							g.Expect(ops.CreateOrUpdateOVSPort(f.ofm.ovsClient, "br-uplink", f.patchName,
+								&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(8)})).
+								To(gomega.Succeed(), "restore a ready patch port")
+						} else {
+							f.changePort(t, f.patchName, ptr.To(8))
+						}
+						_, err = f.ofm.refreshBridgeFlowCache(refreshStatic)
+						g.Expect(err).NotTo(gomega.HaveOccurred(), "recover the restored port")
+						g.Expect(f.bridge.GetNetworkConfig(f.netInfo.GetNetworkName()).OfPortPatch).
+							To(gomega.Equal("8"), "use the restored port")
+					}
+					g.Expect(f.ofm.getFlowsByKey("DEFAULT")).To(gomega.ConsistOf(defaultFlows), "preserve default bridge flows")
+					calls := f.resyncs["br-uplink"]
+					changed, err = f.ofm.refreshBridgeFlowCache(refreshStatic)
+					g.Expect(err).NotTo(gomega.HaveOccurred(), "refresh unchanged ports")
+					g.Expect(changed).To(gomega.BeFalse(), "unchanged ports need no flow sync")
+					g.Expect(f.resyncs["br-uplink"]).To(gomega.Equal(calls), "unchanged ports need no Service replay")
+					f.ofm.deleteBridgePMTUDFlowCache("PMTUD_test-node")
+					g.Expect(f.bridge.getFlowsByKey("PMTUD_test-node")).To(gomega.BeEmpty(), "remove deleted node PMTUD flows")
+					g.Expect(f.ofm.pmtudFlowIPs).NotTo(gomega.HaveKey("PMTUD_test-node"), "forget deleted node PMTUD inputs")
+				})
+			}
+		})
+	}
+}
+
+func TestUplinkRefreshReplaysSuccessfulBridges(t *testing.T) {
+	g := gomega.NewWithT(t)
+	f := newUplinkRefreshFixture(t)
+	otherIPs := ovntest.MustParseIPNets("172.29.0.3/24", "fd29::3/64")
+	other, _, otherPatch := f.addBridge(t, "br-other", "red", "eth2", otherIPs)
+	g.Expect(f.ofm.updateBridgeFlowCache(nil, nil)).To(gomega.Succeed(), "initialize both uplinks")
+	f.changePort(t, f.patchName, ptr.To(8))
+	f.changePort(t, otherPatch, ptr.To(9))
+	// Losing one family's address prevents this bridge's flows from rebuilding.
+	ipv6 := otherIPs[1]
+	otherIPs[1] = otherIPs[0]
+	changed, err := f.ofm.refreshBridgeFlowCache(true)
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("unable to determine IPv6 physical IP")), "report failed bridge rebuild")
+	g.Expect(changed).To(gomega.BeTrue(), "publish safe replacements")
+	g.Expect(f.resyncs["br-uplink"]).To(gomega.Equal(1), "replay the healthy bridge without waiting for the other")
+	g.Expect(f.resyncs["br-other"]).To(gomega.BeZero(), "do not replay a bridge with failed static flows")
+	g.Expect(other.getFlowsByKey("DEFAULT")).To(gomega.Equal([]string{"table=0,priority=0,actions=drop"}), "fail closed")
+	g.Expect(other.getFlowsByKey("NORMAL")).To(gomega.BeEmpty(), "remove forwarding fallback")
+
+	_, err = f.ofm.refreshBridgeFlowCache(true)
+	g.Expect(err).To(gomega.HaveOccurred(), "retry failed bridge generation")
+	g.Expect(f.resyncs["br-uplink"]).To(gomega.Equal(1), "do not replay unchanged healthy bridges")
+	otherIPs[1] = ipv6
+	_, err = f.ofm.refreshBridgeFlowCache(true)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "recover the other bridge")
+	g.Expect(f.resyncs["br-other"]).To(gomega.Equal(1), "replay after the failed bridge recovers")
+	g.Expect(f.resyncs["br-uplink"]).To(gomega.Equal(1), "keep replay scoped to the recovered bridge")
+	g.Expect(strings.Join(other.getFlowsByKey("DEFAULT"), "\n")).To(gomega.ContainSubstring("in_port=9,"), "use recovered patch port")
+}
+
+func TestUplinkRefreshReplaysDespiteDefaultBridgeFailure(t *testing.T) {
+	g := gomega.NewWithT(t)
+	f := newUplinkRefreshFixture(t)
+	f.changePort(t, f.patchName, ptr.To(8))
+	g.Expect(ops.DeleteBridge(f.ofm.ovsClient, "breth0")).To(gomega.Succeed(), "remove default bridge")
+	changed, err := f.ofm.refreshBridgeFlowCache(true)
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("failed to find OVS bridge breth0")), "report default bridge failure")
+	g.Expect(changed).To(gomega.BeTrue(), "keep the successful uplink replacement")
+	g.Expect(f.resyncs["br-uplink"]).To(gomega.Equal(1), "replay uplink Services despite unrelated bridge failure")
+}
+
+func TestUplinkRefreshPreservesUnchangedFlows(t *testing.T) {
+	g := gomega.NewWithT(t)
+	f := newUplinkRefreshFixture(t)
+	f.bridge.updateFlowCacheEntry("current-service", []string{"actions=output:3"})
+	f.bridge.updateGroupCacheEntry("current-service", []string{"group_id=100,type=select,bucket=actions=output:3"})
+	before := f.bridge.flows()
+	// An unnecessary rebuild would fail on these addresses.
+	f.ips[1] = f.ips[0]
+	changed, err := f.ofm.refreshBridgeFlowCache(false)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "do not rebuild unchanged ports")
+	g.Expect(changed).To(gomega.BeFalse(), "unchanged ports need no flow sync")
+	g.Expect(f.bridge.flows()).To(gomega.ConsistOf(before), "preserve static and Service flows")
+	g.Expect(f.bridge.getGroupsByKey("current-service")).To(gomega.HaveLen(1), "preserve Service groups")
+	g.Expect(f.resyncs).To(gomega.BeEmpty(), "unchanged ports need no Service replay")
+}
+
+type flowSyncObserver struct {
+	*fakeexec.FakeExec
+	onCommand func([]string)
+}
+
+func (e *flowSyncObserver) Command(cmd string, args ...string) exec.Cmd {
+	e.onCommand(args)
+	return e.FakeExec.Command(cmd, args...)
+}
+
+func TestUplinkRefreshInstallsSafeFlowsOnError(t *testing.T) {
+	for _, trigger := range []string{"periodic", "port event"} {
+		t.Run(trigger, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			f := newUplinkRefreshFixture(t)
+			f.changePort(t, f.patchName, ptr.To(8))
+			f.ips[1] = f.ips[0]
+			var safeSyncs atomic.Int32
+			g.Expect(util.SetExec(&flowSyncObserver{
+				FakeExec: &fakeexec.FakeExec{
+					DisableScripts: true,
+					LookPathFunc:   func(s string) (string, error) { return s, nil },
+				},
+				onCommand: func(args []string) {
+					if strings.Contains(strings.Join(args, " "), "replace-flows br-uplink") &&
+						strings.Join(f.bridge.getFlowsByKey("DEFAULT"), "\n") == "table=0,priority=0,actions=drop" {
+						safeSyncs.Add(1)
+					}
+				},
+			})).To(gomega.Succeed(), "observe flow installation")
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			f.ofm.Run(stop, &wg)
+			t.Cleanup(func() { close(stop); wg.Wait() })
+			if trigger == "port event" {
+				f.ofm.notifyLocalnetPortChange()
+			}
+			g.Eventually(safeSyncs.Load, 20*time.Second, 20*time.Millisecond).
+				Should(gomega.BeNumerically(">", 0), "install drop-only flows without another flow request")
+		})
+	}
+}
+
+func TestUplinkFlowRequestsDoNotPostponePeriodicRefresh(t *testing.T) {
+	g := gomega.NewWithT(t)
+	f := newUplinkRefreshFixture(t)
+	g.Expect(util.SetExec(&fakeexec.FakeExec{
+		DisableScripts: true,
+		LookPathFunc:   func(s string) (string, error) { return s, nil },
+	})).To(gomega.Succeed(), "ignore flow installation commands")
+	f.changePort(t, f.patchName, nil)
+	_, err := f.ofm.refreshBridgeFlowCache(false)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "retire unassigned port")
+	var resyncs atomic.Int32
+	f.ofm.resyncServices = func(*bridgeconfig.BridgeConfiguration) error {
+		resyncs.Add(1)
+		f.ofm.requestFlowSync()
+		return nil
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	f.ofm.Run(stop, &wg)
+	t.Cleanup(func() { close(stop); wg.Wait() })
+	f.changePort(t, f.patchName, ptr.To(11))
+	f.ofm.requestFlowSync()
+	g.Eventually(func() string {
+		active := f.bridge.GetActiveNetworkBridgeConfigCopy(f.netInfo.GetNetworkName())
+		if active == nil {
+			return ""
+		}
+		return active.OfPortPatch
+	}, 3*time.Second, 10*time.Millisecond).Should(gomega.Equal("11"), "recover through requested sync")
+	g.Eventually(resyncs.Load, 3*time.Second, 10*time.Millisecond).Should(gomega.Equal(int32(1)), "replay recovered Services")
+
+	const localnetPort = "patch-localnet_ovn_localnet_port-to-br-int"
+	g.Expect(ops.CreateOrUpdateOVSPort(f.ofm.ovsClient, "breth0", localnetPort,
+		&vswitchd.Port{ExternalIDs: map[string]string{"ovn-localnet-port": "localnet_ovn_localnet_port"}},
+		&vswitchd.Interface{Type: "patch", Ofport: ptr.To(12)})).To(gomega.Succeed(), "create localnet port without a notification")
+	g.Eventually(func() bool {
+		f.ofm.requestFlowSync()
+		return strings.Contains(strings.Join(f.ofm.getFlowsByKey("DEFAULT"), "\n"), "priority=102")
+	}, 20*time.Second, 100*time.Millisecond).Should(gomega.BeTrue(), "flow requests must not postpone periodic refresh")
+	g.Expect(resyncs.Load()).To(gomega.Equal(int32(1)), "unchanged ports must not create a replay loop")
+}
 
 func TestOpenFlowManagerLocalnetPortEvents(t *testing.T) {
 	ofm := &openflowManager{
@@ -391,7 +743,9 @@ func TestOpenFlowManagerPortCheckSkipsDeletedUplinkBridge(t *testing.T) {
 		}),
 	}
 
-	ofm.checkUplinkBridgePorts()
+	if _, err := ofm.refreshBridgeFlowCache(false); err != nil {
+		t.Fatalf("failed to refresh uplink bridges: %v", err)
+	}
 	if _, found := ofm.getUplinkBridge("uup3"); !found {
 		t.Fatal("expected the deleted bridge to stay registered until its network cleanup")
 	}
@@ -413,7 +767,9 @@ func TestOpenFlowManagerPortCheckSkipsDeletedUplinkBridge(t *testing.T) {
 		"uup1": {physIntf: "eth2", ofport: 1},
 		"uup3": {physIntf: "eth4", ofport: 1},
 	})
-	ofm.checkUplinkBridgePorts()
+	if _, err := ofm.refreshBridgeFlowCache(false); err != nil {
+		t.Fatalf("failed to refresh uplink bridges: %v", err)
+	}
 	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl -O OpenFlow13 --bundle replace-flows uup3 -"})
 	if found, err := ofm.syncUplinkBridgeFlows("uup3"); !found || err != nil {
 		t.Fatalf("expected the gateway sync of the recreated bridge to succeed, got found=%v err=%v", found, err)

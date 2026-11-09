@@ -1779,6 +1779,18 @@ func newGateway(
 		if err != nil {
 			return fmt.Errorf("failed to create gateway OpenFlow manager: %w", err)
 		}
+		gw.openflowManager.resyncServices = func(bridge *bridgeconfig.BridgeConfiguration) error {
+			var namespaces []string
+			if err := networkManager.DoWithLock(func(netInfo util.NetInfo) error {
+				if bridge.GetNetworkConfig(netInfo.GetNetworkName()) != nil {
+					namespaces = append(namespaces, netInfo.GetNADNamespaces()...)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			return utilerrors.Join(gw.resyncNamespaceServices(namespaces)...)
+		}
 
 		// resync flows on IP change
 		gw.nodeIPManager.AddOnAddressesChangedHandler(func() {
