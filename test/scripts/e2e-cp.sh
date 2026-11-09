@@ -374,6 +374,7 @@ go tool ginkgo run \
       --skip="${SKIPPED_TESTS}" \
       ${LABELED_TESTS:+--label-filter="${LABELED_TESTS}"} \
       --junit-report="${E2E_REPORT_DIR}/junit_${E2E_REPORT_PREFIX}report.xml" \
+      --json-report="${E2E_REPORT_DIR}/${E2E_REPORT_PREFIX}report.json" \
       . \
       -- \
       -provider skeleton \
