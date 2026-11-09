@@ -702,6 +702,59 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 		waitForCUDNUplinksReady(ctx, f, networkName)
 	})
 
+	ginkgo.It("recovers an existing NodePort when an Uplink patch changes ofport", func(ctx ginkgo.SpecContext) {
+		env := provisionUplinkWithActiveCUDN(ctx, f, ictx, ipFamilySet, testSuffix, "upof")
+		node := env.node.Name
+		server := createUplinkServicePod(ctx, f, env.pod.Namespace, "server-"+env.networkName, node)
+		svc := createUplinkNodePortService(ctx, f, server.Namespace, server.Labels)
+		client, err := ictx.CreateExternalContainer(infraapi.ExternalContainer{
+			Name: "upofclient" + testSuffix, Image: images.AgnHost(), Network: env.uplinkNetwork,
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		iface := env.nodeIfaces[node]
+		checkService := func() {
+			ginkgo.GinkgoHelper()
+			for _, family := range ipFamilySet.UnsortedList() {
+				ip := getFirstIPStringOfFamily(family, []string{iface.IPv4, iface.IPv6})
+				gomega.Expect(ip).NotTo(gomega.BeEmpty())
+				uplinkExternalToNodePortAndExpect(ctx, client, ip, svc.Spec.Ports[0].NodePort, server.Name)
+			}
+		}
+
+		ginkgo.By("checking the Service through the Uplink before renumbering")
+		checkService()
+		before, err := ovnkubeNodeRestarts(ctx, f)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		pods, err := uplinkOVSPodsByNode(ctx, f)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		pod, ok := pods[node]
+		gomega.Expect(ok).To(gomega.BeTrue())
+		patch := util.GetPatchPortName(env.bridgeName, util.GetUserDefinedNetworkPrefix(ovntypes.CUDNPrefix+env.networkName)+node)
+		ofport := func() (string, error) {
+			out, err := e2epodoutput.RunHostCmd(pod.Namespace, pod.Name,
+				fmt.Sprintf("ovs-vsctl --timeout=15 get Interface %s ofport", patch))
+			return strings.TrimSpace(out), err
+		}
+		old, err := ofport()
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(old).To(gomega.MatchRegexp("^[1-9][0-9]*$"))
+
+		ginkgo.By("changing only the OpenFlow port on the test's dedicated bridge")
+		// A high requested number makes the transition deterministic even if
+		// OVS would reuse the old number after deleting and recreating a port.
+		const requested = "32001"
+		gomega.Expect(old).NotTo(gomega.Equal(requested))
+		ginkgo.DeferCleanup(func() error {
+			return runOVSCommand(pod, "ovs-vsctl --timeout=15 --if-exists clear Interface %s ofport_request", patch)
+		})
+		gomega.Expect(runOVSCommand(pod, "ovs-vsctl --timeout=15 set Interface %s ofport_request=%s", patch, requested)).To(gomega.Succeed())
+		gomega.Eventually(ctx, ofport).WithTimeout(uplinkShortTimeout).WithPolling(uplinkPoll).Should(gomega.Equal(requested))
+
+		ginkgo.By("checking new connections to the same Service without restarting ovnkube-node")
+		checkService()
+		gomega.Expect(expectSameOvnkubeNodeRestarts(ctx, f, before)).To(gomega.Succeed())
+	})
+
 	// Uplink bridges are admin-owned and may disappear under an active CUDN.
 	// ovnkube-node must degrade the UplinkState and keep running, and the
 	// CUDN must still be cleaned up once deleted.

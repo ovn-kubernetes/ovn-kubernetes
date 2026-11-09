@@ -863,8 +863,8 @@ var _ = Describe("DeleteEndpointSlice", func() {
 			return err
 		}).Should(Succeed())
 		fexec := ovntest.NewFakeExec()
-		// Two ports at initial setup, adding host backends, and four slice changes.
-		fexec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0"}, 12)
+		// One port lookup per Service update at setup, adding host backends, and four slice changes.
+		fexec.AddRepeatedFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0"}, 6)
 		Expect(util.SetExec(fexec)).To(Succeed())
 		Expect(npw.AddService(svc)).To(Succeed())
 		normalFlows := make(map[string][]string)

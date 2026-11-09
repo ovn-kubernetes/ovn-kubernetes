@@ -32,6 +32,7 @@ import (
 	nodeipt "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/iptables"
 	nodenft "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/nftables"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/syncmap"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/mocks"
@@ -54,10 +55,11 @@ func initFakeNodePortWatcher() *nodePortWatcher {
 	defaultBridge.SetMAC(gwMACParsed)
 
 	fNPW := nodePortWatcher{
-		ofportPhys:  "eth0",
-		gatewayIPv4: v4localnetGatewayIP,
-		gatewayIPv6: v6localnetGatewayIP,
-		serviceInfo: make(map[k8stypes.NamespacedName]*serviceConfig),
+		ofportPhys:       "eth0",
+		gatewayIPv4:      v4localnetGatewayIP,
+		gatewayIPv6:      v6localnetGatewayIP,
+		serviceInfo:      make(map[k8stypes.NamespacedName]*serviceConfig),
+		serviceFlowLocks: syncmap.NewSyncMapComparableKey[k8stypes.NamespacedName, struct{}](),
 		ofm: &openflowManager{
 			defaultBridge: newOpenflowBridge(defaultBridge),
 			uplinkBridges: map[string]*openflowBridge{},
