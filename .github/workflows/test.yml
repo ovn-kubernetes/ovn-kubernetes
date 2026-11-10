@@ -930,10 +930,6 @@ jobs:
           :
         else
           run_junit_suite "${{ matrix.target }}"
-          if [ "${{ matrix.ipfamily }}" != "ipv6" ]; then
-            # This standalone conformance target doesn't write JUnit XML.
-            make -C test conformance
-          fi
         fi
 
         # If target also specified traffic flow tests to run, do so now
@@ -952,6 +948,16 @@ jobs:
         export TEST_TIMEOUT=45
         make -C test control-plane WHAT="ClusterNetworkConnect" \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/cluster-network-connect"
+
+    # The network policy conformance suite takes about 15 minutes. It runs on
+    # the IPv4 and dual-stack shard and control-plane lanes, after their main
+    # suites; its own step keeps its budget independent of how long they took.
+    - name: Run network policy conformance
+      if: (matrix.target == 'shard-conformance' || matrix.target == 'control-plane') && matrix.ipfamily != 'ipv6'
+      timeout-minutes: 30
+      run: |
+        export CONFORMANCE_TEST_TIMEOUT=25
+        make -C test conformance
 
     - name: Upload E2E JUnit reports
       if: always()
