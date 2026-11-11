@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,6 +32,7 @@ import (
 
 	hotypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/hybrid-overlay/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
 	egressfirewallfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressfirewall/v1/apis/clientset/versioned/fake"
 	egressipfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressip/v1/apis/clientset/versioned/fake"
 	egressqosfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressqos/v1/apis/clientset/versioned/fake"
@@ -44,6 +46,8 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	addressset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/address_set"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/addresssetmanager"
+	zoneic "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/zone_interconnect"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/sbdb"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
@@ -473,6 +477,19 @@ func startDefaultNodeController(oc *DefaultNetworkController) {
 			oc.nodeReconciler.Stop()
 		}
 	})
+}
+
+type hybridTransitionFailureClient struct {
+	libovsdbclient.Client
+}
+
+func (c *hybridTransitionFailureClient) Transact(ctx context.Context, ops ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	for _, op := range ops {
+		if op.Op == ovsdb.OperationDelete && op.Table == nbdb.LogicalRouterPortTable {
+			return nil, fmt.Errorf("injected router port deletion failure")
+		}
+	}
+	return c.Client.Transact(ctx, ops...)
 }
 
 func expectRecordedClusterSNATInsertWithExemption(recordingClient *libovsdbtest.RecordingClient, logicalIP, exemptedExtIP string) {
@@ -1247,6 +1264,165 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	})
 
+	ginkgo.DescribeTable("retries hybrid overlay sync until allocation and annotations succeed",
+		func(failure string) {
+			config.HybridOverlay.Enabled = true
+			// Exercise failures after pod bootstrap, which cannot be recovered by syncPods.
+			atomic.StoreUint32(&oc.allInitialPodsProcessed, 1)
+			node, err := kubeFakeClient.CoreV1().Nodes().Get(context.Background(), node1.Name, metav1.GetOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "get the node before assigning its hybrid IP")
+			hoIP := util.GetNodeHybridOverlayIfAddr(ovntest.MustParseIPNet(node1.NodeSubnet))
+			node.Annotations[hotypes.HybridOverlayDRIP] = hoIP.IP.String()
+			node, err = kubeFakeClient.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "save the initial hybrid IP annotation")
+			_, err = oc.addNode(node)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "set up the local switch before hybrid port reconciliation")
+
+			failAnnotation := true
+			if failure == "allocation" {
+				gomega.Expect(oc.lsManager.AllocateIPs(node.Name, "conflicting-owner", []*net.IPNet{hoIP})).To(gomega.Succeed(),
+					"reserve the hybrid IP for a conflicting owner")
+			} else {
+				kubeFakeClient.PrependReactor("patch", "nodes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+					if failAnnotation && strings.Contains(string(action.(clienttesting.PatchAction).GetPatch()), failure) {
+						return true, nil, fmt.Errorf("injected annotation failure for %s", failure)
+					}
+					return false, nil, nil
+				})
+			}
+
+			ginkgo.By("preserving the failed stage even though the logical switch port is configured")
+			err = oc.addUpdateLocalNodeEvent(context.Background(), node, &nodeSyncs{syncHo: true})
+			gomega.Expect(err).To(gomega.HaveOccurred(), "expected a hybrid overlay failure during %s", failure)
+			if failure == "allocation" {
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("cannot allocate hybrid overlay interface addresses"),
+					"the conflicting owner should block allocation")
+			} else {
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("injected annotation failure"), "the patch for %s should fail", failure)
+			}
+			port, err := libovsdbops.GetLogicalSwitchPort(nbClient, &nbdb.LogicalSwitchPort{Name: util.GetHybridOverlayPortName(node.Name)})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "find the port created during partial reconciliation")
+			gomega.Expect(port.Addresses).To(gomega.Equal([]string{util.IPAddrToHWAddr(hoIP.IP).String()}), "the port MAC should match the hybrid IP")
+			_, failed := oc.hybridOverlayFailed.Load(node.Name)
+			gomega.Expect(failed).To(gomega.BeTrue(), "port creation must leave failed hybrid work pending")
+
+			ginkgo.By("retrying with identical previous-attempt inputs after the failure is resolved")
+			if failure == "allocation" {
+				gomega.Expect(oc.lsManager.OwnsIPs(node.Name, "hybrid-overlay", []*net.IPNet{hoIP})).To(gomega.BeFalse(),
+					"the failed allocation must not transfer ownership")
+				gomega.Expect(oc.lsManager.ReleaseIPs(node.Name, "conflicting-owner", []*net.IPNet{hoIP})).To(gomega.Succeed(),
+					"release the conflicting IP reservation")
+			}
+			failAnnotation = false
+			state := nodecontroller.NewNodeAnnotationCache().UpdateNodeAnnotationState(node, true)
+			gomega.Expect(oc.ReconcileNode(context.Background(), node, node, state, state)).To(gomega.Succeed(),
+				"retry hybrid setup with unchanged node annotations")
+			gomega.Expect(oc.lsManager.OwnsIPs(node.Name, "hybrid-overlay", []*net.IPNet{hoIP})).To(gomega.BeTrue(),
+				"the hybrid port should own the IP after recovery")
+			_, failed = oc.hybridOverlayFailed.Load(node.Name)
+			gomega.Expect(failed).To(gomega.BeFalse(), "successful recovery should clear the retry flag")
+			updatedNode, err := kubeFakeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "read the node after hybrid setup succeeds")
+			gomega.Expect(updatedNode.Annotations).To(gomega.HaveKeyWithValue(hotypes.HybridOverlayDRIP, hoIP.IP.String()),
+				"persist the hybrid IP after retry")
+			gomega.Expect(updatedNode.Annotations).To(gomega.HaveKeyWithValue(hotypes.HybridOverlayDRMAC, util.IPAddrToHWAddr(hoIP.IP).String()),
+				"persist the hybrid MAC after retry")
+		},
+		ginkgo.Entry("IP allocation failure", "allocation"),
+		ginkgo.Entry("DRIP annotation failure", hotypes.HybridOverlayDRIP),
+		ginkgo.Entry("DRMAC annotation failure", hotypes.HybridOverlayDRMAC),
+	)
+
+	ginkgo.DescribeTable("restores OVN resources after a failed hybrid overlay transition is reverted", func(partialTeardown bool) {
+		app.Action = func(ctx *cli.Context) error {
+			_, err := config.InitConfig(ctx, nil, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "initialize the gateway for the transition test")
+			config.HybridOverlay.Enabled = true
+			config.Kubernetes.NoHostSubnetNodes, err = metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
+				MatchLabels: nodeNoHostSubnetAnnotation(),
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "build the hybrid node selector")
+			atomic.StoreUint32(&oc.allInitialPodsProcessed, 1)
+			hoIP := util.GetNodeHybridOverlayIfAddr(ovntest.MustParseIPNet(node1.NodeSubnet))
+			gomega.Expect(nodeAnnotator.Set(hotypes.HybridOverlayDRIP, hoIP.IP.String())).To(gomega.Succeed(), "stage the initial hybrid IP annotation")
+			gomega.Expect(nodeAnnotator.Run(context.Background())).To(gomega.Succeed(), "apply the initial hybrid IP annotation")
+			node, err := kubeFakeClient.CoreV1().Nodes().Get(context.Background(), node1.Name, metav1.GetOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "read the initial OVN node")
+			gomega.Expect(oc.zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed(), "create the transit switch before syncing nodes")
+			gomega.Expect(oc.SyncNodes([]*corev1.Node{node})).To(gomega.Succeed(), "sync the initial node inventory")
+			gomega.Expect(oc.ReconcileNode(context.Background(), nil, node, nil, nil)).To(gomega.Succeed(),
+				"configure the OVN node before changing its labels")
+			node, err = kubeFakeClient.CoreV1().Nodes().Get(context.Background(), node.Name, metav1.GetOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "get the node with its original OVN annotations")
+
+			checkOVNResources := func() {
+				_, err := libovsdbops.GetLogicalSwitch(nbClient, &nbdb.LogicalSwitch{Name: node.Name})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "find the local logical switch")
+				_, err = libovsdbops.GetLogicalRouter(nbClient, &nbdb.LogicalRouter{Name: node1.GWRouter})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "find the gateway router")
+				_, err = libovsdbops.GetLogicalRouterPort(nbClient, &nbdb.LogicalRouterPort{Name: types.RouterToSwitchPrefix + node.Name})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "find the router port facing the local switch")
+				for _, portName := range []string{types.K8sPrefix + node.Name, util.GetHybridOverlayPortName(node.Name)} {
+					_, err = libovsdbops.GetLogicalSwitchPort(nbClient, &nbdb.LogicalSwitchPort{Name: portName})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "find logical switch port %s", portName)
+				}
+				gomega.Expect(oc.hasLocalNodeSwitchState(node)).To(gomega.BeTrue(), "the local switch should have a managed subnet")
+				gomega.Expect(oc.lsManager.OwnsIPs(node.Name, "hybrid-overlay", []*net.IPNet{hoIP})).To(gomega.BeTrue(),
+					"the restored switch should reserve the hybrid IP")
+			}
+			checkOVNResources()
+
+			ginkgo.By("failing the transition after OVN resources have been deleted")
+			hoNode := node.DeepCopy()
+			hoNode.Labels = nodeNoHostSubnetAnnotation()
+			// An invalid HO subnet makes setup fail after a complete teardown.
+			hoNode.Annotations[hotypes.HybridOverlayNodeSubnet] = "invalid-cidr"
+			// The cluster manager may already have removed the managed subnet.
+			delete(hoNode.Annotations, types.NodeSubnetsAnnotation)
+			if partialTeardown {
+				oc.nbClient = &hybridTransitionFailureClient{Client: nbClient}
+			}
+			err = oc.ReconcileNode(context.Background(), node, hoNode, nil, nil)
+			gomega.Expect(err).To(gomega.HaveOccurred(), "the transition to hybrid overlay should fail")
+			if partialTeardown {
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("injected router port deletion failure"), "teardown should stop at the router port")
+			} else {
+				gomega.Expect(err.Error()).To(gomega.ContainSubstring("invalid-cidr"), "setup should reject the malformed subnet after teardown")
+			}
+			oc.nbClient = nbClient
+			_, err = libovsdbops.GetLogicalSwitch(nbClient, &nbdb.LogicalSwitch{Name: node.Name})
+			gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound), "remove the logical switch before hybrid setup")
+			// Partial teardown leaves the OVN entry; complete teardown replaces it with an HO entry.
+			gomega.Expect(oc.lsManager.IsNonHostSubnetSwitch(node.Name)).To(gomega.Equal(!partialTeardown),
+				"only a complete teardown should replace the cached switch")
+
+			ginkgo.By("restoring resources when the node returns to OVN management")
+			cache := nodecontroller.NewNodeAnnotationCache()
+			gomega.Expect(oc.ReconcileNode(context.Background(), hoNode, node,
+				cache.UpdateNodeAnnotationState(hoNode, false), cache.UpdateNodeAnnotationState(node, true))).To(gomega.Succeed(),
+				"rebuild OVN resources after the label reverts")
+			checkOVNResources()
+			for component, failures := range map[string]*sync.Map{
+				"node":              &oc.addNodeFailed,
+				"router port":       &oc.nodeClusterRouterPortFailed,
+				"management port":   &oc.mgmtPortFailed,
+				"gateway":           &oc.gatewaysFailed,
+				"hybrid port":       &oc.hybridOverlayFailed,
+				"hybrid transition": &oc.hybridTransitionFailed,
+				"interconnect":      &oc.syncZoneICFailed,
+			} {
+				_, failed := failures.Load(node.Name)
+				gomega.Expect(failed).To(gomega.BeFalse(), "pending %s retry after OVN recovery", component)
+			}
+			return nil
+		}
+		gomega.Expect(app.Run([]string{app.Name, "-cluster-subnets=" + clusterCIDR,
+			"--init-gateways", "--gateway-local", "--nodeport"})).To(gomega.Succeed(), "run the hybrid transition scenario")
+	},
+		ginkgo.Entry("complete OVN teardown followed by HO setup failure", false),
+		ginkgo.Entry("partial OVN teardown", true),
+	)
+
 	ginkgo.It("use node retry for an unmanaged hybrid overlay node node", func() {
 		app.Action = func(ctx *cli.Context) error {
 			_, err := config.InitConfig(ctx, nil, nil)
@@ -1452,6 +1628,133 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 			"--nodeport",
 		})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	})
+
+	ginkgo.DescribeTable("retries stale remote chassis cleanup after the old ID is no longer cached", func(deleted bool) {
+		config.Default.Transport = types.NetworkTransportNoOverlay
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name: "remote", Annotations: map[string]string{
+				util.OvnNodeChassisID: "old-id", util.OVNNodeEncapIPs: `["192.0.2.10"]`,
+			},
+		}}
+		gomega.Expect(oc.zoneChassisHandler.AddRemoteZoneNode(node)).To(gomega.Succeed(), "create the original remote chassis")
+		other := node.DeepCopy()
+		other.Name = "other"
+		other.Annotations[util.OvnNodeChassisID] = "other-id"
+		other.Annotations[util.OVNNodeEncapIPs] = `["192.0.2.11"]`
+		gomega.Expect(oc.zoneChassisHandler.AddRemoteZoneNode(other)).To(gomega.Succeed(), "create a chassis owned by a different node")
+
+		current := node.DeepCopy()
+		current.Annotations[util.OvnNodeChassisID] = "new-id"
+		old, err := libovsdbops.GetChassis(sbClient, &sbdb.Chassis{Name: "old-id"})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "identify old-id by its database UUID")
+		client := &staleChassisDeleteFailureClient{Client: sbClient, staleUUID: old.UUID}
+		handler := oc.zoneChassisHandler
+		oc.zoneChassisHandler = zoneic.NewZoneChassisHandler(client,
+			node1.Name, f.GetNodesByChassisID, kubeFakeClient.CoreV1().Nodes().Get)
+		err = oc.ReconcileNode(context.Background(), node, current, nil, nil)
+		oc.zoneChassisHandler = handler
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("injected stale chassis deletion failure")),
+			"the first attempt must try to remove old-id")
+		gomega.Expect(client.inserts).To(gomega.BeEmpty(), "do not try to create new-id when deleting old-id fails")
+		_, failed := oc.syncZoneICFailed.Load(current.Name)
+		gomega.Expect(failed).To(gomega.BeTrue(), "keep the failed chassis cleanup pending")
+
+		next := current
+		if deleted {
+			next = nil
+		}
+		gomega.Expect(oc.ReconcileNode(context.Background(), current, next, nil, nil)).To(gomega.Succeed(),
+			"retry cleanup with only the new chassis ID cached")
+		chassis, err := libovsdbops.ListChassis(sbClient)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "list chassis after retry")
+		if deleted {
+			gomega.Expect(chassis).To(gomega.ConsistOf(gomega.HaveField("Name", "other-id")),
+				"deletion must remove the old chassis by node ownership and preserve the other node")
+		} else {
+			gomega.Expect(chassis).To(gomega.ConsistOf(gomega.HaveField("Name", "new-id"), gomega.HaveField("Name", "other-id")),
+				"preserve the other node and replace only the stale chassis")
+		}
+		_, failed = oc.syncZoneICFailed.Load(current.Name)
+		gomega.Expect(failed).To(gomega.BeFalse(), "successful cleanup should clear the retry flag")
+	},
+		ginkgo.Entry("the node still requests the new chassis", false),
+		ginkgo.Entry("the node is deleted before the retry", true),
+	)
+
+	ginkgo.It("resyncs gateway changes and reversions while bootstrap interconnect fails", func() {
+		app.Action = func(ctx *cli.Context) error {
+			_, err := config.InitConfig(ctx, nil, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "initialize the interconnect bootstrap scenario")
+
+			// Interconnect runs after gateway reconciliation. Keep it failing
+			// while the gateway successfully applies changing node inputs.
+			nodeAnnotator.Delete(util.OVNNodeEncapIPs)
+			nodeAnnotator.Delete(util.OvnTransitSwitchPortAddr)
+			gomega.Expect(nodeAnnotator.Run(context.Background())).To(gomega.Succeed(), "remove interconnect addresses before bootstrap")
+			// Wait for the informer to drop both addresses so neither side of
+			// interconnect setup can succeed with the previous configuration.
+			gomega.Eventually(func() (map[string]string, error) {
+				node, err := f.GetNode(node1.Name)
+				if err != nil {
+					return nil, err
+				}
+				return node.Annotations, nil
+			}, 10*time.Second).ShouldNot(gomega.Or(gomega.HaveKey(util.OVNNodeEncapIPs), gomega.HaveKey(util.OvnTransitSwitchPortAddr)),
+				"wait for the informer to observe both missing interconnect addresses")
+			startDefaultNodeController(oc)
+			gomega.Eventually(func() bool {
+				_, failed := oc.syncZoneICFailed.Load(node1.Name)
+				return failed
+			}, 10*time.Second).Should(gomega.BeTrue(), "bootstrap should leave interconnect setup pending")
+
+			const originalNextHop = "172.16.16.1"
+			const changedNextHop = "172.16.16.111"
+			for _, nextHop := range []string{originalNextHop, changedNextHop, originalNextHop} {
+				node1.GatewayRouterNextHop = nextHop
+				gomega.Expect(util.SetL3GatewayConfig(nodeAnnotator,
+					node1.gatewayConfig(config.GatewayModeShared, uint(vlanID)))).To(gomega.Succeed(), "stage gateway next hop %s", nextHop)
+				gomega.Expect(nodeAnnotator.Run(context.Background())).To(gomega.Succeed(), "apply gateway next hop %s", nextHop)
+				gomega.Eventually(func() ([]*nbdb.LogicalRouterStaticRoute, error) {
+					return libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(nbClient, &nbdb.LogicalRouter{Name: node1.GWRouter},
+						func(route *nbdb.LogicalRouterStaticRoute) bool { return route.IPPrefix == "0.0.0.0/0" })
+				}, 10*time.Second).Should(gomega.ConsistOf(gomega.HaveField("Nexthop", nextHop)),
+					"the default route on %s should use %s", node1.GWRouter, nextHop)
+				gomega.Eventually(func() (sets.Set[string], error) {
+					routes, err := libovsdbops.FindLogicalRouterStaticRoutesWithPredicate(nbClient,
+						func(r *nbdb.LogicalRouterStaticRoute) bool {
+							return r.Nexthop == originalNextHop || r.Nexthop == changedNextHop
+						})
+					if err != nil {
+						return nil, err
+					}
+					nextHops := sets.New[string]()
+					for _, route := range routes {
+						nextHops.Insert(route.Nexthop)
+					}
+					return nextHops, nil
+				}, 10*time.Second).Should(gomega.Equal(sets.New(nextHop)), "only gateway next hop %s should remain in OVN", nextHop)
+				_, failed := oc.syncZoneICFailed.Load(node1.Name)
+				gomega.Expect(failed).To(gomega.BeTrue(), "interconnect setup should still be pending")
+			}
+
+			// The outstanding component must still complete once its inputs
+			// are repaired, without another gateway annotation change.
+			gomega.Expect(nodeAnnotator.Set(util.OVNNodeEncapIPs, []string{node1.NodeIP})).To(gomega.Succeed(), "restore the encapsulation IP")
+			gomega.Expect(nodeAnnotator.Set(util.OvnTransitSwitchPortAddr,
+				map[string]string{"ipv4": "100.88.0.2/16"})).To(gomega.Succeed(), "restore the transit switch port address")
+			gomega.Expect(nodeAnnotator.Run(context.Background())).To(gomega.Succeed(), "publish the repaired interconnect annotations")
+			gomega.Eventually(func() bool {
+				_, failed := oc.syncZoneICFailed.Load(node1.Name)
+				return failed
+			}, 10*time.Second).Should(gomega.BeFalse(), "interconnect should recover without another gateway update")
+			gomega.Eventually(nbClient, 10*time.Second).Should(
+				libovsdbtest.HaveDataSubset(expectedLocalTransitResources(expectedOVNClusterRouter.DeepCopy())...),
+				"recovery should create the transit router port and its peer on the transit switch")
+			return nil
+		}
+		gomega.Expect(app.Run([]string{app.Name, "-cluster-subnets=" + clusterCIDR,
+			"--init-gateways", "--nodeport"})).To(gomega.Succeed(), "run the gateway reversion scenario")
 	})
 
 	ginkgo.It("retries gateway sync after NBDB outage on node update", func() {
@@ -1947,3 +2250,83 @@ func TestController_deleteStaleNodeChassis(t *testing.T) {
 		})
 	}
 }
+
+type staleChassisDeleteFailureClient struct {
+	libovsdbclient.Client
+	staleUUID string
+	inserts   []any
+}
+
+func (c *staleChassisDeleteFailureClient) Transact(ctx context.Context, ops ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	fail := false
+	for _, op := range ops {
+		if op.Table != sbdb.ChassisTable {
+			continue
+		}
+		switch op.Op {
+		case ovsdb.OperationInsert:
+			c.inserts = append(c.inserts, op.Row["name"])
+		case ovsdb.OperationDelete:
+			for _, condition := range op.Where {
+				if condition.Column == "_uuid" && condition.Function == ovsdb.ConditionEqual && condition.Value == (ovsdb.UUID{GoUUID: c.staleUUID}) {
+					fail = true
+				}
+			}
+		}
+	}
+	if fail {
+		return nil, fmt.Errorf("injected stale chassis deletion failure")
+	}
+	return c.Client.Transact(ctx, ops...)
+}
+
+var _ = ginkgo.Describe("Node pod enqueueing", func() {
+	ginkgo.It("queues primary Layer 3 pods on switch setup and gateway recovery", func() {
+		gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "prepare the pod enqueueing test configuration")
+		config.IPv4Mode = true
+		config.Gateway.Mode = config.GatewayModeShared
+		config.Gateway.DisableSNATMultipleGWs = false
+		fakeOvn := NewFakeOVN(false, "node1")
+		ginkgo.DeferCleanup(fakeOvn.shutdown)
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		config.Gateway.V4MasqueradeSubnet = dummyMasqueradeSubnet().String()
+		nad := ovntest.GenerateNAD(userDefinedNetworkName, nadName, "default", types.Layer3Topology, "10.2.0.0/16", types.NetworkRolePrimary)
+		ovntest.AnnotateNADWithNetworkID(userDefinedNetworkID, nad)
+		node, err := newNodeWithUserDefinedNetworks("node1", "192.168.126.202/24",
+			userDefinedNetInfo{netName: userDefinedNetworkName, hostsubnets: "10.2.0.0/24"})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "create a node with a Layer 3 subnet")
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default"},
+			Spec:       corev1.PodSpec{NodeName: node.Name},
+		}
+		fakeOvn.start(node, pod)
+		gomega.Expect(fakeOvn.NewUserDefinedNetworkController(nad)).To(gomega.Succeed(), "create the Layer 3 network controller")
+		oc := fakeOvn.fullL3UDNControllers[userDefinedNetworkName]
+		fexec := ovntest.NewFakeExec()
+		fexec.AddFakeCmdsNoOutputNoError([]string{"ovn-nbctl --timeout=15 --columns=_uuid list Load_Balancer_Group"})
+		gomega.Expect(util.SetExec(fexec)).To(gomega.Succeed(), "install the fake OVN command runner")
+		gomega.Expect(oc.init(context.Background())).To(gomega.Succeed(), "initialize the Layer 3 network")
+		key, err := retry.GetResourceKey(pod)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "get the Layer 3 pod key")
+
+		incomplete := node.DeepCopy()
+		delete(incomplete.Annotations, util.OvnNodeL3GatewayConfig)
+		err = oc.addUpdateLocalNodeEvent(context.Background(), incomplete, &nodeSyncs{syncNode: true, syncGw: true})
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(util.OvnNodeL3GatewayConfig+" annotation not found")),
+			"the primary gateway is missing its configuration")
+		gomega.Expect(retry.CheckRetryObj(key, oc.retryPods)).To(gomega.BeTrue(), "queue the pod as soon as the switch is ready")
+		oc.retryPods.DoWithLock(key, oc.retryPods.DeleteRetryObj)
+
+		cache := nodecontroller.NewNodeAnnotationCache()
+		state := cache.UpdateNodeAnnotationState(incomplete, true)
+		err = oc.ReconcileNode(context.Background(), incomplete, incomplete, state, state)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(util.OvnNodeL3GatewayConfig+" annotation not found")),
+			"gateway-only retry still needs the missing annotation")
+		gomega.Expect(retry.CheckRetryObj(key, oc.retryPods)).To(gomega.BeFalse(), "a failed gateway retry should not requeue the pod")
+
+		err = oc.ReconcileNode(context.Background(), incomplete, node, state, cache.UpdateNodeAnnotationState(node, true))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "reconcile the node with its gateway configuration restored")
+		gomega.Expect(retry.CheckRetryObj(key, oc.retryPods)).To(gomega.BeTrue(), "queue the existing pod on gateway recovery")
+	})
+})

@@ -475,7 +475,9 @@ func hybridOverlayPolicySubnet(policy *nbdb.LogicalRouterPolicy) (string, error)
 	return fields[6], nil
 }
 
-func (oc *DefaultNetworkController) removeRoutesToHONode(nodeName string) error {
+// removeStaleRoutesToHONode keeps the current subnet across retries. A nil
+// subnet removes the destination entirely, even if its annotations are gone.
+func (oc *DefaultNetworkController) removeStaleRoutesToHONode(nodeName string, current *net.IPNet) error {
 	if previous, known := oc.hybridOverlaySubnets[nodeName]; known && previous == "" {
 		// A malformed subnet at startup left gateway rows that carry no
 		// destination name. Recheck all claims when it is fixed or removed.
@@ -486,12 +488,16 @@ func (oc *DefaultNetworkController) removeRoutesToHONode(nodeName string) error 
 		return oc.syncHybridOverlayRoutes(context.Background(), nodes)
 	}
 	stale := func(destination, subnet string) bool {
-		return destination == nodeName
+		return destination == nodeName && (current == nil || subnet != current.String())
 	}
 	if err := oc.cleanupHybridOverlayRoutes(context.Background(), stale, nil); err != nil {
 		return fmt.Errorf("failed to remove hybrid overlay routes and policies for node %s: %w", nodeName, err)
 	}
-	delete(oc.hybridOverlaySubnets, nodeName)
+	if current == nil {
+		delete(oc.hybridOverlaySubnets, nodeName)
+	} else {
+		oc.hybridOverlaySubnets[nodeName] = current.String()
+	}
 	return nil
 }
 

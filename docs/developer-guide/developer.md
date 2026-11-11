@@ -194,3 +194,53 @@ Removing a NAD from that annotation does not prove that its interface or port
 has been removed. If the pod remains eligible and still matches the policy,
 removing the NAD selection alone does not remove protection from its recorded
 LSP. This does not provide hot-unplug or change CNI/IPAM ownership.
+
+### Network-aware reconciliation
+
+The shared node controller queues work by node and network. On each attempt it
+reads the latest Node from the informer cache and calls the network's
+[`NodeHandler`](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/go-controller/pkg/controllers/node/node_controller.go).
+Returning an error requeues the work. The handler decides which parts of the
+network topology still need attention.
+
+For adds and updates, `newNode` and `newState` describe the latest desired state.
+The controller caches these inputs even when the handler returns an error.
+`oldNode` and `oldState` are nil on the first attempt or after reactivation.
+On subsequent attempts they describe the inputs to the previous attempt.
+
+Suppose a node update changes the gateway from A to B and requires interconnect
+setup. The gateway update succeeds, but interconnect setup fails. Test both
+outcomes on retry.
+
+- If the node still requests B, the old and new inputs match. The handler must
+  retry interconnect setup even though no annotation changed.
+- If the node reverts to A, comparing B with A tells the handler to restore the
+  gateway. Comparing against the last fully successful attempt would miss the
+  reversion because that attempt also requested A.
+
+When adding a component that skips work based on input changes, track pending
+work for that component in the handler. For example, the Layer 3 UDN handler
+sets `syncZoneICFailed` when interconnect setup fails and clears it on success.
+Retry with the latest desired state, including when an earlier step prevented
+the component from running.
+
+When a node changes roles, retry unfinished cleanup using the current node
+and the resources owned by that node. For example, a remote chassis ID can
+change again before its old chassis is removed. Look up stale chassis by
+owner and preserve the currently requested ID. A reversion may also require
+rebuilding resources removed by a partial teardown. Deletion must be
+idempotent and tolerate a name-only node when no prior attempt was cached.
+
+#### Moving toward per-component applied state
+
+Handlers can migrate from change checks and retry flags one component at a
+time. For example, a handler could compare the desired gateway configuration
+with a snapshot of what it last applied for that node and network. Keeping
+this snapshot in the handler lets the shared controller stay independent of
+gateway details and can avoid repeated OVN lookups.
+
+Record the snapshot only after the component succeeds. If an error may have
+left partial changes, invalidate the snapshot so a reversion still triggers
+reconciliation. Retain any resource identities needed for cleanup. An in-memory
+snapshot cannot detect changes made outside the handler. Verify owned resources
+after a restart or when the snapshot may be stale.

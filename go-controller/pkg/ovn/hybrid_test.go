@@ -1372,6 +1372,15 @@ var _ = ginkgo.Describe("Hybrid SDN Master Operations", func() {
 				}
 				return logicalRouterPolicies, nil
 			}, 2).Should(gomega.HaveLen(1))
+
+			ginkgo.By("replacing the routes and policies when the hybrid subnet changes")
+			const newSubnet = "10.1.4.0/24"
+			hybridNode, err := fakeClient.KubeClient.CoreV1().Nodes().Get(context.Background(), hoNodeName, metav1.GetOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "get the hybrid node before changing its subnet")
+			hybridNode.Annotations[hotypes.HybridOverlayNodeSubnet] = newSubnet
+			_, err = fakeClient.KubeClient.CoreV1().Nodes().Update(context.Background(), hybridNode, metav1.UpdateOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "publish the new hybrid subnet")
+			expectHybridRoutesAndPolicies(clusterController.nbClient, hoNodeName, newSubnet, nodeHOIP)
 			return nil
 		}
 		err := app.Run([]string{
@@ -2335,6 +2344,31 @@ var _ = ginkgo.Describe("Hybrid overlay cleanup without node metadata", func() {
 		ginkgo.Entry("configured cluster subnet", true),
 	)
 
+	ginkgo.It("allows startup while local hybrid cleanup is pending before the switch add", func() {
+		local := newTestNode("node1", "linux", "10.1.1.0/24", "", "")
+		route := &nbdb.LogicalRouterStaticRoute{
+			UUID: "route-UUID", IPPrefix: "11.1.0.0/24", Nexthop: "10.1.2.3",
+			ExternalIDs: map[string]string{"name": "hybrid-subnet-node2:node1"},
+		}
+		cluster := &nbdb.LogicalRouter{UUID: "cluster-UUID", Name: types.OVNClusterRouter, StaticRoutes: []string{route.UUID}}
+		fakeOvn.startWithDBSetup(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{cluster, route}}, &local)
+		oc := fakeOvn.controller
+		// The node was still hybrid during discovery, but is OVN-managed
+		// by the time the local bootstrap runs.
+		hybrid := newTestHONode(local.Name, route.IPPrefix, "")
+		gomega.Expect(oc.SyncNodes([]*corev1.Node{&hybrid})).To(gomega.Succeed(), "discover the local hybrid destination")
+		oc.nbClient = &hybridCleanupFailureClient{Client: fakeOvn.nbClient}
+		err := oc.ReconcileNode(context.Background(), nil, &local, nil, nil)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("injected hybrid overlay cleanup failure")),
+			"fail the local bootstrap before node setup")
+		gomega.Expect(oc.hasLocalNodeSwitchState(&local)).To(gomega.BeFalse(), "no switch should be ready yet")
+		_, addFailed := oc.addNodeFailed.Load(local.Name)
+		gomega.Expect(addFailed).To(gomega.BeFalse(), "the initial switch add has not run")
+		_, cleanupFailed := oc.hybridTransitionFailed.Load(local.Name)
+		gomega.Expect(cleanupFailed).To(gomega.BeTrue(), "the controller must remember the failed cleanup")
+		gomega.Expect(oc.waitForInitialNodeSync()).To(gomega.Succeed(), "keep the node handler registered for retry")
+	})
+
 	ginkgo.It("continues deleting the node switch when destination cleanup fails", func() {
 		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "windows"}}
 		sw := &nbdb.LogicalSwitch{UUID: "windows-UUID", Name: node.Name}
@@ -2471,6 +2505,70 @@ var _ = ginkgo.Describe("Hybrid overlay cleanup without node metadata", func() {
 	},
 		ginkgo.Entry("replacement setup completed", false),
 		ginkgo.Entry("replacement has only its policy", true),
+	)
+
+	ginkgo.DescribeTable("preserves working hybrid routes and policies across a controller restart", func(destination, oldSuffix string) {
+		const subnet = "11.1.0.0/24"
+		local, current := startWithHybridDestination(destination, oldSuffix, subnet, subnet)
+		oc := fakeOvn.controller
+		policies := func() ([]*nbdb.LogicalRouterPolicy, error) {
+			return libovsdbops.FindALogicalRouterPoliciesWithPredicate(oc.nbClient, types.OVNClusterRouter, func(*nbdb.LogicalRouterPolicy) bool { return true })
+		}
+		beforeRoutes := map[string][]*nbdb.LogicalRouterStaticRoute{}
+		for _, router := range []string{types.OVNClusterRouter, "GR_node1"} {
+			routes, err := hybridRoutesOnRouter(oc.nbClient, router)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "read routes on %s before restart", router)
+			gomega.Expect(routes).To(gomega.HaveLen(1), "expect one hybrid route on %s", router)
+			beforeRoutes[router] = routes
+		}
+		beforePolicies, err := policies()
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "read source and gateway policies before restart")
+		gomega.Expect(beforePolicies).To(gomega.HaveLen(2), "expect the source and gateway policies before restart")
+
+		gomega.Expect(oc.SyncNodes([]*corev1.Node{&local, &current})).To(gomega.Succeed(), "sync nodes on restart")
+		gomega.Expect(oc.ReconcileNode(context.Background(), nil, &current, nil, nil)).To(gomega.Succeed(), "bootstrap the hybrid destination")
+		for router, original := range beforeRoutes {
+			gomega.Eventually(func() ([]*nbdb.LogicalRouterStaticRoute, error) {
+				return hybridRoutesOnRouter(oc.nbClient, router)
+			}, hybridMonitorTimeout).Should(gomega.ConsistOf(original), "preserve the original route and UUID on %s", router)
+		}
+		gomega.Eventually(policies, hybridMonitorTimeout).Should(gomega.ConsistOf(beforePolicies), "reuse both policies with their original UUIDs")
+	},
+		ginkgo.Entry("per-node routes", "windows", "windows"),
+		ginkgo.Entry("legacy records for a node named cluster", "cluster", ""),
+		ginkgo.Entry("suffixed records for a node named cluster", "cluster", "cluster"),
+	)
+
+	ginkgo.It("replaces a hybrid subnet that changes between discovery and the first node event", func() {
+		const oldSubnet, newSubnet = "11.1.0.0/24", "11.1.1.0/24"
+		local, current := startWithHybridDestination("windows", "windows", oldSubnet, newSubnet)
+		original := newTestHONode(current.Name, oldSubnet, "")
+		oc := fakeOvn.controller
+		gomega.Expect(oc.SyncNodes([]*corev1.Node{&local, &original})).To(gomega.Succeed(), "discover the original subnet")
+		expectHybridRoutesAndPolicies(oc.nbClient, current.Name, oldSubnet, "10.1.1.3")
+		gomega.Expect(oc.ReconcileNode(context.Background(), nil, &current, nil, nil)).To(gomega.Succeed(),
+			"reconcile the updated subnet without a previous event")
+		expectHybridRoutesAndPolicies(oc.nbClient, current.Name, newSubnet, "10.1.1.3")
+	})
+
+	ginkgo.DescribeTable("replaces the old subnet when a failed move to OVN is reverted", func(destination, oldSuffix string) {
+		const oldSubnet, newSubnet = "11.1.0.0/24", "11.1.1.0/24"
+		_, current := startWithHybridDestination(destination, oldSuffix, oldSubnet, newSubnet)
+		oc := fakeOvn.controller
+		gomega.Expect(oc.lsManager.AddNoHostSubnetSwitch(destination)).To(gomega.Succeed(), "register the original hybrid switch")
+		original := newTestHONode(destination, oldSubnet, "")
+		managed := newTestNode(destination, "linux", "", "", "")
+		oc.nbClient = &hybridCleanupFailureClient{Client: fakeOvn.nbClient}
+		err := oc.ReconcileNode(context.Background(), &original, &managed, nil, nil)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("injected hybrid overlay cleanup failure")),
+			"the move to OVN must stop before setup when route cleanup fails")
+
+		oc.nbClient = fakeOvn.nbClient
+		gomega.Expect(oc.ReconcileNode(context.Background(), &managed, &current, nil, nil)).To(gomega.Succeed(), "return to hybrid overlay")
+		expectHybridRoutesAndPolicies(oc.nbClient, destination, newSubnet, "10.1.1.3")
+	},
+		ginkgo.Entry("per-node routes", "windows", "windows"),
+		ginkgo.Entry("legacy records for a node named cluster", "cluster", ""),
 	)
 
 	ginkgo.DescribeTable("removes destination routes atomically and preserves other nodes",

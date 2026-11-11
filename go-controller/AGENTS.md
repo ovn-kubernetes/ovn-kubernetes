@@ -91,6 +91,10 @@ Project-specific additions:
   factories. Goroutines must have shutdown paths.
 - **Cleanup paths** — continue on partial failures, collect errors with
   `kerrors.NewAggregate` or `errors.Join`, don't bail on first error.
+- **Node reconciliation** — the shared controller caches each add or update
+  attempt, even on failure. When adding or reviewing a `NodeHandler`, verify
+  that each component retries unfinished work even if its inputs are unchanged
+  or revert. See [network-aware reconciliation](../docs/developer-guide/developer.md#network-aware-reconciliation).
 - **Dual-stack** — always consider IPv4+IPv6. Flag changes that only
   handle single-stack.
 - **time.Duration** — use explicit units (`10*time.Second`, not `10`).

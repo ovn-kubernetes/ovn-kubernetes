@@ -137,6 +137,7 @@ type DefaultNetworkController struct {
 	addNodeFailed               sync.Map
 	nodeClusterRouterPortFailed sync.Map
 	hybridOverlayFailed         sync.Map
+	hybridTransitionFailed      sync.Map
 	syncZoneICFailed            sync.Map
 	syncEIPNodeRerouteFailed    sync.Map
 	syncEIPNodeFailed           sync.Map
@@ -423,12 +424,11 @@ func (oc *DefaultNetworkController) waitForInitialNodeSync() error {
 		if oc.hasLocalNodeSwitchState(node) {
 			return true, nil
 		}
-		if _, failed := oc.addNodeFailed.Load(node.Name); failed {
-			// Allow startup to continue when the initial node add failed and the
-			// shared node controller is retrying in the background.
-			return true, nil
-		}
-		return false, nil
+		// Hybrid cleanup can fail before the first switch add. In either
+		// case the local queue is already retrying the node in the background.
+		_, addFailed := oc.addNodeFailed.Load(node.Name)
+		_, cleanupFailed := oc.hybridTransitionFailed.Load(node.Name)
+		return addFailed || cleanupFailed, nil
 	}); err != nil {
 		return fmt.Errorf("failed waiting for local node %s logical switch %s for network %s: %w",
 			node.Name, switchName, oc.GetNetworkName(), err)
@@ -491,26 +491,36 @@ func (oc *DefaultNetworkController) ReconcileNode(ctx context.Context, oldNode, 
 
 	var switchToOvnNode bool
 	if config.HybridOverlay.Enabled {
-		if util.NoHostSubnet(newNode) && (oldNode == nil || !util.NoHostSubnet(oldNode)) {
-			// The node switched to hybrid-overlay management, so reconcile the HO-specific topology instead.
-			err := oc.addUpdateHoNodeEvent(newNode)
-			if err != nil {
-				oc.recordNodeErrorEvent(newNode, err)
+		_, retry := oc.hybridTransitionFailed.Load(newNode.Name)
+		wasHybrid := oldNode != nil && util.NoHostSubnet(oldNode)
+		if util.NoHostSubnet(newNode) {
+			if wasHybrid && !retry && oldNode.Annotations[hotypes.HybridOverlayNodeSubnet] == newNode.Annotations[hotypes.HybridOverlayNodeSubnet] {
+				return nil
 			}
-			return err
-		} else if oldNode != nil && !util.NoHostSubnet(newNode) && util.NoHostSubnet(oldNode) {
-			// The node switched from hybrid-overlay management back to OVN-managed networking.
-			if err := oc.deleteHoNodeEvent(oldNode); err != nil {
-				oc.recordNodeErrorEvent(oldNode, err)
+			// The cluster manager may have removed the OVN subnet before we
+			// see the label change. Finish teardown before setting up hybrid routes.
+			cleanupOVN := retry || (oldNode != nil && !wasHybrid)
+			if err := oc.addUpdateHoNodeEvent(newNode, cleanupOVN); err != nil {
+				oc.hybridTransitionFailed.Store(newNode.Name, true)
+				oc.recordNodeErrorEvent(newNode, err)
 				return err
 			}
-			switchToOvnNode = true
-		} else if _, known := oc.hybridOverlaySubnets[newNode.Name]; oldNode == nil && known {
-			// The node changed roles between startup discovery and its first event.
+			oc.hybridTransitionFailed.Delete(newNode.Name)
+			return nil
+		}
+
+		// A failed transition can leave only part of the OVN topology intact.
+		// Once hybrid cleanup succeeds, rebuild the whole node even on a reversion.
+		switchToOvnNode = wasHybrid || retry
+		// The local source can learn about a hybrid destination before its
+		// first node event, even if the node has already switched back to OVN.
+		if _, known := oc.hybridOverlaySubnets[newNode.Name]; known || switchToOvnNode {
 			if err := oc.deleteHoNodeEvent(newNode); err != nil {
+				oc.hybridTransitionFailed.Store(newNode.Name, true)
 				oc.recordNodeErrorEvent(newNode, err)
 				return err
 			}
+			oc.hybridTransitionFailed.Delete(newNode.Name)
 		}
 	}
 
@@ -527,34 +537,14 @@ func (oc *DefaultNetworkController) ReconcileNode(ctx context.Context, oldNode, 
 			}
 		}
 
-		if oldNode == nil {
-			_, nodeSync := oc.addNodeFailed.Load(newNode.Name)
-			_, clusterRtrSync := oc.nodeClusterRouterPortFailed.Load(newNode.Name)
-			_, mgmtSync := oc.mgmtPortFailed.Load(newNode.Name)
-			_, gwSync := oc.gatewaysFailed.Load(newNode.Name)
-			_, hoSync := oc.hybridOverlayFailed.Load(newNode.Name)
-			_, zoneICSync := oc.syncZoneICFailed.Load(newNode.Name)
-			// Only replay individual failed pieces after the local switch state exists;
-			// otherwise perform the full local-node add.
-			localSwitchReady := oc.hasLocalNodeSwitchState(newNode)
-			if localSwitchReady && (nodeSync || clusterRtrSync || mgmtSync || gwSync || hoSync || zoneICSync) {
-				nodeSyncsParam = &nodeSyncs{
-					syncNode:              nodeSync,
-					syncClusterRouterPort: clusterRtrSync,
-					syncMgmtPort:          mgmtSync,
-					syncGw:                gwSync,
-					syncHo:                hoSync || hoNeedsCleanup,
-					syncZoneIC:            zoneICSync,
-				}
-			} else {
-				nodeSyncsParam = &nodeSyncs{
-					syncNode:              true,
-					syncClusterRouterPort: true,
-					syncMgmtPort:          true,
-					syncGw:                true,
-					syncHo:                config.HybridOverlay.Enabled || hoNeedsCleanup,
-					syncZoneIC:            true,
-				}
+		if oldNode == nil || switchToOvnNode {
+			nodeSyncsParam = &nodeSyncs{
+				syncNode:              true,
+				syncClusterRouterPort: true,
+				syncMgmtPort:          true,
+				syncGw:                true,
+				syncHo:                config.HybridOverlay.Enabled || hoNeedsCleanup,
+				syncZoneIC:            true,
 			}
 		} else {
 			_, nodeSync := oc.addNodeFailed.Load(newNode.Name)
@@ -576,7 +566,7 @@ func (oc *DefaultNetworkController) ReconcileNode(ctx context.Context, oldNode, 
 				syncClusterRouterPort: clusterRtrSync,
 				syncMgmtPort:          mgmtSync,
 				syncGw:                gwSync,
-				syncHo:                switchToOvnNode || hoSync || hoNeedsCleanup,
+				syncHo:                hoSync || hoNeedsCleanup,
 				syncZoneIC:            syncZoneIC,
 			}
 		}
@@ -585,6 +575,16 @@ func (oc *DefaultNetworkController) ReconcileNode(ctx context.Context, oldNode, 
 		}
 	} else {
 		_, syncZoneIC := oc.syncZoneICFailed.Load(newNode.Name)
+		if oldNode != nil && (syncZoneIC || nodeChassisChanged(oldNode, newNode)) {
+			// A retry may already see the new chassis ID on both nodes.
+			// Remove stale rows by owner before reusing their encapsulation IPs.
+			if err := oc.zoneChassisHandler.DeleteStaleRemoteChassis(newNode); err != nil {
+				oc.syncZoneICFailed.Store(newNode.Name, true)
+				oc.recordNodeErrorEvent(newNode, err)
+				return err
+			}
+			syncZoneIC = true
+		}
 		if oldNode == nil {
 			syncZoneIC = true
 		} else {
@@ -599,16 +599,6 @@ func (oc *DefaultNetworkController) ReconcileNode(ctx context.Context, oldNode, 
 		if syncZoneIC {
 			klog.Infof("Node %q in remote zone %q, network %q, needs interconnect zone sync up",
 				newNode.Name, newNode.Name, oc.GetNetworkName())
-		}
-		// Reprovisioning the DPU, including OVS, changes the chassis system ID without changing the node.
-		// Same can happen with the non-DPU nodes in the testing environment where the node is re-provisioned
-		// without being deleted from the cluster.
-		// Delete the stale remote chassis mapping so the new chassis can be associated cleanly.
-		if oldNode != nil && nodeChassisChanged(oldNode, newNode) {
-			if err := oc.zoneChassisHandler.DeleteRemoteZoneNode(oldNode); err != nil {
-				aggregatedErrors = append(aggregatedErrors, err)
-			}
-			syncZoneIC = true
 		}
 		if err := oc.addUpdateRemoteNodeEvent(newNode, syncZoneIC); err != nil {
 			aggregatedErrors = append(aggregatedErrors, err)
