@@ -6,6 +6,7 @@ package ops
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/onsi/gomega"
 
@@ -116,4 +117,22 @@ func TestStaticMACBindingOperationsOnPopulatedPort(t *testing.T) {
 			g.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(initial))
 		})
 	}
+}
+
+func TestDeleteStaticMACBindingWithPredicate(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "prepare the MAC binding test configuration")
+	keep := &nbdb.StaticMACBinding{LogicalPort: "rtos-node2", IP: "10.0.0.3", MAC: "0a:00:00:00:00:03"}
+	nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{
+		&nbdb.StaticMACBinding{LogicalPort: "rtos-node1", IP: "10.0.0.3", MAC: "0a:00:00:00:00:03"},
+		&nbdb.StaticMACBinding{LogicalPort: "rtos-node1", IP: "fd00::3", MAC: "0a:00:00:00:00:04"},
+		keep,
+	}}, nil)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "seed two ports with static MAC bindings")
+	t.Cleanup(cleanup.Cleanup)
+
+	g.Expect(DeleteStaticMACBindingWithPredicate(nbClient, func(binding *nbdb.StaticMACBinding) bool {
+		return binding.LogicalPort == "rtos-node1"
+	})).To(gomega.Succeed(), "delete both bindings on node1")
+	g.Eventually(nbClient, 3*time.Second).Should(libovsdbtest.HaveDataIgnoringUUIDs(keep), "only node2's binding should remain")
 }

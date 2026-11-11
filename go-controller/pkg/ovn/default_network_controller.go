@@ -126,6 +126,11 @@ type DefaultNetworkController struct {
 	// retry framework for Egress nodes
 	retryEgressNodes *retry.RetryFramework
 
+	// The node controller serializes startup and node events for this network.
+	// Remember the subnet for name-only deletes when only gateway rows remain.
+	// An empty string marks an invalid startup annotation that needs OVN discovery.
+	hybridOverlaySubnets map[string]string
+
 	// Node-specific syncMaps used by node event handler
 	gatewaysFailed              sync.Map
 	mgmtPortFailed              sync.Map
@@ -243,6 +248,7 @@ func newDefaultNetworkControllerCommon(
 			nodeReconciler:               nodeReconciler,
 			nodeAnnotationCache:          nodeReconciler.AnnotationCache(),
 		},
+		hybridOverlaySubnets:       make(map[string]string),
 		externalGatewayRouteInfo:   apbExternalRouteController.ExternalGWRouteInfoCache,
 		eIPC:                       eIPController,
 		loadbalancerClusterCache:   make(map[corev1.Protocol]string),
@@ -431,6 +437,32 @@ func (oc *DefaultNetworkController) waitForInitialNodeSync() error {
 }
 
 func (oc *DefaultNetworkController) SyncNodes(nodes []*corev1.Node) error {
+	if config.HybridOverlay.Enabled && len(config.HybridOverlay.ClusterSubnets) == 0 {
+		// A bootstrap error unregisters this handler before nodes are queued.
+		// Retry incomplete OVN reads here and refresh the list in case a
+		// different node has taken over a subnet since the first attempt.
+		var cleanupErr error
+		timeout := min(config.Default.OVSDBTxnTimeout, 30*time.Second)
+		err := wait.PollUntilContextTimeout(wait.ContextForChannel(oc.stopChan), time.Second, timeout, true, func(ctx context.Context) (bool, error) {
+			var attemptErr error
+			if cleanupErr != nil {
+				nodes, attemptErr = oc.watchFactory.GetNodes()
+			}
+			if attemptErr == nil {
+				attemptErr = oc.syncHybridOverlayRoutes(ctx, nodes)
+			}
+			// A timeout during the last read must not hide the error that
+			// caused us to retry, such as an incomplete router snapshot.
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			cleanupErr = attemptErr
+			return cleanupErr == nil, nil
+		})
+		if err != nil {
+			return fmt.Errorf("failed to reconcile hybrid overlay routes: %w", utilerrors.Join(err, cleanupErr))
+		}
+	}
 	ctx := context.Background()
 	return oc.syncNodes(ctx, nodesToInterfaces(nodes))
 }
@@ -473,7 +505,8 @@ func (oc *DefaultNetworkController) ReconcileNode(ctx context.Context, oldNode, 
 				return err
 			}
 			switchToOvnNode = true
-		} else if oldNode == nil && !util.NoHostSubnet(newNode) {
+		} else if _, known := oc.hybridOverlaySubnets[newNode.Name]; oldNode == nil && known {
+			// The node changed roles between startup discovery and its first event.
 			if err := oc.deleteHoNodeEvent(newNode); err != nil {
 				oc.recordNodeErrorEvent(newNode, err)
 				return err
