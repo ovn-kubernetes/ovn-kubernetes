@@ -1783,11 +1783,13 @@ func pokeHostnameViaNC(podName, namespace, protocol, target string, port int) st
 
 // pokeConntrackEntries returns the number of conntrack entries that match the provided pattern, protocol and podIP
 func pokeConntrackEntries(nodeName, podIP, protocol string, patterns []string) int {
-	args := []string{"get", "pods", "--selector=app=ovs-node", "--field-selector", fmt.Sprintf("spec.nodeName=%s", nodeName), "-o", "jsonpath={.items..metadata.name}"}
+	args := []string{"get", "pods", "--selector=app=ovnkube-node", "--field-selector", fmt.Sprintf("spec.nodeName=%s", nodeName), "-o", "jsonpath={.items..metadata.name}"}
 	ovnKubernetesNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
-	ovsPodName, err := e2ekubectl.RunKubectl(ovnKubernetesNamespace, args...)
-	framework.ExpectNoError(err, "failed to get the ovs pod on node %s", nodeName)
-	args = []string{"exec", ovsPodName, "--", "ovs-appctl", "dpctl/dump-conntrack"}
+	ovnkubePodName, err := e2ekubectl.RunKubectl(ovnKubernetesNamespace, args...)
+	framework.ExpectNoError(err, "failed to get the ovnkube-node pod on node %s", nodeName)
+	podNames := strings.Fields(ovnkubePodName)
+	gomega.Expect(podNames).To(gomega.HaveLen(1), "expected one ovnkube-node pod on node %s", nodeName)
+	args = []string{"exec", podNames[0], "-c", "ovnkube-controller", "--", "ovs-appctl", "dpctl/dump-conntrack"}
 	conntrackEntries, err := e2ekubectl.RunKubectl(ovnKubernetesNamespace, args...)
 	framework.ExpectNoError(err, "failed to get the conntrack entries from node %s", nodeName)
 	numOfConnEntries := 0
