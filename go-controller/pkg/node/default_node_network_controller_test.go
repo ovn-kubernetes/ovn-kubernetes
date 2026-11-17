@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
+	"sigs.k8s.io/knftables"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/mapper"
@@ -65,6 +66,27 @@ add chain inet ovn-kubernetes no-pmtud { type filter hook output priority 0 ; co
 add set inet ovn-kubernetes remote-node-ips-v4 { type ipv4_addr ; comment "Block egress ICMP needs frag to remote Kubernetes nodes" ; }
 add set inet ovn-kubernetes remote-node-ips-v6 { type ipv6_addr ; comment "Block egress ICMPv6 packet too big to remote Kubernetes nodes" ; }
 `
+
+// Capture the first remote-node add during startup replay. Later informer
+// notifications can legitimately issue another nftables transaction.
+type pmtudReplayObserver struct {
+	*nodeEventHandler
+	nft         *knftables.Fake
+	nodeName    string
+	once        sync.Once
+	transaction string
+}
+
+func (h *pmtudReplayObserver) RecordSuccessEvent(obj interface{}) {
+	h.nodeEventHandler.RecordSuccessEvent(obj)
+	if obj.(*corev1.Node).Name == h.nodeName {
+		h.once.Do(func() {
+			h.nft.RLock()
+			defer h.nft.RUnlock()
+			h.transaction = h.nft.LastTransaction.String()
+		})
+	}
+}
 
 func getIPFIXFromOVSDB(ovsClient libovsdbclient.Client) (*vswitchd.IPFIX, error) {
 	results, err := ovsops.TransactAndCheck(ovsClient, []ovsdb.Operation{{
@@ -815,8 +837,16 @@ var _ = Describe("Node", func() {
 					}()
 					By("start up should add nftables rules for remote node")
 
+					observer := &pmtudReplayObserver{
+						nodeEventHandler: nc.retryNodes.ResourceHandler.EventHandler.(*nodeEventHandler),
+						nft:              nft,
+						nodeName:         remoteNodeName,
+					}
+					nc.retryNodes.ResourceHandler.EventHandler = observer
 					err = nc.WatchNodes()
 					Expect(err).NotTo(HaveOccurred())
+					By("initial node callbacks should reuse the bulk nftables sync")
+					Expect(observer.transaction).To(ContainSubstring("flush set inet ovn-kubernetes remote-node-ips-v4"))
 					nftRules := v4PMTUDNFTRules + `
 add element inet ovn-kubernetes remote-node-ips-v4 { 169.254.254.61 }
 `
@@ -1079,8 +1109,16 @@ add element inet ovn-kubernetes remote-node-ips-v4 { 169.254.253.61 }
 					}()
 					By("start up should add nftables rules for remote node")
 
+					observer := &pmtudReplayObserver{
+						nodeEventHandler: nc.retryNodes.ResourceHandler.EventHandler.(*nodeEventHandler),
+						nft:              nft,
+						nodeName:         remoteNodeName,
+					}
+					nc.retryNodes.ResourceHandler.EventHandler = observer
 					err = nc.WatchNodes()
 					Expect(err).NotTo(HaveOccurred())
+					By("initial node callbacks should reuse the bulk nftables sync")
+					Expect(observer.transaction).To(ContainSubstring("flush set inet ovn-kubernetes remote-node-ips-v6"))
 					nftRules := v6PMTUDNFTRules + `
 add element inet ovn-kubernetes remote-node-ips-v6 { 2001:db8:1::4 }
 `
