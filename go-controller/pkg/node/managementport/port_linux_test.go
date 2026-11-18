@@ -366,7 +366,7 @@ func testManagementPort(ctx *cli.Context, fexec *ovntest.FakeExec, testNS ns.Net
 
 		netdevName, rep := "", ""
 
-		mgmtPortController, err := NewManagementPortController(ovsClient, &existingNode, nodeSubnetCIDRs, netdevName, rep, rm, netInfo)
+		mgmtPortController, err := NewManagementPortController(context.Background(), ovsClient, &existingNode, nodeSubnetCIDRs, netdevName, rep, rm, netInfo)
 		Expect(err).NotTo(HaveOccurred())
 		stop := make(chan struct{})
 		err = mgmtPortController.Start(stop)
@@ -380,7 +380,7 @@ func testManagementPort(ctx *cli.Context, fexec *ovntest.FakeExec, testNS ns.Net
 	})
 	Expect(err).NotTo(HaveOccurred())
 
-	err = nodeAnnotator.Run()
+	err = nodeAnnotator.Run(context.Background())
 	Expect(err).NotTo(HaveOccurred())
 
 	checkMgmtPortTestNFTables(configs, mgtPort)
@@ -519,7 +519,7 @@ func testManagementPortDPU(ctx *cli.Context, fexec *ovntest.FakeExec, testNS ns.
 
 		netdevName, rep := "pf0vf0", "pf0vf0"
 
-		mgmtPortController, err := NewManagementPortController(ovsClient, node, nodeSubnetCIDRs, netdevName, rep, rm, netInfo)
+		mgmtPortController, err := NewManagementPortController(context.Background(), ovsClient, node, nodeSubnetCIDRs, netdevName, rep, rm, netInfo)
 		Expect(err).NotTo(HaveOccurred())
 		stop := make(chan struct{})
 		err = mgmtPortController.Start(stop)
@@ -535,7 +535,7 @@ func testManagementPortDPU(ctx *cli.Context, fexec *ovntest.FakeExec, testNS ns.
 	})
 	Expect(err).NotTo(HaveOccurred())
 
-	err = nodeAnnotator.Run()
+	err = nodeAnnotator.Run(context.Background())
 	Expect(err).NotTo(HaveOccurred())
 	Eventually(fexec.CalledMatchesExpected).Should(BeTrue(), fexec.ErrorDesc)
 }
@@ -613,7 +613,7 @@ func testManagementPortDPUHost(ctx *cli.Context, fexec *ovntest.FakeExec, testNS
 
 		netdevName, rep := "pf0vf0", ""
 
-		mgmtPortController, err := NewManagementPortController(nil, node, nodeSubnetCIDRs, netdevName, rep, rm, netInfo)
+		mgmtPortController, err := NewManagementPortController(context.Background(), nil, node, nodeSubnetCIDRs, netdevName, rep, rm, netInfo)
 		Expect(err).NotTo(HaveOccurred())
 		stop := make(chan struct{})
 		err = mgmtPortController.Start(stop)
@@ -738,7 +738,7 @@ var _ = Describe("Management Port tests", func() {
 
 		Context("Syncing netdevice interface", func() {
 			It("rejects a nil OVS client outside DPU-host mode", func() {
-				err := syncMgmtPortInterface(nil, mgmtPortName, false)
+				err := syncMgmtPortInterface(context.Background(), nil, mgmtPortName, false)
 				Expect(err).To(MatchError(ContainSubstring("OVS client is required")))
 			})
 
@@ -755,7 +755,7 @@ var _ = Describe("Management Port tests", func() {
 				netlinkOpsMock.On("LinkSetDown", linkMock).Return(nil)
 				netlinkOpsMock.On("LinkSetName", linkMock, netdevName).Return(nil)
 
-				err := syncMgmtPortInterface(nil, mgmtPortName, false)
+				err := syncMgmtPortInterface(context.Background(), nil, mgmtPortName, false)
 				Expect(err).NotTo(HaveOccurred())
 			})
 
@@ -763,7 +763,7 @@ var _ = Describe("Management Port tests", func() {
 				netlinkOpsMock.On("LinkByName", mgmtPortName).Return(nil, netlinkMockErr)
 				netlinkOpsMock.On("IsLinkNotFoundError", mock.Anything).Return(false)
 
-				err := syncMgmtPortInterface(ovsClient, mgmtPortName, false)
+				err := syncMgmtPortInterface(context.Background(), ovsClient, mgmtPortName, false)
 				Expect(err).To(HaveOccurred())
 			})
 
@@ -772,7 +772,7 @@ var _ = Describe("Management Port tests", func() {
 				linkMock.On("Attrs").Return(&netlink.LinkAttrs{Name: mgmtPortName})
 				netlinkOpsMock.On("AddrList", linkMock, netlink.FAMILY_ALL).Return([]netlink.Addr{}, netlinkMockErr)
 
-				err := syncMgmtPortInterface(ovsClient, mgmtPortName, false)
+				err := syncMgmtPortInterface(context.Background(), ovsClient, mgmtPortName, false)
 				Expect(err).To(HaveOccurred())
 			})
 
@@ -788,7 +788,7 @@ var _ = Describe("Management Port tests", func() {
 				netlinkOpsMock.On("LinkSetDown", linkMock).Return(nil)
 				netlinkOpsMock.On("LinkSetName", linkMock, netdevName).Return(nil)
 
-				err := syncMgmtPortInterface(ovsClient, mgmtPortName, false)
+				err := syncMgmtPortInterface(context.Background(), ovsClient, mgmtPortName, false)
 				Expect(err).NotTo(HaveOccurred())
 			})
 		})
@@ -841,7 +841,7 @@ var _ = Describe("Management Port tests", func() {
 				mp := newManagementPortOVS(&managementPortConfig{
 					nodeName: "node1", mpMAC: ovntest.MustParseMAC("00:11:22:33:44:55"),
 				}, nil, ovsClient)
-				Expect(mp.create()).To(MatchError(ContainSubstring("failed to lookup link")))
+				Expect(mp.create(context.Background())).To(MatchError(ContainSubstring("failed to lookup link")))
 				_, err := ovsops.GetOVSPort(ovsClient, legacyName)
 				if legacyBridge == "br-int" {
 					Expect(err).To(MatchError(libovsdbclient.ErrNotFound))
@@ -865,7 +865,7 @@ var _ = Describe("Management Port tests", func() {
 			It("preserves an expected internal port", func() {
 				createOVSManagementPort("internal", nil)
 
-				err := syncMgmtPortInterface(ovsClient, mgmtPortName, true)
+				err := syncMgmtPortInterface(context.Background(), ovsClient, mgmtPortName, true)
 				Expect(err).NotTo(HaveOccurred())
 				_, err = ovsops.GetOVSInterface(ovsClient, mgmtPortName)
 				Expect(err).NotTo(HaveOccurred())
@@ -874,7 +874,7 @@ var _ = Describe("Management Port tests", func() {
 			It("removes an unexpected internal port", func() {
 				createOVSManagementPort("internal", nil)
 
-				err := syncMgmtPortInterface(ovsClient, mgmtPortName, false)
+				err := syncMgmtPortInterface(context.Background(), ovsClient, mgmtPortName, false)
 				Expect(err).NotTo(HaveOccurred())
 				_, err = ovsops.GetOVSInterface(ovsClient, mgmtPortName)
 				Expect(err).To(HaveOccurred())
@@ -891,7 +891,7 @@ var _ = Describe("Management Port tests", func() {
 				netlinkOpsMock.On("LinkSetDown", linkMock).Return(nil)
 				netlinkOpsMock.On("LinkSetName", linkMock, repName).Return(nil)
 
-				err := syncMgmtPortInterface(ovsClient, mgmtPortName, false)
+				err := syncMgmtPortInterface(context.Background(), ovsClient, mgmtPortName, false)
 				Expect(err).NotTo(HaveOccurred())
 				_, err = ovsops.GetOVSInterface(ovsClient, mgmtPortName)
 				Expect(err).To(HaveOccurred())
@@ -917,9 +917,9 @@ var _ = Describe("Management Port tests", func() {
 					ipv4:    &fakeMgmtPortIPFamilyConfig,
 					netInfo: netInfo,
 				}
-				err := SetupManagementPortNFTSets()
+				err := SetupManagementPortNFTSets(context.Background())
 				Expect(err).NotTo(HaveOccurred())
-				err = setupManagementPortNFTChain(types.K8sMgmtIntfName, &fakeMgmtPortConfig)
+				err = setupManagementPortNFTChain(context.Background(), types.K8sMgmtIntfName, &fakeMgmtPortConfig)
 				Expect(err).NotTo(HaveOccurred())
 
 				finalExpectedNFT := nft.Dump()
@@ -944,7 +944,7 @@ var _ = Describe("Management Port tests", func() {
 				err = nodenft.MatchNFTRules(expectedNFT, nft.Dump())
 				Expect(err).NotTo(HaveOccurred())
 
-				err = setupManagementPortNFTChain(types.K8sMgmtIntfName, &fakeMgmtPortConfig)
+				err = setupManagementPortNFTChain(context.Background(), types.K8sMgmtIntfName, &fakeMgmtPortConfig)
 				Expect(err).NotTo(HaveOccurred())
 				err = nodenft.MatchNFTRules(finalExpectedNFT, nft.Dump())
 				Expect(err).NotTo(HaveOccurred())
@@ -1387,7 +1387,7 @@ var _ = Describe("Management Port tests", func() {
 		netInfo.On("GetNodeGatewayIP", hostSubnets[0]).Return(util.GetNodeGatewayIfAddr(hostSubnets[0]))
 		netInfo.On("GetNodeManagementIP", hostSubnets[0]).Return(util.GetNodeManagementIfAddr(hostSubnets[0]))
 		It("Creates managementPort by default", func() {
-			mgmtPort, err := NewManagementPortController(nil, node, hostSubnets, netdevName, rep, nil, netInfo)
+			mgmtPort, err := NewManagementPortController(context.Background(), nil, node, hostSubnets, netdevName, rep, nil, netInfo)
 			Expect(err).NotTo(HaveOccurred())
 			mgmtPortImpl := mgmtPort.(*managementPortController)
 			Expect(mgmtPortImpl.ports[ovsPort]).ToNot(BeNil())
@@ -1396,7 +1396,7 @@ var _ = Describe("Management Port tests", func() {
 		})
 		It("Creates managementPortRepresentor for Ovnkube Node mode dpu", func() {
 			config.OvnKubeNode.Mode = types.NodeModeDPU
-			mgmtPort, err := NewManagementPortController(nil, node, hostSubnets, netdevName, rep, nil, netInfo)
+			mgmtPort, err := NewManagementPortController(context.Background(), nil, node, hostSubnets, netdevName, rep, nil, netInfo)
 			Expect(err).NotTo(HaveOccurred())
 			mgmtPortImpl := mgmtPort.(*managementPortController)
 			Expect(mgmtPortImpl.ports[ovsPort]).To(BeNil())
@@ -1409,7 +1409,7 @@ var _ = Describe("Management Port tests", func() {
 			config.OvnKubeNode.Mode = types.NodeModeDPUHost
 			nodeWithAnnotation := node.DeepCopy()
 			nodeWithAnnotation.Annotations[util.OvnNodeManagementPort] = `{"default":{"DeviceId":"0000:05:00.7","PfId":1,"FuncId":3}}`
-			mgmtPort, err := NewManagementPortController(nil, nodeWithAnnotation, hostSubnets, netdevName, rep, nil, netInfo)
+			mgmtPort, err := NewManagementPortController(context.Background(), nil, nodeWithAnnotation, hostSubnets, netdevName, rep, nil, netInfo)
 			Expect(err).NotTo(HaveOccurred())
 			mgmtPortImpl := mgmtPort.(*managementPortController)
 			Expect(mgmtPortImpl.ports[netdevPort]).ToNot(BeNil())
@@ -1418,7 +1418,7 @@ var _ = Describe("Management Port tests", func() {
 		})
 		It("Creates managementPortNetdev for dpu-host falling back to sysfs when annotation is missing", func() {
 			config.OvnKubeNode.Mode = types.NodeModeDPUHost
-			mgmtPort, err := NewManagementPortController(nil, node, hostSubnets, netdevName, rep, nil, netInfo)
+			mgmtPort, err := NewManagementPortController(context.Background(), nil, node, hostSubnets, netdevName, rep, nil, netInfo)
 			Expect(err).NotTo(HaveOccurred())
 			mgmtPortImpl := mgmtPort.(*managementPortController)
 			Expect(mgmtPortImpl.ports[ovsPort]).To(BeNil())
@@ -1431,7 +1431,7 @@ var _ = Describe("Management Port tests", func() {
 			config.OvnKubeNode.Mode = types.NodeModeDPUHost
 			config.OvnKubeNode.SimulateDPU = true
 			simNetdev := "eth0-1"
-			mgmtPort, err := NewManagementPortController(nil, node, hostSubnets, simNetdev, rep, nil, netInfo)
+			mgmtPort, err := NewManagementPortController(context.Background(), nil, node, hostSubnets, simNetdev, rep, nil, netInfo)
 			Expect(err).NotTo(HaveOccurred())
 			mgmtPortImpl := mgmtPort.(*managementPortController)
 			netdevImpl := mgmtPortImpl.ports[netdevPort].(*managementPortNetdev)
@@ -1444,7 +1444,7 @@ var _ = Describe("Management Port tests", func() {
 			mockFsOpsFail.On("Readlink", mock.AnythingOfType("string")).Return("", fmt.Errorf("no such file"))
 			util.SetFileSystemOps(mockFsOpsFail)
 
-			_, err := NewManagementPortController(nil, node, hostSubnets, netdevName, rep, nil, netInfo)
+			_, err := NewManagementPortController(context.Background(), nil, node, hostSubnets, netdevName, rep, nil, netInfo)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("failed to get PCI device ID"))
 		})
@@ -1452,7 +1452,7 @@ var _ = Describe("Management Port tests", func() {
 			config.OvnKubeNode.MgmtPortNetdev = netdevName
 			nodeWithAnnotation := node.DeepCopy()
 			nodeWithAnnotation.Annotations[util.OvnNodeManagementPort] = `{"default":{"DeviceId":"0000:05:00.7","PfId":1,"FuncId":3}}`
-			mgmtPort, err := NewManagementPortController(nil, nodeWithAnnotation, hostSubnets, netdevName, rep, nil, netInfo)
+			mgmtPort, err := NewManagementPortController(context.Background(), nil, nodeWithAnnotation, hostSubnets, netdevName, rep, nil, netInfo)
 			Expect(err).NotTo(HaveOccurred())
 			mgmtPortImpl := mgmtPort.(*managementPortController)
 			Expect(mgmtPortImpl.ports[ovsPort]).To(BeNil())
@@ -1465,7 +1465,7 @@ var _ = Describe("Management Port tests", func() {
 		})
 		It("Creates managementPortNetdev and managementPortRepresentor for full mode falling back to sysfs", func() {
 			config.OvnKubeNode.MgmtPortNetdev = netdevName
-			mgmtPort, err := NewManagementPortController(nil, node, hostSubnets, netdevName, rep, nil, netInfo)
+			mgmtPort, err := NewManagementPortController(context.Background(), nil, node, hostSubnets, netdevName, rep, nil, netInfo)
 			Expect(err).NotTo(HaveOccurred())
 			mgmtPortImpl := mgmtPort.(*managementPortController)
 			Expect(mgmtPortImpl.ports[ovsPort]).To(BeNil())
