@@ -390,6 +390,20 @@ ovnkube-node discovers IPs that fall within the VTEP CIDRs and annotates the
 node with `k8s.ovn.org/vteps`. Keepalived VIPs and secondary addresses are
 filtered out.
 
+#### Gateway Bridge Flows
+
+In local gateway mode, the host's VXLAN device terminates EVPN traffic (UDP
+port 4789) that arrives through the gateway bridge (e.g. `breth0`). While the
+gateway bridge serves at least one EVPN network, ovnkube-node adds the same
+table 0 flows that it uses for Geneve to UDP port 4789. VXLAN packets then
+skip gateway conntrack:
+
+- Uplink traffic addressed to the bridge MAC goes directly to the host.
+- Other uplink traffic uses the `NORMAL` action.
+- Host-originated traffic goes directly to the uplink.
+
+The flows are removed when the last EVPN network is deleted.
+
 ### OVN Configuration
 
 When EVPN is enabled for a network, ovnkube-controller configures OVN with the
