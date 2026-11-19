@@ -530,7 +530,8 @@ jobs:
 
     - name: Run E2E shard-conformance after nodes-first
       run: |
-        JOB_NAME="${JOB_NAME}-nodes-first" make -C test shard-conformance
+        JOB_NAME="${JOB_NAME}-nodes-first" make -C test shard-conformance \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/shard-conformance"
 
     # Primary UDN east/west, isolation, overlapping CIDRs, services, node
     # annotations and the UDN/CUDN controllers: the state that crosses the
@@ -544,6 +545,7 @@ jobs:
     - name: Run E2E Network Segmentation after nodes-first
       run: |
         JOB_NAME="${JOB_NAME}-nodes-first-udn" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/network-segmentation" \
           WHAT="Network Segmentation can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
 
     # Default-network features whose protocol spans cluster-manager and node:
@@ -553,6 +555,7 @@ jobs:
     - name: Run E2E control-plane skew suites after nodes-first
       run: |
         JOB_NAME="${JOB_NAME}-nodes-first-cp" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/control-plane-skew" \
           WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass"
 
     - name: ovn upgrade stage 2 (control-plane-last)
@@ -562,11 +565,13 @@ jobs:
 
     - name: Run E2E shard-conformance after control-plane-last
       run: |
-        JOB_NAME="${JOB_NAME}-control-plane-last" make -C test shard-conformance
+        JOB_NAME="${JOB_NAME}-control-plane-last" make -C test shard-conformance \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/shard-conformance"
 
     - name: Run E2E Network Segmentation after control-plane-last
       run: |
         JOB_NAME="${JOB_NAME}-control-plane-last-udn" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/network-segmentation" \
           WHAT="Network Segmentation can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
 
     # Default-network features whose protocol spans cluster-manager and node:
@@ -576,7 +581,17 @@ jobs:
     - name: Run E2E control-plane skew suites after control-plane-last
       run: |
         JOB_NAME="${JOB_NAME}-control-plane-last-cp" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/control-plane-skew" \
           WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass"
+
+    - name: Upload E2E JUnit reports
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: junit-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+        path: test/_artifacts/junit/**/junit*.xml
+        if-no-files-found: ignore
 
     - name: Export kind logs
       if: always()
@@ -865,29 +880,42 @@ jobs:
       # get its output
       timeout-minutes: ${{ startsWith(matrix.target, 'bgp') && 190 || matrix.target == 'evpn' && 190 || matrix.target == 'control-plane' && 190 || matrix.target == 'external-gateway' && 190 || startsWith(matrix.target, 'network-segmentation') && 190 || 130 }}
       run: |
+        # Filtered runs can override the directory without using the WHAT regex.
+        run_junit_suite() {
+          local target=$1
+          local report_label=$target
+          shift
+          if [ "${1:-}" = --report-label ]; then
+            report_label=$2
+            shift 2
+          fi
+          make -C test "$target" E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/${report_label}" "$@"
+        }
+
         if [ "${{ matrix.target }}" == "multi-homing" ]; then
-          make -C test control-plane WHAT="Multi Homing"
+          run_junit_suite control-plane --report-label multi-homing WHAT="Multi Homing"
         elif [ "${{ matrix.target }}" == "no-uplink" ]; then
-          make -C test shard-network
+          run_junit_suite shard-network
         elif [ "${{ matrix.target }}" == "node-ip-mac-migration" ]; then
-          make -C test control-plane WHAT="Node IP and MAC address migration"
+          run_junit_suite control-plane --report-label node-ip-mac-migration WHAT="Node IP and MAC address migration"
         elif [ "${{ matrix.target }}" == "external-gateway" ]; then
-          make -C test control-plane WHAT="External Gateway"
+          run_junit_suite control-plane --report-label external-gateway WHAT="External Gateway"
         elif [ "${{ matrix.target }}" == "kv-live-migration" ]; then
           # the DHCP IPAM suite (dhcp_ipam.go) rides this lane: it is the one
           # provisioned with the dhcp CNI plugin (KIND_INSTALL_PLUGINS),
           # kubevirt and NetworkQoS
-          make -C test control-plane WHAT="Kubevirt Virtual Machines|Localnet DHCP IPAM"
+          run_junit_suite control-plane --report-label kubevirt-live-migration-and-localnet-dhcp-ipam \
+            WHAT="Kubevirt Virtual Machines|Localnet DHCP IPAM"
         elif [[ "${{ matrix.target }}" == network-segmentation* ]]; then
-          make -C test control-plane WHAT="Network Segmentation"
-          make -C test control-plane WHAT="ClusterNetworkConnect"
+          run_junit_suite control-plane --report-label network-segmentation WHAT="Network Segmentation"
+          run_junit_suite control-plane --report-label cluster-network-connect WHAT="ClusterNetworkConnect"
         elif [ "${{ matrix.target }}" == "evpn" ]; then
-          make -C test control-plane WHAT="EVPN"
+          run_junit_suite control-plane --report-label evpn WHAT="EVPN"
         elif [ "${{ matrix.target }}" == "bgp" ] || [ "${{ matrix.target }}" == "bgp-no-overlay" ] || [ "${{ matrix.target }}" == "bgp-no-overlay-dynamic" ] || [ "${{ matrix.target }}" == "bgp-loose-isolation" ]; then
-          make -C test control-plane
+          run_junit_suite control-plane
         elif [ "${{ matrix.target }}" == "serial" ] || [ "${{ matrix.target }}" == "bgp-managed" ]; then
           # Run the Serial suite with the environment's compatibility filters.
-          make -C test control-plane WHAT=Serial
+          run_junit_suite control-plane --report-label serial WHAT=Serial
         elif [ "${{ matrix.target }}" == "tools" ]; then
           make -C go-controller build
           make -C test tools
@@ -896,8 +924,9 @@ jobs:
           # set of test, set via TRAFFIC_FLOW_TESTS. See below.
           :
         else
-          make -C test "${{ matrix.target }}"
+          run_junit_suite "${{ matrix.target }}"
           if [ "${{ matrix.ipfamily }}" != "ipv6" ]; then
+            # This standalone conformance target doesn't write JUnit XML.
             make -C test conformance
           fi
         fi
@@ -906,6 +935,15 @@ jobs:
         if [ -n "${TRAFFIC_FLOW_TESTS}" ]; then
           make -C test traffic-flow-tests WHAT="run"
         fi
+
+    - name: Upload E2E JUnit reports
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: junit-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+        path: test/_artifacts/junit/**/junit*.xml
+        if-no-files-found: ignore
 
     - name: Export kind logs
       if: always()
@@ -1009,11 +1047,24 @@ jobs:
       run: |
         # The job env describes the cluster before conversion; the converted
         # cluster is dual-stack, so lift the dual-stack-only skips here.
-        PLATFORM_IPV6_SUPPORT=true make -C test shard-test WHAT="Networking Granular Checks|DualStack"
+        PLATFORM_IPV6_SUPPORT=true make -C test shard-test \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/dual-stack-shard-test" \
+          WHAT="Networking Granular Checks|DualStack"
 
     - name: Run Dual-Stack Control-Plane Tests
       run: |
-        make -C test control-plane WHAT="DualStack"
+        make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/dual-stack-control-plane" \
+          WHAT="DualStack"
+
+    - name: Upload E2E JUnit reports
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: junit-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: test/_artifacts/junit/**/junit*.xml
+        if-no-files-found: ignore
 
     - name: Export kind logs
       if: always()
