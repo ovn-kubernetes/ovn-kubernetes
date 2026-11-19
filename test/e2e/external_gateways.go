@@ -172,9 +172,12 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					tcpDumpSync.Add(len(gwContainers))
 
 					for _, gwContainer := range gwContainers {
-						go checkReceivedPacketsOnExternalContainer(gwContainer, srcPingPodName, anyLink, []string{icmpCommand}, &tcpDumpSync)
+						filter := []string{icmpCommand, "and", "src", "host", addresses.srcPodIP}
+						go checkReceivedPacketsOnExternalContainer(gwContainer, srcPingPodName, anyLink, filter, &tcpDumpSync)
 					}
 
+					captureCtx, stopPings := context.WithCancel(context.Background())
+					defer stopPings()
 					pingSync := sync.WaitGroup{}
 					// Verify the external gateway loopback address running on the external container is reachable and
 					// that traffic from the source ping pod is proxied through the pod in the serving namespace
@@ -184,14 +187,34 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 						go func(target string) {
 							defer ginkgo.GinkgoRecover()
 							defer pingSync.Done()
-							gomega.Eventually(e2ekubectl.RunKubectl).
-								WithArguments(f.Namespace.Name, "exec", srcPingPodName, "--", "ping", "-c1", "-W1", target).
+							pingOnce := func() (string, error) {
+								// Bound kubectl itself; ping's timeout does not cover a
+								// stalled API exec stream or command startup.
+								timer := time.NewTimer(5 * time.Second)
+								defer timer.Stop()
+								return e2ekubectl.NewKubectlCommand(f.Namespace.Name, "exec", srcPingPodName, "--", "ping", "-c1", "-W1", target).
+									WithTimeout(timer.C).Exec()
+							}
+							gomega.Eventually(pingOnce).
 								WithTimeout(testTimeout).
 								ShouldNot(gomega.BeEmpty(), "Failed to ping remote gateway %s from pod %s", target, srcPingPodName)
+							// The source-only capture needs a request sent after tcpdump
+							// starts. Keep traffic going until every capture finishes.
+							ticker := time.NewTicker(time.Second)
+							defer ticker.Stop()
+							for {
+								select {
+								case <-captureCtx.Done():
+									return
+								case <-ticker.C:
+									_, _ = pingOnce()
+								}
+							}
 						}(t)
 					}
-					pingSync.Wait()
 					tcpDumpSync.Wait()
+					stopPings()
+					pingSync.Wait()
 					checkAPBExternalRouteStatus(defaultPolicyName)
 				},
 				ginkgo.Entry("ipv4", &addressesv4, "icmp"),
