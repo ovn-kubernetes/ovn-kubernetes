@@ -168,30 +168,47 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 							ShouldNot(gomega.BeEmpty(), "Failed to ping %s from container %s", addresses.srcPodIP, gwContainer.Name)
 					}
 
-					tcpDumpSync := sync.WaitGroup{}
-					tcpDumpSync.Add(len(gwContainers))
-
-					for _, gwContainer := range gwContainers {
-						go checkReceivedPacketsOnExternalContainer(gwContainer, srcPingPodName, anyLink, []string{icmpCommand}, &tcpDumpSync)
-					}
-
-					pingSync := sync.WaitGroup{}
 					// Verify the external gateway loopback address running on the external container is reachable and
 					// that traffic from the source ping pod is proxied through the pod in the serving namespace
 					ginkgo.By("Verifying connectivity via the gateway namespace to the remote addresses")
-					for _, t := range addresses.targetIPs {
+
+					filter := []string{icmpCommand, "and", "src", "host", addresses.srcPodIP}
+					if os.Getenv("OVN_DISABLE_SNAT_MULTIPLE_GWS") != "true" {
+						filter = []string{fmt.Sprintf("%s and (icmp[0] = 8 or icmp6[0] = 128) and dst host (%s)", icmpCommand, strings.Join(addresses.targetIPs, " or "))}
+					}
+					tcpDumpSync := sync.WaitGroup{}
+					tcpDumpSync.Add(len(gwContainers))
+					for _, gwContainer := range gwContainers {
+						go checkReceivedPacketsOnExternalContainer(gwContainer, srcPingPodName, anyLink, filter, &tcpDumpSync)
+					}
+
+					capturesDone := make(chan struct{})
+					pingSync := sync.WaitGroup{}
+					for _, target := range addresses.targetIPs {
 						pingSync.Add(1)
-						go func(target string) {
+						go func() {
 							defer ginkgo.GinkgoRecover()
 							defer pingSync.Done()
 							gomega.Eventually(e2ekubectl.RunKubectl).
 								WithArguments(f.Namespace.Name, "exec", srcPingPodName, "--", "ping", "-c1", "-W1", target).
 								WithTimeout(testTimeout).
 								ShouldNot(gomega.BeEmpty(), "Failed to ping remote gateway %s from pod %s", target, srcPingPodName)
-						}(t)
+							// Keep traffic flowing until every gateway capture finishes.
+							ticker := time.NewTicker(time.Second)
+							defer ticker.Stop()
+							for {
+								select {
+								case <-capturesDone:
+									return
+								case <-ticker.C:
+									_, _ = e2ekubectl.RunKubectl(f.Namespace.Name, "exec", srcPingPodName, "--", "ping", "-c1", "-W1", target)
+								}
+							}
+						}()
 					}
-					pingSync.Wait()
 					tcpDumpSync.Wait()
+					close(capturesDone)
+					pingSync.Wait()
 					checkAPBExternalRouteStatus(defaultPolicyName)
 				},
 				ginkgo.Entry("ipv4", &addressesv4, "icmp"),
@@ -380,8 +397,8 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 		// functionality to the container loopbacks. To verify traffic reaches the
 		// gateways, tcpdump is running on the external gateways and will exit successfully
 		// once an ICMP packet is received from the annotated pod in the k8s cluster.
-		// Two additional gateways are added to verify the tcp / udp protocols.
-		// They run the netexec command, and the pod asks to return their hostname.
+		// The same gateways run TCP and UDP nc listeners that return their hostname.
+		// The pod connects to these listeners to verify TCP and UDP connectivity.
 		// The test checks that both hostnames are collected at least once.
 		var _ = ginkgo.Describe("e2e multiple external gateway validation", func() {
 			const (
@@ -453,39 +470,51 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 				}
 
 				// Verify the gateways and remote loopback addresses are reachable from the pod.
-				// Iterate checking connectivity to the loopbacks on the gateways until tcpdump see
-				// the traffic or 20 attempts fail. Odds of a false negative here is ~ (1/2)^20
+				// Keep pinging the loopbacks until every gateway capture finishes.
 				ginkgo.By("Verifying ecmp connectivity to the external gateways by iterating through the targets")
 
-				// Check for egress traffic to both gateway loopback addresses using tcpdump, since
-				// /proc/net/dev counters only record the ingress interface traffic is received on.
-				// The test will waits until an ICMP packet is matched on the gateways or fail the
-				// test if a packet to the loopback is not received within the timer interval.
-				// If an ICMP packet is never detected, return the error via the specified chanel.
+				// Use tcpdump to identify test traffic to both gateway loopback addresses;
+				// /proc/net/dev counters cannot distinguish it from other interface traffic.
+				// Wait until an ICMP packet is matched on each gateway. The capture helper fails
+				// the test if no matching packet arrives before its timeout.
 
+				filter := []string{icmpToDump, "and", "src", "host", addresses.srcPodIP}
+				if os.Getenv("OVN_DISABLE_SNAT_MULTIPLE_GWS") != "true" {
+					filter = []string{fmt.Sprintf("%s and (icmp[0] = 8 or icmp6[0] = 128) and dst host (%s)", icmpToDump, strings.Join(addresses.targetIPs, " or "))}
+				}
 				tcpDumpSync := sync.WaitGroup{}
 				tcpDumpSync.Add(len(gwContainers))
 				for _, gwContainer := range gwContainers {
-					go checkReceivedPacketsOnExternalContainer(gwContainer, srcPodName, anyLink, []string{icmpToDump}, &tcpDumpSync)
+					go checkReceivedPacketsOnExternalContainer(gwContainer, srcPodName, anyLink, filter, &tcpDumpSync)
 				}
 
+				capturesDone := make(chan struct{})
 				pingSync := sync.WaitGroup{}
-
-				// spawn a goroutine to asynchronously (to speed up the test)
-				// to ping the gateway loopbacks on both containers via ECMP.
-				for _, address := range addresses.targetIPs {
+				for _, target := range addresses.targetIPs {
 					pingSync.Add(1)
-					go func(target string) {
+					go func() {
 						defer ginkgo.GinkgoRecover()
 						defer pingSync.Done()
 						gomega.Eventually(e2ekubectl.RunKubectl).
 							WithArguments(f.Namespace.Name, "exec", srcPodName, "--", "ping", "-c1", "-W1", target).
 							WithTimeout(testTimeout).
 							ShouldNot(gomega.BeEmpty(), "Failed to ping remote gateway %s from pod %s", target, srcPodName)
-					}(address)
+						// Keep traffic flowing until every gateway capture finishes.
+						ticker := time.NewTicker(time.Second)
+						defer ticker.Stop()
+						for {
+							select {
+							case <-capturesDone:
+								return
+							case <-ticker.C:
+								_, _ = e2ekubectl.RunKubectl(f.Namespace.Name, "exec", srcPodName, "--", "ping", "-c1", "-W1", target)
+							}
+						}
+					}()
 				}
-				pingSync.Wait()
 				tcpDumpSync.Wait()
+				close(capturesDone)
+				pingSync.Wait()
 
 			}, ginkgo.Entry("IPV4", &addressesv4, "icmp"),
 				ginkgo.Entry("IPV6", &addressesv6, "icmp6"))
@@ -843,33 +872,47 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 								Should(gomega.BeTrue(), "Bfd not paired")
 						}
 
-						tcpDumpSync := sync.WaitGroup{}
-						tcpDumpSync.Add(len(gwContainers))
-						for _, gwContainer := range gwContainers {
-							go checkReceivedPacketsOnExternalContainer(gwContainer, srcPingPodName, anyLink, []string{icmpCommand}, &tcpDumpSync)
-						}
-
 						// Verify the external gateway loopback address running on the external container is reachable and
 						// that traffic from the source ping pod is proxied through the pod in the serving namespace
 						ginkgo.By("Verifying connectivity via the gateway namespace to the remote addresses")
 
+						filter := []string{icmpCommand, "and", "src", "host", addresses.srcPodIP}
+						if os.Getenv("OVN_DISABLE_SNAT_MULTIPLE_GWS") != "true" {
+							filter = []string{fmt.Sprintf("%s and (icmp[0] = 8 or icmp6[0] = 128) and dst host (%s)", icmpCommand, strings.Join(addresses.targetIPs, " or "))}
+						}
+						tcpDumpSync := sync.WaitGroup{}
+						tcpDumpSync.Add(len(gwContainers))
+						for _, gwContainer := range gwContainers {
+							go checkReceivedPacketsOnExternalContainer(gwContainer, srcPingPodName, anyLink, filter, &tcpDumpSync)
+						}
+
+						capturesDone := make(chan struct{})
 						pingSync := sync.WaitGroup{}
-						// spawn a goroutine to asynchronously (to speed up the test)
-						// to ping the gateway loopbacks on both containers via ECMP.
-						for _, address := range addresses.targetIPs {
+						for _, target := range addresses.targetIPs {
 							pingSync.Add(1)
-							go func(target string) {
+							go func() {
 								defer ginkgo.GinkgoRecover()
 								defer pingSync.Done()
 								gomega.Eventually(e2ekubectl.RunKubectl).
 									WithArguments(f.Namespace.Name, "exec", srcPingPodName, "--", "ping", "-c1", "-W1", target).
 									WithTimeout(testTimeout).
 									ShouldNot(gomega.BeEmpty(), "Failed to ping remote gateway %s from pod %s", target, srcPingPodName)
-							}(address)
+								// Keep traffic flowing until every gateway capture finishes.
+								ticker := time.NewTicker(time.Second)
+								defer ticker.Stop()
+								for {
+									select {
+									case <-capturesDone:
+										return
+									case <-ticker.C:
+										_, _ = e2ekubectl.RunKubectl(f.Namespace.Name, "exec", srcPingPodName, "--", "ping", "-c1", "-W1", target)
+									}
+								}
+							}()
 						}
-
-						pingSync.Wait()
 						tcpDumpSync.Wait()
+						close(capturesDone)
+						pingSync.Wait()
 
 						if len(gwContainers) > 1 {
 							ginkgo.By("Deleting one container")
@@ -878,28 +921,40 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 
 							time.Sleep(bfdTimeout)
 
-							tcpDumpSync = sync.WaitGroup{}
-							tcpDumpSync.Add(1)
-							go checkReceivedPacketsOnExternalContainer(gwContainers[0], srcPingPodName, anyLink, []string{icmpCommand}, &tcpDumpSync)
-
 							// Verify the external gateway loopback address running on the external container is reachable and
 							// that traffic from the source ping pod is proxied through the pod in the serving namespace
 							ginkgo.By("Verifying connectivity via the gateway namespace to the remote addresses")
-							pingSync = sync.WaitGroup{}
+							tcpDumpSync = sync.WaitGroup{}
+							tcpDumpSync.Add(1)
+							go checkReceivedPacketsOnExternalContainer(gwContainers[0], srcPingPodName, anyLink, filter, &tcpDumpSync)
 
-							for _, t := range addresses.targetIPs {
+							capturesDone = make(chan struct{})
+							pingSync = sync.WaitGroup{}
+							for _, target := range addresses.targetIPs {
 								pingSync.Add(1)
-								go func(target string) {
+								go func() {
 									defer ginkgo.GinkgoRecover()
 									defer pingSync.Done()
 									gomega.Eventually(e2ekubectl.RunKubectl).
 										WithArguments(f.Namespace.Name, "exec", srcPingPodName, "--", "ping", "-c1", "-W1", target).
 										WithTimeout(testTimeout).
 										ShouldNot(gomega.BeEmpty(), "Failed to ping remote gateway %s from pod %s", target, srcPingPodName)
-								}(t)
+									// Keep traffic flowing until every gateway capture finishes.
+									ticker := time.NewTicker(time.Second)
+									defer ticker.Stop()
+									for {
+										select {
+										case <-capturesDone:
+											return
+										case <-ticker.C:
+											_, _ = e2ekubectl.RunKubectl(f.Namespace.Name, "exec", srcPingPodName, "--", "ping", "-c1", "-W1", target)
+										}
+									}
+								}()
 							}
-							pingSync.Wait()
 							tcpDumpSync.Wait()
+							close(capturesDone)
+							pingSync.Wait()
 						}
 						checkAPBExternalRouteStatus(defaultPolicyName)
 					},
@@ -981,8 +1036,8 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 			// functionality to the container loopbacks. To verify traffic reaches the
 			// gateways, tcpdump is running on the external gateways and will exit successfully
 			// once an ICMP packet is received from the annotated pod in the k8s cluster.
-			// Two additional gateways are added to verify the tcp / udp protocols.
-			// They run the netexec command, and the pod asks to return their hostname.
+			// The same gateways run TCP and UDP nc listeners that return their hostname.
+			// The pod connects to these listeners to verify TCP and UDP connectivity.
 			// The test checks that both hostnames are collected at least once.
 			var _ = ginkgo.Describe("e2e multiple external gateway validation", func() {
 				const (
@@ -1052,71 +1107,88 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					}
 
 					// Verify the gateways and remote loopback addresses are reachable from the pod.
-					// Iterate checking connectivity to the loopbacks on the gateways until tcpdump see
-					// the traffic or 20 attempts fail. Odds of a false negative here is ~ (1/2)^20
+					// Keep pinging the loopbacks until every gateway capture finishes.
 					ginkgo.By("Verifying ecmp connectivity to the external gateways by iterating through the targets")
 
-					// Check for egress traffic to both gateway loopback addresses using tcpdump, since
-					// /proc/net/dev counters only record the ingress interface traffic is received on.
-					// The test will waits until an ICMP packet is matched on the gateways or fail the
-					// test if a packet to the loopback is not received within the timer interval.
-					// If an ICMP packet is never detected, return the error via the specified chanel.
+					// Use tcpdump to identify test traffic to both gateway loopback addresses;
+					// /proc/net/dev counters cannot distinguish it from other interface traffic.
+					// Wait until an ICMP packet is matched on each gateway. The capture helper fails
+					// the test if no matching packet arrives before its timeout.
 
+					filter := []string{icmpToDump, "and", "src", "host", addresses.srcPodIP}
+					if os.Getenv("OVN_DISABLE_SNAT_MULTIPLE_GWS") != "true" {
+						filter = []string{fmt.Sprintf("%s and (icmp[0] = 8 or icmp6[0] = 128) and dst host (%s)", icmpToDump, strings.Join(addresses.targetIPs, " or "))}
+					}
 					tcpDumpSync := sync.WaitGroup{}
 					tcpDumpSync.Add(len(gwContainers))
 					for _, gwContainer := range gwContainers {
-						go checkReceivedPacketsOnExternalContainer(gwContainer, srcPodName, anyLink, []string{icmpToDump}, &tcpDumpSync)
+						go checkReceivedPacketsOnExternalContainer(gwContainer, srcPodName, anyLink, filter, &tcpDumpSync)
 					}
 
-					// spawn a goroutine to asynchronously (to speed up the test)
-					// to ping the gateway loopbacks on both containers via ECMP.
-
+					capturesDone := make(chan struct{})
 					pingSync := sync.WaitGroup{}
-
-					// spawn a goroutine to asynchronously (to speed up the test)
-					// to ping the gateway loopbacks on both containers via ECMP.
-					for _, address := range addresses.targetIPs {
+					for _, target := range addresses.targetIPs {
 						pingSync.Add(1)
-						go func(target string) {
+						go func() {
 							defer ginkgo.GinkgoRecover()
 							defer pingSync.Done()
 							gomega.Eventually(e2ekubectl.RunKubectl).
 								WithArguments(f.Namespace.Name, "exec", srcPodName, testContainerFlag, "--", "ping", "-c1", "-W1", target).
 								WithTimeout(testTimeout).
 								ShouldNot(gomega.BeEmpty(), "Failed to ping remote gateway %s from pod %s", target, srcPodName)
-						}(address)
+							// Keep traffic flowing until every gateway capture finishes.
+							ticker := time.NewTicker(time.Second)
+							defer ticker.Stop()
+							for {
+								select {
+								case <-capturesDone:
+									return
+								case <-ticker.C:
+									_, _ = e2ekubectl.RunKubectl(f.Namespace.Name, "exec", srcPodName, testContainerFlag, "--", "ping", "-c1", "-W1", target)
+								}
+							}
+						}()
 					}
-
-					pingSync.Wait()
 					tcpDumpSync.Wait()
+					close(capturesDone)
+					pingSync.Wait()
 
 					ginkgo.By("Deleting one container")
 					err := providerCtx.DeleteExternalContainer(gwContainers[1])
 					framework.ExpectNoError(err, "failed to delete external container %s", gwContainers[1].Name)
 					time.Sleep(bfdTimeout)
 
-					pingSync = sync.WaitGroup{}
 					tcpDumpSync = sync.WaitGroup{}
-
 					tcpDumpSync.Add(1)
-					go checkReceivedPacketsOnExternalContainer(gwContainers[0], srcPodName, anyLink, []string{icmpToDump}, &tcpDumpSync)
+					go checkReceivedPacketsOnExternalContainer(gwContainers[0], srcPodName, anyLink, filter, &tcpDumpSync)
 
-					// spawn a goroutine to asynchronously (to speed up the test)
-					// to ping the gateway loopbacks on both containers via ECMP.
-					for _, address := range addresses.targetIPs {
+					capturesDone = make(chan struct{})
+					pingSync = sync.WaitGroup{}
+					for _, target := range addresses.targetIPs {
 						pingSync.Add(1)
-						go func(target string) {
+						go func() {
 							defer ginkgo.GinkgoRecover()
 							defer pingSync.Done()
 							gomega.Eventually(e2ekubectl.RunKubectl).
 								WithArguments(f.Namespace.Name, "exec", srcPodName, testContainerFlag, "--", "ping", "-c1", "-W1", target).
 								WithTimeout(testTimeout).
 								ShouldNot(gomega.BeEmpty(), "Failed to ping remote gateway %s from pod %s", target, srcPodName)
-						}(address)
+							// Keep traffic flowing until every gateway capture finishes.
+							ticker := time.NewTicker(time.Second)
+							defer ticker.Stop()
+							for {
+								select {
+								case <-capturesDone:
+									return
+								case <-ticker.C:
+									_, _ = e2ekubectl.RunKubectl(f.Namespace.Name, "exec", srcPodName, testContainerFlag, "--", "ping", "-c1", "-W1", target)
+								}
+							}
+						}()
 					}
-
-					pingSync.Wait()
 					tcpDumpSync.Wait()
+					close(capturesDone)
+					pingSync.Wait()
 
 				}, ginkgo.Entry("IPV4", &addressesv4, "icmp"),
 					ginkgo.Entry("IPV6", &addressesv6, "icmp6"))
