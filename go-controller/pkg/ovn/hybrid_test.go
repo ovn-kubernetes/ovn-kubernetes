@@ -257,8 +257,10 @@ var _ = ginkgo.Describe("Hybrid SDN Master Operations", func() {
 
 			gomega.Eventually(fexec.CalledMatchesExpected, 2).Should(gomega.BeTrue(), fexec.ErrorDesc)
 
-			// nothing should be done in OVN dbs from HO running on windows node
-			gomega.Eventually(clusterController.nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(dbSetup.NBData))
+			// nothing should be done in OVN dbs from HO running on windows node; the
+			// transit switch is created before node reconciliation starts
+			gomega.Eventually(clusterController.nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(
+				append(dbSetup.NBData, expectedTransitSwitch())))
 			gomega.Eventually(clusterController.sbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(dbSetup.SBData))
 
 			return nil

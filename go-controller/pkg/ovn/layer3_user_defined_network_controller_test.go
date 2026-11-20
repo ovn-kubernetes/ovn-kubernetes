@@ -686,6 +686,34 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 		Expect(err).To(MatchError(libovsdbclient.ErrNotFound), "the stale node switch should be deleted")
 	})
 
+	It("creates the network's transit switch in init before any node is added", func() {
+		netInfo := dummySecondaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
+		networkConfig, err := util.NewNetInfo(netInfo.netconf())
+		Expect(err).NotTo(HaveOccurred())
+		nad, err := newNetworkAttachmentDefinition(ns, nadName, *netInfo.netconf())
+		Expect(err).NotTo(HaveOccurred())
+
+		fakeOvn.startWithDBSetup(
+			libovsdbtest.TestSetup{},
+			&corev1.NamespaceList{Items: []corev1.Namespace{*testing.NewNamespace(ns)}},
+			&nadapi.NetworkAttachmentDefinitionList{Items: []nadapi.NetworkAttachmentDefinition{*nad}},
+		)
+		l3Controller, ok := fakeOvn.fullL3UDNControllers[netInfo.netName]
+		Expect(ok).To(BeTrue(), "layer3 controller for %s not found", netInfo.netName)
+
+		transitSwitchName := networkConfig.GetNetworkScopedName(types.TransitSwitch)
+		_, err = libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: transitSwitchName})
+		Expect(err).To(MatchError(libovsdbclient.ErrNotFound), "the transit switch should not exist before init")
+
+		Expect(l3Controller.init(context.Background())).To(Succeed(), "init")
+
+		ts, err := libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: transitSwitchName})
+		Expect(err).NotTo(HaveOccurred(), "init should create the transit switch")
+		Expect(ts.OtherConfig).To(HaveKeyWithValue("interconn-ts", transitSwitchName))
+		Expect(ts.ExternalIDs).To(HaveKeyWithValue(types.NetworkExternalID, netInfo.netName))
+		Expect(ts.Ports).To(BeEmpty(), "no node has been added yet")
+	})
+
 	Describe("Dynamic UDN allocation with remote node", func() {
 		It("activates a remote node when a NAD becomes active and cleans it up when inactive", func() {
 			Expect(config.PrepareTestConfig()).To(Succeed())

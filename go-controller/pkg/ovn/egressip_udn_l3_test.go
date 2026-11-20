@@ -1354,6 +1354,8 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				secConInfo.bnc.logicalPortCache.add(&egressPodUDNLocal, "", util.GetNADName(nad.Namespace, nad.Name), "", nil, []*net.IPNet{nUDN})
 				_, err = fakeOvn.fakeClient.EgressIPClient.K8sV1().EgressIPs().Create(context.TODO(), &eIP, metav1.CreateOptions{})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				// init() is skipped here, so create the transit switch it would create.
+				gomega.Expect(secConInfo.bnc.zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed(), "failed to create the UDN transit switch before registering the node handler")
 				gomega.Expect(fakeOvn.registerUDNNodeHandler(networkName1)).To(gomega.Succeed())
 				egressSVCServedPodsASv4, _ := buildEgressServiceAddressSets(nil)
 				egressIPServedPodsASCDNv4, _ := buildEgressIPServedPodsAddressSets([]string{podV4IP}, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName)
@@ -2844,6 +2846,8 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				secConInfo, ok := fakeOvn.userDefinedNetworkControllers[networkName1]
 				gomega.Expect(ok).To(gomega.BeTrue())
 				secConInfo.bnc.nodeName = node1.Name
+				// init() is skipped here, so create the transit switch it would create.
+				gomega.Expect(secConInfo.bnc.zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed(), "failed to create the UDN transit switch before registering the node handler")
 				gomega.Expect(fakeOvn.registerUDNNodeHandler(networkName1)).To(gomega.Succeed())
 				// Add pod IPs to UDN cache
 				iUDN, nUDN, _ := net.ParseCIDR(v4Pod1IPNode1Net1 + "/23")

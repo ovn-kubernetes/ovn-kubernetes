@@ -771,6 +771,12 @@ func (oc *Layer3UserDefinedNetworkController) init(_ context.Context) (err error
 		return fmt.Errorf("failed to create OVN cluster router for network %q: %v", oc.GetNetworkName(), err)
 	}
 
+	if oc.hasInterconnectTransport() {
+		if err := oc.zoneICHandler.EnsureTransitSwitch(); err != nil {
+			return fmt.Errorf("failed to create transit switch for network %q: %w", oc.GetNetworkName(), err)
+		}
+	}
+
 	// Only configure join switch, GR, cluster port groups and multicast default policies for user defined primary networks.
 	if util.IsNetworkSegmentationSupportEnabled() && oc.IsPrimaryNetwork() {
 		if err := oc.gatewayTopologyFactory.NewJoinSwitch(clusterRouter, oc.GetNetInfo(), oc.ovnClusterLRPToJoinIfAddrs); err != nil {
