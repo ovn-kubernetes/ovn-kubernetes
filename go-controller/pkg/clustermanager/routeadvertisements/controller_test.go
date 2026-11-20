@@ -6078,6 +6078,26 @@ func TestSharedNADRetainsBothAdvertisements(t *testing.T) {
 	checkEvent(egressOnly, nad)
 }
 
+func TestNADReplacementPreservesOtherUpdates(t *testing.T) {
+	g := gomega.NewWithT(t)
+	blue := &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: "blue", Name: "blue", UID: "original"}}
+	green := &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: "green", Name: "green", UID: "green"}}
+	selected := []*nadtypes.NetworkAttachmentDefinition{blue, green}
+
+	replacement := blue.DeepCopy()
+	replacement.UID = "replacement"
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	g.Expect(indexer.Add(replacement)).To(gomega.Succeed(), "cache the replacement for blue")
+	g.Expect(indexer.Add(green)).To(gomega.Succeed(), "cache the unchanged green NAD")
+	c := Controller{nadLister: nadlisters.NewNetworkAttachmentDefinitionLister(indexer)}
+
+	updates, err := c.getNADUpdates("west", &util.RouteAdvertisementsIntent{TargetVRF: "red"}, selected)
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("blue/blue")), "retry selection against the replacement")
+	g.Expect(updates).To(gomega.HaveLen(1), "only the unchanged NAD should receive a patch")
+	g.Expect(updates[0].nad).To(gomega.Equal(green), "the replacement must not inherit west's selection")
+	g.Expect(updates[0].annotations[types.OvnRouteAdvertisementsIntentKey]).To(gomega.MatchJSON(`{"west":{"targetVRF":"red"}}`), "retain west's intent for green")
+}
+
 func TestController_rejectedUpdateWithdrawsConfigurations(t *testing.T) {
 	g := gomega.NewWithT(t)
 	ctx := context.Background()
