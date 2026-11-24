@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
@@ -34,6 +36,7 @@ import (
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	"k8s.io/kubernetes/test/e2e/framework/skipper"
+	utilnet "k8s.io/utils/net"
 )
 
 const (
@@ -79,6 +82,7 @@ func getContainerName(template string, port uint16) string {
 // test.
 type gatewayTestIPs struct {
 	gatewayIPs []string
+	nodeName   string
 	srcPodIP   string
 	nodeIP     string
 	targetIPs  []string
@@ -157,6 +161,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 						skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 					}
+					addresses.waitForGatewayIPv6Bindings(f, gwContainers)
 					createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, false, addresses.gatewayIPs)
 
 					ginkgo.By(fmt.Sprintf("Verifying connectivity to the pod [%s] from external gateways", addresses.srcPodIP))
@@ -225,6 +230,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 						skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 					}
+					addresses.waitForGatewayIPv6Bindings(f, gwContainers)
 					createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, false, addresses.gatewayIPs)
 
 					for _, container := range gwContainers {
@@ -280,6 +286,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 						skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 					}
+					addresses.waitForGatewayIPv6Bindings(f, gwContainers)
 					createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, false, addresses.gatewayIPs)
 
 					ginkgo.By("Checking Ingress connectivity from gateways")
@@ -362,7 +369,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					ginkgo.By("Sending layer 2 advertisement from external gateway")
 					time.Sleep(1 * time.Second)
 
-					if IsIPv6Cluster(f.ClientSet) {
+					if utilnet.IsIPv6String(addresses.srcPodIP) {
 						_, err = infraprovider.Get().ExecExternalContainerCommand(gateway, []string{"ndptool", "-t", "na", "-U",
 							"-i", infraprovider.Get().ExternalContainerPrimaryInterfaceName(), "-T", gatewayContainerNetworkInfo.IPv6, "send"})
 					} else {
@@ -456,6 +463,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 				if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 					skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 				}
+				addresses.waitForGatewayIPv6Bindings(f, gwContainers)
 				createAPBExternalRouteCRWithStaticHop(defaultPolicyName, f.Namespace.Name, false, addresses.gatewayIPs...)
 
 				ginkgo.By("Verifying connectivity to the pod from external gateways")
@@ -519,6 +527,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 				if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 					skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 				}
+				addresses.waitForGatewayIPv6Bindings(f, gwContainers)
 				createAPBExternalRouteCRWithStaticHop(defaultPolicyName, f.Namespace.Name, false, addresses.gatewayIPs...)
 
 				for _, container := range gwContainers {
@@ -846,6 +855,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 						if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 							skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 						}
+						addresses.waitForGatewayIPv6Bindings(f, gwContainers)
 						createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, true, addresses.gatewayIPs)
 
 						ginkgo.By("Verifying connectivity to the pod from external gateways")
@@ -934,6 +944,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 						if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 							skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 						}
+						addresses.waitForGatewayIPv6Bindings(f, gwContainers)
 						createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, true, addresses.gatewayIPs)
 
 						for _, gwContainer := range gwContainers {
@@ -1057,6 +1068,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 						skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 					}
+					addresses.waitForGatewayIPv6Bindings(f, gwContainers)
 					createAPBExternalRouteCRWithStaticHop(defaultPolicyName, f.Namespace.Name, true, addresses.gatewayIPs...)
 
 					for _, gwContainer := range gwContainers {
@@ -1150,6 +1162,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 						skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 					}
+					addresses.waitForGatewayIPv6Bindings(f, gwContainers)
 					createAPBExternalRouteCRWithStaticHop(defaultPolicyName, f.Namespace.Name, true, addresses.gatewayIPs...)
 
 					for _, gwContainer := range gwContainers {
@@ -1451,6 +1464,7 @@ func setupGatewayContainers(f *framework.Framework, providerCtx infraapi.Context
 			setupListenersOrDie(gwContainer, addressesv6.targetIPs[0])
 		}
 	}
+	addressesv6.nodeName = node.Name
 	if setupBFD {
 		for _, gwContainer := range gwContainers {
 			setupBFDOnExternalContainer(network, gwContainer, nodes.Items)
@@ -1458,6 +1472,124 @@ func setupGatewayContainers(f *framework.Framework, providerCtx infraapi.Context
 	}
 
 	return gwContainers, addressesv4, addressesv6
+}
+
+// Readiness belongs to the selected family, rather than dual-stack setup.
+func (addresses gatewayTestIPs) waitForGatewayIPv6Bindings(f *framework.Framework, gateways []infraapi.ExternalContainer) {
+	if net.ParseIP(addresses.srcPodIP).To4() != nil || gateways[0].Network.Name() == "host" {
+		return
+	}
+	advertiseGatewayIPv6Bindings(f, addresses.nodeName, gateways[0].Network, gateways)
+}
+
+// advertiseGatewayIPv6Bindings replaces neighbors left by earlier containers
+// reusing these addresses. Prime solicited discovery before checking OVN itself,
+// since unsolicited advertisements may not create a missing MAC binding.
+func advertiseGatewayIPv6Bindings(f *framework.Framework, nodeName string, network infraapi.Network, gateways []infraapi.ExternalContainer) {
+	ginkgo.By("Resolving external gateway IPv6 neighbors and waiting for OVN MAC bindings")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	node, err := f.ClientSet.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	cancel()
+	framework.ExpectNoError(err, "failed to get source node %s", nodeName)
+	gatewayConfig, err := util.ParseNodeL3GatewayAnnotation(node)
+	framework.ExpectNoError(err, "failed to parse source node gateway configuration")
+	port := types.GWRouterToExtSwitchPrefix + types.GWRouterPrefix + nodeName
+	nodeGatewayIPs := gatewayConfig.IPAddresses
+	if gatewayConfig.EgressGWInterfaceID != "" {
+		port = types.EgressGWSwitchPrefix + port
+		nodeGatewayIPs = gatewayConfig.EgressGWIPAddresses
+	}
+	var nodeGatewayIPv6 string
+	for _, address := range nodeGatewayIPs {
+		if address.IP.To4() == nil && address.IP.IsGlobalUnicast() {
+			nodeGatewayIPv6 = address.IP.String()
+			break
+		}
+	}
+	gomega.Expect(nodeGatewayIPv6).NotTo(gomega.BeEmpty(), "missing global IPv6 address for router port %s", port)
+
+	ns := deploymentconfig.Get().OVNKubernetesNamespace()
+	ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
+	pods, err := f.ClientSet.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	cancel()
+	framework.ExpectNoError(err, "failed to locate OVN database for source node %s", nodeName)
+	type database struct{ pod, container string }
+	var databases []database
+	for _, pod := range pods.Items {
+		if pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		// Interconnect keeps the source gateway router in its node's database;
+		// centralized deployments put it in the dedicated database pods instead.
+		if !(pod.Labels["app"] == "ovnkube-node" && pod.Spec.NodeName == nodeName || pod.Labels["ovn-db-pod"] == "true") {
+			continue
+		}
+		db := database{pod: pod.Name}
+		for _, container := range pod.Spec.Containers {
+			if container.Name == "sbdb" || container.Name == "sb-ovsdb" {
+				db.container = container.Name
+				break
+			}
+		}
+		// In interconnect only query this node's database, even when all node
+		// pods also carry the ovn-db-pod label.
+		if pod.Labels["app"] == "ovnkube-node" && pod.Spec.NodeName != nodeName {
+			continue
+		}
+		databases = append(databases, db)
+	}
+	gomega.Expect(databases).NotTo(gomega.BeEmpty(), "no OVN database found for source node %s", nodeName)
+	for _, gateway := range gateways {
+		info, err := infraprovider.Get().GetExternalContainerNetworkInterface(gateway, network)
+		framework.ExpectNoError(err, "failed to inspect gateway %s", gateway.Name)
+		gomega.Expect(info.IPv6).NotTo(gomega.BeEmpty(), "missing global IPv6 address for gateway %s", gateway.Name)
+		gomega.Expect(info.MAC).NotTo(gomega.BeEmpty(), "missing MAC address for gateway %s", gateway.Name)
+		deadline := time.Now().Add(time.Minute)
+		gomega.Eventually(func() error {
+			_, err := infraprovider.Get().ExecExternalContainerCommand(gateway, []string{"ndptool", "-t", "na", "-U", "-i", infraprovider.Get().ExternalContainerPrimaryInterfaceName(), "-T", info.IPv6, "send"})
+			if err != nil {
+				return fmt.Errorf("advertise %s on %s: %w", info.IPv6, gateway.Name, err)
+			}
+			// Discard only this gateway's cached next hop so each attempt sends
+			// NDP from its global address. Echo traffic to the router triggers
+			// return-path discovery when OVN has no binding for this gateway.
+			_, err = infraprovider.Get().ExecExternalContainerCommand(gateway, []string{
+				"ip", "-6", "neigh", "flush", "to", nodeGatewayIPv6, "dev", infraprovider.Get().ExternalContainerPrimaryInterfaceName(),
+			})
+			if err != nil {
+				return fmt.Errorf("clear next-hop neighbor %s on %s: %w", nodeGatewayIPv6, gateway.Name, err)
+			}
+			probeOut, probeErr := infraprovider.Get().ExecExternalContainerCommand(gateway, []string{
+				"ping", "-6", "-I", info.IPv6, "-c", "1", "-W", "1", nodeGatewayIPv6,
+			})
+			// The binding is the readiness condition: an ICMP echo reply is not
+			// required if the solicited NDP exchange already populated it.
+			var observed []string
+			if probeErr != nil {
+				observed = append(observed, fmt.Sprintf("neighbor probe: %v (output %q)", probeErr, strings.TrimSpace(probeOut)))
+			}
+			for _, db := range databases {
+				args := []string{"exec", db.pod}
+				if db.container != "" {
+					args = append(args, "-c", db.container)
+				}
+				args = append(args, "--", "ovn-sbctl", "--timeout=5", "--bare", "--no-heading", "--columns=mac", "find", "MAC_Binding", "logical_port="+port, fmt.Sprintf("ip=%q", info.IPv6))
+				timer := time.NewTimer(time.Until(deadline))
+				out, err := e2ekubectl.NewKubectlCommand(ns, args...).WithTimeout(timer.C).Exec()
+				timer.Stop()
+				if err != nil {
+					observed = append(observed, fmt.Sprintf("%s: %v", db.pod, err))
+					continue
+				}
+				observed = append(observed, fmt.Sprintf("%s: %q", db.pod, strings.TrimSpace(out)))
+				if strings.EqualFold(strings.Trim(strings.TrimSpace(out), "\""), info.MAC) {
+					framework.Logf("OVN gateway IPv6 binding converged: node=%s ip=%s mac=%s database=%s", nodeName, info.IPv6, info.MAC, db.pod)
+					return nil
+				}
+			}
+			return fmt.Errorf("OVN gateway binding on %s for %s has not converged to %s: %v", nodeName, info.IPv6, info.MAC, observed)
+		}).WithTimeout(time.Minute).WithPolling(2 * time.Second).Should(gomega.Succeed())
+	}
 }
 
 func setupPolicyBasedGatewayPods(f *framework.Framework, nodes *corev1.NodeList, network infraapi.Network, pod1, pod2, ns string, cmd []string, addressesv4, addressesv6 gatewayTestIPs) []string {
