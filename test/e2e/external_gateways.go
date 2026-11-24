@@ -15,16 +15,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
-	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
-	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
-	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
-	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
-
 	"github.com/google/go-cmp/cmp"
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -34,6 +29,15 @@ import (
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	"k8s.io/kubernetes/test/e2e/framework/skipper"
+	utilnet "k8s.io/utils/net"
+
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
+	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
 )
 
 const (
@@ -353,7 +357,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					ginkgo.By("Sending layer 2 advertisement from external gateway")
 					time.Sleep(1 * time.Second)
 
-					if IsIPv6Cluster(f.ClientSet) {
+					if utilnet.IsIPv6String(addresses.srcPodIP) {
 						_, err = infraprovider.Get().ExecExternalContainerCommand(gateway, []string{"ndptool", "-t", "na", "-U",
 							"-i", infraprovider.Get().ExternalContainerPrimaryInterfaceName(), "-T", gatewayContainerNetworkInfo.IPv6, "send"})
 					} else {
@@ -1446,6 +1450,19 @@ func setupGatewayContainers(f *framework.Framework, providerCtx infraapi.Context
 			ginkgo.By(fmt.Sprintf("Adding a route from %s to the src pod (ipv6)", gwContainer.Name))
 			_, err = infraprovider.Get().ExecExternalContainerCommand(gwContainer, []string{"ip", "-6", "route", "add", addressesv6.srcPodIP, "via", addressesv6.nodeIP})
 			framework.ExpectNoError(err, "ipv6: failed to add the pod host route on the test container %s", gwContainer.Name)
+
+			if network.Name() != "host" {
+				ginkgo.By(fmt.Sprintf("Verifying IPv6 connectivity from gateway %s to node %s", gwContainer.Name, node.Name))
+				gomega.Eventually(func() error {
+					out, err := infraprovider.Get().ExecExternalContainerCommand(gwContainer, []string{
+						"ping", "-6", "-I", gwContainer.GetIPv6(), "-c", "1", "-W", "1", addressesv6.nodeIP,
+					})
+					if err != nil {
+						return fmt.Errorf("ping node %s (%s) from gateway %s using %s: %w; output: %s", node.Name, addressesv6.nodeIP, gwContainer.Name, gwContainer.GetIPv6(), err, out)
+					}
+					return nil
+				}).WithTimeout(time.Minute).WithPolling(2 * time.Second).Should(gomega.Succeed())
+			}
 
 			ginkgo.By("Setting up the listeners on the gateway (v6)")
 			setupListenersOrDie(gwContainer, addressesv6.targetIPs[0])
