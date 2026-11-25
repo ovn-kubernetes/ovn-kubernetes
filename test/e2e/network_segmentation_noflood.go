@@ -81,6 +81,10 @@ const (
 	// ~22s here, which is still far longer than an ARP round trip on kind.
 	noFloodTestAgeThreshold = 120
 
+	// noFloodAPICallTimeout bounds a single Kubernetes API request, so a
+	// stalled one cannot hold up the serial suite.
+	noFloodAPICallTimeout = 30 * time.Second
+
 	// Ceiling, not an expected wait. With noFloodTestAgeThreshold applied and
 	// the external container silenced first, a row goes stale within ~60s of
 	// the last refresh. The ceiling stays wide because ovn-kubernetes rewrites
@@ -392,12 +396,10 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 	feature.NetworkSegmentation, func() {
 
 		f := wrappedTestFramework("noflood-macbinding")
-		// Namespaces are created by hand in BeforeEach: the UDN ones need the
-		// primary-UDN label.
-		f.SkipNamespaceCreation = true
 
 		// The container is nested so that the framework's own BeforeEach -
-		// which populates f.ClientSet - runs before ours.
+		// which populates f.ClientSet and creates f.Namespace - runs before
+		// ours.
 		//
 		// Every spec builds its own fixture in BeforeEach and starts the traffic
 		// it asserts on, so each one can run on its own, selected by name, and
@@ -484,6 +486,16 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				}
 			}
 
+			// pingFrom starts sustained pings from the pod and registers a
+			// deferred stop, so the ping cannot outlive its spec even on
+			// failure.
+			pingFrom := func(namespace, podName string, ips []string) {
+				DeferCleanup(stopBackgroundPings, namespace, podName)
+				for _, ip := range ips {
+					startBackgroundPing(namespace, podName, ip, noFloodPingPidFile(ip))
+				}
+			}
+
 			// establishMirroredBindings starts sustained CDN-to-A and UDN-to-B
 			// pings and waits for each A/B IP to have the correct MAC on every
 			// expected gateway-router port. It leaves the pings running for
@@ -491,12 +503,8 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 			establishMirroredBindings := func() {
 				GinkgoHelper()
 				By("starting a sustained ping from the CDN pod to A and from the UDN pod to B")
-				for _, ip := range extAIPs {
-					startBackgroundPing(cdnNamespace, cdnPodName, ip, noFloodPingPidFile(ip))
-				}
-				for _, ip := range extBIPs {
-					startBackgroundPing(udnNamespace, udnPodName, ip, noFloodPingPidFile(ip))
-				}
+				pingFrom(cdnNamespace, cdnPodName, extAIPs)
+				pingFrom(udnNamespace, udnPodName, extBIPs)
 				By("waiting for A and B's MAC bindings on the expected gateway ports")
 				Eventually(func(g Gomega) {
 					for _, ip := range extAIPs {
@@ -570,16 +578,14 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				return name
 			}
 
+			// createNamespace creates a namespace the way the framework creates
+			// its own: with the framework's pod security labels, and registered
+			// for the framework to delete after the spec.
 			createNamespace := func(labels map[string]string) *v1.Namespace {
-				ns, err := cs.CoreV1().Namespaces().Create(context.TODO(), &v1.Namespace{
-					ObjectMeta: metav1.ObjectMeta{GenerateName: f.BaseName + "-", Labels: labels},
-				}, metav1.CreateOptions{})
+				ctx, cancel := context.WithTimeout(context.Background(), noFloodAPICallTimeout)
+				defer cancel()
+				ns, err := f.CreateNamespace(ctx, f.BaseName, labels)
 				Expect(err).NotTo(HaveOccurred(), "must create namespace")
-				DeferCleanup(func() {
-					// Wait, so the pod pings have stopped before the external
-					// containers are deleted and their IPs reused by the next spec.
-					deleteNamespaceAndWait(ns.Name)
-				})
 				return ns
 			}
 
@@ -657,12 +663,8 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				for i := range otherNodes {
 					purgeDynamicMACBindings(ovnkPodOnNode(otherNodes[i].Name), extIPs)
 				}
-				By("creating the CDN namespace and its client pod")
-				cdnNs := createNamespace(map[string]string{"e2e-framework": f.BaseName})
-				// The framework skipped namespace creation; give it one anyway so
-				// its per-spec hooks have something to work with.
-				f.Namespace = cdnNs
-				cdnNamespace = cdnNs.Name
+				By("using the framework's own namespace for the CDN and creating its client pod")
+				cdnNamespace = f.Namespace.Name
 				createPod(cdnNamespace, cdnPodName)
 
 				By("creating three primary CUDNs, one layer3 and two layer2")
@@ -729,9 +731,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 
 			It("mirrors the binding learned by the CDN gateway router to every UDN", func() {
 				By("starting a sustained ping from the CDN pod to external container A")
-				for _, ip := range extAIPs {
-					startBackgroundPing(cdnNamespace, cdnPodName, ip, noFloodPingPidFile(ip))
-				}
+				pingFrom(cdnNamespace, cdnPodName, extAIPs)
 				for _, ip := range extAIPs {
 					By(fmt.Sprintf("asserting %s is bound to %s on all %d gateway routers", ip, extAMAC, len(expectedPorts)))
 					Eventually(func(g Gomega) {
@@ -745,9 +745,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				// disabled the reply only reaches the CDN gateway router. The UDN
 				// can therefore only obtain the binding through the controller.
 				By("starting a sustained ping from the UDN pod to external container B")
-				for _, ip := range extBIPs {
-					startBackgroundPing(udnNamespace, udnPodName, ip, noFloodPingPidFile(ip))
-				}
+				pingFrom(udnNamespace, udnPodName, extBIPs)
 				for _, ip := range extBIPs {
 					By(fmt.Sprintf("asserting %s is bound to %s on all %d gateway routers", ip, extBMAC, len(expectedPorts)))
 					Eventually(func(g Gomega) {
@@ -1008,9 +1006,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 			It("converges every gateway router onto the new MAC when the external container changes it", func() {
 				// The ping keeps running so the gateway routers keep probing A.
 				By("starting a sustained ping from the CDN pod to external container A")
-				for _, ip := range extAIPs {
-					startBackgroundPing(cdnNamespace, cdnPodName, ip, noFloodPingPidFile(ip))
-				}
+				pingFrom(cdnNamespace, cdnPodName, extAIPs)
 				Eventually(func(g Gomega) {
 					for _, ip := range extAIPs {
 						expectMirroredEverywhere(g, ip, extAMAC, expectedPorts)
@@ -1044,9 +1040,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 
 			It("ages out the CDN-triggered binding on every gateway router once traffic stops", func() {
 				By("starting a sustained ping from the CDN pod to external container A")
-				for _, ip := range extAIPs {
-					startBackgroundPing(cdnNamespace, cdnPodName, ip, noFloodPingPidFile(ip))
-				}
+				pingFrom(cdnNamespace, cdnPodName, extAIPs)
 				Eventually(func(g Gomega) {
 					for _, ip := range extAIPs {
 						expectMirroredEverywhere(g, ip, extAMAC, expectedPorts)
@@ -1073,9 +1067,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 
 			It("ages out the UDN-triggered binding on every gateway router once traffic stops", func() {
 				By("starting a sustained ping from the UDN pod to external container B")
-				for _, ip := range extBIPs {
-					startBackgroundPing(udnNamespace, udnPodName, ip, noFloodPingPidFile(ip))
-				}
+				pingFrom(udnNamespace, udnPodName, extBIPs)
 				Eventually(func(g Gomega) {
 					for _, ip := range extBIPs {
 						expectMirroredEverywhere(g, ip, extBMAC, expectedPorts)
