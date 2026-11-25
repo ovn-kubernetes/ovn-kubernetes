@@ -5,7 +5,9 @@ package node
 
 import (
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -13,6 +15,8 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
+
+	"github.com/onsi/gomega"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
@@ -22,14 +26,16 @@ import (
 )
 
 type fakeNodeHandler struct {
-	netName        string
-	syncErr        error
-	reconcileErr   error
+	netName      string
+	syncErr      error
+	reconcileErr error
+	gatewaySyncs []string
+
+	mu             sync.Mutex
 	syncCalls      int
 	reconcileCalls int
 	deleteCalls    int
 	lastOldNode    *corev1.Node
-	gatewaySyncs   []string
 }
 
 func (f *fakeNodeHandler) GetNetworkName() string {
@@ -37,6 +43,8 @@ func (f *fakeNodeHandler) GetNetworkName() string {
 }
 
 func (f *fakeNodeHandler) ReconcileNode(oldNode *corev1.Node, newNode *corev1.Node, _, _ *NodeAnnotationState) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if oldNode != nil {
 		f.lastOldNode = oldNode.DeepCopy()
 	} else {
@@ -50,7 +58,15 @@ func (f *fakeNodeHandler) ReconcileNode(oldNode *corev1.Node, newNode *corev1.No
 	return f.reconcileErr
 }
 
+func (f *fakeNodeHandler) getReconcileCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reconcileCalls
+}
+
 func (f *fakeNodeHandler) SyncNodes(_ []*corev1.Node) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.syncCalls++
 	return f.syncErr
 }
@@ -453,6 +469,64 @@ func TestReconcileNodeRemoteNodeBecomesInactiveDeletes(t *testing.T) {
 	if c.nodeNeedsDeleteReconciliation(handler.netName, node.Name) {
 		t.Fatal("expected delete reconciliation marker to be cleared")
 	}
+}
+
+func TestReconcileNodeUnscopedKeyOnlyReconcilesChangedNetwork(t *testing.T) {
+	handlerA := &fakeNodeHandler{netName: "net-a"}
+	handlerB := &fakeNodeHandler{netName: "net-b"}
+	handlers := syncmap.NewSyncMap[NodeHandler]()
+	handlers.Store(handlerA.netName, handlerA)
+	handlers.Store(handlerB.netName, handlerB)
+
+	oldNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-a",
+			Annotations: map[string]string{
+				"k8s.ovn.org/node-subnets": `{"net-a":"10.1.0.0/24","net-b":"10.2.0.0/24"}`,
+			},
+		},
+	}
+	// Only net-a's subnet entry changes.
+	newNode := oldNode.DeepCopy()
+	newNode.Annotations["k8s.ovn.org/node-subnets"] = `{"net-a":"10.1.1.0/24","net-b":"10.2.0.0/24"}`
+
+	c := &NodeController{
+		networkManager:     networkmanager.Default().Interface(),
+		handlers:           handlers,
+		nodeReconciliation: map[string]map[string]bool{},
+		nodeActive: map[string]map[string]struct{}{
+			handlerA.netName: {"node-a": {}},
+			handlerB.netName: {"node-a": {}},
+		},
+		nodeCache: map[string]map[string]*corev1.Node{
+			handlerA.netName: {"node-a": oldNode.DeepCopy()},
+			handlerB.netName: {"node-a": oldNode.DeepCopy()},
+		},
+		annotationCache: NewNodeAnnotationCache(),
+	}
+	c.nodeLister = newNodeLister(t, newNode)
+	c.nodeController = controller.NewController("topology-test-node-controller", &controller.ControllerConfig[corev1.Node]{
+		Reconcile:   c.reconcileNode,
+		Threadiness: 1,
+		MaxAttempts: 1,
+	})
+	if err := controller.Start(c.nodeController); err != nil {
+		t.Fatalf("failed to start node controller: %v", err)
+	}
+	defer controller.Stop(c.nodeController)
+
+	g := gomega.NewWithT(t)
+
+	// Feed an unscoped node key, the same key shape delivered for a remote
+	// node event through the shared queue.
+	c.nodeController.Reconcile(scopedNodeQueueKey(newNode.Name, ""))
+
+	g.Eventually(handlerA.getReconcileCalls, 5*time.Second, 5*time.Millisecond).Should(gomega.Equal(1),
+		"expected net-a handler to run once")
+	// Give the (already satisfied) condition above time to settle, then make
+	// sure net-b stays untouched instead of racing a one-shot read.
+	g.Consistently(handlerB.getReconcileCalls, 200*time.Millisecond, 20*time.Millisecond).Should(gomega.Equal(0),
+		"expected net-b handler to not run")
 }
 
 func TestReconcileNodeDeleteCacheMissStillClearsState(t *testing.T) {
