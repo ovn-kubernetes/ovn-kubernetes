@@ -1308,6 +1308,15 @@ func NodeNetworkIDAnnotationChanged(oldNode, newNode *corev1.Node, netName strin
 	return oldNodeNetID != newNodeNetID
 }
 
+// NodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged returns true if the legacy
+// UDNLayer2NodeGRLRPTunnelIDAnnotation entry for netName doesn't match between
+// oldNode and newNode.
+func NodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged(oldNode, newNode *corev1.Node, netName string) bool {
+	oldTunnelID, _ := ParseUDNLayer2NodeGRLRPTunnelIDs(oldNode, netName)
+	newTunnelID, _ := ParseUDNLayer2NodeGRLRPTunnelIDs(newNode, netName)
+	return oldTunnelID != newTunnelID
+}
+
 func makeCIDRs(s ...string) (cidrs []netip.Prefix, err error) {
 	for _, cidrString := range s {
 		prefix, err := netip.ParsePrefix(cidrString)
