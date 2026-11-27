@@ -9,14 +9,19 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"slices"
+
+	nadlisters "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/listers/k8s.cni.cncf.io/v1"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/sets"
 	listers "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kubevirt"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
@@ -114,6 +119,8 @@ func InitPodAdmissionConditionOptions(fileName string) (podAdmissions []PodAdmis
 // users. Everyone else is only prevented from changing ovnkube-node annotations.
 type PodAdmission struct {
 	nodeLister        listers.NodeLister
+	nadLister         nadlisters.NetworkAttachmentDefinitionLister
+	nadSynced         cache.InformerSynced
 	annotations       map[string]checkPodAnnot
 	annotationKeys    sets.Set[string]
 	extraAllowedUsers sets.Set[string]
@@ -122,9 +129,14 @@ type PodAdmission struct {
 
 // NewPodAdmissionWebhook returns a PodAdmission protecting the ovnkube-node pod
 // annotations. extraAllowedUsers may change those annotations on any pod.
-func NewPodAdmissionWebhook(nodeLister listers.NodeLister, podAdmissions []PodAdmissionConditionOption, extraAllowedUsers ...string) *PodAdmission {
+// nadLister resolves the networks referenced by the pod network annotation, it
+// is nil when multi-network is disabled and those networks are not validated.
+// nadSynced reports whether the cache behind nadLister can be used yet.
+func NewPodAdmissionWebhook(nodeLister listers.NodeLister, nadLister nadlisters.NetworkAttachmentDefinitionLister, nadSynced cache.InformerSynced, podAdmissions []PodAdmissionConditionOption, extraAllowedUsers ...string) *PodAdmission {
 	return &PodAdmission{
 		nodeLister:        nodeLister,
+		nadLister:         nadLister,
+		nadSynced:         nadSynced,
 		annotations:       interconnectPodAnnotations,
 		annotationKeys:    sets.KeySet(interconnectPodAnnotations),
 		extraAllowedUsers: sets.New[string](extraAllowedUsers...),
@@ -192,6 +204,15 @@ func (p PodAdmission) ValidateUpdate(ctx context.Context, oldPod, newPod *corev1
 		nodeName = newPod.Spec.NodeName
 	}
 
+	// additional check for UDN entries in the ovnkube-node annotation, as interconnectPodAnnotations entry
+	// only checks the default network.
+	if _, changed := changes[types.OvnPodAnnotationName]; changed && isOVNKubeNode && p.nadLister != nil {
+		if err := p.checkNodeNetworkEntries(oldPod, newPod); err != nil {
+			return nil, fmt.Errorf("user: %q is not allowed to set %s on pod %q: %v",
+				req.UserInfo.Username, types.OvnPodAnnotationName, newPod.Name, err)
+		}
+	}
+
 	for _, key := range changedKeys {
 		if check := p.annotations[key]; check != nil {
 			if err := check(p.nodeLister, changes[key], newPod, nodeName); err != nil {
@@ -240,4 +261,69 @@ func (p PodAdmission) ValidateUpdate(ctx context.Context, oldPod, newPod *corev1
 	}
 
 	return nil, nil
+}
+
+// checkNodeNetworkEntries validates the entries of networks other than the
+// default one that ovnkube-node changes in the pod network annotation. Other
+// zones and cluster manager act on these entries, so a node must not be able
+// to claim addresses it was not given:
+//   - cluster manager allocates on layer2 networks and on localnet networks
+//     with IPAM, so ovnkube-node may not add, change or remove those entries.
+//   - layer3 entries, and localnet entries without IPAM or with DHCP IPAM,
+//     are written on the node and are not validated here.
+func (p PodAdmission) checkNodeNetworkEntries(oldPod, newPod *corev1.Pod) error {
+	// An unreadable old value marks every entry as changed.
+	oldNetworks, _ := util.UnmarshalPodAnnotationAllNetworks(oldPod.Annotations)
+	newNetworks, err := util.UnmarshalPodAnnotationAllNetworks(newPod.Annotations)
+	if err != nil {
+		return err
+	}
+	nadKeys := sets.KeySet(oldNetworks).Union(sets.KeySet(newNetworks))
+	nadKeys.Delete(types.DefaultNetworkName)
+	for _, nadKey := range sets.List(nadKeys) {
+		oldEntry, hadEntry := oldNetworks[nadKey]
+		newEntry, hasEntry := newNetworks[nadKey]
+		if hadEntry == hasEntry && reflect.DeepEqual(oldEntry, newEntry) {
+			continue
+		}
+		// The webhook starts serving before the NAD cache is synced.
+		if !p.nadSynced() {
+			return fmt.Errorf("the NetworkAttachmentDefinition cache is not synced yet")
+		}
+		// A pod attached to the same NAD more than once has indexed keys,
+		// "namespace/name/1" for the second attachment.
+		nadNamespacedName, _, err := util.GetNadFromIndexedNADKey(nadKey)
+		if err != nil {
+			return err
+		}
+		nadNamespace, nadName, err := cache.SplitMetaNamespaceKey(nadNamespacedName)
+		if err != nil {
+			return fmt.Errorf("invalid network key %q: %w", nadKey, err)
+		}
+		nad, err := p.nadLister.NetworkAttachmentDefinitions(nadNamespace).Get(nadName)
+		if err != nil {
+			return fmt.Errorf("failed to get NetworkAttachmentDefinition %s: %w", nadKey, err)
+		}
+		netConf, err := config.ParseNetConf([]byte(nad.Spec.Config))
+		if err != nil {
+			return fmt.Errorf("failed to parse NetworkAttachmentDefinition %s: %w", nadKey, err)
+		}
+		switch netConf.Topology {
+		case types.Layer2Topology:
+			return fmt.Errorf("the %s entry of layer2 network %q is allocated by cluster manager", nadKey, netConf.Name)
+		case types.LocalnetTopology:
+			if netConf.Subnets != "" && netConf.IPAM.Type != types.IPAMTypeDHCP {
+				return fmt.Errorf("the %s entry of localnet network %q is allocated by cluster manager", nadKey, netConf.Name)
+			}
+		case types.Layer3Topology:
+			// ovnkube-node allocates these entries and their IPs are not
+			// checked here. A compromised node can therefore write an IP
+			// outside its node subnet. Other zones do not route to it, but
+			// they do add it to the address sets that network policies
+			// match, which are built from this annotation.
+		default:
+			return fmt.Errorf("NetworkAttachmentDefinition %s does not define a user defined network", nadKey)
+		}
+	}
+	return nil
 }

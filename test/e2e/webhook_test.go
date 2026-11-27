@@ -5,7 +5,9 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -15,10 +17,17 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ktypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/kubernetes/test/e2e/framework"
+	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
+	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
+	utilnet "k8s.io/utils/net"
 
 	nadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 
+	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
 )
@@ -122,4 +131,123 @@ var _ = ginkgo.Describe("NAD network name admission", feature.NetworkSegmentatio
 		ginkgo.Entry("allows a name without a namespace prefix",
 			func(string) string { return "test-network" }, ""),
 	)
+})
+
+// These tests act as the ovnkube-node identity of a node, to check that a
+// compromised node cannot claim network allocations it was not given.
+var _ = ginkgo.Describe("Pod network annotation admission for ovnkube-node", func() {
+	f := wrappedTestFramework("pod-network-node-admission")
+
+	var (
+		nodes *corev1.NodeList
+		pod   *corev1.Pod
+	)
+
+	// patchAs sets the pod network annotation to podNetworks with the
+	// ovnkube-node identity of nodeName. The request is a dry run: admission
+	// decides on it, but the allocations of the running pod are never replaced.
+	patchAs := func(ctx context.Context, nodeName, podNetworks string) error {
+		config := rest.CopyConfig(f.ClientConfig())
+		config.Impersonate = rest.ImpersonationConfig{
+			UserName: "system:ovn-node:" + nodeName,
+			Groups:   []string{"system:ovn-nodes", "system:authenticated"},
+		}
+		nodeClient, err := kubernetes.NewForConfig(config)
+		framework.ExpectNoError(err, "create client for the ovnkube-node identity of %s", nodeName)
+		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]string{OvnPodAnnotationName: podNetworks}}})
+		framework.ExpectNoError(err, "marshal patch")
+		_, err = nodeClient.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, ktypes.MergePatchType, patch,
+			metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}}, "status")
+		return err
+	}
+	// podNetworks returns a pod network annotation with one entry, for the
+	// given network. Any other entry of the pod is removed by the patch.
+	podNetworks := func(network string, ip *net.IPNet, extra string) string {
+		return fmt.Sprintf(`{%q:{"ip_addresses":[%q],"mac_address":"0a:58:0a:80:00:05"%s}}`, network, ip.String(), extra)
+	}
+	// addressIn returns an address of the default network subnet of the node,
+	// in the IP family of the cluster's primary pod network.
+	addressIn := func(node *corev1.Node) *net.IPNet {
+		subnets, err := util.ParseNodeHostSubnetAnnotation(node, ovntypes.DefaultNetworkName)
+		framework.ExpectNoError(err, "parse the subnets of node %s", node.Name)
+		for _, subnet := range subnets {
+			if utilnet.IsIPv6CIDR(subnet) != IsIPv6Cluster(f.ClientSet) {
+				continue
+			}
+			ip := make(net.IP, len(subnet.IP))
+			copy(ip, subnet.IP)
+			ip[len(ip)-1] = 200
+			return &net.IPNet{IP: ip, Mask: subnet.Mask}
+		}
+		framework.Failf("node %s has no default network subnet of the expected IP family: %v", node.Name, subnets)
+		return nil
+	}
+
+	ginkgo.BeforeEach(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_, err := f.ClientSet.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "ovn-kubernetes-admission-webhook-pod", metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			ginkgo.Skip("requires the OVN pod admission webhook")
+		}
+		framework.ExpectNoError(err, "read OVN pod admission webhook configuration")
+
+		nodes, err = e2enode.GetBoundedReadySchedulableNodes(ctx, f.ClientSet, 2)
+		framework.ExpectNoError(err, "list nodes")
+		if len(nodes.Items) < 2 {
+			ginkgo.Skip("requires at least 2 nodes")
+		}
+		podSpec := e2epod.NewAgnhostPod(f.Namespace.Name, "annotation-test", nil, nil, nil)
+		podSpec.Spec.NodeName = nodes.Items[0].Name
+		pod = e2epod.NewPodClient(f).CreateSync(ctx, podSpec)
+	})
+
+	ginkgo.It("rejects default network addresses that do not belong to the node", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		podNode, otherNode := &nodes.Items[0], &nodes.Items[1]
+
+		ginkgo.By("claiming an address of another node's subnet as the pod's node")
+		forged := podNetworks(ovntypes.DefaultNetworkName, addressIn(otherNode), "")
+		err := patchAs(ctx, podNode.Name, forged)
+		gomega.Expect(err).To(gomega.HaveOccurred(), "an address of node %s must be rejected for a pod on node %s", otherNode.Name, podNode.Name)
+		gomega.Expect(err.Error()).To(gomega.ContainSubstring(fmt.Sprintf("does not belong to %s node", podNode.Name)))
+
+		ginkgo.By("changing the pod as another node")
+		err = patchAs(ctx, otherNode.Name, forged)
+		gomega.Expect(err).To(gomega.HaveOccurred(), "node %s must not change a pod on node %s", otherNode.Name, podNode.Name)
+		gomega.Expect(err.Error()).To(gomega.ContainSubstring("is not allowed to modify pods"))
+
+		ginkgo.By("setting an address of its own subnet as the pod's node")
+		framework.ExpectNoError(patchAs(ctx, podNode.Name, podNetworks(ovntypes.DefaultNetworkName, addressIn(podNode), "")), "an address of node %s must be admitted for its own pod", podNode.Name)
+	})
+
+	ginkgo.It("rejects entries of networks allocated by cluster manager", feature.NetworkSegmentation, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		podNode := &nodes.Items[0]
+
+		ginkgo.By("creating a layer2 network")
+		nads, err := nadclient.NewForConfig(f.ClientConfig())
+		framework.ExpectNoError(err, "create NAD client")
+		nad := generateNAD(newNetworkAttachmentConfig(networkAttachmentConfigParams{
+			name:      "layer2-network",
+			namespace: f.Namespace.Name,
+			topology:  "layer2",
+			cidr:      "10.200.0.0/16,fd00:200::/64",
+		}), f.ClientSet)
+		_, err = nads.NetworkAttachmentDefinitions(nad.Namespace).Create(ctx, nad, metav1.CreateOptions{})
+		framework.ExpectNoError(err, "create NAD %s/%s", nad.Namespace, nad.Name)
+
+		ginkgo.By("claiming an address and a tunnel key on that network as the pod's node")
+		forged := podNetworks(nad.Namespace+"/"+nad.Name,
+			&net.IPNet{IP: net.ParseIP("10.200.0.5"), Mask: net.CIDRMask(16, 32)}, `,"tunnel_id":5`)
+		// The webhook learns about the new NAD asynchronously.
+		gomega.Eventually(func() string {
+			if err := patchAs(ctx, podNode.Name, forged); err != nil {
+				return err.Error()
+			}
+			return "the forged entry was admitted"
+		}).WithTimeout(time.Minute).WithPolling(2 * time.Second).Should(gomega.ContainSubstring("is allocated by cluster manager"))
+	})
 })
