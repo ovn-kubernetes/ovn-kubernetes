@@ -15,7 +15,10 @@ import (
 	"syscall"
 	"time"
 
+	nadclientset "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned"
 	nadscheme "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/scheme"
+	nadinformers "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/informers/externalversions"
+	nadlisters "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/listers/k8s.cni.cncf.io/v1"
 	"golang.org/x/sys/unix"
 
 	"k8s.io/client-go/informers"
@@ -39,6 +42,7 @@ var logger = klog.NewKlogr()
 // Config contains configuration for the webhook server
 type Config struct {
 	EnableHybridOverlay     bool
+	EnableMultiNetwork      bool
 	ExtraAllowedUsers       []string
 	CSRAcceptanceConditions []csrapprover.CSRAcceptanceCondition
 	PodAdmissionConditions  []ovnwebhook.PodAdmissionConditionOption
@@ -101,9 +105,37 @@ func Run(ctx context.Context, restCfg *rest.Config, config Config) error {
 	}
 
 	nodeLister := listers.NewNodeLister(nodeInformer.GetIndexer())
+
+	// The NAD CRD is only installed with multi-network. Without it there are
+	// no user defined networks, and the pod webhook does not validate them.
+	var nadLister nadlisters.NetworkAttachmentDefinitionLister
+	var nadSynced cache.InformerSynced
+	if config.EnableMultiNetwork {
+		nadClient, err := nadclientset.NewForConfig(restCfg)
+		if err != nil {
+			return fmt.Errorf("error creating NetworkAttachmentDefinition clientset: %v", err)
+		}
+		nadInformerFactory := nadinformers.NewSharedInformerFactory(nadClient, 10*time.Minute)
+		nadInformer := nadInformerFactory.K8sCniCncfIo().V1().NetworkAttachmentDefinitions()
+		nadLister = nadInformer.Lister()
+		nadSynced = nadInformer.Informer().HasSynced
+		nadInformerFactory.Start(stopCh)
+		// Do not wait for this cache before serving. If the NAD CRD is
+		// installed later, the server would not start, and the API server
+		// would reject every node and pod update in the meantime. Until the
+		// cache is synced the pod webhook only rejects ovnkube-node changes
+		// to user defined network entries of the pod network annotation.
+		go func() {
+			klog.Infof("Waiting for the NetworkAttachmentDefinition cache to sync")
+			if cache.WaitForCacheSync(ctx.Done(), nadSynced) {
+				klog.Infof("NetworkAttachmentDefinition cache synced")
+			}
+		}()
+	}
+
 	podWebhook := admission.WithValidator(
 		scheme.Scheme,
-		ovnwebhook.NewPodAdmissionWebhook(nodeLister, config.PodAdmissionConditions, config.ExtraAllowedUsers...),
+		ovnwebhook.NewPodAdmissionWebhook(nodeLister, nadLister, nadSynced, config.PodAdmissionConditions, config.ExtraAllowedUsers...),
 	).WithRecoverPanic(true)
 	podHandler, err := admission.StandaloneWebhook(
 		podWebhook,
