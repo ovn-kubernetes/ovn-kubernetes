@@ -5816,6 +5816,10 @@ the UDN pod using the <code>open-default-ports</code> annotation:
 </code></pre></div>
 which means we open up allow ACLs and nftrules to allow traffic
 to reach at those ports.<p></p>
+<p>If the annotation is invalid, for example an unknown protocol, a missing
+port or a null entry, none of its ports are opened and a warning event is
+reported on the pod. A pod created with an invalid annotation does not
+start until the annotation is fixed.</p>
 <h4 id="locating-the-kubelet-cgroup">Locating the kubelet cgroup<a class="headerlink" href="#locating-the-kubelet-cgroup" title="Permanent link">¶</a></h4>
 <p>The rule above matches traffic by the cgroup kubelet runs in, so that
 cgroup has to be known. By default ovnkube-node looks for a
