@@ -86,21 +86,22 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 	}
 	type testData struct {
 		testVirtLauncherPod
-		migrationTarget      testMigrationTarget
-		localNode            string
-		ipv4                 bool
-		ipv6                 bool
-		replaceNode          string
-		dnsServiceIPs        []string
-		lrpNetworks          []string
-		dhcpv4               []testDHCPOptions
-		dhcpv6               []testDHCPOptions
-		policies             []testPolicy
-		staticRoutes         []testStaticRoute
-		expectedDhcpv4       []testDHCPOptions
-		expectedDhcpv6       []testDHCPOptions
-		expectedPolicies     []testPolicy
-		expectedStaticRoutes []testStaticRoute
+		migrationTarget       testMigrationTarget
+		localNode             string
+		ipv4                  bool
+		ipv6                  bool
+		replaceNode           string
+		dnsServiceIPs         []string
+		lrpNetworks           []string
+		dhcpv4                []testDHCPOptions
+		dhcpv6                []testDHCPOptions
+		policies              []testPolicy
+		staticRoutes          []testStaticRoute
+		expectedDhcpv4        []testDHCPOptions
+		expectedDhcpv6        []testDHCPOptions
+		expectedPolicies      []testPolicy
+		expectedStaticRoutes  []testStaticRoute
+		liveMigrationDisabled bool
 	}
 	type testNode struct {
 		nodeID                string
@@ -702,6 +703,7 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 
 			config.IPv4Mode = t.ipv4
 			config.IPv6Mode = t.ipv6
+			config.OVNKubernetesFeature.DisableKubevirtLiveMigration = t.liveMigrationDisabled
 
 			if t.testVirtLauncherPod.vmName != "" {
 				initVirtLauncherPod(&t.testVirtLauncherPod)
@@ -839,6 +841,30 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 							Should(Equal(*virtLauncherPodToCreate.updatePhase), "should be in the updated phase")
 
 					}
+				}
+
+				if t.liveMigrationDisabled {
+					// The target is handled as a regular pod: it gets addresses of
+					// its own node and not the addresses of the VM it claims.
+					targetNode := nodeByName[t.migrationTarget.nodeName]
+					targetSubnets := testing.MustParseIPNets(targetNode.subnetIPv4, targetNode.subnetIPv6)
+					Eventually(func(g Gomega) {
+						pod, err := fakeOvn.fakeClient.KubeClient.CoreV1().Pods(t.namespace).Get(context.TODO(), podToCreate.Name, metav1.GetOptions{})
+						g.Expect(err).NotTo(HaveOccurred())
+						podAnnotation, err := util.UnmarshalPodAnnotation(pod.Annotations, ovntypes.DefaultNetworkName)
+						g.Expect(err).NotTo(HaveOccurred())
+						if t.ipv4 {
+							g.Expect(util.MatchFirstIPNetFamily(false, podAnnotation.IPs)).Error().NotTo(HaveOccurred())
+						}
+						if t.ipv6 {
+							g.Expect(util.MatchFirstIPNetFamily(true, podAnnotation.IPs)).Error().NotTo(HaveOccurred())
+						}
+						for _, ip := range podAnnotation.IPs {
+							g.Expect(util.IsContainedInAnyCIDR(ip, targetSubnets...)).To(BeTrue(),
+								"address %s should belong to node %s", ip, t.migrationTarget.nodeName)
+						}
+					}).WithTimeout(time.Minute).WithPolling(time.Second).Should(Succeed())
+					return nil
 				}
 
 				expectedOVN := []libovsdb.TestData{}
@@ -1140,6 +1166,25 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 						externalIDs: map[string]string{},
 					},
 				},
+			}),
+			Entry("for pre-copy live migration at local zone with live migration disabled", testData{
+				ipv4:          true,
+				ipv6:          true,
+				localNode:     node2,
+				lrpNetworks:   []string{nodeByName[node1].lrpNetworkIPv4, nodeByName[node1].lrpNetworkIPv6},
+				dnsServiceIPs: []string{dnsServiceIPv4, dnsServiceIPv6},
+				testVirtLauncherPod: testVirtLauncherPod{
+					suffix: "1",
+					testPod: testPod{
+						nodeName: node1,
+					},
+					vmName: vm1,
+				},
+				migrationTarget: testMigrationTarget{
+					lrpNetworks:         []string{nodeByName[node2].lrpNetworkIPv4, nodeByName[node2].lrpNetworkIPv6},
+					testVirtLauncherPod: virtLauncher2(node2, vm1),
+				},
+				liveMigrationDisabled: true,
 			}),
 			Entry("for pre-copy live migration between zones that do not own the original subnet", testData{
 				ipv4:          true,
