@@ -557,6 +557,12 @@ type OVNKubernetesFeatureConfig struct {
 	EnableObservability             bool `gcfg:"enable-observability"`
 	EnableNetworkQoS                bool `gcfg:"enable-network-qos"`
 	AllowICMPNetworkPolicy          bool `gcfg:"allow-icmp-network-policy"`
+	// DisableKubevirtLiveMigration turns off KubeVirt live migration on all
+	// networks. A migration is recognized from pod annotations and labels, so
+	// anyone who can create pods in a namespace can claim to be the migration
+	// target of a VM in that namespace.
+	DisableKubevirtLiveMigration bool `gcfg:"disable-kubevirt-live-migration"`
+
 	// This feature requires a kernel fix https://github.com/torvalds/linux/commit/7f3287db654395f9c5ddd246325ff7889f550286
 	// to work on a kind cluster. Flag allows to disable it for current CI, will be turned on when github runners have this fix.
 	AdvertisedUDNIsolationMode string `gcfg:"advertised-udn-isolation-mode"`
@@ -1376,6 +1382,14 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Usage:       "Use the persistent ips feature for virtualization with ovn-kubernetes.",
 		Destination: &cliConfig.OVNKubernetesFeature.EnablePersistentIPs,
 		Value:       OVNKubernetesFeature.EnablePersistentIPs,
+	},
+	&cli.BoolFlag{
+		Name: "disable-kubevirt-live-migration",
+		Usage: "Disable KubeVirt live migration on the default network and on user defined networks. " +
+			"The pods of a virtual machine are then handled as regular pods: no pod is treated as a " +
+			"migration source or target.",
+		Destination: &cliConfig.OVNKubernetesFeature.DisableKubevirtLiveMigration,
+		Value:       OVNKubernetesFeature.DisableKubevirtLiveMigration,
 	},
 	&cli.BoolFlag{
 		Name:        "enable-dns-name-resolver",
