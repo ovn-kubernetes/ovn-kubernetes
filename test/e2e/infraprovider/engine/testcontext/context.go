@@ -12,7 +12,8 @@ import (
 
 type TestContext struct {
 	sync.Mutex
-	cleanUpFns []func() error
+	cleanUpFns                     []func() error
+	retainedExternalContainerPorts map[uint16]struct{}
 }
 
 func (c *TestContext) AddCleanUpFn(cleanUpFn func() error) {
@@ -23,6 +24,27 @@ func (c *TestContext) AddCleanUpFn(cleanUpFn func() error) {
 
 func (c *TestContext) addCleanUpFn(cleanUpFn func() error) {
 	c.cleanUpFns = append(c.cleanUpFns, cleanUpFn)
+}
+
+func (c *TestContext) AddExternalContainerPortCleanUpFn(port uint16, cleanUpFn func() error) {
+	c.AddCleanUpFn(func() error {
+		// CleanUp invokes cleanup functions while holding c's lock.
+		_, retained := c.retainedExternalContainerPorts[port]
+		if retained {
+			return nil
+		}
+		return cleanUpFn()
+	})
+}
+
+// RetainExternalContainerPort keeps the reservation when its listener could
+// not be removed, preventing another test from allocating the bound port. It
+// must be called from a cleanup function because CleanUp already holds c's lock.
+func (c *TestContext) RetainExternalContainerPort(port uint16) {
+	if c.retainedExternalContainerPorts == nil {
+		c.retainedExternalContainerPorts = map[uint16]struct{}{}
+	}
+	c.retainedExternalContainerPorts[port] = struct{}{}
 }
 
 func (c *TestContext) CleanUp() error {
