@@ -2457,6 +2457,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#manually-created-networkattachmentdefinitions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Manually created NetworkAttachmentDefinitions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#performancescale-optimizations-for-udn" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5131,6 +5142,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#manually-created-networkattachmentdefinitions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Manually created NetworkAttachmentDefinitions
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#performancescale-optimizations-for-udn" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5399,6 +5421,83 @@ underlying implementation detail and reuse the user-defined network
 controllers. Note that changing the feature configuration does not remove
 existing CRs in the cluster.</p>
 <p>Always check the dependencies on the <a href="../../requirements/">Requirements page</a></p>
+<h2 id="manually-created-networkattachmentdefinitions">Manually created NetworkAttachmentDefinitions<a class="headerlink" href="#manually-created-networkattachmentdefinitions" title="Permanent link">¶</a></h2>
+<p>OVN-Kubernetes identifies a network by the <code>name</code> in the NAD's CNI
+configuration, not by the NAD object. NADs that carry the same network name
+are attachments to the same network. The controllers generate these names for
+user defined networks:</p>
+<table>
+<thead>
+<tr>
+<th>Resource</th>
+<th>Network name</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>UserDefinedNetwork</code></td>
+<td><code>&lt;namespace&gt;_&lt;name&gt;</code></td>
+</tr>
+<tr>
+<td><code>ClusterUserDefinedNetwork</code></td>
+<td><code>cluster_udn_&lt;name&gt;</code></td>
+</tr>
+</tbody>
+</table>
+<p>A NAD written by hand can use any network name. Without a restriction, a user
+who can create NADs in their own namespace could name one after another
+tenant's network and attach pods to it, or conflict with that network's
+configuration. When user defined networks are enabled, manually created NADs
+therefore have to be kept out of these names.</p>
+<p>The <code>ovn-kubernetes-admission-webhook-nad</code> webhook enforces this on creation
+and on updates of NADs with <code>"type": "ovn-k8s-cni-overlay"</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Network name in the NAD</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Starts with <code>cluster_udn_</code></td>
+<td>Rejected, create a <code>ClusterUserDefinedNetwork</code> instead</td>
+</tr>
+<tr>
+<td><code>&lt;namespace&gt;_&lt;name&gt;</code> with a namespace other than the NAD's own</td>
+<td>Rejected</td>
+</tr>
+<tr>
+<td><code>&lt;namespace&gt;_&lt;name&gt;</code> with the NAD's own namespace</td>
+<td>Allowed</td>
+</tr>
+<tr>
+<td>No <code>_</code> in the name</td>
+<td>Allowed</td>
+</tr>
+</tbody>
+</table>
+<p>Cluster manager is exempt, as it creates the NADs for user defined networks.
+NADs of other CNI plugins are not checked. An update that leaves <code>spec.config</code>
+unchanged is always allowed, so labels and annotations of an existing NAD can
+still be edited.</p>
+<p>The webhook is served by <code>ovnkube-identity</code> and is installed when both Helm
+values are set:</p>
+<div class="highlight"><pre><span></span><code><span class="nt">global</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">enableOvnKubeIdentity</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">  </span><span class="nt">secureNADNames</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span><span class="w">   </span><span class="c1"># default</span>
+</code></pre></div>
+<p>Keep <code>secureNADNames</code> enabled on clusters where users other than cluster
+administrators can create NADs. Things to be aware of:</p>
+<ul>
+<li>The webhook uses <code>failurePolicy: Fail</code>. While <code>ovnkube-identity</code> is
+  unavailable, OVN-Kubernetes NADs cannot be created or have their
+  configuration changed.</li>
+<li>Deployments without <code>ovnkube-identity</code>, such as DPU deployments, are not
+  protected. Restrict who can create NADs with RBAC there.</li>
+<li>Only admission requests are checked. NADs that already use a reserved name
+  are not removed, but their configuration can no longer be changed.</li>
+</ul>
 <h2 id="performancescale-optimizations-for-udn">Performance/Scale Optimizations for UDN<a class="headerlink" href="#performancescale-optimizations-for-udn" title="Permanent link">¶</a></h2>
 <p>UDN scale is currently constrained to a couple of hundred UDNs when every UDN is
 rendered on every node in the cluster. If you need to scale beyond that, use the

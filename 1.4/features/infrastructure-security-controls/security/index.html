@@ -2974,6 +2974,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#reserved-network-names" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reserved network names
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#per-node-security" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4831,6 +4842,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#reserved-network-names" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Reserved network names
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#per-node-security" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4898,6 +4920,19 @@ extend admission coverage. Self-pod exclusions must not bypass validation when
 either the old or new pod contains a protected annotation.</p>
 <p>The checks apply to admission requests; they do not retroactively validate
 annotations on existing pods.</p>
+<h2 id="reserved-network-names">Reserved network names<a class="headerlink" href="#reserved-network-names" title="Permanent link">¶</a></h2>
+<p>OVN-Kubernetes identifies a network by the name in a
+NetworkAttachmentDefinition's CNI configuration. The names generated for
+<code>UserDefinedNetwork</code> and <code>ClusterUserDefinedNetwork</code> resources are reserved:
+the NAD admission webhook rejects manually created OVN-Kubernetes NADs that
+use the name of a cluster network or of a network in another namespace. An
+admission policy also permits only cluster manager to write the
+<code>k8s.ovn.org/network-name</code>, <code>k8s.ovn.org/network-id</code> and
+<code>k8s.ovn.org/tunnel-keys</code> NAD annotations.</p>
+<p>The webhook requires <code>ovnkube-identity</code> and the <code>global.secureNADNames</code> Helm
+value, which is enabled by default. See
+<a href="../../user-defined-networks/user-defined-networks/#manually-created-networkattachmentdefinitions">Manually created NetworkAttachmentDefinitions</a>
+for the rules and limitations.</p>
 <h2 id="per-node-security">Per-node security<a class="headerlink" href="#per-node-security" title="Permanent link">¶</a></h2>
 <p><a href="../node-identity/">Node identity</a> gives each <code>ovnkube-node</code> a distinct client
 certificate and restricts its annotation writes to its own node and pods hosted
