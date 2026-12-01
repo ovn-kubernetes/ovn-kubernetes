@@ -1579,7 +1579,25 @@ spec:
 					containerCmd = fmt.Sprintf("echo 'echo %s' | nc -w2 -u -p %s %s %d", payload, sourcePort, serverNodeIP, udpPort)
 				}
 				framework.Logf("Running %v", containerCmd)
-				stdout, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"/bin/sh", "-c", containerCmd})
+				var stdout string
+				if sourcePort == "" {
+					// EndpointSlice readiness does not guarantee that OVN has programmed the NodePort.
+					// Wait only for the baseline response; the fragmented probe remains single-shot.
+					var probeErr error
+					err = wait.PollImmediate(2*time.Second, 30*time.Second, func() (bool, error) {
+						stdout, probeErr = infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"/bin/sh", "-c", containerCmd})
+						if probeErr != nil {
+							framework.Logf("Baseline NodePort probe failed, retrying: %v", probeErr)
+							return false, nil
+						}
+						return stdout == payload, nil
+					})
+					if err != nil {
+						err = fmt.Errorf("waiting for baseline NodePort response: %w (final stdout: %q, final probe error: %v)", err, stdout, probeErr)
+					}
+				} else {
+					stdout, err = infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"/bin/sh", "-c", containerCmd})
+				}
 				framework.ExpectNoError(err, "sending echo request failed: %v", err)
 
 				ginkgo.By("Checking that the service received the request and replied")
