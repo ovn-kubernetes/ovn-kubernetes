@@ -72,6 +72,8 @@ spec:
             value: {{ default 4 .Values.logLevel | quote }}
           - name: OVN_HYBRID_OVERLAY_ENABLE
             value: {{ default "" .Values.global.enableHybridOverlay | quote }}
+          - name: OVN_DISABLE_KUBEVIRT_LIVE_MIGRATION
+            value: {{ default "" .Values.global.disableKubevirtLiveMigration | quote }}
       volumes:
         - name: webhook-cert
           secret:

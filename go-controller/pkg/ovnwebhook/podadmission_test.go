@@ -20,6 +20,7 @@ import (
 	listersv1 "k8s.io/client-go/listers/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
@@ -52,6 +53,8 @@ func TestPodAdmission_ValidateUpdate(t *testing.T) {
 		oldObj      *corev1.Pod
 		newObj      *corev1.Pod
 		expectedErr error
+		// liveMigrationDisabled sets the disable-kubevirt-live-migration flag
+		liveMigrationDisabled bool
 	}{
 		{
 			name: "allow if user is not ovnkube-node and doesn't modify ovnkube-node annotations",
@@ -278,6 +281,37 @@ func TestPodAdmission_ValidateUpdate(t *testing.T) {
 				},
 				Spec: corev1.PodSpec{NodeName: nodeName},
 			},
+		},
+		{
+			name: "ovnkube-node cannot use an IP that belongs to a different node in kubevirt live-migration when live migration is disabled",
+			node: &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        nodeName,
+					Annotations: map[string]string{"k8s.ovn.org/node-subnets": `{"default":"192.168.0.0/24"}`},
+				},
+			},
+			ctx: admission.NewContextWithRequest(context.TODO(), admission.Request{
+				AdmissionRequest: admv1.AdmissionRequest{UserInfo: authenticationv1.UserInfo{
+					Username: userName,
+				}},
+			}),
+			oldObj: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        podName,
+					Annotations: map[string]string{kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation: ""},
+				},
+				Spec: corev1.PodSpec{NodeName: nodeName},
+			},
+			newObj: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: podName,
+					Annotations: map[string]string{types.OvnPodAnnotationName: `{"default":{"ip_addresses":["10.10.10.10/24"],"mac_address":"0a:58:0a:80:00:05"}}`,
+						kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation: ""},
+				},
+				Spec: corev1.PodSpec{NodeName: nodeName},
+			},
+			liveMigrationDisabled: true,
+			expectedErr:           fmt.Errorf("user: %q is not allowed to set %s on pod %q: 10.10.10.10/24 does not belong to %s node", userName, types.OvnPodAnnotationName, podName, nodeName),
 		},
 		{
 			name: "ovnkube-node can modify DPUConnectionDetailsAnnot annotation on a pod",
@@ -558,6 +592,8 @@ func TestPodAdmission_ValidateUpdate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			config.OVNKubernetesFeature.DisableKubevirtLiveMigration = tt.liveMigrationDisabled
+			t.Cleanup(func() { config.OVNKubernetesFeature.DisableKubevirtLiveMigration = false })
 			padm := NewPodAdmissionWebhook(&fakeNodeLister{
 				nodes: map[string]*corev1.Node{tt.node.Name: tt.node},
 			}, []PodAdmissionConditionOption{

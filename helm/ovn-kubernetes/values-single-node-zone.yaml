@@ -79,6 +79,8 @@ global:
   enableNetworkSegmentation: false
   # -- Configure to disable use user defined networks (UDN) ARP/NDP flood in ovn-kubernetes
   disableUDNARPNDPFlood: false
+  # -- Disable OVN-Kubernetes handling of KubeVirt live migration on all networks. KubeVirt can still migrate VMs, but their pods are handled as regular pods and do not keep their connectivity across a migration, and keep their addresses only when they come from an IPAMClaim (see `global.enablePersistentIPs`).
+  disableKubevirtLiveMigration: false
   # -- Configure to enable cluster network connect feature with ovn-kubernetes
   enableNetworkConnect: false
   # -- Configure to enable the uplink feature with ovn-kubernetes

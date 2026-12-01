@@ -49,6 +49,15 @@ false
 			<td>Controls if forwarding is allowed on OVNK controlled interfaces</td>
 		</tr>
 		<tr>
+			<td>global.disableKubevirtLiveMigration</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Disable OVN-Kubernetes handling of KubeVirt live migration on all networks. KubeVirt can still migrate VMs, but their pods are handled as regular pods and do not keep their connectivity across a migration, and keep their addresses only when they come from an IPAMClaim (see `global.enablePersistentIPs`).</td>
+		</tr>
+		<tr>
 			<td>global.disablePacketMtuCheck</td>
 			<td>string</td>
 			<td><pre lang="json">

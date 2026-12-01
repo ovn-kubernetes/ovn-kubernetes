@@ -22,6 +22,7 @@ import (
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
@@ -38,7 +39,12 @@ var (
 )
 
 // IsPodLiveMigratable returns true if the pod should use KubeVirt live migration features.
+// With live migration disabled, the annotation is ignored and the pod is
+// handled as a regular pod.
 func IsPodLiveMigratable(pod *corev1.Pod) bool {
+	if config.OVNKubernetesFeature.DisableKubevirtLiveMigration {
+		return false
+	}
 	_, ok := pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation]
 	return ok
 }
@@ -425,6 +431,9 @@ func IsPodOwnedByVirtualMachine(pod *corev1.Pod) bool {
 
 // IsPodAllowedForMigration determines whether a given pod is eligible for live migration.
 func IsPodAllowedForMigration(pod *corev1.Pod, netInfo util.NetInfo) bool {
+	if config.OVNKubernetesFeature.DisableKubevirtLiveMigration {
+		return false
+	}
 	return IsPodOwnedByVirtualMachine(pod) &&
 		(netInfo.TopologyType() == ovntypes.Layer2Topology ||
 			netInfo.TopologyType() == ovntypes.LocalnetTopology)
@@ -513,6 +522,9 @@ func (lm LiveMigrationStatus) IsTargetDomainReady() bool {
 // Note: The function assumes that the pod is part of a VirtualMachine resource managed
 // by KubeVirt.
 func DiscoverLiveMigrationStatus(podLister listersv1.PodLister, pod *corev1.Pod) (*LiveMigrationStatus, error) {
+	if config.OVNKubernetesFeature.DisableKubevirtLiveMigration {
+		return nil, nil
+	}
 	vmDescription, err := NewVMDescriptionFromPod(pod)
 	if err != nil {
 		return nil, err
