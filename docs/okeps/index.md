@@ -83,3 +83,7 @@ DHCP-based IPAM for localnet secondary networks.
 **[Scalable ARP/NDP Broadcast Handling for UDN](okep-6691-scalable-arp-ndp-broadcast-udn.md)**
 
 Scalable ARP/NDP broadcast handling to keep UDN external connectivity working at high UDN density.
+
+**[Continuous upgrade testing](okep-tbd-continuous-upgrade-testing.md)**
+
+Run feature tests throughout an upgrade.
