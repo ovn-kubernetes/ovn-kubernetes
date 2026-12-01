@@ -58,14 +58,6 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	// Third-party NAD and FRR fake clients do not send WatchList's initial
-	// bookmark. Disable WatchList before any test uses client-go: it caches
-	// feature-gate environment values on first use, so per-test t.Setenv
-	// calls could be too late and cleanup would not reset the cached value.
-	if err := os.Setenv("KUBE_FEATURE_WatchListClient", "false"); err != nil {
-		fmt.Fprintf(os.Stderr, "disable client-go WatchList for factory tests: %v\n", err)
-		os.Exit(1)
-	}
 	os.Exit(m.Run())
 }
 
