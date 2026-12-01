@@ -809,8 +809,6 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 					}
 				}
 			}
-			ginkgo.By("Deleting EgressIP Setup if any")
-			e2ekubectl.RunKubectlOrDie("default", "delete", "eip", "egressip", "--ignore-not-found=true")
 			if egressNode != "" {
 				e2ekubectl.RunKubectlOrDie("default", "label", "node", egressNode, "k8s.ovn.org/egress-assignable-")
 			}
@@ -1222,10 +1220,12 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 				egressIP = "2001:db8:abcd:1234:c001::" // secondary subnet as defined in EIP test suite
 			}
 
+			// EgressIP is cluster-scoped, so a fixed name would collide with specs running in parallel.
+			egressIPName := "eip-" + framework.RandomSuffix()
 			var egressIPConfig = `apiVersion: k8s.ovn.org/v1
 kind: EgressIP
 metadata:
-    name: ` + "egressip" + `
+    name: ` + egressIPName + `
 spec:
     egressIPs:
     - "` + egressIP + `"
@@ -1233,41 +1233,16 @@ spec:
         matchLabels:
             kubernetes.io/metadata.name: ` + f.Namespace.Name + `
 `
-			if err := os.WriteFile("egressip.yaml", []byte(egressIPConfig), 0644); err != nil {
-				framework.Failf("Unable to write CRD config to disk: %v", err)
-			}
-			ginkgo.DeferCleanup(func() error {
-				e2ekubectl.RunKubectlOrDie("default", "delete", "-f", "egressip.yaml", "--ignore-not-found=true")
-				if err := os.Remove("egressip.yaml"); err != nil {
-					return fmt.Errorf("unable to remove the CRD config from disk: %v", err)
-				}
-				return nil
+			ginkgo.DeferCleanup(func() {
+				e2ekubectl.RunKubectlOrDie("default", "delete", "eip", egressIPName, "--ignore-not-found=true")
 			})
 
 			framework.Logf("Create the EgressIP configuration")
-			e2ekubectl.RunKubectlOrDie("default", "create", "-f", "egressip.yaml")
+			e2ekubectl.RunKubectlOrDieInput("default", egressIPConfig, "create", "-f", "-")
 
-			ginkgo.By("Check that the status is of length one and that it is assigned to " + egressNode)
-			err = wait.PollImmediate(retryInterval, retryTimeout, func() (bool, error) {
-				egressIP := egressIPs{}
-				egressIPStdout, err := e2ekubectl.RunKubectl("default", "get", "eip", "-o", "json")
-				if err != nil {
-					framework.Logf("Error: failed to get the EgressIP object, err: %v", err)
-					return false, nil
-				}
-				json.Unmarshal([]byte(egressIPStdout), &egressIP)
-				if len(egressIP.Items) > 1 {
-					framework.Failf("Didn't expect to retrieve more than one egress IP during the execution of this test, saw: %v", len(egressIP.Items))
-				}
-				if len(egressIP.Items[0].Status.Items) == 0 {
-					framework.Logf("EgressIP %s is not assigned to node %s yet", egressIP, egressNode)
-					return false, nil
-				}
-				return egressIP.Items[0].Status.Items[0].Node == egressNode, nil
-			})
-			if err != nil {
-				framework.Failf("Error: expected to have 1 egress IP assignment")
-			}
+			ginkgo.By("Check that the EgressIP is assigned to " + egressNode)
+			err = waitForEgressIPAssignedNode(egressIPName, egressNode)
+			framework.ExpectNoError(err, "EgressIP %s must be assigned to node %s", egressIPName, egressNode)
 
 			// FIXME: implement feature to connect networks
 			// FIXME: tests shouldnt depend on external resources precreated and instead manage those resources within
@@ -2784,7 +2759,6 @@ metadata:
 			framework.Logf("Re-create the default BGP Advertisement configuration for other tests")
 			e2ekubectl.RunKubectlOrDie("metallb-system", "apply", "-f", bgpEmptyYaml)
 		}()
-		e2ekubectl.RunKubectlOrDie("default", "delete", "eip", "egressip", "--ignore-not-found=true")
 		e2ekubectl.RunKubectlOrDie("default", "label", "node", nonBackendNodeName, "k8s.ovn.org/egress-assignable-")
 	})
 
@@ -3371,10 +3345,12 @@ spec:
 			egressIP1, err = allocators.NewPrimaryIPv4(nonBackendNode.Name)
 		}
 		framework.ExpectNoError(err, "must allocate new Node IP for EgressIP IP")
+		// EgressIP is cluster-scoped, so a fixed name would collide with specs running in parallel.
+		egressIPName := "eip-" + framework.RandomSuffix()
 		var egressIPConfig = `apiVersion: k8s.ovn.org/v1
 kind: EgressIP
 metadata:
-    name: ` + "egressip" + `
+    name: ` + egressIPName + `
 spec:
     egressIPs:
     - ` + egressIP1.String() + `
@@ -3385,41 +3361,16 @@ spec:
         matchLabels:
             kubernetes.io/metadata.name: ` + namespaceName + `
 `
-		if err := os.WriteFile("egressip.yaml", []byte(egressIPConfig), 0644); err != nil {
-			framework.Failf("Unable to write CRD config to disk: %v", err)
-		}
-		ginkgo.DeferCleanup(func() error {
-			e2ekubectl.RunKubectlOrDie("default", "delete", "-f", "egressip.yaml", "--ignore-not-found=true")
-			if err := os.Remove("egressip.yaml"); err != nil {
-				return fmt.Errorf("unable to remove the CRD config from disk: %v", err)
-			}
-			return nil
+		ginkgo.DeferCleanup(func() {
+			e2ekubectl.RunKubectlOrDie("default", "delete", "eip", egressIPName, "--ignore-not-found=true")
 		})
 
 		framework.Logf("Create the EgressIP configuration")
-		e2ekubectl.RunKubectlOrDie("default", "create", "-f", "egressip.yaml")
+		e2ekubectl.RunKubectlOrDieInput("default", egressIPConfig, "create", "-f", "-")
 
-		ginkgo.By("4. Check that the status is of length one and that it is assigned to " + nonBackendNodeName)
-		err = wait.PollImmediate(retryInterval, retryTimeout, func() (bool, error) {
-			egressIP := egressIPs{}
-			egressIPStdout, err := e2ekubectl.RunKubectl("default", "get", "eip", "-o", "json")
-			if err != nil {
-				framework.Logf("Error: failed to get the EgressIP object, err: %v", err)
-				return false, nil
-			}
-			json.Unmarshal([]byte(egressIPStdout), &egressIP)
-			if len(egressIP.Items) > 1 {
-				framework.Failf("Didn't expect to retrieve more than one egress IP during the execution of this test, saw: %v", len(egressIP.Items))
-			}
-			if len(egressIP.Items[0].Status.Items) == 0 {
-				framework.Logf("EgressIP %s is not assigned to node %s yet", egressIP1.String(), nonBackendNodeName)
-				return false, nil
-			}
-			return egressIP.Items[0].Status.Items[0].Node == nonBackendNodeName, nil
-		})
-		if err != nil {
-			framework.Failf("Error: expected to have 1 egress IP assignment")
-		}
+		ginkgo.By("4. Check that the EgressIP is assigned to " + nonBackendNodeName)
+		err = waitForEgressIPAssignedNode(egressIPName, nonBackendNodeName)
+		framework.ExpectNoError(err, "EgressIP %s must be assigned to node %s", egressIPName, nonBackendNodeName)
 
 		ginkgo.By("by sending a UDP packet to service " + svcName + " with type=LoadBalancer in namespace " + namespaceName + " with backend pod " + backendName)
 		output, err = infraprovider.Get().ExecExternalContainerCommand(lbClientExternalContainer, cmd)
