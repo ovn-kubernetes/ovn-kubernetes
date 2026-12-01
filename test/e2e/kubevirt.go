@@ -1241,7 +1241,7 @@ config:
 				}
 				suffix := e2eframework.RandomSuffix()
 				nodeName := sanitizeNodeName(node.Name)
-				maxNodeNameLen := 63 - len("testpod-") - len("-") - len(suffix) - len("-container")
+				maxNodeNameLen := 63 - len("testpod-") - len("-") - len(suffix)
 				if len(nodeName) > maxNodeNameLen {
 					nodeName = nodeName[:maxNodeNameLen]
 				}
