@@ -8,14 +8,17 @@ import (
 	"fmt"
 	"time"
 
+	cnitypes "github.com/containernetworking/cni/pkg/types"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/rand"
 
+	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
+	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -77,12 +80,15 @@ var _ = Describe("Kubevirt Pod", func() {
 
 	type testParams struct {
 		pods                    []corev1.Pod
+		liveMigrationDisabled   bool
 		expectedError           error
 		expectedMigrationStatus *LiveMigrationStatus
 	}
 	DescribeTable("DiscoverLiveMigrationStatus", func(params testParams) {
 		wf, shutdown := initWatchFactory(params.pods)
 		defer shutdown()
+		config.OVNKubernetesFeature.DisableKubevirtLiveMigration = params.liveMigrationDisabled
+		DeferCleanup(func() { config.OVNKubernetesFeature.DisableKubevirtLiveMigration = false })
 
 		currentPod := params.pods[0]
 		migrationStatus, err := DiscoverLiveMigrationStatus(wf.PodCoreInformer().Lister(), &currentPod)
@@ -169,6 +175,12 @@ var _ = Describe("Kubevirt Pod", func() {
 				},
 			},
 		),
+		Entry("returns nil when latest target pod is ready and live migration is disabled",
+			testParams{
+				pods:                  []corev1.Pod{runningKvSourcePod, readyMigrationKvTargetPod},
+				liveMigrationDisabled: true,
+			},
+		),
 		Entry("returns Migration Ready status when latest target pod is ready (multiple migrations)",
 			testParams{
 				pods: []corev1.Pod{runningKvSourcePod, failedMigrationKvTargetPod, readyMigrationKvTargetPod},
@@ -238,6 +250,28 @@ var _ = Describe("Kubevirt Pod", func() {
 				},
 			},
 		),
+	)
+
+	DescribeTable("live migration eligibility", func(liveMigrationDisabled, expected bool) {
+		Expect(config.PrepareTestConfig()).To(Succeed())
+		config.OVNKubernetesFeature.DisableKubevirtLiveMigration = liveMigrationDisabled
+		DeferCleanup(func() { config.OVNKubernetesFeature.DisableKubevirtLiveMigration = false })
+
+		pod := runningKubevirtPod(t0)
+		pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+		Expect(IsPodLiveMigratable(&pod)).To(Equal(expected), "pod with the live migration annotation")
+
+		for _, topology := range []string{ovntypes.Layer2Topology, ovntypes.LocalnetTopology} {
+			netInfo, err := util.NewNetInfo(&ovncnitypes.NetConf{
+				NetConf:  cnitypes.NetConf{Name: "tenant"},
+				Topology: topology,
+			})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(IsPodAllowedForMigration(&pod, netInfo)).To(Equal(expected), "VM pod on a %s network", topology)
+		}
+	},
+		Entry("VM pods are eligible by default", false, true),
+		Entry("no pod is eligible when live migration is disabled", true, false),
 	)
 
 	Describe("NewVMDescriptionFromPod", func() {

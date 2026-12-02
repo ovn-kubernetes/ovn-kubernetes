@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	identitywebhook "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/cmd/ovnkube-identity/webhook"
+	ovnconfig "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/csrapprover"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovnwebhook"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/tls"
@@ -235,6 +236,13 @@ func main() {
 			Name:        "enable-hybrid-overlay",
 			Usage:       "Configure to enable hybrid overlay checks",
 			Destination: &cliCfg.enableHybridOverlay,
+			Value:       false,
+		},
+		&cli.BoolFlag{
+			Name: "disable-kubevirt-live-migration",
+			Usage: "Disable KubeVirt live migration: pod network addresses written by a node " +
+				"must belong to that node also for pods that allow live migration",
+			Destination: &ovnconfig.OVNKubernetesFeature.DisableKubevirtLiveMigration,
 			Value:       false,
 		},
 		&cli.StringSliceFlag{

@@ -22,8 +22,15 @@ This feature is not implemented at secondary networks, only primary networks wil
 
 ## How to enable this feature on an OVN-Kubernetes cluster?
 
-This feature is always enabled, it get triggered when a VM is annotated with 
-`kubevirt.io/allow-pod-bridge-network-live-migration: ""` and use bridge binding. 
+This feature is enabled by default. It applies when a VM has the
+`kubevirt.io/allow-pod-bridge-network-live-migration: ""` annotation and uses bridge binding.
+
+It can be turned off with the `--disable-kubevirt-live-migration` flag of
+`ovnkube` and `ovnkube-identity` (`global.disableKubevirtLiveMigration` in the
+Helm chart). VM pods
+are then handled as regular pods on all networks and do not keep their
+connectivity across a migration. They keep their addresses only when the
+addresses come from an IPAMClaim (persistent IPs).
 
 ## Workflow Description
 
