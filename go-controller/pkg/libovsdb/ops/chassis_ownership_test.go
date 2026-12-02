@@ -62,7 +62,7 @@ func TestChassisOwnershipTransactionGuards(t *testing.T) {
 				}
 			}}
 			if action == "adopt" {
-				err = CreateOrUpdateLocalChassis(intercepted, &sbdb.Chassis{Name: "shared", ExternalIDs: map[string]string{ChassisNodeName: "node-a"}, OtherConfig: map[string]string{"is-remote": "false"}}, "node-a", "shared", &sbdb.Encap{ChassisName: "shared", IP: "192.0.2.10", Type: "geneve"})
+				err = CreateOrUpdateLocalChassis(intercepted, &sbdb.Chassis{Name: "shared", ExternalIDs: map[string]string{ChassisNodeName: "node-a"}, OtherConfig: map[string]string{"is-remote": "false"}}, "node-a", "shared", nil, &sbdb.Encap{ChassisName: "shared", IP: "192.0.2.10", Type: "geneve"})
 			} else if action == "delete" {
 				err = DeleteChassisWithPredicate(intercepted, func(chassis *sbdb.Chassis) bool { return ChassisOwnedByNode(chassis, "node-a") })
 			} else {
@@ -102,11 +102,11 @@ func TestAdoptLocalDPUChassis(t *testing.T) {
 		t.Fatal("unverified local adoption succeeded")
 	}
 	for _, identity := range [][2]string{{"another-node", "dpu-chassis"}, {"kubernetes-node", "another-chassis"}, {"kubernetes-node", ""}} {
-		if err := CreateOrUpdateLocalChassis(sb, chassis, identity[0], identity[1]); err == nil {
+		if err := CreateOrUpdateLocalChassis(sb, chassis, identity[0], identity[1], nil); err == nil {
 			t.Fatal("mismatched local identity accepted")
 		}
 	}
-	if err := CreateOrUpdateLocalChassis(sb, chassis, "kubernetes-node", "dpu-chassis"); err != nil {
+	if err := CreateOrUpdateLocalChassis(sb, chassis, "kubernetes-node", "dpu-chassis", nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, remote := range []string{"false", "true", "false"} {

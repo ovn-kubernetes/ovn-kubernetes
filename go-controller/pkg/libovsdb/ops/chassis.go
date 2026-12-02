@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/klog/v2"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/model"
@@ -38,7 +39,7 @@ func ChassisOwnedByNode(chassis *sbdb.Chassis, nodeName string) bool {
 func chassisSnapshotOps(sbClient libovsdbclient.Client, chassis *sbdb.Chassis) ([]ovsdb.Operation, error) {
 	timeout := types.OVSDBWaitTimeout
 	return sbClient.WhereAll(chassis, model.Condition{Field: &chassis.UUID, Function: ovsdb.ConditionEqual, Value: chassis.UUID}).Wait(
-		ovsdb.WaitConditionEqual, &timeout, chassis, &chassis.UUID, &chassis.Hostname, &chassis.ExternalIDs, &chassis.OtherConfig)
+		ovsdb.WaitConditionEqual, &timeout, chassis, &chassis.UUID, &chassis.Name, &chassis.Hostname, &chassis.ExternalIDs, &chassis.OtherConfig)
 }
 
 // ListChassis looks up all chassis from the cache
@@ -181,27 +182,40 @@ func DeleteChassisWithPredicate(sbClient libovsdbclient.Client, p chassisPredica
 
 // CreateOrUpdateChassis creates or updates the chassis record along with the encap record
 func CreateOrUpdateChassis(sbClient libovsdbclient.Client, chassis *sbdb.Chassis, encaps ...*sbdb.Encap) error {
-	return createOrUpdateChassis(sbClient, chassis, false, encaps...)
+	return createOrUpdateChassis(sbClient, chassis, false, nil, encaps...)
+}
+
+// CreateOrUpdateNodeChassis updates an owned chassis or validates a new claim
+// before reserving its name in the Southbound database.
+func CreateOrUpdateNodeChassis(sbClient libovsdbclient.Client, chassis *sbdb.Chassis, validateNew func() error, encaps ...*sbdb.Encap) error {
+	return createOrUpdateChassis(sbClient, chassis, false, validateNew, encaps...)
 }
 
 // CreateOrUpdateLocalChassis permits legacy DPU adoption only for the configured
 // controller node and the chassis ID read from its local OVS instance. Neither
 // identity argument may be derived from the node's chassis annotation.
-func CreateOrUpdateLocalChassis(sbClient libovsdbclient.Client, chassis *sbdb.Chassis, localNodeName, localChassisID string, encaps ...*sbdb.Encap) error {
+func CreateOrUpdateLocalChassis(sbClient libovsdbclient.Client, chassis *sbdb.Chassis, localNodeName, localChassisID string, validateNew func() error, encaps ...*sbdb.Encap) error {
 	if localNodeName == "" || localChassisID == "" ||
 		chassis.ExternalIDs[ChassisNodeName] != localNodeName || chassis.Name != localChassisID ||
 		chassis.OtherConfig["is-remote"] != "false" {
 		return fmt.Errorf("chassis %q does not match the local node and OVS identity", chassis.Name)
 	}
-	return createOrUpdateChassis(sbClient, chassis, true, encaps...)
+	return createOrUpdateChassis(sbClient, chassis, true, validateNew, encaps...)
 }
 
-func createOrUpdateChassis(sbClient libovsdbclient.Client, chassis *sbdb.Chassis, verifiedLocal bool, encaps ...*sbdb.Encap) error {
+func createOrUpdateChassis(sbClient libovsdbclient.Client, chassis *sbdb.Chassis, verifiedLocal bool, validateNew func() error, encaps ...*sbdb.Encap) error {
 	var guards []ovsdb.Operation
 	if owner := chassis.ExternalIDs[ChassisNodeName]; owner != "" {
 		existing, err := GetChassis(sbClient, &sbdb.Chassis{Name: chassis.Name})
 		switch {
 		case errors.Is(err, libovsdbclient.ErrNotFound):
+			// Use the same lookup to validate and guard a new claim. If an
+			// owned row disappears, retry before treating its name as free.
+			if validateNew != nil {
+				if validationErr := validateNew(); validationErr != nil {
+					return validationErr
+				}
+			}
 			timeout := types.OVSDBWaitTimeout
 			guards, err = sbClient.WhereAll(chassis, model.Condition{Field: &chassis.Name, Function: ovsdb.ConditionEqual, Value: chassis.Name}).Wait(
 				ovsdb.WaitConditionNotEqual, &timeout, chassis, &chassis.Name)
@@ -214,7 +228,9 @@ func createOrUpdateChassis(sbClient libovsdbclient.Client, chassis *sbdb.Chassis
 				!strings.EqualFold(existing.OtherConfig["is-remote"], "true") &&
 				chassis.OtherConfig["is-remote"] == "false"
 			if !ChassisOwnedByNode(existing, owner) && !adoptLocal {
-				return fmt.Errorf("chassis %q belongs to another node (owner %q, hostname %q), not %q", chassis.Name, existing.ExternalIDs[ChassisNodeName], existing.Hostname, owner)
+				err = fmt.Errorf("chassis %q belongs to another node (owner %q, hostname %q), not %q", chassis.Name, existing.ExternalIDs[ChassisNodeName], existing.Hostname, owner)
+				klog.Warning(err)
+				return err
 			}
 			guards, err = chassisSnapshotOps(sbClient, existing)
 		}

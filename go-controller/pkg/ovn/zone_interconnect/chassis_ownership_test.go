@@ -40,6 +40,17 @@ func TestChassisOwnership(t *testing.T) {
 			nodes := []*corev1.Node{victim}
 			handler := NewZoneChassisHandler(sb, "victim", func() ([]*corev1.Node, error) { return nodes, nil })
 			if !legacy {
+				nodes = []*corev1.Node{victim, attacker}
+				for _, node := range nodes {
+					if err := handler.AddRemoteZoneNode(node); err == nil {
+						t.Fatalf("accepted ambiguous initial claim by %q", node.Name)
+					}
+				}
+				chassis, err := ops.ListChassis(sb)
+				if err != nil || len(chassis) != 0 {
+					t.Fatalf("expected no chassis after rejected claims, got %v, error: %v", chassis, err)
+				}
+				nodes = []*corev1.Node{victim}
 				if err := handler.AddRemoteZoneNode(victim); err != nil {
 					t.Fatal(err)
 				}
@@ -80,8 +91,8 @@ func TestChassisOwnership(t *testing.T) {
 					t.Fatalf("victim encap changed: %+v", encaps)
 				}
 			}
-			nodes = []*corev1.Node{victim}
-			// Owner updates and local/remote transitions must keep working after adoption.
+			// Both nodes still advertise the ID, but the DB already knows the owner.
+			nodes = []*corev1.Node{victim, attacker}
 			victim.Annotations[util.OVNNodeEncapIPs] = `["192.0.2.11","2001:db8::11"]`
 			if err := handler.AddLocalZoneNode(victim); err != nil {
 				t.Fatal(err)

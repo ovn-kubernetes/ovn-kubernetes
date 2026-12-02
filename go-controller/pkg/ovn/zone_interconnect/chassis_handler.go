@@ -126,11 +126,18 @@ func (zch *ZoneChassisHandler) createOrUpdateNodeChassis(node *corev1.Node, isRe
 			node.Name, parsedErr)
 	}
 
-	nodes, err := zch.getNodes()
-	if err != nil {
-		return fmt.Errorf("failed to check chassis ID uniqueness: %w", err)
+	if err = util.ValidateNodeChassisID(node.Name, chassisID, nil); err != nil {
+		return err
 	}
-	if err := util.ValidateNodeChassisID(node.Name, chassisID, nodes); err != nil {
+	validateNew := func() error {
+		nodes, err := zch.getNodes()
+		if err != nil {
+			return fmt.Errorf("failed to check chassis ID uniqueness: %w", err)
+		}
+		err = util.ValidateNodeChassisID(node.Name, chassisID, nodes)
+		if err != nil {
+			klog.Warningf("Rejecting chassis ID claim by node %q: %v", node.Name, err)
+		}
 		return err
 	}
 
@@ -189,8 +196,8 @@ func (zch *ZoneChassisHandler) createOrUpdateNodeChassis(node *corev1.Node, isRe
 			if err != nil {
 				return fmt.Errorf("failed to verify local OVS chassis identity: %w", err)
 			}
-			return libovsdbops.CreateOrUpdateLocalChassis(zch.sbClient, &chassis, zch.localNodeName, localChassisID, encaps...)
+			return libovsdbops.CreateOrUpdateLocalChassis(zch.sbClient, &chassis, zch.localNodeName, localChassisID, validateNew, encaps...)
 		}
 	}
-	return libovsdbops.CreateOrUpdateChassis(zch.sbClient, &chassis, encaps...)
+	return libovsdbops.CreateOrUpdateNodeChassis(zch.sbClient, &chassis, validateNew, encaps...)
 }
