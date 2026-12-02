@@ -1,0 +1,68 @@
+# Surface CI retries on the PR so reviewers can ask why tests were rerun and
+# check that any flaky failures are documented.
+name: ci-rerun-comment
+
+on:
+  workflow_run:
+    workflows: ["ovn-ci"]
+    # This workflow listens only to ovn-ci, so its own completion cannot trigger it.
+    types: [completed]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: ci-rerun-comment-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  comment:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.run_attempt > 1
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Comment on a CI rerun
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            let pulls = run.pull_requests ?? [];
+            // Forked PR runs may have no pull_requests entry in the workflow_run payload.
+            if (pulls.length === 0 && run.head_repository && run.head_branch) {
+              const candidates = await github.paginate(github.rest.pulls.list, {
+                ...context.repo,
+                state: 'open',
+                head: `${run.head_repository.owner.login}:${run.head_branch}`,
+                per_page: 100,
+              });
+              pulls = candidates.filter(pr =>
+                pr.head.repo?.id === run.head_repository.id &&
+                pr.head.ref === run.head_branch && pr.head.sha === run.head_sha
+              );
+            }
+            // The same fork branch can have open PRs into both master and a release branch.
+            if (pulls.length !== 1) {
+              core.info(`Found ${pulls.length} matching PRs for run ${run.id}. Skipping comment.`);
+              return;
+            }
+            const prNumber = pulls[0].number;
+
+            // The run and attempt identify one retry; the marker prevents duplicate comments.
+            const marker = `<!-- ovn-ci-rerun:${run.id}:${run.run_attempt} -->`;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo,
+              issue_number: prNumber,
+              per_page: 100,
+            });
+            if (comments.some(comment => comment.user?.login === 'github-actions[bot]' &&
+              comment.body?.includes(marker))) return;
+
+            const body = [
+              marker,
+              `[ovn-ci attempt ${run.run_attempt}](${run.html_url}/attempts/${run.run_attempt})`,
+              'If any tests flaked, please search existing issues and document this occurrence there, or create a new issue.',
+            ].join('\n\n');
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: prNumber,
+              body,
+            });
