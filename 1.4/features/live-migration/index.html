@@ -5520,8 +5520,14 @@ disruption.</p>
 <h3 id="non-goals">Non-Goals<a class="headerlink" href="#non-goals" title="Permanent link">¶</a></h3>
 <p>This feature is not implemented at secondary networks, only primary networks will be live migratable.</p>
 <h2 id="how-to-enable-this-feature-on-an-ovn-kubernetes-cluster">How to enable this feature on an OVN-Kubernetes cluster?<a class="headerlink" href="#how-to-enable-this-feature-on-an-ovn-kubernetes-cluster" title="Permanent link">¶</a></h2>
-<p>This feature is always enabled, it get triggered when a VM is annotated with 
-<code>kubevirt.io/allow-pod-bridge-network-live-migration: ""</code> and use bridge binding. </p>
+<p>This feature is enabled by default. It applies when a VM has the
+<code>kubevirt.io/allow-pod-bridge-network-live-migration: ""</code> annotation and uses bridge binding.</p>
+<p>It can be turned off with the <code>--disable-kubevirt-live-migration</code> flag of
+<code>ovnkube</code> and <code>ovnkube-identity</code> (<code>global.disableKubevirtLiveMigration</code> in the
+Helm chart). VM pods
+are then handled as regular pods on all networks and do not keep their
+connectivity across a migration. They keep their addresses only when the
+addresses come from an IPAMClaim (persistent IPs).</p>
 <h2 id="workflow-description">Workflow Description<a class="headerlink" href="#workflow-description" title="Permanent link">¶</a></h2>
 <h3 id="requirements">Requirements<a class="headerlink" href="#requirements" title="Permanent link">¶</a></h3>
 <ul>
