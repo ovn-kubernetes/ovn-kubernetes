@@ -264,7 +264,7 @@ set_common_default_params() {
     echo "Uplink bridge provisioning is supported only for regular KIND deployments"
     exit 1
   fi
-  
+
 
   ENABLE_NO_OVERLAY=${ENABLE_NO_OVERLAY:-false}
   ENABLE_NO_OVERLAY_OUTBOUND_SNAT=${ENABLE_NO_OVERLAY_OUTBOUND_SNAT:-false}
@@ -846,7 +846,7 @@ set_cluster_cidr_ip_families() {
 
 coredns_patch() {
   dns_server="8.8.8.8"
-  # No need for ipv6 nameserver for dual stack, it will ask for 
+  # No need for ipv6 nameserver for dual stack, it will ask for
   # A and AAAA records
   if [ "$IP_FAMILY" == "ipv6" ]; then
     dns_server="2001:4860:4860::8888"
@@ -1389,7 +1389,7 @@ set_dnsnameresolver_images() {
 
 # build_image accepts three arguments. The first argument is the absolute path to the directory
 # which contains the Dockerfile. The second argument is the image name along with the tag. The
-# third argument is the name of the Dockerfile to use for building the image. 
+# third argument is the name of the Dockerfile to use for building the image.
 build_image() {
   pushd ${1}
   $OCI_BIN build -t "${2}" -f ${3} .
@@ -1409,7 +1409,7 @@ build_dnsnameresolver_images() {
   pushd /tmp/coredns-ocp-dnsnameresolver
   git checkout release-4.22
   popd
- 
+
   build_image /tmp/coredns-ocp-dnsnameresolver ${COREDNS_WITH_OCP_DNSNAMERESOLVER} Dockerfile.upstream
 
   build_image /tmp/coredns-ocp-dnsnameresolver/operator ${DNSNAMERESOLVER_OPERATOR} Dockerfile
@@ -1531,7 +1531,7 @@ install_dnsnameresolver_images() {
 
 install_dnsnameresolver_operator() {
   pushd /tmp/coredns-ocp-dnsnameresolver/operator
-  
+
   # Before installing DNSNameResolver operator, update the args so that the operator
   # is configured with the correct values.
   sed -i -e 's/^\(.*--coredns-namespace=\).*/\1kube-system/' \
@@ -1675,11 +1675,11 @@ clone_frr() {
 deploy_frr_external_container() {
   echo "Deploying FRR external container ..."
   clone_frr
- 
+
   pushd "$FRR_TMP_DIR" || exit 1
   run_kubectl apply -f frr-k8s/charts/frr-k8s/charts/crds/templates/
   popd || exit 1
- 
+
   # apply the demo which will deploy an external FRR container that the cluster
   # can peer with acting as BGP (reflector) external gateway
   pushd "${FRR_TMP_DIR}"/frr-k8s/hack/demo || exit 1
@@ -1962,7 +1962,7 @@ apply_frr_k8s_receive_config() {
       sed -i "${LINE_NUM}a\\${IPv6_LINE}" receive_filtered.yaml
     done
   fi
-  
+
   # frr-k8s webhook is declaring readiness before its endpoint is serving.
   # Let's do our own probing. Also will print logs in case of failure so we get
   # insights on why this is happening. In remote mode the host API does not use
@@ -2009,12 +2009,12 @@ configure_frr_k8s_routes() {
       node_ips=$(kubectl get node $node -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
       # Get subnet information
       subnet_json=$(kubectl get node $node -o jsonpath='{.metadata.annotations.k8s\.ovn\.org/node-subnets}')
-      
+
       if [ "$PLATFORM_IPV4_SUPPORT" == true ]; then
         # Extract IPv4 address (first address)
         node_ipv4=$(echo "$node_ips" | awk '{print $1}')
         ipv4_subnet=$(echo "$subnet_json" | jq -r '.default[0]')
-        
+
         # Add IPv4 route
         if [ -n "$ipv4_subnet" ] && [ -n "$node_ipv4" ]; then
           echo "Adding IPv4 route for $node ($node_ipv4): $ipv4_subnet"
@@ -2027,7 +2027,7 @@ configure_frr_k8s_routes() {
         # Extract IPv6 address (second address, if present)
         node_ipv6=$(echo "$node_ips" | awk '{print $2}')
         ipv6_subnet=$(echo "$subnet_json" | jq -r '.default[1] // empty')
-        
+
         if [ -n "$ipv6_subnet" ] && [ -n "$node_ipv6" ]; then
           echo "Adding IPv6 route for $node ($node_ipv6): $ipv6_subnet"
           sudo ip -6 route replace $ipv6_subnet via $node_ipv6
