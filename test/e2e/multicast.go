@@ -180,8 +180,8 @@ func testMulticastIGMPQuery(f *framework.Framework, clientNodeInfo, serverNodeIn
 		fmt.Sprintf("iperf -c %s%%%s -u -T 2 -t 3000 -i 5", mcastGroup, iface)}
 
 	if IsIPv6Cluster(f.ClientSet) {
-		// MLD types: Query=0x8a, Report=0x8b, Done=0x8c, MLDv2 Report=0x8d
-		tcpdumpFilter = "icmp6 and (ip6[40] == 0x8a or ip6[40] == 0x8b or ip6[40] == 0x8c or ip6[40] == 0x8d)"
+		// MLD types: Query=130 (0x82), Report=131 (0x83), Done=132 (0x84), MLDv2 Report=143 (0x8f)
+		tcpdumpFilter = "icmp6 and (ip6[40] == 130 or ip6[40] == 131 or ip6[40] == 132 or ip6[40] == 143)"
 		// tcpdump prints e.g. "ICMP6, multicast listener query"
 		queryMatch = "multicast listener query"
 		queryKind = "MLD"
