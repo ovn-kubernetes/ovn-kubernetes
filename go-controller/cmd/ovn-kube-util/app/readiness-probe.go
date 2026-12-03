@@ -4,26 +4,33 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/containernetworking/cni/pkg/invoke"
 	"github.com/urfave/cli/v2"
 
 	kexec "k8s.io/utils/exec"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
+
+var nodeCNIConfigPath = "/etc/cni/net.d/" + config.CNIConfFileName
 
 type readinessFunc func(string) error
 
 var callbacks = map[string]readinessFunc{
-	"ovn-controller": ovnControllerReadiness,
-	"ovnnb-db":       ovnNBDBReadiness,
-	"ovnsb-db":       ovnSBDBReadiness,
-	"ovn-northd":     ovnNorthdReadiness,
-	"ovs-daemons":    ovsDaemonsReadiness,
-	"ovnkube-node":   ovnNodeReadiness,
+	"ovn-controller":   ovnControllerReadiness,
+	"ovnnb-db":         ovnNBDBReadiness,
+	"ovnsb-db":         ovnSBDBReadiness,
+	"ovn-northd":       ovnNorthdReadiness,
+	"ovs-daemons":      ovsDaemonsReadiness,
+	"ovnkube-node":     ovnNodeReadiness,
+	"ovnkube-node-cni": ovnNodeCNIReadiness,
 }
 
 func ovnControllerReadiness(target string) error {
@@ -152,12 +159,33 @@ func ovsDaemonsReadiness(_ string) error {
 }
 
 func ovnNodeReadiness(_ string) error {
-	// Inside the pod we always use `/etc/cni/net.d` folder even if kubelet
-	// was started with a different conf directory
-	confFile := "/etc/cni/net.d/10-ovn-kubernetes.conf"
-	_, err := os.Stat(confFile)
+	// DPU hosts need to become Ready before the DPU is deployed.
+	_, err := os.Stat(nodeCNIConfigPath)
 	if os.IsNotExist(err) {
-		return fmt.Errorf("OVN-Kubernetes config file %q doesn't exist", confFile)
+		return fmt.Errorf("OVN-Kubernetes config file %q doesn't exist", nodeCNIConfigPath)
+	}
+	return nil
+}
+
+func ovnNodeCNIReadiness(_ string) error {
+	return checkCNIReadiness(nodeCNIConfigPath, "/usr/libexec/cni")
+}
+
+func checkCNIReadiness(confFile, pluginDir string) error {
+	conf, err := os.ReadFile(confFile)
+	if err != nil {
+		return fmt.Errorf("reading CNI configuration: %w", err)
+	}
+
+	// The config can survive a restart. STATUS also checks the running CNI server.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := invoke.ExecPluginWithoutResult(ctx, pluginDir+"/ovn-k8s-cni-overlay", conf,
+		&invoke.Args{Command: "STATUS", Path: pluginDir}, nil); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("CNI STATUS timed out: %w", ctx.Err())
+		}
+		return fmt.Errorf("CNI STATUS failed: %w", err)
 	}
 	return nil
 }

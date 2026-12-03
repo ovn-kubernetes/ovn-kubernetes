@@ -112,6 +112,24 @@ file on each node if you have specified a log file via
 "/etc/openvswitch/ovn_k8s.conf". You can read how to provide a logfile
 by reading 'man ovn_k8s.conf.5'.
 
+### Check ovnkube-node Pod readiness.
+
+The single-node-zone chart uses the `ovnkube-node-cni` readiness probe.
+The probe reads `/etc/cni/net.d/10-ovn-kubernetes.conf` and runs the OVN
+CNI plugin's `STATUS` command with a five-second timeout. The file can
+survive a container restart, so the probe also requires a successful
+response over the local CNI socket. A missing or unreadable file, a CNI error,
+or a timeout keeps the Pod unready. This checks local CNI availability. Other
+OVN-Kubernetes roles can still be initializing.
+
+The DPU-host readiness probe checks for the CNI config file so the host
+cluster can finish deploying before the DPU starts renewing its lease.
+
+Use `kubectl describe pod` to check the readiness events. If the config is
+readable but `STATUS` fails, check the node container logs for CNI server
+startup errors and check the socket at
+`/var/run/ovn-kubernetes/cni/ovn-cni-server.sock`.
+
 ### Check the kubelet's log file.
 
 If there were any issues with downloading upstream CNI plugins, then
