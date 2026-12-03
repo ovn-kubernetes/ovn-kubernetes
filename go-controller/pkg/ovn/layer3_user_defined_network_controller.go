@@ -771,6 +771,12 @@ func (oc *Layer3UserDefinedNetworkController) init(_ context.Context) (err error
 		return fmt.Errorf("failed to create OVN cluster router for network %q: %v", oc.GetNetworkName(), err)
 	}
 
+	if oc.hasInterconnectTransport() {
+		if err := oc.zoneICHandler.EnsureTransitSwitch(); err != nil {
+			return fmt.Errorf("failed to create transit switch for network %q: %w", oc.GetNetworkName(), err)
+		}
+	}
+
 	// Only configure join switch, GR, cluster port groups and multicast default policies for user defined primary networks.
 	if util.IsNetworkSegmentationSupportEnabled() && oc.IsPrimaryNetwork() {
 		if err := oc.gatewayTopologyFactory.NewJoinSwitch(clusterRouter, oc.GetNetInfo(), oc.ovnClusterLRPToJoinIfAddrs); err != nil {
@@ -1104,8 +1110,9 @@ func (oc *Layer3UserDefinedNetworkController) deleteNode(nodeName string) error 
 
 // We only deal with cleaning up nodes that shouldn't exist here, since
 // watchNodes() will be called for all existing nodes at startup anyway.
-// Note that this list will include the 'join' cluster switch, which we
-// do not want to delete.
+// Node switches are the network's switches with other_config set. The
+// network's transit switch also has other_config set, so it is excluded
+// by name; deleting it would drop every remote node port on it.
 func (oc *Layer3UserDefinedNetworkController) syncNodes(_ context.Context, nodes []interface{}) error {
 	foundNodes := sets.New[string]()
 	activeNodes := nodes
@@ -1142,8 +1149,10 @@ func (oc *Layer3UserDefinedNetworkController) syncNodes(_ context.Context, nodes
 		}
 	}
 
+	transitSwitchName := oc.GetNetworkScopedName(types.TransitSwitch)
 	p := func(item *nbdb.LogicalSwitch) bool {
-		return len(item.OtherConfig) > 0 && item.ExternalIDs[types.NetworkExternalID] == oc.GetNetworkName()
+		return item.Name != transitSwitchName &&
+			len(item.OtherConfig) > 0 && item.ExternalIDs[types.NetworkExternalID] == oc.GetNetworkName()
 	}
 	nodeSwitches, err := libovsdbops.FindLogicalSwitchesWithPredicate(oc.nbClient, p)
 	if err != nil {

@@ -637,6 +637,12 @@ func (oc *DefaultNetworkController) init(_ context.Context) error {
 		klog.Errorf("Failed to setup master (%v)", err)
 		return err
 	}
+
+	if oc.Transport() != types.NetworkTransportNoOverlay {
+		if err := oc.zoneICHandler.EnsureTransitSwitch(); err != nil {
+			return fmt.Errorf("failed to create transit switch for the default network: %w", err)
+		}
+	}
 	// Sync external gateway routes. External gateway are set via Admin Policy Based External Route CRs.
 	// So execute an individual sync method at startup to cleanup any difference
 	klog.V(4).Info("Cleaning External Gateway ECMP routes")
