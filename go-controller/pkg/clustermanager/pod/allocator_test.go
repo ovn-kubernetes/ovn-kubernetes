@@ -16,9 +16,6 @@ import (
 	ipamclaimsapi "github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1"
 	nadapi "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/onsi/gomega"
-	fakeipamclaimclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset/versioned/fake"
-	ipamclaimsfactory "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/informers/externalversions"
-	ipamclaimslister "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/listers/ipamclaims/v1alpha1"
 	"github.com/stretchr/testify/mock"
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
@@ -46,6 +43,9 @@ import (
 	v1mocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/mocks/k8s.io/client-go/listers/core/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
+	fakeipamclaimclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset/versioned/fake"
+	ipamclaimsfactory "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/informers/externalversions"
+	ipamclaimslister "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/listers/ipamclaims/v1alpha1"
 )
 
 type testPod struct {

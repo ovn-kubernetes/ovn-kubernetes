@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 
-	nadinformers "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/informers/externalversions/k8s.cni.cncf.io/v1"
 	frrinformers "github.com/metallb/frr-k8s/pkg/client/informers/externalversions/api/v1beta1"
 
 	coreinformers "k8s.io/client-go/informers/core/v1"
@@ -21,6 +20,7 @@ import (
 	userdefinednetworkinformer "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/informers/externalversions/userdefinednetwork/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
+	nadinformers "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/informers/externalversions/k8s.cni.cncf.io/v1"
 )
 
 var ErrNetworkControllerTopologyNotManaged = errors.New("no cluster network controller to manage topology")
