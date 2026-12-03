@@ -182,6 +182,7 @@ function genclient() {
 genclient ipamclaims github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1 ipamclaims/v1alpha1
 genclient multi-networkpolicy github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/apis/k8s.cni.cncf.io/v1beta1 multi-networkpolicy/v1beta1
 genclient network-attachment-definition-client github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1 network-attachment-definition-client/v1
+genclient frr-k8s github.com/metallb/frr-k8s/api/v1beta1 frr-k8s/v1beta1
 
 
 echo "Editing egressFirewall CRD"
