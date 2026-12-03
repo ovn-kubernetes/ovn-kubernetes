@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 
-	frrinformers "github.com/metallb/frr-k8s/pkg/client/informers/externalversions/api/v1beta1"
+	frrinformers "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/frr-k8s/v1beta1/apis/informers/externalversions/api/v1beta1"
 	nadinformers "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/informers/externalversions/k8s.cni.cncf.io/v1"
 
 	coreinformers "k8s.io/client-go/informers/core/v1"

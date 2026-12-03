@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"sync"
 
-	frrfake "github.com/metallb/frr-k8s/pkg/client/clientset/versioned/fake"
+	frrfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/frr-k8s/v1beta1/apis/clientset/versioned/fake"
 	netv1fake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/clientset/versioned/fake"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
