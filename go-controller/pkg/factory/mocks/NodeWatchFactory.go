@@ -8,7 +8,6 @@ package mocks
 import (
 	context "context"
 
-	k8s_cni_cncf_iov1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/informers/externalversions/k8s.cni.cncf.io/v1"
 	v1beta1 "github.com/metallb/frr-k8s/pkg/client/informers/externalversions/api/v1beta1"
 	v1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/adminpolicybasedroute/v1/apis/informers/externalversions/adminpolicybasedroute/v1"
 	clusternetworkconnectv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/clusternetworkconnect/v1/apis/informers/externalversions/clusternetworkconnect/v1"
@@ -18,6 +17,7 @@ import (
 	userdefinednetworkv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/informers/externalversions/userdefinednetwork/v1"
 	vtepv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1/apis/informers/externalversions/vtep/v1"
 	factory "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
+	k8s_cni_cncf_iov1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/informers/externalversions/k8s.cni.cncf.io/v1"
 	mock "github.com/stretchr/testify/mock"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"

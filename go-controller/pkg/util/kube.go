@@ -18,12 +18,12 @@ import (
 	"sync"
 	"time"
 
-	multinetworkpolicyclientset "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/client/clientset/versioned"
-	networkattchmentdefclientset "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned"
 	frrclientset "github.com/metallb/frr-k8s/pkg/client/clientset/versioned"
 	ocpcloudnetworkclientset "github.com/openshift/client-go/cloudnetwork/clientset/versioned"
 	ocpnetworkclientset "github.com/openshift/client-go/network/clientset/versioned"
 	ipamclaimssclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset/versioned"
+	multinetworkpolicyclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/multi-networkpolicy/v1beta1/apis/clientset/versioned"
+	networkattchmentdefclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/clientset/versioned"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
 	corev1 "k8s.io/api/core/v1"

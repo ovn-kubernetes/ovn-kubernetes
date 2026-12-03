@@ -19,13 +19,13 @@ import (
 	"time"
 
 	nadtypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
-	nadfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
-	nadlisters "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/listers/k8s.cni.cncf.io/v1"
 	frrapi "github.com/metallb/frr-k8s/api/v1beta1"
 	frrfake "github.com/metallb/frr-k8s/pkg/client/clientset/versioned/fake"
 	frrlisters "github.com/metallb/frr-k8s/pkg/client/listers/api/v1beta1"
 	"github.com/onsi/gomega"
 	"github.com/onsi/gomega/format"
+	nadfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/clientset/versioned/fake"
+	nadlisters "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/listers/k8s.cni.cncf.io/v1"
 	"github.com/prometheus/client_golang/prometheus"
 
 	corev1 "k8s.io/api/core/v1"
