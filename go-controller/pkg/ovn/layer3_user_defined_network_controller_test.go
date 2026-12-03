@@ -21,6 +21,8 @@ import (
 	knet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 
+	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	userdefinednetworkv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1"
@@ -619,6 +621,97 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 			return nil
 		}
 		Expect(app.Run([]string{app.Name})).To(Succeed())
+	})
+
+	It("keeps the network's transit switch and its remote node ports when syncing nodes", func() {
+		netInfo := dummySecondaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
+		networkConfig, err := util.NewNetInfo(netInfo.netconf())
+		Expect(err).NotTo(HaveOccurred())
+		nad, err := newNetworkAttachmentDefinition(ns, nadName, *netInfo.netconf())
+		Expect(err).NotTo(HaveOccurred())
+
+		localNode, err := newNodeWithUserDefinedNetworks(nodeName, "192.168.126.202/24", netInfo)
+		Expect(err).NotTo(HaveOccurred())
+		remoteNode, err := newNodeWithUserDefinedNetworks("remote-node", "192.168.127.202/24", netInfo)
+		Expect(err).NotTo(HaveOccurred())
+		remoteNode.Annotations["k8s.ovn.org/zone-name"] = "other-zone"
+
+		transitSwitchName := networkConfig.GetNetworkScopedName(types.TransitSwitch)
+		remotePort := &nbdb.LogicalSwitchPort{
+			UUID:        "remote-tstor-UUID",
+			Name:        networkConfig.GetNetworkScopedName(types.TransitSwitchToRouterPrefix + remoteNode.Name),
+			Type:        "remote",
+			ExternalIDs: map[string]string{"node": remoteNode.Name},
+		}
+		transitSwitch := &nbdb.LogicalSwitch{
+			UUID: "transit-switch-UUID",
+			Name: transitSwitchName,
+			ExternalIDs: map[string]string{
+				types.NetworkExternalID:     netInfo.netName,
+				types.NetworkRoleExternalID: types.NetworkRoleSecondary,
+				types.TopologyExternalID:    types.Layer3Topology,
+			},
+			OtherConfig: map[string]string{"interconn-ts": transitSwitchName},
+			Ports:       []string{remotePort.UUID},
+		}
+		staleNodeSwitchName := networkConfig.GetNetworkScopedName("stale-node")
+		staleNodeSwitch := &nbdb.LogicalSwitch{
+			UUID:        "stale-node-switch-UUID",
+			Name:        staleNodeSwitchName,
+			ExternalIDs: map[string]string{types.NetworkExternalID: netInfo.netName},
+			OtherConfig: map[string]string{"subnet": "192.168.2.0/24"},
+		}
+
+		fakeOvn.startWithDBSetup(
+			libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{remotePort, transitSwitch, staleNodeSwitch}},
+			&corev1.NamespaceList{Items: []corev1.Namespace{*testing.NewNamespace(ns)}},
+			&corev1.NodeList{Items: []corev1.Node{*localNode, *remoteNode}},
+			&nadapi.NetworkAttachmentDefinitionList{Items: []nadapi.NetworkAttachmentDefinition{*nad}},
+		)
+		l3Controller, ok := fakeOvn.fullL3UDNControllers[netInfo.netName]
+		Expect(ok).To(BeTrue(), "layer3 controller for %s not found", netInfo.netName)
+
+		before, err := libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: transitSwitchName})
+		Expect(err).NotTo(HaveOccurred(), "reading the transit switch before syncNodes")
+
+		Expect(l3Controller.syncNodes(context.Background(), []interface{}{localNode, remoteNode})).To(Succeed(), "syncNodes")
+
+		after, err := libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: transitSwitchName})
+		Expect(err).NotTo(HaveOccurred(), "the transit switch should survive syncNodes")
+		Expect(after.UUID).To(Equal(before.UUID), "the transit switch should not be recreated")
+		Expect(after.Ports).To(Equal(before.Ports), "the transit switch ports should be unchanged")
+		_, err = libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient, &nbdb.LogicalSwitchPort{Name: remotePort.Name})
+		Expect(err).NotTo(HaveOccurred(), "the remote node port should survive syncNodes")
+		_, err = libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: staleNodeSwitchName})
+		Expect(err).To(MatchError(libovsdbclient.ErrNotFound), "the stale node switch should be deleted")
+	})
+
+	It("creates the network's transit switch in init before any node is added", func() {
+		netInfo := dummySecondaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
+		networkConfig, err := util.NewNetInfo(netInfo.netconf())
+		Expect(err).NotTo(HaveOccurred())
+		nad, err := newNetworkAttachmentDefinition(ns, nadName, *netInfo.netconf())
+		Expect(err).NotTo(HaveOccurred())
+
+		fakeOvn.startWithDBSetup(
+			libovsdbtest.TestSetup{},
+			&corev1.NamespaceList{Items: []corev1.Namespace{*testing.NewNamespace(ns)}},
+			&nadapi.NetworkAttachmentDefinitionList{Items: []nadapi.NetworkAttachmentDefinition{*nad}},
+		)
+		l3Controller, ok := fakeOvn.fullL3UDNControllers[netInfo.netName]
+		Expect(ok).To(BeTrue(), "layer3 controller for %s not found", netInfo.netName)
+
+		transitSwitchName := networkConfig.GetNetworkScopedName(types.TransitSwitch)
+		_, err = libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: transitSwitchName})
+		Expect(err).To(MatchError(libovsdbclient.ErrNotFound), "the transit switch should not exist before init")
+
+		Expect(l3Controller.init(context.Background())).To(Succeed(), "init")
+
+		ts, err := libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: transitSwitchName})
+		Expect(err).NotTo(HaveOccurred(), "init should create the transit switch")
+		Expect(ts.OtherConfig).To(HaveKeyWithValue("interconn-ts", transitSwitchName))
+		Expect(ts.ExternalIDs).To(HaveKeyWithValue(types.NetworkExternalID, netInfo.netName))
+		Expect(ts.Ports).To(BeEmpty(), "no node has been added yet")
 	})
 
 	Describe("Dynamic UDN allocation with remote node", func() {

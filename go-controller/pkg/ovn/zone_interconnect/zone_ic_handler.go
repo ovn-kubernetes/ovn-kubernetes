@@ -175,22 +175,12 @@ func (zic *ZoneInterconnectHandler) createOrUpdateTransitSwitch(networkID int) e
 	return nil
 }
 
-// ensureTransitSwitch sets up the global transit switch required for interoperability with other zones
-// Must wait for network id to be annotated to any node by cluster manager
-func (zic *ZoneInterconnectHandler) ensureTransitSwitch() error {
+// EnsureTransitSwitch sets up the global transit switch required for interoperability with other zones.
+// It must be called before any node is added: the node add handlers run in parallel and
+// only add their ports to the existing switch.
+func (zic *ZoneInterconnectHandler) EnsureTransitSwitch() error {
 	start := time.Now()
 
-	// Get the transit switch. If its not present no cleanup to do
-	ts := &nbdb.LogicalSwitch{
-		Name: zic.networkTransitSwitchName,
-	}
-
-	_, err := libovsdbops.GetLogicalSwitch(zic.nbClient, ts)
-	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		return err
-	}
-
-	// Create the transit switch if it doesn't exist
 	if err := zic.createOrUpdateTransitSwitch(zic.GetNetworkID()); err != nil {
 		return err
 	}
@@ -208,10 +198,6 @@ func (zic *ZoneInterconnectHandler) AddLocalZoneNode(node *corev1.Node) error {
 	if nodeID == -1 {
 		// Don't consider this node as cluster-manager has not allocated node id yet.
 		return fmt.Errorf("failed to get node id for node - %s", node.Name)
-	}
-
-	if err := zic.ensureTransitSwitch(); err != nil {
-		return fmt.Errorf("ensuring transit switch for local zone node %s for the network %s failed : err - %w", node.Name, zic.GetNetworkName(), err)
 	}
 
 	if err := zic.createLocalZoneNodeResources(node, nodeID); err != nil {
@@ -261,10 +247,6 @@ func (zic *ZoneInterconnectHandler) AddRemoteZoneNode(node *corev1.Node) error {
 		}
 	}
 
-	if err := zic.ensureTransitSwitch(); err != nil {
-		return fmt.Errorf("ensuring transit switch for remote zone node %s for the network %s failed : err - %w", node.Name, zic.GetNetworkName(), err)
-	}
-
 	klog.Infof("Creating interconnect resources for remote zone node %s for the network %s", node.Name, zic.GetNetworkName())
 
 	if err := zic.createRemoteZoneNodeResources(node, nodeID, nodeTransitSwitchPortIPs, nodeSubnets, nodeGRPIPs); err != nil {
@@ -293,14 +275,19 @@ func (zic *ZoneInterconnectHandler) CleanupStaleNodes(objs []interface{}) error 
 		foundNodeNames.Insert(node.Name)
 	}
 	staleNodeNames := sets.New[string]()
+	var errs []error
 
-	// Get the transit switch
+	// Transit switch ports and cluster router resources are scanned
+	// independently: the transit switch may have been recreated empty while
+	// the cluster router still holds routes and ports of deleted nodes.
 	ts := &nbdb.LogicalSwitch{
 		Name: zic.networkTransitSwitchName,
 	}
 	ts, err := libovsdbops.GetLogicalSwitch(zic.nbClient, ts)
+	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
+		errs = append(errs, fmt.Errorf("failed to get transit switch: %w", err))
+	}
 	if err == nil {
-		// Transit switch exists - find stale nodes by checking transit switch ports
 		for _, p := range ts.Ports {
 			lp := &nbdb.LogicalSwitchPort{
 				UUID: p,
@@ -320,25 +307,21 @@ func (zic *ZoneInterconnectHandler) CleanupStaleNodes(objs []interface{}) error 
 				staleNodeNames.Insert(lportNode)
 			}
 		}
-	} else if errors.Is(err, libovsdbclient.ErrNotFound) {
-		// Transit switch doesn't exist - discover nodes from cluster router resources
-		lr := &nbdb.LogicalRouter{Name: zic.networkClusterRouterName}
-		lr, err = libovsdbops.GetLogicalRouter(zic.nbClient, lr)
-		if err != nil {
-			if !errors.Is(err, libovsdbclient.ErrNotFound) {
-				return fmt.Errorf("failed to get cluster router: %w", err)
-			}
-			// Router doesn't exist, nothing to cleanup
-			return nil
-		}
+	}
 
+	lr := &nbdb.LogicalRouter{Name: zic.networkClusterRouterName}
+	lr, err = libovsdbops.GetLogicalRouter(zic.nbClient, lr)
+	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
+		errs = append(errs, fmt.Errorf("failed to get cluster router: %w", err))
+	}
+	if err == nil {
 		// Discover remote zone nodes from static routes with ic-node external ID
 		p := func(route *nbdb.LogicalRouterStaticRoute) bool {
 			return route.ExternalIDs != nil && route.ExternalIDs["ic-node"] != ""
 		}
 		routes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(zic.nbClient, lr, p)
 		if err != nil {
-			return fmt.Errorf("failed to get static routes for cluster router: %w", err)
+			errs = append(errs, fmt.Errorf("failed to get static routes for cluster router: %w", err))
 		}
 
 		for _, route := range routes {
@@ -362,9 +345,6 @@ func (zic *ZoneInterconnectHandler) CleanupStaleNodes(objs []interface{}) error 
 				}
 			}
 		}
-	} else {
-		// Unexpected error
-		return fmt.Errorf("unexpected error while getting transit switch: %w", err)
 	}
 
 	// Cleanup stale interconnect resources
@@ -374,7 +354,7 @@ func (zic *ZoneInterconnectHandler) CleanupStaleNodes(objs []interface{}) error 
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // Cleanup deletes all interconnect resources for the network, including all node resources

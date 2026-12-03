@@ -463,6 +463,10 @@ func startFakeController(oc *DefaultNetworkController, wg *sync.WaitGroup) []*ne
 }
 
 func startDefaultNodeController(oc *DefaultNetworkController) {
+	// init() is skipped here, so create the transit switch it would create.
+	if oc.Transport() != types.NetworkTransportNoOverlay {
+		gomega.Expect(oc.zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed(), "failed to create the transit switch before node reconciliation")
+	}
 	gomega.Expect(oc.startNodeReconciliation()).To(gomega.Succeed())
 	ginkgo.DeferCleanup(func() {
 		if oc.nodeReconciler != nil {

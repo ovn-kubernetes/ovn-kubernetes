@@ -892,6 +892,133 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		})
 
+		ginkgo.It("CleanupStaleNodes removes stale cluster router resources after the transit switch is recreated empty", func() {
+			app.Action = func(ctx *cli.Context) error {
+				dbSetup := libovsdbtest.TestSetup{
+					NBData: initialNBDB,
+					SBData: initialSBDB,
+				}
+
+				_, err := config.InitConfig(ctx, nil, nil)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "initializing config")
+				config.Kubernetes.HostNetworkNamespace = ""
+
+				var libovsdbOvnNBClient, libovsdbOvnSBClient libovsdbclient.Client
+				libovsdbOvnNBClient, libovsdbOvnSBClient, libovsdbCleanup, err = libovsdbtest.NewNBSBTestHarness(dbSetup)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "creating the NBSB test harness")
+
+				err = createTransitSwitchPortBindings(libovsdbOvnSBClient, types.DefaultNetworkName, &testNode1, &testNode2, &testNode3)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "creating transit switch port bindings")
+
+				zoneICHandler := NewZoneInterconnectHandler(&util.DefaultNetInfo{}, libovsdbOvnNBClient, libovsdbOvnSBClient, nil)
+
+				gomega.Expect(zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed(), "creating the transit switch")
+				err = invokeICHandlerAddNodeFunction("node1", zoneICHandler, &testNode1, &testNode2, &testNode3)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "adding the nodes")
+
+				clusterRouter := &nbdb.LogicalRouter{Name: types.OVNClusterRouter}
+				// A router port of a node that no longer exists.
+				stalePort := &nbdb.LogicalRouterPort{
+					Name:     types.RouterToTransitSwitchPrefix + "gone-node",
+					MAC:      "0a:58:64:58:00:06",
+					Networks: []string{"100.88.0.6/16"},
+				}
+				gomega.Expect(libovsdbops.CreateOrUpdateLogicalRouterPort(libovsdbOvnNBClient, clusterRouter, stalePort, nil)).To(gomega.Succeed(), "creating router port %s", stalePort.Name)
+
+				// Simulate a startup where the transit switch was missing and
+				// init() recreated it empty.
+				gomega.Expect(libovsdbops.DeleteLogicalSwitch(libovsdbOvnNBClient, types.TransitSwitch)).To(gomega.Succeed(), "deleting the transit switch")
+				gomega.Expect(zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed(), "recreating the transit switch")
+
+				// node3 was deleted while the controller was down.
+				err = zoneICHandler.CleanupStaleNodes([]interface{}{&testNode1, &testNode2})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "CleanupStaleNodes")
+
+				icRoutesFor := func(nodeName string) []*nbdb.LogicalRouterStaticRoute {
+					routes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(libovsdbOvnNBClient, clusterRouter,
+						func(route *nbdb.LogicalRouterStaticRoute) bool { return route.ExternalIDs["ic-node"] == nodeName })
+					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "reading the ic-node routes of %s", nodeName)
+					return routes
+				}
+				gomega.Expect(icRoutesFor(testNode3.Name)).To(gomega.BeEmpty(), "the deleted node's routes should be removed")
+				gomega.Expect(icRoutesFor(testNode2.Name)).NotTo(gomega.BeEmpty(), "the live remote node's routes should be kept")
+
+				_, err = libovsdbops.GetLogicalRouterPort(libovsdbOvnNBClient, &nbdb.LogicalRouterPort{Name: stalePort.Name})
+				gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound), "the deleted node's router port should be removed")
+				_, err = libovsdbops.GetLogicalRouterPort(libovsdbOvnNBClient, &nbdb.LogicalRouterPort{Name: types.RouterToTransitSwitchPrefix + testNode1.Name})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "the live local node's router port should be kept")
+				return nil
+			}
+
+			err := app.Run([]string{
+				app.Name,
+				"-cluster-subnets=" + clusterCIDR,
+				"-init-cluster-manager",
+				"-zone-join-switch-subnets=" + joinSubnetCIDR,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		})
+
+		ginkgo.It("CleanupStaleNodes cleans up stale cluster router resources and returns the error when the transit switch lookup fails", func() {
+			app.Action = func(ctx *cli.Context) error {
+				dbSetup := libovsdbtest.TestSetup{
+					NBData: initialNBDB,
+					SBData: initialSBDB,
+				}
+
+				_, err := config.InitConfig(ctx, nil, nil)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "initializing config")
+				config.Kubernetes.HostNetworkNamespace = ""
+
+				var libovsdbOvnNBClient, libovsdbOvnSBClient libovsdbclient.Client
+				libovsdbOvnNBClient, libovsdbOvnSBClient, libovsdbCleanup, err = libovsdbtest.NewNBSBTestHarness(dbSetup)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "creating the NBSB test harness")
+
+				err = createTransitSwitchPortBindings(libovsdbOvnSBClient, types.DefaultNetworkName, &testNode1, &testNode2, &testNode3)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "creating transit switch port bindings")
+
+				zoneICHandler := NewZoneInterconnectHandler(&util.DefaultNetInfo{}, libovsdbOvnNBClient, libovsdbOvnSBClient, nil)
+
+				gomega.Expect(zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed(), "creating the transit switch")
+				err = invokeICHandlerAddNodeFunction("node1", zoneICHandler, &testNode1, &testNode2, &testNode3)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "adding the nodes")
+
+				// A router port of a node that no longer exists, which only the
+				// cluster router scan finds.
+				clusterRouter := &nbdb.LogicalRouter{Name: types.OVNClusterRouter}
+				stalePort := &nbdb.LogicalRouterPort{
+					Name:     types.RouterToTransitSwitchPrefix + "gone-node",
+					MAC:      "0a:58:64:58:00:06",
+					Networks: []string{"100.88.0.6/16"},
+				}
+				gomega.Expect(libovsdbops.CreateOrUpdateLogicalRouterPort(libovsdbOvnNBClient, clusterRouter, stalePort, nil)).To(gomega.Succeed(), "creating router port %s", stalePort.Name)
+
+				// A second switch with the transit switch name makes its lookup fail.
+				duplicate := &nbdb.LogicalSwitch{Name: types.TransitSwitch}
+				ops, err := libovsdbOvnNBClient.Create(duplicate)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "building the duplicate transit switch insert")
+				_, err = libovsdbops.TransactAndCheck(libovsdbOvnNBClient, ops)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "creating the duplicate transit switch")
+				_, err = libovsdbops.GetLogicalSwitch(libovsdbOvnNBClient, &nbdb.LogicalSwitch{Name: types.TransitSwitch})
+				gomega.Expect(err).To(gomega.HaveOccurred(), "the transit switch lookup should fail")
+
+				cleanupErr := zoneICHandler.CleanupStaleNodes([]interface{}{&testNode1, &testNode2, &testNode3})
+
+				_, err = libovsdbops.GetLogicalRouterPort(libovsdbOvnNBClient, &nbdb.LogicalRouterPort{Name: stalePort.Name})
+				gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound), "the deleted node's router port should be removed")
+				gomega.Expect(cleanupErr).To(gomega.MatchError(gomega.ContainSubstring("failed to get transit switch")), "CleanupStaleNodes should return the lookup error")
+				return nil
+			}
+
+			err := app.Run([]string{
+				app.Name,
+				"-cluster-subnets=" + clusterCIDR,
+				"-init-cluster-manager",
+				"-zone-join-switch-subnets=" + joinSubnetCIDR,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		})
+
 		ginkgo.It("AddRemoteZoneNode rejects missing node-id even when the legacy join annotation is present", func() {
 			app.Action = func(ctx *cli.Context) error {
 				dbSetup := libovsdbtest.TestSetup{
