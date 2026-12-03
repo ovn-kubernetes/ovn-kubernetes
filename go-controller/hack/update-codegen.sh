@@ -154,6 +154,26 @@ for crd in ${crds}; do
   controller-gen crd:crdVersions="v1"  paths=./pkg/crd/$crd/${api_version} output:crd:dir=_output/crds
 done
 
+echo "Generating clients for ipamclaims"
+rm -rf "${SCRIPT_ROOT}"/thirdparty/crd/ipamclaims
+client-gen \
+    --clientset-name versioned \
+    --input-base "" \
+    --input github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1 \
+    --output-pkg github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset \
+    --output-dir "${SCRIPT_ROOT}"/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset
+lister-gen \
+    --output-pkg github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/listers \
+    --output-dir "${SCRIPT_ROOT}"/thirdparty/crd/ipamclaims/v1alpha1/apis/listers \
+    github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1
+informer-gen \
+    --versioned-clientset-package github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset/versioned \
+    --listers-package  github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/listers \
+    --output-dir "${SCRIPT_ROOT}"/thirdparty/crd/ipamclaims/v1alpha1/apis/informers \
+    --output-pkg github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/informers \
+    github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1
+
+
 echo "Editing egressFirewall CRD"
 ## We desire that only egressFirewalls with the name "default" are accepted by the apiserver. The only
 ## way that we can put a pattern for validation on the name of the object which is embedded in
