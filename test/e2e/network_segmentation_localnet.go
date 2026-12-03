@@ -151,7 +151,10 @@ var _ = Describe("Network Segmentation: Localnet", feature.NetworkSegmentation, 
 	// so a restart must keep the port of every running localnet pod: with no
 	// IPAM, ovnkube-node writes the pod annotation; with subnets, the cluster
 	// manager does.
-	DescribeTable("should preserve the LSP of a localnet pod after ovnkube-node restart", func(ctx SpecContext, vlan int, ovsBrName, cidr string) {
+	// This spec restarts the ovnkube-node pod on the test node. That would drop
+	// networking for any spec using that node at the same time.
+	// Give it Serial label so it runs alone.
+	DescribeTable("should preserve the LSP of a localnet pod after ovnkube-node restart", Serial, func(ctx SpecContext, vlan int, ovsBrName, cidr string) {
 		var (
 			cudnName            = uniqueMetaName("restart-localnet")
 			physicalNetworkName = uniqueMetaName("physnet-restart")

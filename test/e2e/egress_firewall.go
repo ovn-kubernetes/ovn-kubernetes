@@ -885,7 +885,10 @@ func init() {
 
 	// Conditionally register Network Segmentation variants for CI
 	if isNetworkSegmentationEnabled() {
-		ginkgo.Describe("Network Segmentation: Egress Firewall", feature.NetworkSegmentation, func() {
+		// The L3 and L2 specs both create e2e-egress-fw-external-container1 and
+		// e2e-egress-fw-external-container2. Those names are fixed, so they can not
+		// be created in parallel by two Ginkgo processes.
+		ginkgo.Describe("Network Segmentation: Egress Firewall", feature.NetworkSegmentation, ginkgo.Serial, func() {
 			// Run both L3 and L2 UDN variants
 			egressFirewallPolicyValidationTests(true, "layer3")
 			egressFirewallPolicyValidationTests(true, "layer2")
