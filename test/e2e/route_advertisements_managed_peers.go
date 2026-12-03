@@ -11,12 +11,12 @@ import (
 	"strings"
 	"time"
 
-	frrclient "github.com/metallb/frr-k8s/pkg/client/clientset/versioned"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	raclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1/apis/clientset/versioned"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
+	frrclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/frr-k8s/v1beta1/apis/clientset/versioned"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
 	corev1 "k8s.io/api/core/v1"
