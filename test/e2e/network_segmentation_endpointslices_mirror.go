@@ -270,6 +270,9 @@ var _ = Describe("Network Segmentation EndpointSlices mirroring", feature.Networ
 })
 
 func validateMirroredEndpointSlices(cs clientset.Interface, namespace, svcName, expectedSubnets string, hostSubnet *util.ParsedNodeEgressIPConfiguration, expectedEndpoints int, isDualStack, isHostNetwork bool) error {
+	// The spec passes the CIDR captured at suite load. The network was created
+	// from this spec's reserved block, so the assertion checks that block.
+	expectedSubnets = rewriteSharedUDNSubnets(cs, expectedSubnets)
 	esList, err := cs.DiscoveryV1().EndpointSlices(namespace).List(context.TODO(), metav1.ListOptions{LabelSelector: fmt.Sprintf("%s=%s", "k8s.ovn.org/service-name", svcName)})
 	if err != nil {
 		return err

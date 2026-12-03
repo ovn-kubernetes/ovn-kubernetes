@@ -105,6 +105,9 @@ func filterCIDRsAndJoin(cs clientset.Interface, cidrs string) string {
 	if cidrs == "" {
 		return "" // we may not always set CIDR - i.e. CDN
 	}
+	// DescribeTable entries bake these CIDRs in at suite load, so the spec
+	// rewrites them once the client exists, before the network is created.
+	cidrs = rewriteSharedUDNSubnets(cs, cidrs)
 	return joinStrings(filterCIDRs(cs, strings.Split(cidrs, ",")...)...)
 }
 
@@ -123,6 +126,8 @@ func filterCIDRs(cs clientset.Interface, cidrs ...string) []string {
 }
 
 func filterSupportedNetworkConfig(client clientset.Interface, config *networkAttachmentConfigParams) {
+	// Gateways are bare addresses, so they do not pass through filterCIDRsAndJoin.
+	config.defaultGatewayIPs = rewriteSharedUDNSubnets(client, config.defaultGatewayIPs)
 	config.cidr = filterCIDRsAndJoin(client, config.cidr)
 	config.excludeCIDRs = filterCIDRs(client, config.excludeCIDRs...)
 	config.reservedCIDRs = filterCIDRsAndJoin(client, config.reservedCIDRs)

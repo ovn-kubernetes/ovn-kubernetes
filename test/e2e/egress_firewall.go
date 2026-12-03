@@ -154,6 +154,9 @@ func egressFirewallPolicyValidationTests(useUDN bool, udnTopology string) {
 				framework.ExpectNoError(err)
 
 				userDefinedNetworkIPv4Subnets, userDefinedNetworkIPv6Subnets := allocators.GetNthFirstUDNSubnets(1)
+				// Every UDN spec would otherwise program these same first subnets.
+				userDefinedNetworkIPv4Subnets = rewriteCIDRStrings(f.ClientSet, userDefinedNetworkIPv4Subnets)
+				userDefinedNetworkIPv6Subnets = rewriteCIDRStrings(f.ClientSet, userDefinedNetworkIPv6Subnets)
 				cidr := joinStrings(joinStrings(userDefinedNetworkIPv4Subnets...), joinStrings(userDefinedNetworkIPv6Subnets...))
 				if udnTopology == "layer3" {
 					// For Layer 3, use multiple CIDRs per IP family. The first
@@ -172,6 +175,29 @@ func egressFirewallPolicyValidationTests(useUDN bool, udnTopology string) {
 
 				netConfig = newNetworkAttachmentConfig(nadCfg)
 				netConfig.namespace = f.Namespace.Name
+				// Namespace teardown was registered before the subnet reservation,
+				// so it runs after the block is released. The allowed-CIDR spec
+				// leaves e2e-egress-fw-src-pod until that teardown, and other
+				// specs in this namespace do the same. deleteNAD will not drop
+				// the NAD while a pod annotation still names it, so delete the
+				// pods and wait until they are gone, then delete the UDN.
+				// kubectl --wait returns after the controller has stopped the
+				// network and removed the object. The subnet is released after
+				// this hook returns.
+				udnNamespace, udnName := f.Namespace.Name, netConfig.name
+				podClient := f.ClientSet.CoreV1().Pods(udnNamespace)
+				runBeforeSpecSubnetRelease(func(ctx context.Context) {
+					gomega.Expect(ctx.Err()).NotTo(gomega.HaveOccurred(), "subnet cleanup timed out before primary UDN %s/%s could be removed", udnNamespace, udnName)
+					gomega.Expect(podClient.DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})).To(gomega.Succeed(), "failed to delete pods before removing primary UDN %s/%s", udnNamespace, udnName)
+					gomega.Eventually(func(g gomega.Gomega) {
+						pods, err := podClient.List(ctx, metav1.ListOptions{})
+						g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to list pods while waiting for primary UDN %s/%s to be removable", udnNamespace, udnName)
+						g.Expect(pods.Items).To(gomega.BeEmpty(), "pods are still present in %s, so primary UDN %s cannot be deleted", udnNamespace, udnName)
+					}).WithContext(ctx).WithPolling(time.Second).Should(gomega.Succeed(), "timed out waiting for pods in %s to terminate before deleting primary UDN %s", udnNamespace, udnName)
+					_, err := e2ekubectl.RunKubectl(udnNamespace, "delete", "userdefinednetwork", udnName,
+						"--wait", "--timeout=60s", "--ignore-not-found")
+					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to delete primary UDN %s/%s", udnNamespace, udnName)
+				})
 				switch strings.ToLower(udnTopology) {
 				case "layer2":
 					createLayer2PrimaryUDNWithSubnets(f.ClientSet, f.Namespace.Name, netConfig.name,
