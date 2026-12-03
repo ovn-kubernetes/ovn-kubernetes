@@ -154,24 +154,34 @@ for crd in ${crds}; do
   controller-gen crd:crdVersions="v1"  paths=./pkg/crd/$crd/${api_version} output:crd:dir=_output/crds
 done
 
-echo "Generating clients for ipamclaims"
-rm -rf "${SCRIPT_ROOT}"/thirdparty/crd/ipamclaims
-client-gen \
+function genclient() {
+  local name crdpackage crdnver
+  name=$1
+  crdpackage=$2
+  crdnver=$3
+  echo "Generating clients for $name"
+  rm -rf "${SCRIPT_ROOT}"/thirdparty/"${crdnver}"
+  client-gen \
     --clientset-name versioned \
     --input-base "" \
-    --input github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1 \
-    --output-pkg github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset \
-    --output-dir "${SCRIPT_ROOT}"/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset
-lister-gen \
-    --output-pkg github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/listers \
-    --output-dir "${SCRIPT_ROOT}"/thirdparty/crd/ipamclaims/v1alpha1/apis/listers \
-    github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1
-informer-gen \
-    --versioned-clientset-package github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset/versioned \
-    --listers-package  github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/listers \
-    --output-dir "${SCRIPT_ROOT}"/thirdparty/crd/ipamclaims/v1alpha1/apis/informers \
-    --output-pkg github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/informers \
-    github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1
+    --input "${crdpackage}" \
+    --output-pkg github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/"${crdnver}"/apis/clientset \
+    --output-dir "${SCRIPT_ROOT}"/thirdparty/crd/"${crdnver}"/apis/clientset
+  lister-gen \
+    --output-pkg github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/"${crdnver}"/apis/listers \
+    --output-dir "${SCRIPT_ROOT}"/thirdparty/crd/"${crdnver}"/apis/listers \
+    "${crdpackage}"
+  informer-gen \
+    --versioned-clientset-package github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/"${crdnver}"/apis/clientset/versioned \
+    --listers-package github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/"${crdnver}"/apis/listers \
+    --output-dir "${SCRIPT_ROOT}"/thirdparty/crd/"${crdnver}"/apis/informers \
+    --output-pkg github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/"${crdnver}"/apis/informers \
+    "${crdpackage}"
+}
+
+genclient ipamclaims github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1 ipamclaims/v1alpha1
+genclient multi-networkpolicy github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/apis/k8s.cni.cncf.io/v1beta1 multi-networkpolicy/v1beta1
+genclient network-attachment-definition-client github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1 network-attachment-definition-client/v1
 
 
 echo "Editing egressFirewall CRD"
