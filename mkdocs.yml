@@ -150,6 +150,7 @@ nav:
       - EgressQoS: api-reference/egress-qos-api-spec.md
       - NetworkQoS: api-reference/network-qos-api-spec.md
       - EgressFirewall: api-reference/egress-firewall-api-spec.md
+      - ObservabilityConfig: api-reference/observabilityconfig-api-spec.md
       - AdminPolicyBasedExternalRoutes: api-reference/admin-epbr-api-spec.md
       - UserDefinedNetwork: api-reference/userdefinednetwork-api-spec.md
       - Uplink and UplinkState: api-reference/uplink-api-spec.md
