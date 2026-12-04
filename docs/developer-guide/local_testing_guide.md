@@ -49,7 +49,9 @@ unless the variable is explicitly set to `true`. When invoking the E2E binary
 directly against a cluster without persistent IPs, pass
 `-ginkgo.label-filter='!Feature:PersistentIPs'`.
 
-Look at the `e2e` action (search for `name: e2e`) in [ovn-kubernetes/.github/workflows/test.yml](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/.github/workflows/test.yml). Prior to installing KinD, set the following environment variables according to your needs:
+Each CI lane is a profile in `test/profiles`. `make -C test run-profile PROFILE=<lane>`
+reproduces a lane, and `MODE=--print-env` prints the variables it sets. To set them by
+hand instead, prior to installing KinD, set the following environment variables according to your needs:
 ```
 export KIND_CLUSTER_NAME=ovn
 export KIND_INSTALL_INGRESS=[true|false]
