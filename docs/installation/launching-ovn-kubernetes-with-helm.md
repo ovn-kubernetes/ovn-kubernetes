@@ -75,6 +75,8 @@ The chart uses `values-single-node-zone.yaml` by default.
 # docker push <your-registry>/ovn-kube-ubuntu:<tag>
 ```
 
+- Optional: `helm/package-chart.sh <dir>` builds the image from the current checkout, tagged with the HEAD commit, and packages the chart into `<dir>` with that image as its default (`make -C dist/images helm-chart` runs it into `dist/images/_output`). Set `IMAGE_REPO` to a registry the nodes can pull from (default `localhost/ovn-kube-ubuntu`), push the printed image, then install the package with `k8sAPIServer` and any other values set as above. On KinD, `kind load docker-image <image>` replaces the push. The AdminNetworkPolicy and IPAMClaim CRDs are not in the chart; install them first.
+
 ## Values
 
 See the [helm chart README](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/helm/ovn-kubernetes/README.md#values)
