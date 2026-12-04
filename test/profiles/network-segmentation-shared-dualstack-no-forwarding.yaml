@@ -5,3 +5,6 @@ disable-snat-multiple-gws: noSnatGW
 second-bridge: 1br
 cni-mode: privileged
 forwarding: disable-forwarding
+# Run as four jobs: the core Network Segmentation Describe, EgressIP on UDNs,
+# the other Network Segmentation suites, and ClusterNetworkConnect.
+shards: core egressip rest cnc

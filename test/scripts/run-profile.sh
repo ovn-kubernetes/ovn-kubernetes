@@ -11,12 +11,17 @@
 #   run-profile.sh --print-env <profile>     print the lane's environment
 #   run-profile.sh --list-specs <profile>    list the specs the lane's suites
 #                                            select, with a Ginkgo dry run and
-#                                            no cluster
+#                                            no cluster: suite, spec name and
+#                                            leaf location, tab-separated
+#   run-profile.sh --check-shards <profile>  check that the lane's shards
+#                                            together select exactly the specs
+#                                            of the whole lane, once each
 #   run-profile.sh --list-profiles           list the profiles
 #   make -C test run-profile PROFILE=<name>
 #
-# <profile> is a profile name or a path to a profile file. WHAT narrows a run
-# to one control-plane suite or spec, as with "make control-plane".
+# <profile> is a profile name or a path to a profile file, optionally followed
+# by /<shard> to address one shard of a sharded lane. WHAT narrows a run to one
+# control-plane suite or spec, as with "make control-plane".
 
 set -euo pipefail
 
@@ -32,6 +37,7 @@ mode=run
 case "${1:-}" in
   --print-env) mode=print-env; shift ;;
   --list-specs) mode=list-specs; shift ;;
+  --check-shards) mode=check-shards; shift ;;
   --list-profiles)
     for f in "${PROFILES_DIR}"/*.yaml; do
       basename "${f}" .yaml
@@ -43,6 +49,15 @@ esac
 
 profile=${1:-}
 [ -n "${profile}" ] || usage
+shard=""
+# "<name>/<shard>" or "<path>/<shard>": split off the shard when the rest is a profile.
+if [ ! -f "${profile}" ] && [[ "${profile}" == */* ]]; then
+  candidate=${profile%/*}
+  if [ -f "${candidate}" ] || [ -f "${PROFILES_DIR}/${candidate%.yaml}.yaml" ]; then
+    shard=${profile##*/}
+    profile=${candidate}
+  fi
+fi
 if [ ! -f "${profile}" ]; then
   profile="${PROFILES_DIR}/${profile%.yaml}.yaml"
 fi
@@ -51,7 +66,38 @@ if [ ! -f "${profile}" ]; then
   exit 1
 fi
 
-lane_env=$("${REPO_ROOT}/test/scripts/lane-env.sh" "${profile}")
+if [ "${mode}" = check-shards ]; then
+  # Read through lane-env.sh, which parses profile values for CI too.
+  shards=$("${REPO_ROOT}/test/scripts/lane-env.sh" "${profile}" | sed -n 's/^E2E_SHARDS=//p')
+  if [ -z "${shards}" ]; then
+    echo "$(basename "${profile}" .yaml) has no shards" >&2
+    exit 1
+  fi
+  workdir=$(mktemp -d)
+  trap 'rm -rf "${workdir}"' EXIT
+  # sort and comm must agree on the collation.
+  export LC_ALL=C
+  # A spec is its name and its leaf location: two specs may share a name.
+  # WHAT is cleared so each listing uses the lane's or the shard's own suites.
+  WHAT= "$0" --list-specs "${profile}" | cut -f2- | sort > "${workdir}/lane"
+  for s in ${shards}; do
+    WHAT= "$0" --list-specs "${profile}/${s}" | cut -f2-
+  done | sort > "${workdir}/shards"
+  name=$(basename "${profile}" .yaml)
+  # Both lists are multisets: two specs may share a name, and a spec that two
+  # shards select shows up as an extra copy.
+  missing=$(comm -23 "${workdir}/lane" "${workdir}/shards")
+  extra=$(comm -13 "${workdir}/lane" "${workdir}/shards")
+  echo "${name}: $(wc -l < "${workdir}/lane") specs in the lane, $(wc -l < "${workdir}/shards") across shards ${shards}"
+  status=0
+  # A lane that lists no specs, such as an upstream target, leaves nothing to compare.
+  if [ ! -s "${workdir}/lane" ]; then echo "  the lane lists no test/e2e spec, so its shards cannot be checked"; status=1; fi
+  if [ -n "${missing}" ]; then echo "  in no shard:"; sed 's/^/    /' <<< "${missing}"; status=1; fi
+  if [ -n "${extra}" ]; then echo "  in more shards than the lane runs it, or not in the lane:"; sed 's/^/    /' <<< "${extra}"; status=1; fi
+  exit "${status}"
+fi
+
+lane_env=$("${REPO_ROOT}/test/scripts/lane-env.sh" "${profile}" ${shard:+"${shard}"})
 if [ "${mode}" = print-env ]; then
   echo "${lane_env}"
   exit 0
@@ -61,6 +107,12 @@ fi
 while IFS= read -r line; do
   export "${line?}"
 done <<< "${lane_env}"
+# e2e-cp.sh applies a shard's filters only when WHAT names the shard's suite;
+# any other WHAT would run outside the shard.
+if [ -n "${E2E_SHARD}" ] && [ -n "${WHAT:-}" ] && [ "${WHAT}" != "${E2E_SHARD_SUITE}" ]; then
+  echo "WHAT=${WHAT} does not match shard ${E2E_SHARD} of ${JOB_NAME%-"${E2E_SHARD}"} (suite ${E2E_SHARD_SUITE}); unset WHAT or run the lane without a shard" >&2
+  exit 1
+fi
 export OVN_ENABLE_PERSISTENT_IPS=true
 export KIND_INSTALL_INGRESS=true
 export KIND_ALLOW_SYSTEM_WRITES=true
@@ -80,6 +132,11 @@ fi
 # "Run ClusterNetworkConnect tests" and "Run Disruptive tests" steps of the
 # e2e job in .github/workflows/test.yml.
 control_plane_suites() {
+  # A shard runs the one suite it narrows.
+  if [ -n "${E2E_SHARD_SUITE}" ]; then
+    echo "${E2E_SHARD_SUITE}"
+    return
+  fi
   case "${TARGET}" in
     control-plane|bgp|bgp-no-overlay|bgp-no-overlay-dynamic|bgp-loose-isolation) echo "*" ;;
     multi-homing) echo "Multi Homing" ;;
@@ -97,7 +154,7 @@ control_plane_suites() {
   esac
 }
 
-TARGET=$(awk -F': *' '$1 == "target" { print $2; exit }' "${profile}")
+TARGET=${E2E_TARGET}
 
 if [ "${mode}" = list-specs ]; then
   suites=${WHAT:-$(control_plane_suites)}
@@ -133,7 +190,8 @@ EOF
         exit 1
       }
     jq -r --arg what "${what:-<all>}" '.[] | .SpecReports[]? | select(.LeafNodeType == "It" and .State == "passed")
-      | "\($what)\t" + ((.ContainerHierarchyTexts + [.LeafNodeText]) | join(" "))' \
+      | "\($what)\t" + ((.ContainerHierarchyTexts + [.LeafNodeText]) | join(" "))
+        + "\t\(.LeafNodeLocation.FileName | split("/") | last):\(.LeafNodeLocation.LineNumber)"' \
       "${workdir}/${i}/${JOB_NAME}-${i}_report.json"
   done <<< "${suites}"
   exit 0

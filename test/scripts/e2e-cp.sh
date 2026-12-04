@@ -211,6 +211,30 @@ if [ "${NODE_COUNT}" -eq 0 ]; then
 fi
 export NODE_COUNT
 
+# A sharded lane runs one part of a suite per job. lane-env.sh names the
+# suite in E2E_SHARD_SUITE ("*" for the whole control-plane suite) and the
+# filters that select the shard's part of it; they apply to that suite only,
+# so the other suites a job runs stay whole.
+SHARD_FOCUS_FILE=""
+SHARD_SKIP_FILE=""
+if [ -n "${E2E_SHARD_SUITE:-}" ] && [ "${WHAT:-*}" = "${E2E_SHARD_SUITE}" ]; then
+  if [ -n "${E2E_SHARD_LABEL_FILTER:-}" ]; then
+    require_label "(${E2E_SHARD_LABEL_FILTER})"
+  fi
+  if [ -n "${E2E_SHARD_SKIP:-}" ]; then
+    skip "${E2E_SHARD_SKIP}"
+  fi
+  if [ -n "${E2E_SHARD_FOCUS:-}" ]; then
+    if [ -n "$*" ]; then
+      echo "shard ${E2E_SHARD:-} sets a focus, but the run already focuses on: $*" >&2
+      exit 1
+    fi
+    set -- "${E2E_SHARD_FOCUS}"
+  fi
+  SHARD_FOCUS_FILE=${E2E_SHARD_FOCUS_FILE:-}
+  SHARD_SKIP_FILE=${E2E_SHARD_SKIP_FILE:-}
+fi
+
 FOCUS="$*"
 
 # Ginkgo test timeout needs to be lower than github's timeout to be able to
@@ -255,6 +279,8 @@ go tool ginkgo run \
       --flake-attempts="${FLAKE_ATTEMPTS:-2}" \
       --skip="${SKIPPED_TESTS}" \
       ${LABELED_TESTS:+--label-filter="${LABELED_TESTS}"} \
+      ${SHARD_FOCUS_FILE:+--focus-file="${SHARD_FOCUS_FILE}"} \
+      ${SHARD_SKIP_FILE:+--skip-file="${SHARD_SKIP_FILE}"} \
       --junit-report="${E2E_REPORT_DIR}/junit_${E2E_REPORT_PREFIX}report.xml" \
       --json-report="${E2E_REPORT_DIR}/${E2E_REPORT_PREFIX}report.json" \
       . \

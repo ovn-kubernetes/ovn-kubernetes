@@ -7,11 +7,16 @@
 # $GITHUB_ENV, and run-profile.sh exports it for local runs, so both derive a
 # lane the same way.
 #
-# Usage: lane-env.sh <profile.yaml>
+# A profile with a "shards" key runs as one job per shard. Given a shard, the
+# output also selects that shard's part of the lane (see shard_filters); with
+# no shard it describes the whole lane.
+#
+# Usage: lane-env.sh <profile.yaml> [shard]
 
 set -euo pipefail
 
-profile=${1:?usage: $0 <profile.yaml>}
+profile=${1:?usage: $0 <profile.yaml> [shard]}
+shard=${2:-}
 if [ ! -f "${profile}" ]; then
   echo "profile not found: ${profile}" >&2
   exit 1
@@ -61,6 +66,7 @@ isolation_mode=$(value advertised-udn-isolation-mode)
 disable_flood=$(value disable-udn-arp-ndp-flood)
 skip_disruptive=$(value skip-disruptive)
 local_registry=$(value local-kind-registry)
+shards=$(value shards)
 
 if [ -z "${target}" ]; then
   echo "profile ${profile} has no target" >&2
@@ -78,8 +84,67 @@ ubuntu() { is "${image_family}" ubuntu; }
 
 ubuntu_or() { if ubuntu; then echo "$1"; else echo "$2"; fi; }
 
+# The part of the lane a shard runs: the suite it narrows (a WHAT value, "*"
+# for the whole control-plane suite) and the filters e2e-cp.sh applies to
+# that suite. The shards of a lane must together select exactly the specs of
+# the whole lane; "run-profile.sh --check-shards" verifies it.
+shard_suite=""
+shard_label_filter=""
+shard_focus=""
+shard_skip=""
+shard_focus_file=""
+shard_skip_file=""
+shard_filters() {
+  case "${target}:${shard}" in
+    # Network Segmentation, split in three, and ClusterNetworkConnect alone.
+    network-segmentation*:egressip)
+      shard_suite="Network Segmentation"
+      shard_label_filter="Feature:EgressIP"
+      ;;
+    network-segmentation*:core)
+      shard_suite="Network Segmentation"
+      shard_label_filter="!Feature:EgressIP"
+      shard_focus_file='network_segmentation\.go$'
+      ;;
+    network-segmentation*:rest)
+      shard_suite="Network Segmentation"
+      shard_label_filter="!Feature:EgressIP"
+      shard_skip_file='network_segmentation\.go$'
+      ;;
+    network-segmentation*:cnc)
+      shard_suite="ClusterNetworkConnect"
+      ;;
+    *)
+      echo "no shard ${shard} for target ${target}" >&2
+      return 1
+      ;;
+  esac
+}
+
+if [ -n "${shard}" ]; then
+  case " ${shards} " in
+    *" ${shard} "*) ;;
+    *)
+      echo "profile ${profile} has no shard ${shard} (shards: ${shards:-none})" >&2
+      exit 1
+      ;;
+  esac
+  shard_filters
+fi
+
+job_name=$(basename "${profile}" .yaml)${shard:+-${shard}}
+
 cat <<EOF
-JOB_NAME=$(basename "${profile}" .yaml)
+JOB_NAME=${job_name}
+E2E_TARGET=${target}
+E2E_SHARDS=${shards}
+E2E_SHARD=${shard}
+E2E_SHARD_SUITE=${shard_suite}
+E2E_SHARD_LABEL_FILTER=${shard_label_filter}
+E2E_SHARD_FOCUS=${shard_focus}
+E2E_SHARD_SKIP=${shard_skip}
+E2E_SHARD_FOCUS_FILE=${shard_focus_file}
+E2E_SHARD_SKIP_FILE=${shard_skip_file}
 OVN_HYBRID_OVERLAY_ENABLE=$(flag eval 'control_plane && ipv4')
 OVN_MULTICAST_ENABLE=$(flag eval 'control_plane || netseg_target || bgp_target')
 OVN_EMPTY_LB_EVENTS=$(flag eval 'control_plane || bgp_target')

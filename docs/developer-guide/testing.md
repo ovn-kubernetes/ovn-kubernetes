@@ -189,8 +189,11 @@ kind delete cluster --name ovn
 
 ## CI Matrix
 
-The `e2e` job runs one lane per profile in `test/profiles`, 39 in all, named
-`e2e (<lane>)`. By target:
+The `e2e` job runs the 39 lanes defined by the profiles in `test/profiles`. A
+lane runs as one job named `e2e (<lane>)`, or, when its profile declares
+`shards:`, as one job per shard named `e2e (<lane>/<shard>)`: for example
+`e2e (bgp-local-dualstack-dns/networks)` and `e2e (bgp-local-dualstack-dns/rest)`.
+The 39 lanes make 67 jobs. Lanes by target:
 
 | Category | Lanes | Target |
 |----------|-------|--------|
