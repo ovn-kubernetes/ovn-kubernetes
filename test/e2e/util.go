@@ -1665,6 +1665,40 @@ func isDNSNameResolverEnabled() bool {
 	return present && val == "true"
 }
 
+// Specs that are not IPv6 ready yet skip themselves with isPlatformIPv6Enabled:
+// Skip tests which are not IPv6 ready yet (see description of https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2276)
+// (Note that netflow v5 is IPv4 only)
+// NOTE: Some of these tests that check connectivity to internet cannot be run.
+// See https://github.com/actions/runner-images/issues/668#issuecomment-1480921915 for details
+// There were some past efforts to re-enable some of these skipped tests, but that never happened and they are
+// still failing v6 lane: https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2505,
+// https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2524, https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2287; so
+// going to skip them again.
+// TODO: Fix metalLB integration with KIND on IPV6 in LGW mode and enable those service tests.See
+// https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4131 for details.
+// TODO: Fix EIP tests. See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4130 for details.
+// TODO: Fix MTU tests. See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4160 for details.
+//
+// isPlatformIPv6Enabled reports whether the platform has IPv6 enabled, alone or
+// in dual-stack. Unlike IsIPv6Cluster, which reads the primary family of the
+// kubernetes service, it is true on dual-stack.
+func isPlatformIPv6Enabled() bool {
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.PlatformIPv6)
+}
+
+// isPlatformIPv4OnlyEnabled reports whether the platform declares IPv4 and not
+// IPv6. When it declares neither, as in a local run against an existing
+// cluster, it is false.
+func isPlatformIPv4OnlyEnabled() bool {
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.PlatformIPv4) && !isPlatformIPv6Enabled()
+}
+
+// isNoOverlayEnabled reports whether the default network runs without an
+// overlay.
+func isNoOverlayEnabled() bool {
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.NoOverlay)
+}
+
 // isSNATMultipleGWsDisabled reports whether the cluster does not SNAT pods with
 // multiple external gateways to the node IP.
 func isSNATMultipleGWsDisabled() bool {

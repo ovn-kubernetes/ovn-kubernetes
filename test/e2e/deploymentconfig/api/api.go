@@ -16,6 +16,12 @@ const (
 	UDNARPNDPFloodDisabled Config = "UDNARPNDPFloodDisabled"
 	// SNATMultipleGWsDisabled indicates whether pods with multiple external gateways are not SNATed to the node IP
 	SNATMultipleGWsDisabled Config = "SNATMultipleGWsDisabled"
+	// PlatformIPv6 indicates whether the platform has IPv6 enabled, alone or in dual-stack
+	PlatformIPv6 Config = "PlatformIPv6"
+	// PlatformIPv4 indicates whether the platform has IPv4 enabled, alone or in dual-stack
+	PlatformIPv4 Config = "PlatformIPv4"
+	// NoOverlay indicates whether the default network runs without an overlay
+	NoOverlay Config = "NoOverlay"
 )
 
 type ImageID int

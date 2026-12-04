@@ -921,6 +921,9 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				}),
 			)
 			DescribeTable("should be able to receive multicast IGMP query", func(netConfigParams networkAttachmentConfigParams) {
+				if isPlatformIPv6Enabled() {
+					ginkgo.Skip("Multicast IGMP query test not supported on IPv6 clusters yet")
+				}
 				ginkgo.By("creating the attachment configuration")
 				netConfigParams.namespace = f.Namespace.Name
 				filterSupportedNetworkConfig(f.ClientSet, &netConfigParams)

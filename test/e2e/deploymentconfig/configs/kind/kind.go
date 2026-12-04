@@ -109,6 +109,12 @@ func (k *kind) IsConfigurationEnabled(config api.Config) bool {
 		return udnARPNDPFloodDisabled
 	case api.SNATMultipleGWsDisabled:
 		return os.Getenv("OVN_DISABLE_SNAT_MULTIPLE_GWS") == "true"
+	case api.PlatformIPv6:
+		return os.Getenv("PLATFORM_IPV6_SUPPORT") == "true"
+	case api.PlatformIPv4:
+		return os.Getenv("PLATFORM_IPV4_SUPPORT") == "true"
+	case api.NoOverlay:
+		return os.Getenv("ENABLE_NO_OVERLAY") == "true"
 	default:
 		return false
 	}
