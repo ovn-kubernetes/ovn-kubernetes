@@ -92,6 +92,9 @@ var _ = ginkgo.Describe("Creating a static pod on a node", func() {
 	f := wrappedTestFramework("staticpods")
 
 	ginkgo.It("Should successfully create then remove a static pod", func() {
+		if isLocalGWModeEnabled() && isPlatformIPv6Enabled() {
+			ginkgo.Skip("Not supported in local gateway mode with IPv6")
+		}
 		nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.TODO(), f.ClientSet, 3)
 		framework.ExpectNoError(err)
 		if len(nodes.Items) < 1 {

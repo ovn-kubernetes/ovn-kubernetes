@@ -2314,6 +2314,9 @@ spec:
 		// verifies it.
 		// This test is specific to IPv4 LGW mode.
 		ginkgo.It("of replies to egress IP packets that require fragmentation [LGW][IPv4]", func() {
+			if !isLocalGWModeEnabled() {
+				ginkgo.Skip("LGW tests require local gateway mode")
+			}
 			if isIPv6TestRun {
 				ginkgo.Skip("IPv4 only")
 			}

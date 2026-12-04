@@ -90,6 +90,15 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 	var serverContainerIPs []string
 	var frrContainerIPv4, frrContainerIPv6 string
 	var nodes *corev1.NodeList
+	// Registered before the framework so the skip happens before a
+	// namespace is created for the spec.
+	ginkgo.BeforeEach(func() {
+		// Managed routing provides an internal full mesh, without the external
+		// FRR router and bgpnet server this suite needs.
+		if isManagedRoutingEnabled() {
+			ginkgo.Skip("Default network advertisement specs need the external FRR router, absent with managed routing")
+		}
+	})
 	f := wrappedTestFramework("pod2external-route-advertisements")
 	defaultNetworkRAName := defaultNetworkRouteAdvertisementName()
 
@@ -269,6 +278,13 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 		})
 
 		ginkgo.It("can connect to an external server and another cluster node after toggling default network advertisement off and back on", ginkgo.Serial, func() {
+			// Without outbound SNAT the pod-to-other-node check this spec
+			// starts with fails before any toggling (bgp-no-overlay lane); it
+			// passes on the other no-overlay lanes. Skip until that gap is
+			// understood.
+			if isNoOverlayEnabled() && !isNoOverlayOutboundSNATEnabled(f) {
+				ginkgo.Skip("Fails without no-overlay outbound SNAT; under investigation")
+			}
 			ginkgo.By("routes from external bgp server are imported by nodes in the cluster")
 			bgpNetwork, err := infraprovider.Get().GetNetwork(bgpExternalNetworkName)
 			framework.ExpectNoError(err, "network %s must be available and precreated before test run", bgpExternalNetworkName)
@@ -2576,6 +2592,14 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 })
 
 var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdvertisements, func() {
+	// These specs (VRF-Lite and EVPN CUDNs) set up and expect per-network
+	// topology on every node, which does not hold with dynamic UDN allocation
+	// (okep-5552). Registered before any framework of this container.
+	ginkgo.BeforeEach(func() {
+		if isDynamicUDNEnabled() {
+			ginkgo.Skip("BGP configured network specs need per-network topology on every node, not dynamic UDN allocation")
+		}
+	})
 
 	// infra constants
 	const (

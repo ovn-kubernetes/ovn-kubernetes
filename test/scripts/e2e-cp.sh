@@ -9,32 +9,6 @@ set -ex
 export KUBERNETES_CONFORMANCE_TEST=y
 export KUBECONFIG=${KUBECONFIG:-${HOME}/ovn.conf}
 
-# Skip tests which are not IPv6 ready yet (see description of https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2276)
-# (Note that netflow v5 is IPv4 only)
-# NOTE: Some of these tests that check connectivity to internet cannot be run.
-#       See https://github.com/actions/runner-images/issues/668#issuecomment-1480921915 for details
-# There were some past efforts to re-enable some of these skipped tests, but that never happened and they are
-# still failing v6 lane: https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2505,
-# https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2524, https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2287; so
-# going to skip them again.
-# TODO: Fix metalLB integration with KIND on IPV6 in LGW mode and enable those service tests.See
-# https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4131 for details.
-# TODO: Fix EIP tests. See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4130 for details.
-# TODO: Fix MTU tests. See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4160 for details.
-IPV6_SKIPPED_TESTS="Should be allowed by externalip services|\
-should provide connection to external host by DNS name from a pod|\
-should provide Internet connection continuously when ovnkube-node pod is killed|\
-should provide Internet connection continuously when pod running leader instance of ovnkube-control-plane is killed|\
-should provide Internet connection continuously when all pods are killed on node running leader instance of ovnkube-control-plane|\
-should provide Internet connection continuously when all ovnkube-control-plane pods are killed|\
-Should validate flow data of br-int is sent to an external gateway with netflow v5|\
-should be able to receive multicast IGMP query|\
-test node readiness according to its defaults interface MTU size|\
-Pod to pod TCP with low MTU|\
-queries to the hostNetworked server pod on another node shall work for TCP|\
-queries to the hostNetworked server pod on another node shall work for UDP|\
-ipv4 pod"
-
 SKIPPED_TESTS=""
 skip() {
   if [ "$SKIPPED_TESTS" != "" ]; then
@@ -57,42 +31,6 @@ require_label() {
   fi
   LABELED_TESTS+="$*"
 }
-
-if [ "$PLATFORM_IPV4_SUPPORT" == true ]; then
-  if  [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
-	  # No support for these features in dual-stack yet
-	   skip "hybrid.overlay"
-  else
-	  # Skip sflow in IPv4 since it's a long test (~5 minutes)
-	  # We're validating netflow v5 with an ipv4 cluster, sflow with an ipv6 cluster
-	  skip "Should validate flow data of br-int is sent to an external gateway with sflow|ipv6 pod"
-  fi
-fi
-
-if [ "$PLATFORM_IPV4_SUPPORT" == false ]; then
-  skip "\[IPv4\]"
-fi
-
-if [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
-  # No support for these tests in IPv6 mode yet
-  skip "$IPV6_SKIPPED_TESTS"
-fi
-
-if [ "$OVN_GATEWAY_MODE" == "shared" ]; then
-  # See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4138 for details
-  skip "Should ensure load balancer service|LGW"
-fi
-
-if [ "$OVN_GATEWAY_MODE" == "local" ]; then
-  # See https://github.com/ovn-kubernetes/ovn-kubernetes/labels/ci-ipv6 for details
-  if [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
-    skip "Should be allowed by nodeport services"
-    skip "Should successfully create then remove a static pod"
-    skip "Should validate connectivity from a pod to a non-node host address on same node"
-    skip "Should validate connectivity within a namespace of pods on separate nodes"
-    skip "Services"
-  fi
-fi
 
 if [ "$ENABLE_MULTI_NET" != "true" ]; then
   skip_label "Feature:MultiHoming"
@@ -223,22 +161,6 @@ if [ "$ENABLE_ROUTE_ADVERTISEMENTS" != true ] || [ "$DYNAMIC_UDN_ALLOCATION" != 
   skip_label "Feature:RouteAdvertisementsDynamicUDN"
 fi
 
-# The "BGP: For BGP configured networks" tests (VRF-Lite and EVPN CUDNs) only
-# run in local gateway mode, while dynamic UDN allocation is only covered in
-# shared gateway mode lanes, so the two never overlap in CI. Skip them
-# explicitly on dynamic UDN clusters regardless: they set up and expect
-# per-network topology on every node, which does not hold with dynamic UDN
-# allocation (okep-5552).
-if [ "$DYNAMIC_UDN_ALLOCATION" == true ]; then
-  skip "BGP: For BGP configured networks"
-fi
-
-# Managed routing provides an internal full mesh, without the external FRR
-# router and bgpnet server required by this default-network advertisement suite.
-if [ "$ENABLE_NO_OVERLAY_MANAGED_ROUTING" == true ]; then
-  skip "BGP: When default podNetwork is advertised"
-fi
-
 if [ "$ENABLE_ROUTE_ADVERTISEMENTS" != true ]; then
   skip_label "Feature:RouteAdvertisements"
 else
@@ -307,18 +229,6 @@ if [ "$ENABLE_NO_OVERLAY" == true ]; then
   skip_label "Feature:Multicast"
   skip_label "Feature:EgressIP"
   skip_label "Feature:EgressService"
-  # This test validates MTU reduction behavior specific to overlay mode (1500->1400).
-  # In no-overlay mode, pods use the full underlying network MTU without reduction.
-  skip "blocking ICMP needs frag"
-  # This test validates MTU reduction due to Geneve encapsulation overhead (1400->1342).
-  # In no-overlay mode, there is no encapsulation and thus no MTU overhead.
-  skip "Pod to pod TCP with low MTU"
-  # Without outbound SNAT the pod-to-other-node check this spec starts with
-  # fails before any toggling (bgp-no-overlay lane); it passes on the other
-  # no-overlay lanes. Skip until that gap is understood.
-  if [ "$ENABLE_NO_OVERLAY_OUTBOUND_SNAT" != true ]; then
-    skip "toggling default network advertisement off and back on"
-  fi
 fi
 
 # setting these is required to make RuntimeClass tests work ... :/
