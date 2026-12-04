@@ -924,6 +924,7 @@ func (b *BridgeConfiguration) commonFlows(hostSubnets []*net.IPNet, sourceNetwor
 					// Allow OVN and host traffic to reach a localnet endpoint on this bridge.
 					if hasLocalnetPatchPort {
 						dftFlows = append(dftFlows, hostNetworkNormalActionFlows(netConfig, bridgeMacAddress, hostSubnets, false)...)
+						dftFlows = append(dftFlows, hostNetworkNormalLearningFlows(ofPortPhys, bridgeMacAddress, hostSubnets, false)...)
 					}
 				} else {
 					//  for UDN we additionally SNAT the packet from masquerade IP -> node IP
@@ -1040,6 +1041,7 @@ func (b *BridgeConfiguration) commonFlows(hostSubnets []*net.IPNet, sourceNetwor
 					// Allow OVN and host traffic to reach a localnet endpoint on this bridge.
 					if hasLocalnetPatchPort {
 						dftFlows = append(dftFlows, hostNetworkNormalActionFlows(netConfig, bridgeMacAddress, hostSubnets, true)...)
+						dftFlows = append(dftFlows, hostNetworkNormalLearningFlows(ofPortPhys, bridgeMacAddress, hostSubnets, true)...)
 					}
 				} else {
 					//  for UDN we additionally SNAT the packet from masquerade IP -> node IP
@@ -1614,6 +1616,40 @@ func hostNetworkNormalActionFlows(netConfig *BridgeUDNConfiguration, srcMAC stri
 			// Traffic path (b) for ICMP: host->localnet for both gw modes
 			flows = append(flows, formatICMPFlow(nodetypes.OvsLocalPort, nodetypes.CtMarkHost, icmpType))
 		}
+	}
+	return flows
+}
+
+// hostNetworkNormalLearningFlows returns the flows that keep the FDB entries
+// used by hostNetworkNormalActionFlows fresh. Those flows forward traffic to
+// the host subnets with NORMAL, but the replies from the physical port match
+// the prio=50 flow and never pass NORMAL, so the bridge learns a peer's MAC
+// only from ARP or NDP. Once the entry ages out, NORMAL floods the traffic to
+// that peer, which can take it off the hardware offloaded path.
+// These flows take the replies before the prio=50 flow and run NORMAL in a
+// clone with the destination MAC set to the source MAC. For a peer MAC, NORMAL
+// learns it on the physical port, finds the destination on the input port and
+// drops the clone; the replies are then handled as by the prio=50 flow. The
+// exception is a reply whose source is the bridge MAC: that MAC has a static
+// FDB entry, so NORMAL sends the clone to the entry's port, the host, instead.
+// Only unicast sources match: NORMAL does not learn a multicast source, and
+// would flood the clone to every port.
+func hostNetworkNormalLearningFlows(ofPortPhys, bridgeMAC string, hostSubnets []*net.IPNet, isV6 bool) []string {
+	ipFamily, ipFamilySrc := protoPrefixV4, "nw_src"
+	if isV6 {
+		ipFamily, ipFamilySrc = protoPrefixV6, protoPrefixV6+"_src"
+	}
+
+	var flows []string
+	for _, hostSubnet := range hostSubnets {
+		if utilnet.IsIPv6(hostSubnet.IP) != isV6 {
+			continue
+		}
+		flows = append(flows,
+			fmt.Sprintf("cookie=%s, priority=51, in_port=%s, %s, dl_src=00:00:00:00:00:00/01:00:00:00:00:00, dl_dst=%s, %s=%s, "+
+				"actions=clone(move:NXM_OF_ETH_SRC[]->NXM_OF_ETH_DST[], output:NORMAL), ct(zone=%d, nat, table=1)",
+				nodetypes.DefaultOpenFlowCookie, ofPortPhys, ipFamily, bridgeMAC, ipFamilySrc, hostSubnet.String(),
+				config.Default.ConntrackZone))
 	}
 	return flows
 }

@@ -219,6 +219,67 @@ priority=14, table=1, icmp6, icmpv6_type=136,
 
 When no UDNs are configured, these remain plain `actions=FLOOD`.
 
+### Localnet Endpoints and FDB Refresh
+
+A localnet network mapped to the bridge puts its endpoints in the host's
+layer 2 domain, behind a localnet patch port. Traffic from the host to an
+endpoint on the same node cannot leave through the physical port, because
+the physical network does not send a frame back out the port it arrived
+on. While the bridge has a localnet patch port, priority-102 flows
+therefore forward host traffic, and in shared gateway mode default network
+traffic from the GR, to the host subnets with NORMAL (`ipv6` and
+`ipv6_dst` for IPv6):
+
+```text
+priority=102, in_port=<LOCAL or default patch>, dl_src=<bridgeMAC>, ip, nw_dst=<host subnet>,
+    actions=ct(commit, zone=64000, exec(set_field:<mark>->ct_mark)), output:NORMAL
+```
+
+For IPv6, two more priority-102 flows per input port send Neighbor
+Solicitations and Advertisements (`icmp6, icmpv6_type=135` and `136`) to
+NORMAL the same way, because Neighbor Discovery often uses addresses
+outside the host subnets, such as solicited-node multicast addresses.
+
+NORMAL forwards these frames by the FDB. The replies from the physical
+port match priority-50 (`dl_dst=<bridgeMAC> → ct → table 1`), and table 1
+outputs them explicitly, so they never pass NORMAL. The bridge therefore
+learns a peer's MAC only from frames that do pass NORMAL, mainly ARP and
+NDP. While a long-lived connection keeps the kernel's neighbor entry
+confirmed, no ARP is sent, the FDB entry ages out after the bridge's
+`mac-aging-time` (300 s by default), and NORMAL floods the rest of the
+connection to every other port. A flooded flow can also lose hardware
+offload.
+
+Priority-51 flows take these replies before priority-50 and refresh the
+entry (`ipv6` and `ipv6_src` for IPv6):
+
+```text
+priority=51, in_port=<phys>, ip, dl_src=00:00:00:00:00:00/01:00:00:00:00:00,
+    dl_dst=<bridgeMAC>, nw_src=<host subnet>,
+    actions=clone(move:NXM_OF_ETH_SRC[]->NXM_OF_ETH_DST[], output:NORMAL),
+    ct(zone=64000, nat, table=1)
+```
+
+In the clone, NORMAL runs with the destination MAC set to the source MAC.
+It learns the peer MAC on the physical port, finds the destination on the
+input port and drops the clone, which adds no datapath action. The reply
+itself continues as with priority-50. Because NORMAL reads the source MAC,
+the datapath flow of the replies matches it, so each peer gets its own
+datapath flow with the same actions. The `dl_src` mask limits the flows to
+unicast sources: NORMAL does not learn a multicast source, and it would
+flood the clone to every port. The limits are:
+
+- A connection that starts after the entry has expired is flooded until
+  its first reply relearns the MAC.
+- The bridge MAC has a static FDB entry, so the clone of a frame from the
+  physical port with the bridge MAC as its source goes to the host, in
+  addition to the frame's own delivery.
+- Replies from a localnet endpoint on the same node enter on the localnet
+  patch port, so they do not refresh that endpoint's entry.
+
+`hostNetworkNormalActionFlows()` and `hostNetworkNormalLearningFlows()` in
+`go-controller/pkg/node/bridgeconfig/bridgeflows.go` generate these flows.
+
 ## Code Reference
 
 All flow generation lives in
