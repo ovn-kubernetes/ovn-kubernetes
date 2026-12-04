@@ -4,6 +4,8 @@
 package ops
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -28,43 +30,93 @@ func IsMacBindingControllerOwned(port, ip string) bool {
 		!config.IsGatewayStaticMACBindingIP(ip)
 }
 
-// CreateOrUpdateStaticMacBinding creates or updates the provided static mac
-// binding.
-func CreateOrUpdateStaticMacBinding(nbClient libovsdbclient.Client, smbs ...*nbdb.StaticMACBinding) error {
-	opModels := make([]operationModel, len(smbs))
-	for i := range smbs {
-		if IsMacBindingControllerOwned(smbs[i].LogicalPort, smbs[i].IP) {
-			return fmt.Errorf("program error: static MAC binding for IP %q on gateway port %q should be managed by the MAC binding controller",
-				smbs[i].IP, smbs[i].LogicalPort)
-		}
-		opModel := operationModel{
-			Model:          smbs[i],
-			OnModelUpdates: onModelUpdatesAllNonDefault(),
-			ErrNotFound:    false,
-			BulkOp:         false,
-		}
-		opModels[i] = opModel
+// getStaticMacBindingUUID resolves a binding by UUID, then by (logical port, IP).
+// If neither matches, it returns an error wrapping libovsdbclient.ErrNotFound.
+func getStaticMacBindingUUID(nbClient libovsdbclient.Client, smb *nbdb.StaticMACBinding) (string, error) {
+	existing := *smb
+	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
+	defer cancel()
+	if err := nbClient.Get(ctx, &existing); err != nil {
+		return "", fmt.Errorf("unable to look up static MAC binding (UUID %q, port %q, IP %q): %w",
+			smb.UUID, smb.LogicalPort, smb.IP, err)
 	}
-
-	m := newModelClient(nbClient)
-	_, err := m.CreateOrUpdate(opModels...)
-	return err
+	return existing.UUID, nil
 }
 
-// DeleteStaticMacBindings deletes the provided static mac bindings
-func DeleteStaticMacBindings(nbClient libovsdbclient.Client, smbs ...*nbdb.StaticMACBinding) error {
-	opModels := make([]operationModel, len(smbs))
-	for i := range smbs {
-		opModel := operationModel{
-			Model:       smbs[i],
-			ErrNotFound: false,
-			BulkOp:      false,
+// CreateOrUpdateStaticMacBinding creates or updates bindings. Updates preserve
+// omitted strings and always write boolean fields. A supplied UUID takes
+// precedence over (logical port, IP) when selecting the row; non-empty strings
+// can change its key. On success, the provided models receive their row UUIDs.
+func CreateOrUpdateStaticMacBinding(nbClient libovsdbclient.Client, smbs ...*nbdb.StaticMACBinding) error {
+	bindings := make([]*nbdb.StaticMACBinding, len(smbs))
+	for i, smb := range smbs {
+		if IsMacBindingControllerOwned(smb.LogicalPort, smb.IP) {
+			return fmt.Errorf("program error: static MAC binding for IP %q on gateway port %q should be managed by the MAC binding controller",
+				smb.IP, smb.LogicalPort)
 		}
-		opModels[i] = opModel
+		bindings[i] = smb.DeepCopy()
 	}
+	var ops []ovsdb.Operation
+	for _, smb := range bindings {
+		// When (port, IP) is absent, Where(...).List() can fall back to
+		// the nonunique port-only client index to match other bindings.
+		// One match updates the wrong row; multiple matches fail the
+		// operation. Use Get's UUID/schema indexes and write by UUID to
+		// avoid this fallback.
+		uuid, err := getStaticMacBindingUUID(nbClient, smb)
+		var bindingOps []ovsdb.Operation
+		switch {
+		case errors.Is(err, libovsdbclient.ErrNotFound):
+			if smb.UUID == "" {
+				smb.UUID = buildNamedUUID()
+			}
+			bindingOps, err = nbClient.Create(smb)
+		case err != nil:
+			return err
+		default:
+			smb.UUID = uuid
+			bindingOps, err = nbClient.Where(&nbdb.StaticMACBinding{UUID: uuid}).Update(smb)
+		}
+		if err != nil {
+			return fmt.Errorf("unable to create or update static MAC binding (UUID %q, port %q, IP %q): %w",
+				smb.UUID, smb.LogicalPort, smb.IP, err)
+		}
+		ops = append(ops, bindingOps...)
+	}
+	if _, err := TransactAndCheckAndSetUUIDs(nbClient, bindings, ops); err != nil {
+		return fmt.Errorf("unable to create or update static MAC bindings: %w", err)
+	}
+	for i, smb := range bindings {
+		smbs[i].UUID = smb.UUID
+	}
+	return nil
+}
 
-	m := newModelClient(nbClient)
-	return m.Delete(opModels...)
+// DeleteStaticMacBindings deletes the provided static MAC bindings without
+// modifying the models. A supplied UUID takes precedence over (logical port, IP).
+func DeleteStaticMacBindings(nbClient libovsdbclient.Client, smbs ...*nbdb.StaticMACBinding) error {
+	var ops []ovsdb.Operation
+	for _, smb := range smbs {
+		// Resolve the UUID first: a UUID-only delete cannot fall back
+		// to the port-only index.
+		uuid, err := getStaticMacBindingUUID(nbClient, smb)
+		if errors.Is(err, libovsdbclient.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		bindingOps, err := nbClient.Where(&nbdb.StaticMACBinding{UUID: uuid}).Delete()
+		if err != nil {
+			return fmt.Errorf("unable to delete static MAC binding (UUID %q, port %q, IP %q): %w",
+				uuid, smb.LogicalPort, smb.IP, err)
+		}
+		ops = append(ops, bindingOps...)
+	}
+	if _, err := TransactAndCheck(nbClient, ops); err != nil {
+		return fmt.Errorf("unable to delete static MAC bindings: %w", err)
+	}
+	return nil
 }
 
 type staticMACBindingPredicate func(*nbdb.StaticMACBinding) bool
