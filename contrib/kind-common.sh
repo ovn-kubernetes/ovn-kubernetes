@@ -957,6 +957,19 @@ install_metallb() {
     "tag: ${metallb_upstream_frr_image##*:}" \
     "tag: ${FRR_DEPLOYED_IMAGE##*:}"
 
+  # OVN-Kubernetes does not resolve named ports in NetworkPolicy rules, so a
+  # rule that lists only named ports allows no traffic. Use the numeric
+  # container ports behind the controller's named ports so its webhook stays
+  # reachable.
+  replace_in_file_or_exit \
+    config/networkpolicies/controller.yaml \
+    "port: metricshttps" \
+    "port: 9120"
+  replace_in_file_or_exit \
+    config/networkpolicies/controller.yaml \
+    "port: webhook-server" \
+    "port: 9443"
+
   pip install -r dev-env/requirements.txt
 
   local ip_family ipv6_network
