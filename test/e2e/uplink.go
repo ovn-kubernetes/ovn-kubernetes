@@ -591,7 +591,10 @@ var _ = ginkgo.Describe("Network Segmentation Uplink default-VRF egress", featur
 		)
 	})
 
-	ginkgo.It("reprograms an active CUDN when the selected Uplink configuration changes", func(ctx ginkgo.SpecContext) {
+	// This spec installs a default route on the test node, then curls through it
+	// after the CUDN moves to the replacement bridge. Another spec on that node
+	// could replace the route, so this spec runs alone.
+	ginkgo.It("reprograms an active CUDN when the selected Uplink configuration changes", ginkgo.Serial, func(ctx ginkgo.SpecContext) {
 		env := provisionUplinkWithActiveCUDN(ctx, f, ictx, ipFamilySet, testSuffix, "upchange")
 		node, uplinkName, networkName := env.node, env.uplinkName, env.networkName
 		hostname, ok := node.Labels[corev1.LabelHostname]

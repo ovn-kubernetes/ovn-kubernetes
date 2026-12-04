@@ -34,9 +34,21 @@ var (
 	// - fd69::/125			(masquerade subnet)
 	// - fd97::/64		    (transit subnet)
 
-	// UDN subnets, 1024 available
+	// UDN subnets, 1024 available. GetNthFirstUDNSubnets always returns the
+	// same leading blocks from these ranges.
 	udnSubnets  = "10.0.0.0/10/20"
 	udnSubnets6 = "fd10::/42/52"
+
+	// One block per parallel primary UDN spec. Disjoint from udnSubnets so a
+	// spec still using GetNthFirstUDNSubnets does not land on a reserved block.
+	// The v4 block is a /16: an L2 network, its gateway, a reserved /24, and
+	// an infrastructure /30 all fit inside it. 10.88.0.0/16 and 10.96.0.0/16
+	// sit inside this /10 and are excluded when the pool is built.
+	// The v6 block is a /52, the same size GetNthFirstUDNSubnets hands out.
+	// An L2 /60 and its gateway, reserved, and infrastructure offsets occupy
+	// the first /60 of that /52.
+	parallelUDNSubnets  = "10.64.0.0/10/16"
+	parallelUDNSubnets6 = "fd20::/42/52"
 
 	// BGP peering, 1024 available each
 	bgpPeerSubnets  = "172.25.0.0/19/29"

@@ -5628,9 +5628,12 @@ spec:
 			},
 		),
 		// FIXME: fix tests for CDN to specify IPv4 and IPv6 entries in-order to enable testing all IP families on dual stack clusters
+		// These primary networks share fixed container names, /tmp/egressip.yaml and a cluster-wide EgressIP.
+		// They cannot be created in parallel, give them Serial label.
 		ginkgo.Entry(
 			"IPv4 L3 role primary",
 			feature.NetworkSegmentation,
+			ginkgo.Serial,
 			networkAttachmentConfigParams{
 				name:     "l3primaryv4",
 				topology: types.Layer3Topology,
@@ -5641,6 +5644,7 @@ spec:
 		ginkgo.Entry(
 			"IPv6 L3 role primary",
 			feature.NetworkSegmentation,
+			ginkgo.Serial,
 			networkAttachmentConfigParams{
 				name:     "l3primaryv6",
 				topology: types.Layer3Topology,
@@ -5651,6 +5655,7 @@ spec:
 		ginkgo.Entry(
 			"IPv4 L2 role primary",
 			feature.NetworkSegmentation,
+			ginkgo.Serial,
 			networkAttachmentConfigParams{
 				name:     "l2primary",
 				topology: types.Layer2Topology,
@@ -5661,6 +5666,7 @@ spec:
 		ginkgo.Entry(
 			"IPv6 L2 role primary",
 			feature.NetworkSegmentation,
+			ginkgo.Serial,
 			networkAttachmentConfigParams{
 				name:     "l2primary",
 				topology: types.Layer2Topology,

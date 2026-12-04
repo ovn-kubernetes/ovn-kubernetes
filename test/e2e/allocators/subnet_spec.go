@@ -131,6 +131,47 @@ func (s subnetSpec) usable() int {
 	return s.total() - s.excluded.Len()
 }
 
+// usableBlock reports the inner subnet that contains ip when that subnet is
+// part of this pool and was not excluded.
+func (s subnetSpec) usableBlock(ip net.IP) (*net.IPNet, bool) {
+	if ip == nil || s.base == nil {
+		return nil, false
+	}
+	if (s.bits == 32) != (ip.To4() != nil) {
+		return nil, false
+	}
+	outer := &net.IPNet{IP: s.base, Mask: net.CIDRMask(s.outer, s.bits)}
+	if !outer.Contains(ip) {
+		return nil, false
+	}
+	baseInt := new(big.Int).SetBytes(s.base.To16())
+	ipInt := new(big.Int).SetBytes(ip.To16())
+	innerSize := new(big.Int).Lsh(big.NewInt(1), uint(s.bits-s.inner))
+	idxBig := new(big.Int).Div(new(big.Int).Sub(ipInt, baseInt), innerSize)
+	if !idxBig.IsInt64() {
+		return nil, false
+	}
+	idx := int(idxBig.Int64())
+	if idx < 0 || idx >= s.total() || s.excluded.Has(idx) {
+		return nil, false
+	}
+	blockInt := new(big.Int).Add(baseInt, new(big.Int).Mul(big.NewInt(int64(idx)), innerSize))
+	return &net.IPNet{IP: intToIP(blockInt, s.bits == 32), Mask: net.CIDRMask(s.inner, s.bits)}, true
+}
+
+func ipToInt(ip net.IP) *big.Int {
+	return new(big.Int).SetBytes(ip.To16())
+}
+
+func intToIP(value *big.Int, ipv4 bool) net.IP {
+	ip := make(net.IP, net.IPv6len)
+	value.FillBytes(ip)
+	if ipv4 {
+		return ip.To4()
+	}
+	return ip
+}
+
 // nthFree returns the index of the n-th non-excluded subnet (1-indexed).
 func (s subnetSpec) nthFree(n int) int {
 	count := 0

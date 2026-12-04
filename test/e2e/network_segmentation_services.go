@@ -365,6 +365,8 @@ ips=$(ip -o addr show dev $iface| grep global |awk '{print $4}' | cut -d/ -f1 | 
 
 			Entry(
 				"L3 primary UDN, cluster-networked pods, NodePort service",
+				// this entry restarts ovnkube-node, label it Serial so it runs alone.
+				Serial,
 				networkAttachmentConfigParams{
 					name:     nadName,
 					topology: "layer3",

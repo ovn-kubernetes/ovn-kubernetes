@@ -324,9 +324,10 @@ FOCUS="$*"
 TEST_TIMEOUT=${TEST_TIMEOUT:-180}
 GO_TEST_TIMEOUT=$((TEST_TIMEOUT + 5))
 
-pushd e2e
+# Workers for the main pass. go test cannot start Ginkgo workers; only the
+# ginkgo CLI can. One worker stays on go test.
+GINKGO_PROCS="${GINKGO_PROCS:-1}"
 
-go mod download
 
 if [ "$ENABLE_EVPN" = true ] && [[ "${WHAT}" != "${KV_LIVE_MIGRATION_TESTS}"* ]]; then
   # EVPN tests are parallel-safe (unique per-test resource names, randomized
@@ -336,35 +337,89 @@ if [ "$ENABLE_EVPN" = true ] && [[ "${WHAT}" != "${KV_LIVE_MIGRATION_TESTS}"* ]]
   # fan out the worker processes. Run the CLI from this module so its version
   # always matches the ginkgo library the suite is compiled with, independent
   # of the Kubernetes test tarball that provides /usr/local/bin/ginkgo.
-  go tool ginkgo run \
-        -procs=3 \
-        -v \
-        --focus="${FOCUS:-.}" \
-        --fail-on-empty \
-        --timeout="${TEST_TIMEOUT}m" \
-        --flake-attempts="${FLAKE_ATTEMPTS:-2}" \
-        --skip="${SKIPPED_TESTS}" \
-        ${LABELED_TESTS:+--label-filter="${LABELED_TESTS}"} \
-        --junit-report="${E2E_REPORT_DIR}/junit_${E2E_REPORT_PREFIX}report.xml" \
-        . \
-        -- \
-        -provider skeleton \
-        -kubeconfig "${KUBECONFIG}" \
-        ${NODE_COUNT:+"--num-nodes=${NODE_COUNT}"} \
-        ${E2E_REPORT_DIR:+"--report-dir=${E2E_REPORT_DIR}"}
-else
-  go test -test.timeout "${GO_TEST_TIMEOUT}m" -v . \
-          -ginkgo.v \
-          -ginkgo.focus "${FOCUS:-.}" \
-          -ginkgo.fail-on-empty \
-          -ginkgo.timeout "${TEST_TIMEOUT}m" \
-          -ginkgo.flake-attempts "${FLAKE_ATTEMPTS:-2}" \
-          -ginkgo.skip="${SKIPPED_TESTS}" \
-          ${LABELED_TESTS:+-ginkgo.label-filter="${LABELED_TESTS}"} \
-          -ginkgo.junit-report="${E2E_REPORT_DIR}/junit_${E2E_REPORT_PREFIX}report.xml" \
+  GINKGO_PROCS=3
+fi
+
+# Run one pass of the suite. fail_on_empty is "true" or "false". The serial
+# pass passes "false" so a focus with no Serial specs still succeeds.
+run_e2e_suite() {
+  local procs="$1"
+  local label_filter="$2"
+  local junit_suffix="$3"
+  local fail_on_empty="$4"
+  local junit_report="${E2E_REPORT_DIR}/junit_${E2E_REPORT_PREFIX}${junit_suffix}.xml"
+
+  if [ "$procs" -gt 1 ]; then
+    local ginkgo_fail=()
+    if [ "$fail_on_empty" = true ]; then
+      ginkgo_fail=(--fail-on-empty)
+    fi
+    # Run the CLI from this module so its version matches the ginkgo library
+    # the suite is compiled with.
+    go tool ginkgo run \
+          -procs="${procs}" \
+          -v \
+          --focus="${FOCUS:-.}" \
+          "${ginkgo_fail[@]}" \
+          --timeout="${TEST_TIMEOUT}m" \
+          --flake-attempts="${FLAKE_ATTEMPTS:-2}" \
+          --skip="${SKIPPED_TESTS}" \
+          ${label_filter:+--label-filter="${label_filter}"} \
+          --junit-report="${junit_report}" \
+          . \
+          -- \
           -provider skeleton \
           -kubeconfig "${KUBECONFIG}" \
           ${NODE_COUNT:+"--num-nodes=${NODE_COUNT}"} \
           ${E2E_REPORT_DIR:+"--report-dir=${E2E_REPORT_DIR}"}
+    return
+  fi
+
+  local fail_flag=()
+  if [ "$fail_on_empty" = true ]; then
+    fail_flag=(-ginkgo.fail-on-empty)
+  fi
+  go test -test.timeout "${GO_TEST_TIMEOUT}m" -v . \
+          -ginkgo.v \
+          -ginkgo.focus "${FOCUS:-.}" \
+          "${fail_flag[@]}" \
+          -ginkgo.timeout "${TEST_TIMEOUT}m" \
+          -ginkgo.flake-attempts "${FLAKE_ATTEMPTS:-2}" \
+          -ginkgo.skip="${SKIPPED_TESTS}" \
+          ${label_filter:+-ginkgo.label-filter="${label_filter}"} \
+          -ginkgo.junit-report="${junit_report}" \
+          -provider skeleton \
+          -kubeconfig "${KUBECONFIG}" \
+          ${NODE_COUNT:+"--num-nodes=${NODE_COUNT}"} \
+          ${E2E_REPORT_DIR:+"--report-dir=${E2E_REPORT_DIR}"}
+}
+
+# PARALLEL adds !(Serial), so the two or three-process pass skips specs labeled Serial.
+# Replace !(Serial) with Serial for the follow-up pass, and keep the other
+# feature filters. sed is used because bash reads !(Serial) as a pattern,
+# not as the characters to replace.
+serial_label_filter() {
+  local labels="$1"
+  if [[ "$labels" == *'!(Serial)'* ]]; then
+    printf '%s' "$labels" | sed 's/!(Serial)/Serial/g'
+    return
+  fi
+  if [ -n "$labels" ]; then
+    printf '%s && Serial' "$labels"
+    return
+  fi
+  printf 'Serial'
+}
+
+pushd e2e
+
+go mod download
+
+run_e2e_suite "$GINKGO_PROCS" "$LABELED_TESTS" report true
+
+# Run specs labeled Serial as a second run after the Ginkgo processes have finished.
+if [ "${PARALLEL:-false}" = true ] && [[ "${WHAT}" == "${NETWORK_SEGMENTATION_TESTS}"* ]]; then
+  run_e2e_suite 1 "$(serial_label_filter "$LABELED_TESTS")" serial_report false
 fi
+
 popd
