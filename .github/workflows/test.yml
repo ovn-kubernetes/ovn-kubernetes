@@ -564,8 +564,28 @@ jobs:
         matrix=$(test/scripts/e2e-matrix.sh)
         echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
 
+  e2e-shards:
+    name: e2e shards
+    # The shards of a lane must together select exactly the specs of the
+    # whole lane. A Ginkgo dry run checks it without a cluster.
+    needs: [ changes, go-cache ]
+    if: needs.changes.outputs.run_ci == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: ./.github/actions/setup-go
+
+    - name: Check that each sharded lane is covered exactly once
+      run: make -C test check-shards
+
   e2e:
-    name: e2e (${{ matrix.profile }})
+    name: e2e (${{ matrix.profile }}${{ matrix.shard && format('/{0}', matrix.shard) || '' }})
     runs-on: ubuntu-24.04
     # 30 minutes for the kind setup step, 190 for the test step, 20 for the
     # remaining steps including log export, plus the largest lane-specific
@@ -586,8 +606,12 @@ jobs:
     - name: Set lane environment
       env:
         PROFILE: ${{ matrix.profile }}
+        SHARD: ${{ matrix.shard }}
       run: |
-        test/scripts/lane-env.sh "test/profiles/${PROFILE}.yaml" | tee -a "$GITHUB_ENV"
+        # A separate assignment so that a lane-env.sh error fails the step
+        # before anything reaches the job environment.
+        lane_env=$(test/scripts/lane-env.sh "test/profiles/${PROFILE}.yaml" ${SHARD:+"${SHARD}"})
+        echo "${lane_env}" | tee -a "$GITHUB_ENV"
 
     - name: Verify selected image build
       env:
@@ -754,7 +778,13 @@ jobs:
           run_junit_suite control-plane --report-label kubevirt-live-migration-and-localnet-dhcp-ipam \
             WHAT="Kubevirt Virtual Machines|Localnet DHCP IPAM"
         elif [[ "${{ matrix.target }}" == network-segmentation* ]]; then
-          run_junit_suite control-plane --report-label network-segmentation WHAT="Network Segmentation"
+          # The cnc shard of a sharded lane runs ClusterNetworkConnect alone; the
+          # other shards and unsharded lanes run (part of) Network Segmentation.
+          if [ "${E2E_SHARD_SUITE}" = "ClusterNetworkConnect" ]; then
+            run_junit_suite control-plane --report-label cluster-network-connect WHAT="ClusterNetworkConnect"
+          else
+            run_junit_suite control-plane --report-label network-segmentation WHAT="Network Segmentation"
+          fi
         elif [ "${{ matrix.target }}" == "evpn" ]; then
           run_junit_suite control-plane --report-label evpn WHAT="EVPN"
         elif [ "${{ matrix.target }}" == "bgp" ] || [ "${{ matrix.target }}" == "bgp-no-overlay" ] || [ "${{ matrix.target }}" == "bgp-no-overlay-dynamic" ] || [ "${{ matrix.target }}" == "bgp-loose-isolation" ]; then
@@ -783,7 +813,8 @@ jobs:
     # own gives it a Ginkgo timeout that does not depend on how long that suite
     # took; the suite itself takes 18 to 33 minutes.
     - name: Run ClusterNetworkConnect tests
-      if: startsWith(matrix.target, 'network-segmentation')
+      # Sharded lanes run it in their cnc shard instead.
+      if: startsWith(matrix.target, 'network-segmentation') && env.E2E_SHARD == ''
       timeout-minutes: 55
       run: |
         export TEST_TIMEOUT=45
