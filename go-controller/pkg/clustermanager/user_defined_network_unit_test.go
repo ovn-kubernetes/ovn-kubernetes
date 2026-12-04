@@ -11,10 +11,10 @@ import (
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
 	ipamclaimsapi "github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1"
-	fakeipamclaimclient "github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1/apis/clientset/versioned/fake"
-	fakenadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	fakeipamclaimclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset/versioned/fake"
+	fakenadclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/clientset/versioned/fake"
 	"github.com/urfave/cli/v2"
 
 	corev1 "k8s.io/api/core/v1"

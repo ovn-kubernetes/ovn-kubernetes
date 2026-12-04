@@ -14,13 +14,13 @@ import (
 	"testing"
 
 	ipamclaimsapi "github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1"
-	ipamclaimsapifake "github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1/apis/clientset/versioned/fake"
 	nadapi "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
-	nadsfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
 	frrapi "github.com/metallb/frr-k8s/api/v1beta1"
 	ocpcloudnetworkapi "github.com/openshift/api/cloudnetwork/v1"
 	ocpconfigapi "github.com/openshift/api/config/v1"
 	ocpcloudnetworkclientsetfake "github.com/openshift/client-go/cloudnetwork/clientset/versioned/fake"
+	ipamclaimsapifake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/ipamclaims/v1alpha1/apis/clientset/versioned/fake"
+	nadsfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/clientset/versioned/fake"
 
 	corev1 "k8s.io/api/core/v1"
 	discovery "k8s.io/api/discovery/v1"
@@ -58,14 +58,6 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	// Third-party NAD and FRR fake clients do not send WatchList's initial
-	// bookmark. Disable WatchList before any test uses client-go: it caches
-	// feature-gate environment values on first use, so per-test t.Setenv
-	// calls could be too late and cleanup would not reset the cached value.
-	if err := os.Setenv("KUBE_FEATURE_WatchListClient", "false"); err != nil {
-		fmt.Fprintf(os.Stderr, "disable client-go WatchList for factory tests: %v\n", err)
-		os.Exit(1)
-	}
 	os.Exit(m.Run())
 }
 

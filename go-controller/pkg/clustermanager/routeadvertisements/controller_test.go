@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"maps"
 	"net"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -19,13 +18,13 @@ import (
 	"time"
 
 	nadtypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
-	nadfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
-	nadlisters "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/listers/k8s.cni.cncf.io/v1"
 	frrapi "github.com/metallb/frr-k8s/api/v1beta1"
-	frrfake "github.com/metallb/frr-k8s/pkg/client/clientset/versioned/fake"
-	frrlisters "github.com/metallb/frr-k8s/pkg/client/listers/api/v1beta1"
 	"github.com/onsi/gomega"
 	"github.com/onsi/gomega/format"
+	frrfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/frr-k8s/v1beta1/apis/clientset/versioned/fake"
+	frrlisters "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/frr-k8s/v1beta1/apis/listers/api/v1beta1"
+	nadfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/clientset/versioned/fake"
+	nadlisters "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/listers/k8s.cni.cncf.io/v1"
 	"github.com/prometheus/client_golang/prometheus"
 
 	corev1 "k8s.io/api/core/v1"
@@ -781,12 +780,6 @@ func init() {
 	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
 	config.OVNKubernetesFeature.EnableEVPN = true
 	config.Metrics.EnableScaleMetrics = true
-
-	// Disable WatchListClient feature gate for tests.
-	// Fake clientsets from third-party libraries don't yet support WatchList semantics
-	// introduced in K8s 1.35, causing informers to hang waiting for bookmark events.
-	// See: https://github.com/kubernetes/kubernetes/issues/135895
-	os.Setenv("KUBE_FEATURE_WatchListClient", "false")
 }
 
 // TestController_reconcile checks generated configuration, cleanup, NAD

@@ -7,7 +7,7 @@ import (
 	"context"
 	"sync"
 
-	nadfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
+	nadfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/clientset/versioned/fake"
 	"github.com/urfave/cli/v2"
 
 	"k8s.io/apimachinery/pkg/runtime"
