@@ -63,3 +63,45 @@ routing),
 (`true`), `skip-disruptive` (`true`: the Disruptive specs run in their own
 final step) and `local-kind-registry` (`true`).
 
+
+## Running a lane locally
+
+```shell
+make -C test run-profile PROFILE=<name>                    # run the lane on a kind cluster
+make -C test run-profile PROFILE=<name> MODE=--list-specs  # list the specs it selects
+make -C test run-profile PROFILE=<name> MODE=--print-env   # print its environment
+```
+
+`--list-specs` runs each of the lane's `test/e2e` suites through Ginkgo's dry
+run (`DRY_RUN=true` in `e2e-cp.sh`) with a stub kubeconfig, so it needs no
+cluster. It does not list the upstream shard suites. A dry run does not execute
+spec bodies, so the listing includes specs that skip themselves at run time,
+such as a `ginkgo.Skip` on the IP family.
+
+A run creates the kind cluster `ovn` when there is none and records which
+profile created it. It reuses the cluster for the same lane or its shards, and
+stops for a different lane, since the cluster settings differ: delete the
+cluster with `kind delete cluster --name ovn` first. A cluster created some
+other way has no record, so the runner reuses it with a warning and cannot
+check its settings; recreate it when you do not know how it was set up. A setup
+that fails part way leaves a record that makes the next run stop until the
+cluster is deleted. When the runner creates the cluster and the lane's image is
+not already loaded, the kind setup builds one from source; a reused cluster
+keeps the image it was created with.
+
+`MODE=--print-env` prints the settings derived from the profile. A run also
+exports the settings CI sets for every lane, such as `OVN_ENABLE_PERSISTENT_IPS`
+and `KIND_INSTALL_INGRESS`; see `run-profile.sh`.
+
+The traffic flow lanes run `traffic-flow-tests.sh`, which uses CI's
+`/mnt/runner` workspace and sets up only once per cluster. Locally they need
+that directory to be writable, and each run needs a fresh cluster and no
+previous checkout: before a repeat run, delete the cluster and remove
+`/mnt/runner/kubernetes-traffic-flow-tests`.
+
+An exported `WHAT` narrows a run or a listing to that suite or spec, as with
+`make control-plane`, and a narrowed run skips the follow-up network policy
+conformance and traffic flow tests. Unset `WHAT` to run or list the whole lane.
+`WHAT` applies to the `test/e2e` suites only: the `shard-conformance` and
+`no-uplink` lanes run their fixed upstream focus, and on
+`traffic-flow-test-only` a set `WHAT` skips the traffic flow run altogether.
