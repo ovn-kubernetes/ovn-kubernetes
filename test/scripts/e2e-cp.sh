@@ -229,6 +229,16 @@ else
   GINKGO_PROCS=${GINKGO_PROCS:-1}
 fi
 
+# DRY_RUN=true makes Ginkgo list the specs this selection would run, in the
+# reports and the log, without running any. It still needs a kubeconfig whose
+# current context is a kind one, but no reachable cluster.
+DRY_RUN_ARG=""
+if [ "${DRY_RUN:-false}" = true ]; then
+  DRY_RUN_ARG="--dry-run"
+  # Ginkgo only dry-runs on a single process.
+  GINKGO_PROCS=1
+fi
+
 pushd e2e
 
 go mod download
@@ -237,6 +247,7 @@ go mod download
 # version always matches the Ginkgo library compiled into the suite.
 go tool ginkgo run \
       --procs="${GINKGO_PROCS}" \
+      ${DRY_RUN_ARG:+"${DRY_RUN_ARG}"} \
       -v \
       --focus="${FOCUS:-.}" \
       --fail-on-empty \
