@@ -782,9 +782,12 @@ func (wf *WatchFactory) Stop() {
 	if wf.egressQoSFactory != nil {
 		wf.egressQoSFactory.Shutdown()
 	}
-	// FIXME(trozet) when https://github.com/k8snetworkplumbingwg/multi-networkpolicy/issues/22 is resolved
-	// wf.mnpFactory.Shutdown()
-	// wf.nadFactory.Shutdown()
+	if wf.mnpFactory != nil {
+		wf.mnpFactory.Shutdown()
+	}
+	if wf.nadFactory != nil {
+		wf.nadFactory.Shutdown()
+	}
 	if wf.egressServiceFactory != nil {
 		wf.egressServiceFactory.Shutdown()
 	}
