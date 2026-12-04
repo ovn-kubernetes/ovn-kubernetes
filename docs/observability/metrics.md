@@ -19,8 +19,71 @@ OVN and OVS coverage metrics are exported as Prometheus gauges even when the
 underlying daemon value is cumulative. A daemon restart can reset these
 values.
 
+## OVN and OVS metric collection
+
+A scrape does not query OVN or OVS. A background loop collects the `ovs_*`,
+`ovn_db_*`, `ovn_controller_*` and `ovn_northd_*` metrics every
+`--metrics-collection-interval` (30 seconds by default), and a scrape only
+reads the result. Scrape duration is therefore independent of how long the
+daemons take to answer.
+
+The metrics are collected in two groups. The Open vSwitch group holds the
+`ovs_*` metrics. The OVN group holds the `ovn_db_*`, `ovn_controller_*` and
+`ovn_northd_*` metrics that are enabled. Each group is published as one
+snapshot:
+
+1. The loop runs the commands and database queries of the group and stores
+   the values in a staging area that scrapes cannot see.
+2. When the group is done, all its values are copied into a new snapshot
+   that replaces the previous one in a single step.
+3. A scrape returns the latest snapshot of each group.
+
+A scrape therefore never sees a group in the middle of an update. All metrics
+of a group come from the same collection cycle, and they change together
+between two scrapes.
+
+The snapshot is not a point-in-time view of the daemon. The commands of a
+group, such as `ovs-appctl dpctl/show`, `ovs-ofctl dump-aggregate` and
+`ovs-appctl coverage/show`, still run one after another, so the values of one
+snapshot can be seconds apart when a daemon is slow to answer. Related metrics from different
+commands, or from different groups, may not add up exactly.
+
+Other consequences:
+
+- A value can be as old as the collection interval plus the duration of the
+  collection.
+- `ovs_metrics_last_collection_timestamp_seconds` and
+  `ovn_metrics_last_collection_timestamp_seconds` are the times the snapshot
+  of the Open vSwitch group and of the OVN group were taken. Each timestamp is
+  part of its snapshot, so it always belongs to the values returned by the
+  same scrape.
+- These metrics are absent until the first collection completes.
+- If a command fails or times out, its metrics keep the values from the
+  previous cycle, while the rest of the group is updated.
+- Metrics that are registered with these groups but written directly by
+  OVN-Kubernetes, such as `ovs_vswitchd_interface_up_wait_seconds_total`, and
+  the process metrics of the OVS daemons, are also published once per
+  collection interval.
+
+### Checking when metrics were last collected
+
+A successful scrape only reads the latest snapshot, so it does not show that
+the values are fresh. The age of the exported values in seconds is:
+
+```promql
+time() - ovs_metrics_last_collection_timestamp_seconds
+time() - ovn_metrics_last_collection_timestamp_seconds
+```
+
+An age that keeps growing beyond a few collection intervals means that
+collection no longer completes. A single command that fails or times out does
+not stop the timestamp, because the cycle still completes.
+
 ## Change log
 This list is to help notify if there are additions, changes or removals to metrics. Latest changes are at the top of this list.
+
+- Publish the `ovs_*` metrics as one snapshot, and the `ovn_db_*`, `ovn_controller_*` and `ovn_northd_*` metrics as another, at the end of their collection, see [OVN and OVS metric collection](#ovn-and-ovs-metric-collection). These metrics are absent until the first collection completes
+- Add `ovs_metrics_last_collection_timestamp_seconds` and `ovn_metrics_last_collection_timestamp_seconds`, the time the last collection of OVS metrics and of OVN metrics completed, exported when the corresponding metric groups are enabled
 
 - Change the `workqueue_queue_duration_seconds` and `workqueue_work_duration_seconds` histogram buckets of both `ovnkube_clustermanager_workqueue_*` and `ovnkube_controller_workqueue_*` from six base-10 buckets spanning 10ms to 1000s to twenty base-2 buckets spanning 1ms to ~524s. Queries that read the `_bucket` series by `le` must use the new boundaries
 - Add the `ovnkube_clustermanager_route_advertisement_*` reconcile, FRRConfiguration, prefix, and NAD metrics, registered with route advertisements and `--metrics-enable-scale`

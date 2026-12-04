@@ -10,6 +10,14 @@ OVN events are cumulative. Stopwatch duration statistics are gauges expressed
 in seconds; only `total_samples` is a count. A failed collection can leave the
 previous value in place. An event that has never occurred is reported as zero.
 
+## OVN Metrics
+
+All metrics in this section are rooted at `ovn_`.
+
+| Name | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `metrics_last_collection_timestamp_seconds` | Gauge | None | Unix time when OVN-Kubernetes last finished collecting the `ovn_db_*`, `ovn_controller_*` and `ovn_northd_*` metrics that are enabled. Use it to see how old the exported values are and to check that collection is running, see [OVN and OVS metric collection](../metrics.md#ovn-and-ovs-metric-collection). |
+
 ## OVN Database Metrics
 
 The `db_name` label is the database schema name, such as `OVN_Northbound` or

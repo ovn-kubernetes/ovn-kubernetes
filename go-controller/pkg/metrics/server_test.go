@@ -624,6 +624,7 @@ var (
 		},
 		expectedMetrics: []string{
 			"ovs_build_info",
+			"ovs_metrics_last_collection_timestamp_seconds",
 			"ovs_vswitchd_bridge_flows_total",
 			"ovs_vswitchd_bridge_ports_total",
 			"ovs_vswitchd_bridge_reconfigure",
@@ -737,6 +738,7 @@ var (
 		},
 		expectedMetrics: []string{
 			"ovn_db_build_info",
+			"ovn_metrics_last_collection_timestamp_seconds",
 			"ovn_db_db_size_bytes",
 			"ovn_db_jsonrpc_server_sessions",
 			"ovn_db_ovsdb_monitors",
@@ -788,6 +790,7 @@ var (
 			"ovn_controller_bfd_run_total_samples",
 			"ovn_controller_bridge_mappings",
 			"ovn_controller_build_info",
+			"ovn_metrics_last_collection_timestamp_seconds",
 			"ovn_controller_ct_zone_commit_95th_percentile",
 			"ovn_controller_ct_zone_commit_long_term_avg",
 			"ovn_controller_ct_zone_commit_maximum",
@@ -917,6 +920,7 @@ var (
 			"ovn_northd_build_flows_ctx_short_term_avg",
 			"ovn_northd_build_flows_ctx_total_samples",
 			"ovn_northd_build_info",
+			"ovn_metrics_last_collection_timestamp_seconds",
 			"ovn_northd_build_lflows_95th_percentile",
 			"ovn_northd_build_lflows_long_term_avg",
 			"ovn_northd_build_lflows_maximum",
