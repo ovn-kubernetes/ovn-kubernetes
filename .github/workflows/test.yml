@@ -908,6 +908,9 @@ jobs:
             WHAT="Kubevirt Virtual Machines|Localnet DHCP IPAM"
         elif [[ "${{ matrix.target }}" == network-segmentation* ]]; then
           run_junit_suite control-plane --report-label network-segmentation WHAT="Network Segmentation"
+          # The PMTUD test changes the node-wide ICMP source selection setting.
+          PARALLEL=false run_junit_suite control-plane --report-label service-pmtud \
+            WHAT="Network Segmentation Service host-generated PMTUD"
           run_junit_suite control-plane --report-label cluster-network-connect WHAT="ClusterNetworkConnect"
         elif [ "${{ matrix.target }}" == "evpn" ]; then
           run_junit_suite control-plane --report-label evpn WHAT="EVPN"
