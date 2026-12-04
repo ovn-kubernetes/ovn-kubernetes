@@ -1,0 +1,6 @@
+target: control-plane
+gateway-mode: shared
+ipfamily: ipv4
+disable-snat-multiple-gws: noSnatGW
+second-bridge: 2br
+cni-mode: privileged

@@ -1,0 +1,6 @@
+target: shard-conformance
+gateway-mode: shared
+ipfamily: ipv6
+disable-snat-multiple-gws: snatGW
+second-bridge: 1br
+cni-mode: privileged
