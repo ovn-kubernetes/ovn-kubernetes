@@ -107,6 +107,8 @@ func (k *kind) IsConfigurationEnabled(config api.Config) bool {
 		val, present := os.LookupEnv("DISABLE_UDN_ARP_NDP_FLOOD")
 		udnARPNDPFloodDisabled := present && val == "true"
 		return udnARPNDPFloodDisabled
+	case api.SNATMultipleGWsDisabled:
+		return os.Getenv("OVN_DISABLE_SNAT_MULTIPLE_GWS") == "true"
 	default:
 		return false
 	}

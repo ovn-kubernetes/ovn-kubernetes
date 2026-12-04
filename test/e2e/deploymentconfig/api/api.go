@@ -14,6 +14,8 @@ const (
 	L3UDNMultiSubnetConfig Config = "L3UDNMultiSubnet"
 	// UDNARPNDPFloodDisabled indicates wheter disabling UDN ARP/NDP flood setting is set true
 	UDNARPNDPFloodDisabled Config = "UDNARPNDPFloodDisabled"
+	// SNATMultipleGWsDisabled indicates whether pods with multiple external gateways are not SNATed to the node IP
+	SNATMultipleGWsDisabled Config = "SNATMultipleGWsDisabled"
 )
 
 type ImageID int

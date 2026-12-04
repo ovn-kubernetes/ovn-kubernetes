@@ -1307,7 +1307,10 @@ spec:
 				},
 				ginkgo.Entry("disabling egress nodes with egress-assignable label", &egressNodeAvailabilityHandlerViaLabel{f}),
 				ginkgo.Entry("disabling egress nodes impeding GRCP health check", &egressNodeAvailabilityHandlerViaHealthCheck{F: f, Legacy: false}),
-				ginkgo.Entry("disabling egress nodes impeding Legacy health check", &egressNodeAvailabilityHandlerViaHealthCheck{F: f, Legacy: true}),
+				// Slow: the legacy health check needs two sequenced rollouts of the
+				// OVN-Kubernetes control plane components, which take too long for
+				// CI. e2e-cp.sh skips the Slow label; a direct ginkgo run can focus it.
+				ginkgo.Entry("disabling egress nodes impeding Legacy health check", ginkgo.Label("Slow"), &egressNodeAvailabilityHandlerViaHealthCheck{F: f, Legacy: true}),
 			)
 		})
 

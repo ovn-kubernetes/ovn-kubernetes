@@ -26,6 +26,7 @@ import (
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
+	deploymentconfigapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig/api"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
@@ -1662,6 +1663,12 @@ func executeFileTemplate(templates *template.Template, directory, name string, d
 func isDNSNameResolverEnabled() bool {
 	val, present := os.LookupEnv("OVN_ENABLE_DNSNAMERESOLVER")
 	return present && val == "true"
+}
+
+// isSNATMultipleGWsDisabled reports whether the cluster does not SNAT pods with
+// multiple external gateways to the node IP.
+func isSNATMultipleGWsDisabled() bool {
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.SNATMultipleGWsDisabled)
 }
 
 // Given a node name, returns the host subnets (IPv4/IPv6) of the node primary interface
