@@ -1664,6 +1664,13 @@ func isDNSNameResolverEnabled() bool {
 	return present && val == "true"
 }
 
+// isSNATMultipleGWsDisabled reports whether the cluster runs with
+// OVN_DISABLE_SNAT_MULTIPLE_GWS=true, as the CI lanes export it.
+func isSNATMultipleGWsDisabled() bool {
+	val, present := os.LookupEnv("OVN_DISABLE_SNAT_MULTIPLE_GWS")
+	return present && val == "true"
+}
+
 // Given a node name, returns the host subnets (IPv4/IPv6) of the node primary interface
 // as annotated by OVN-Kubernetes. The returned slice may contain zero, one, or two CIDRs.
 func getHostSubnetsForNode(cs clientset.Interface, nodeName string) ([]string, error) {

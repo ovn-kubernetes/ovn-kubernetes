@@ -78,10 +78,6 @@ if [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
   skip "$IPV6_SKIPPED_TESTS"
 fi
 
-if [ "$OVN_DISABLE_SNAT_MULTIPLE_GWS" == false ]; then
-  skip "e2e multiple external gateway stale conntrack entry deletion validation"
-fi
-
 if [ "$OVN_GATEWAY_MODE" == "shared" ]; then
   # See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4138 for details
   skip "Should ensure load balancer service|LGW"
@@ -98,13 +94,8 @@ if [ "$OVN_GATEWAY_MODE" == "local" ]; then
   fi
 fi
 
-# skipping the egress ip legacy health check test because it requires two
-# sequenced rollouts of OVN-Kubernetes control plane components that take a lot
-# of time.
-skip "disabling egress nodes impeding Legacy health check"
-
 if [ "$ENABLE_MULTI_NET" != "true" ]; then
-  skip "Multi Homing"
+  skip_label "Feature:MultiHoming"
 fi
 
 if [ "$OVN_ENABLE_PERSISTENT_IPS" != "true" ]; then
@@ -112,8 +103,12 @@ if [ "$OVN_ENABLE_PERSISTENT_IPS" != "true" ]; then
 fi
 
 if [ "$OVN_NETWORK_QOS_ENABLE" != "true" ]; then
-  skip "e2e NetworkQoS validation"
+  skip_label "Feature:NetworkQos"
 fi
+
+# Specs labeled Slow take too long for CI, such as the egress IP legacy health
+# check, which needs two sequenced rollouts of the control plane components.
+skip_label "Slow"
 
 # Only run Node IP/MAC address migration tests if they are explicitly requested
 IP_MIGRATION_TESTS="Node IP and MAC address migration"
