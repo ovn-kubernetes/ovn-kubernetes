@@ -1,6 +1,6 @@
 processor:
   ignoreTypes:
-    - "(EgressIP|EgressQoS|EgressFirewall|EgressService|AdminPolicyBasedExternalRoute|NetworkQoS)List$"
+    - "(EgressIP|EgressQoS|EgressFirewall|EgressService|AdminPolicyBasedExternalRoute|NetworkQoS|ObservabilityConfig)List$"
   ignoreFields:
     - "TypeMeta$"
 
