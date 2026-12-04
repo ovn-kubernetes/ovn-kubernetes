@@ -1,7 +1,8 @@
 # Testing Guide
 
 This guide explains how OVN-Kubernetes E2E tests are organized, selected, and
-executed. For the full reference, see `test/README.md` in the repository root.
+executed. CI lanes are defined in `test/profiles`; see its README for the
+format and for running a lane locally.
 
 ## Test Types
 
@@ -47,18 +48,40 @@ or excluded in each CI lane.
 
 ## Test Selection
 
-Test selection happens across four layers:
+Which specs a lane runs is decided in this order:
 
-1. **CI matrix** (`.github/workflows/test.yml`): Defines 37 lane configurations,
-   each setting environment variables that control which features are enabled.
-2. **Shell scripts** (`test/scripts/e2e-cp.sh`, `e2e-kind.sh`): Read environment
-   variables and build `--skip`, `--focus`, and `--label-filter` arguments.
-3. **Ginkgo labels**: Tests declare their feature labels at the `Describe` level.
-4. **Runtime skips**: Tests call `ginkgo.Skip()` based on cluster state.
+1. **Lane profile** (`test/profiles/<lane>.yaml`): the lane's settings. CI builds
+   the `e2e` job matrix from the profiles and derives each lane's environment
+   with `test/scripts/lane-env.sh`; see [the profiles README](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/test/profiles/README.md).
+2. **Suite routing** (`WHAT`): the e2e job runs one or more suites per lane,
+   such as `WHAT="Network Segmentation"`. `test/scripts/e2e-cp.sh` turns `WHAT`
+   into a focus or a label requirement, and keeps the suites that only their
+   own lanes run (External Gateway, KubeVirt, ClusterNetworkConnect, Node IP
+   migration) out of the others.
+3. **Feature labels**: when a lane does not enable a feature, `e2e-cp.sh`
+   filters out its specs by label (`--label-filter="!(Feature:EVPN)"`).
+4. **Spec skips**: a spec that needs a particular IP family, gateway mode or
+   network configuration calls `ginkgo.Skip()` itself, reading the lane's
+   environment (for example `isPlatformIPv6Enabled()` or
+   `isAdvertiseDefaultNetworkEnabled()` in `test/e2e/util.go`).
 
-To understand which tests run in a given CI lane, check all four layers. The
-CI lane name follows the pattern:
-`<target>-<ha>-<gateway-mode>-<ipfamily>-<snat>-<bridge>-<ic>-<image_family>`.
+When adding a test, gate a whole feature suite with its feature label, and
+anything narrower with a skip in the spec that states the reason. A skip that
+covers a whole container goes in a `BeforeEach` registered before the
+container's framework, so no namespace is created for a skipped spec. Do not
+add name patterns to `e2e-cp.sh`: they break silently when a spec is renamed.
+
+To see which specs a lane selects, without a cluster:
+
+```shell
+make -C test run-profile PROFILE=<lane> MODE=--list-specs
+```
+
+It runs the lane's `test/e2e` suites through Ginkgo's dry run. It does not list
+the upstream specs of `shard-conformance` and similar lanes, which run no
+`test/e2e` suite. A dry run does not execute spec bodies, so specs that skip
+themselves at run time still appear; the JSON reports of a CI run list them as
+skipped.
 
 ## Running Tests Locally
 
@@ -161,7 +184,8 @@ kind delete cluster --name ovn
 
 ## CI Matrix
 
-The CI runs 37 E2E lanes. Key lane categories:
+The `e2e` job runs one lane per profile in `test/profiles`, 39 in all, named
+`e2e (<lane>)`. By target:
 
 | Category | Lanes | Target |
 |----------|-------|--------|
@@ -170,34 +194,33 @@ The CI runs 37 E2E lanes. Key lane categories:
 | Multi-Homing / Migration | 3 | `multi-homing`, `node-ip-mac-migration` |
 | External Gateway | 4 | `external-gateway` |
 | KubeVirt | 2 | `kv-live-migration` |
-| Network Segmentation | 4 | `network-segmentation`, `network-segmentation-dynamic` |
-| BGP | 6 | `bgp`, `bgp-no-overlay`, `bgp-no-overlay-dynamic`, `bgp-loose-isolation` |
-| EVPN / Traffic / Tools / Serial | 4 | `evpn`, `traffic-flow-test-only`, `tools`, `serial` |
-| Upgrade | 2 | `ovn-upgrade-e2e` |
-| Dual-stack Conversion | 1 | `e2e-dual-conversion` |
+| Network Segmentation | 5 | `network-segmentation`, `network-segmentation-dynamic` |
+| BGP | 7 | `bgp`, `bgp-no-overlay`, `bgp-no-overlay-dynamic`, `bgp-loose-isolation`, `bgp-managed` |
+| EVPN / No uplink / Traffic / Tools / Serial | 5 | `evpn`, `no-uplink`, `traffic-flow-test-only`, `tools`, `serial` |
 
-See `test/README.md` for the complete lane-by-lane breakdown with all
-configuration options.
+Outside the matrix, the workflow also runs the upgrade jobs and the dual-stack
+conversion job. `make -C test run-profile PROFILE=<lane>` runs a lane locally.
 
 ## Test Images
 
-Test container images are defined in `test/e2e/images/images.go`. Each can be
-overridden via environment variables:
+Test container images are defined in
+`test/e2e/deploymentconfig/configs/kind/kind.go` and read through
+`test/e2e/images`. The images with an override variable in this table can be
+overridden through it; the others cannot:
 
 | Image | Default | Override Variable |
 |-------|---------|-------------------|
-| agnhost | `registry.k8s.io/e2e-test-images/agnhost` | `AGNHOST_IMAGE` |
-| iperf3 | `quay.io/sronanrh/iperf:latest` | `IPERF3_IMAGE` |
-| netshoot | `ghcr.io/nicolaka/netshoot:v0.13` | `NETSHOOT_IMAGE` |
-| nginx | `nginx:1` | `NGINX_IMAGE` |
+| agnhost | upstream Kubernetes e2e test image | `AGNHOST_IMAGE` |
+| nginx | upstream Kubernetes e2e test image | `NGINX_IMAGE` |
+| netshoot | `ghcr.io/nicolaka/netshoot:v0.16` | `NETSHOOT_IMAGE` |
 | frr | `quay.io/frrouting/frr:10.5.3` | `FRR_IMAGE` |
-
+| Fedora KubeVirt container disk | `quay.io/kubevirtci/fedora-with-test-tooling:v20250416-e37573e` | `FEDORA_KUBEVIRT_CONTAINER_DISK_IMAGE` |
+| dnsmasq | `docker.io/andyshinn/dnsmasq:2.83`, pinned by digest | none |
 ## Further Reading
 
 - [Local Testing Guide](local_testing_guide.md) -- Step-by-step setup including
   building Kubernetes components and configuring kubeconfig.
 - [CI Testing Guide](../ci/ci.md) -- CI pipeline overview, debugging failures,
   and PR comment commands.
-- `test/README.md` -- Full reference for the test infrastructure, including all
-  37 matrix lanes, environment variables, kind-helm.sh flags, Helm values, and
-  test framework internals.
+- `test/profiles/README.md` -- The lane profiles: format, keys, and how to run
+  or list a lane locally.
