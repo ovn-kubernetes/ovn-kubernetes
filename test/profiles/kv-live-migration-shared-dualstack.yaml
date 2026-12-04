@@ -7,3 +7,5 @@ cni-mode: privileged
 num-workers: 3
 network-segmentation: enable-network-segmentation
 routeadvertisements: true
+# Run as two jobs: IP persistence across live migration, and the rest.
+shards: live-migration rest

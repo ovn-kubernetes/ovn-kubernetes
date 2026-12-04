@@ -823,9 +823,10 @@ jobs:
 
     # The network policy conformance suite takes about 15 minutes. It runs on
     # the IPv4 and dual-stack shard and control-plane lanes, after their main
-    # suites; its own step keeps its budget independent of how long they took.
+    # suites, and in one shard of a sharded lane (lane-env.sh decides); its own
+    # step keeps its budget independent of how long they took.
     - name: Run network policy conformance
-      if: (matrix.target == 'shard-conformance' || matrix.target == 'control-plane') && matrix.ipfamily != 'ipv6'
+      if: env.E2E_NETPOL_CONFORMANCE == 'true'
       timeout-minutes: 30
       run: |
         export CONFORMANCE_TEST_TIMEOUT=25

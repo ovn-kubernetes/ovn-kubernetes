@@ -226,10 +226,12 @@ if [ -n "${E2E_SHARD_SUITE:-}" ] && [ "${WHAT:-*}" = "${E2E_SHARD_SUITE}" ]; the
   fi
   if [ -n "${E2E_SHARD_FOCUS:-}" ]; then
     if [ -n "$*" ]; then
-      echo "shard ${E2E_SHARD:-} sets a focus, but the run already focuses on: $*" >&2
-      exit 1
+      # Narrow the run's focus: a spec must match both, the shard focus
+      # later in its text than the run's, as a deeper container or spec name.
+      set -- "($*).*(${E2E_SHARD_FOCUS})"
+    else
+      set -- "${E2E_SHARD_FOCUS}"
     fi
-    set -- "${E2E_SHARD_FOCUS}"
   fi
   SHARD_FOCUS_FILE=${E2E_SHARD_FOCUS_FILE:-}
   SHARD_SKIP_FILE=${E2E_SHARD_SKIP_FILE:-}
