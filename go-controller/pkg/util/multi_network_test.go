@@ -3229,3 +3229,74 @@ func TestGetUDNVRFName(t *testing.T) {
 	g.Expect(GetUDNVRFName(ovntypes.InvalidID)).To(gomega.BeEmpty(),
 		"the name can't be derived while the network ID is unknown")
 }
+
+func TestMayAdvertisePodNetworks(t *testing.T) {
+	tests := []struct {
+		name                string
+		multiNetwork        bool
+		routeAdvertisements bool
+		networkSegmentation bool
+		transport           string
+		expected            bool
+	}{
+		{name: "overlay without multi-network"},
+		{name: "overlay with multi-network only", multiNetwork: true},
+		{name: "RouteAdvertisements without multi-network is ineffective", routeAdvertisements: true},
+		{name: "RouteAdvertisements", multiNetwork: true, routeAdvertisements: true, expected: true},
+		{name: "network segmentation without RouteAdvertisements", multiNetwork: true, networkSegmentation: true, expected: true},
+		{name: "no-overlay default network without RouteAdvertisements", transport: ovntypes.NetworkTransportNoOverlay, expected: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			config.OVNKubernetesFeature.EnableMultiNetwork = tc.multiNetwork
+			config.OVNKubernetesFeature.EnableRouteAdvertisements = tc.routeAdvertisements
+			config.OVNKubernetesFeature.EnableNetworkSegmentation = tc.networkSegmentation
+			config.Default.Transport = tc.transport
+			g.Expect(MayAdvertisePodNetworks()).To(gomega.Equal(tc.expected))
+		})
+	}
+}
+
+func TestIsPodNetworkAdvertisedAtNodeDefaultVRF(t *testing.T) {
+	const node = "node1"
+	newNetInfo := func(g *gomega.WithT, transport string, vrfs []string) NetInfo {
+		netInfo, err := NewNetInfo(&ovncnitypes.NetConf{
+			NetConf:   cnitypes.NetConf{Name: "network"},
+			Topology:  ovntypes.Layer3Topology,
+			Subnets:   "10.128.0.0/16/24",
+			Transport: transport,
+		})
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		mutable := NewMutableNetInfo(netInfo)
+		if vrfs != nil {
+			mutable.SetPodNetworkAdvertisedVRFs(map[string][]string{node: vrfs})
+		}
+		return mutable
+	}
+
+	tests := []struct {
+		name      string
+		transport string
+		vrfs      []string
+		expected  bool
+	}{
+		{name: "overlay without RouteAdvertisements", transport: "", vrfs: nil, expected: false},
+		{name: "overlay advertised in the default VRF", transport: "", vrfs: []string{ovntypes.DefaultNetworkName}, expected: true},
+		{name: "overlay advertised in its own VRF", transport: "", vrfs: []string{"network"}, expected: false},
+		{name: "no-overlay without RouteAdvertisements", transport: ovntypes.NetworkTransportNoOverlay, vrfs: nil, expected: true},
+		{name: "no-overlay advertised in the default VRF", transport: ovntypes.NetworkTransportNoOverlay, vrfs: []string{ovntypes.DefaultNetworkName}, expected: true},
+		{name: "no-overlay advertised in its own VRF", transport: ovntypes.NetworkTransportNoOverlay, vrfs: []string{"network"}, expected: false},
+		{name: "EVPN without RouteAdvertisements", transport: ovntypes.NetworkTransportEVPN, vrfs: nil, expected: false},
+		{name: "EVPN advertised in the default VRF", transport: ovntypes.NetworkTransportEVPN, vrfs: []string{ovntypes.DefaultNetworkName}, expected: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			netInfo := newNetInfo(g, test.transport, test.vrfs)
+			g.Expect(IsPodNetworkAdvertisedAtNodeDefaultVRF(netInfo, node)).To(gomega.Equal(test.expected))
+			g.Expect(IsPodNetworkAdvertisedAtNode(netInfo, node)).To(gomega.Equal(test.transport != "" || len(test.vrfs) > 0))
+		})
+	}
+}
