@@ -4,7 +4,9 @@
 package observability
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -16,23 +18,26 @@ import (
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
+	observabilityconfigv1alpha1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/observabilityconfig/v1alpha1"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 )
 
-// OVN observ app IDs. Make sure to always add new apps in the end.
+// OVN SamplingApp IDs; must be < 255. Add new apps at the end.
 const (
 	DropSamplingID = iota + 1
 	ACLNewTrafficSamplingID
 	ACLEstTrafficSamplingID
 )
 
-// temporary const, until we have dynamic config
-const DefaultObservabilityCollectorSetID = 42
-
-// this is inferred from nbdb schema, check Sample_Collector.id
+// maxCollectorID is the OVN Sample_Collector row id limit (table column id).
 const maxCollectorID = 255
+
 const collectorFeaturesExternalID = "sample-features"
+
+// maxSyncRetries bounds how many times the sampling sync is retried before giving up.
+// Combined with retryInterval (default 1 minute) this allows roughly one hour to converge.
+const maxSyncRetries = 60
 
 // collectorConfig holds the configuration for a collector.
 // It is allowed to set different probabilities for every feature.
@@ -43,132 +48,564 @@ type collectorConfig struct {
 	featuresProbability map[libovsdbops.SampleFeature]int
 }
 
+// featureResolution captures, for a single feature, the collectors that apply cluster-wide
+// (from configs with no Filter.Namespaces) and the per-namespace collectors (from
+// namespace-scoped configs). Collector identity is a UUID; storing sets deduplicates
+// automatically, since the same collector may be declared by several configs.
+type featureResolution struct {
+	cluster sets.Set[string]            // collectors applied to every namespace
+	perNS   map[string]sets.Set[string] // namespace -> collectors applied only there
+}
+
 type Manager struct {
-	nbClient       libovsdbclient.Client
-	sampConfig     *libovsdbops.SamplingConfig
-	collectorsLock sync.Mutex
+	nbClient libovsdbclient.Client
+	// controllerName owns the ACLs this Manager may sample. Controllers without a Manager
+	// create their ACLs unsampled on purpose, and would strip any Sample attached behind
+	// their back.
+	controllerName string
+	// resolution is the published per-feature collector assignment for this node, rebuilt
+	// on every applyConfigs/clearConfig. It is both what SamplingConfigForContext resolves
+	// against and the basis for computing resync deltas. nil means nothing applies.
+	resolution     map[libovsdbops.SampleFeature]*featureResolution
+	collectorsLock sync.RWMutex
 	// nbdb Collectors have probability. To allow different probabilities for different features,
 	// multiple nbdb Collectors will be created, one per probability.
 	// getCollectorKey() => collector.UUID
 	dbCollectors map[string]string
-	// cleaning up unused collectors may take time and multiple retries, as all referencing samples must be removed first.
-	// Therefore, we need to save state between those retries.
-	// getCollectorKey() => collector.SetID
-	unusedCollectors              map[string]int
-	unusedCollectorsRetryInterval time.Duration
-	collectorsCleanupRetries      int
+	// A collector cannot be deleted while a Sample still references it, so deletion may need
+	// retrying. getCollectorKey() => collector.SetID
+	unusedCollectors map[string]int
+	retryInterval    time.Duration
 	// Only maxCollectorID collectors are allowed, each should have unique ID.
 	// this set is tracking already assigned IDs.
 	takenCollectorIDs sets.Set[int]
+
+	// Retry state for the sampling sync. A single timer is armed at a time; retryLock guards
+	// all of these fields. retryLock and collectorsLock are never held simultaneously.
+	retryLock  sync.Mutex
+	retryTimer *time.Timer
+	retries    int
+	stopped    bool
+	// retryWG tracks the armed pass, so shutdown can wait for a callback already running.
+	retryWG sync.WaitGroup
+	// generation counts resolution changes, so a retry reporting for a superseded resolution
+	// can be discarded. Guarded by retryLock, keeping the two locks disjoint rather than nested.
+	generation uint64
 }
 
-func NewManager(nbClient libovsdbclient.Client) *Manager {
+// NewManager returns a Manager governing the sampling of the ACLs owned by controllerName.
+func NewManager(nbClient libovsdbclient.Client, controllerName string) *Manager {
 	return &Manager{
-		nbClient:                      nbClient,
-		collectorsLock:                sync.Mutex{},
-		dbCollectors:                  make(map[string]string),
-		unusedCollectors:              make(map[string]int),
-		unusedCollectorsRetryInterval: time.Minute,
-		takenCollectorIDs:             sets.New[int](),
+		nbClient:          nbClient,
+		controllerName:    controllerName,
+		collectorsLock:    sync.RWMutex{},
+		dbCollectors:      make(map[string]string),
+		unusedCollectors:  make(map[string]int),
+		retryInterval:     time.Minute,
+		takenCollectorIDs: sets.New[int](),
 	}
 }
 
-func (m *Manager) SamplingConfig() *libovsdbops.SamplingConfig {
-	return m.sampConfig
+// SamplingConfigForContext returns the sampling config to use for an ACL in the given
+// namespace and feature. All configs that apply are merged: both namespace-scoped
+// configs (Filter.Namespaces containing namespace) and cluster-scoped configs (no
+// Filter.Namespaces), so the ACL's Sample references every matching collector and
+// each receives samples at its configured probability. Returns nil if no config
+// applies for that context.
+func (m *Manager) SamplingConfigForContext(namespace string, feature libovsdbops.SampleFeature) *libovsdbops.SamplingConfig {
+	m.collectorsLock.RLock()
+	defer m.collectorsLock.RUnlock()
+	collectors := m.collectorsForLocked(namespace, feature)
+	if len(collectors) == 0 {
+		return nil
+	}
+	return libovsdbops.NewSamplingConfig(map[libovsdbops.SampleFeature][]string{feature: collectors})
 }
 
+// collectorsForLocked returns the collectors that apply to (namespace, feature): the feature's
+// cluster-wide collectors (from configs with no Filter.Namespaces) merged with the collectors
+// scoped to this namespace. Collector UUIDs land in the Sample.Collectors OVSDB set column, so
+// storing them as sets deduplicates naturally; the result is sorted for a deterministic
+// Sample.Collectors. Returns nil if nothing applies.
+// Caller must hold m.collectorsLock (at least RLock).
+func (m *Manager) collectorsForLocked(namespace string, feature libovsdbops.SampleFeature) []string {
+	fr := m.resolution[feature]
+	if fr == nil {
+		return nil
+	}
+	merged := fr.cluster.Union(fr.perNS[namespace])
+	if merged.Len() == 0 {
+		return nil
+	}
+	return sets.List(merged)
+}
+
+// Init sets up sampling app IDs and loads existing collector state from the DB.
+// It does not apply any ObservabilityConfig; config is applied when StartWatching
+// receives an ObservabilityConfig that applies to this node.
 func (m *Manager) Init() error {
-	// this will be read from the kube-api in the future
-	currentConfig := &collectorConfig{
-		collectorSetID: DefaultObservabilityCollectorSetID,
-		featuresProbability: map[libovsdbops.SampleFeature]int{
-			libovsdbops.EgressFirewallSample:     100,
-			libovsdbops.NetworkPolicySample:      100,
-			libovsdbops.AdminNetworkPolicySample: 100,
-			libovsdbops.MulticastSample:          100,
-			libovsdbops.UDNIsolationSample:       100,
-		},
-	}
-
-	return m.initWithConfig(currentConfig)
-}
-
-func (m *Manager) initWithConfig(config *collectorConfig) error {
 	if err := m.setSamplingAppIDs(); err != nil {
 		return err
 	}
-	if err := m.setDbCollectors(); err != nil {
-		return err
-	}
+	m.collectorsLock.Lock()
+	defer m.collectorsLock.Unlock()
+	return m.retrieveDbCollectorsLocked()
+}
 
-	featuresConfig, err := m.addCollector(config)
-	if err != nil {
-		return err
+// StartWatching watches ObservabilityConfig CRs and applies all that apply to this node.
+// In details: configs whose Filter.NodeSelector matches the local node labels apply;
+// configs with no Filter.NodeSelector always apply. nodeWatcher is required (non-nil): a change
+// to the local node's labels re-triggers reconciliation so a NodeSelector that starts or stops
+// matching is honored. If the local node cannot be resolved, reconciliation is requeued.
+// Multiple configs can apply (e.g. one cluster-wide, one namespace-scoped); use SamplingConfigForContext
+// when creating ACLs so the correct config is chosen per (namespace, feature). Call after Init().
+//
+// The k8s watching and reconcile loop live in configReconciler (config_reconciler.go); this
+// Manager provides the apply/clear engine it drives. ACLs that already exist when a config
+// changes are re-pointed by syncSamplingLocked, so no other controller has to take part.
+func (m *Manager) StartWatching(informer ObservabilityConfigInformer, nodeWatcher NodeWatcher, nodeName string, stopChan <-chan struct{}) {
+	if informer == nil {
+		return
 	}
-	m.sampConfig = libovsdbops.NewSamplingConfig(featuresConfig)
+	if nodeWatcher == nil || nodeWatcher.NodeInformer() == nil {
+		klog.Errorf("Observability: cannot start ObservabilityConfig reconciler: node watcher/informer is nil")
+		return
+	}
+	r := newConfigReconciler(m, informer, nodeWatcher, nodeName)
+	if err := r.start(); err != nil {
+		klog.Errorf("Observability: failed to start ObservabilityConfig reconciler: %v", err)
+		return
+	}
+	// Tear everything down when the stop channel closes: the reconciler (event handler +
+	// worker) and this Manager's stale-collector cleanup timer.
+	go func() {
+		<-stopChan
+		r.stop()
+		m.stopRetryTimer()
+	}()
+}
 
-	// now cleanup stale collectors
-	m.deleteStaleCollectorsWithRetry()
+// clearConfig unpublishes the resolution, detaches sampling from every ACL and deletes the
+// collectors. SamplingConfigForContext returns nil until configs are applied again.
+func (m *Manager) clearConfig() {
+	m.collectorsLock.Lock()
+	m.resolution = nil
+	// Detach the Samples first: a referenced collector cannot be deleted.
+	_, syncErr := m.syncSamplingLocked()
+	// The resolution is nil by now, so every collector counts as unused.
+	staleErr := m.refreshCollectorsSnapshotLocked()
+	if staleErr == nil {
+		staleErr = m.deleteStaleCollectorsLocked()
+	}
+	m.collectorsLock.Unlock()
+	m.scheduleVerification(errors.Join(syncErr, staleErr))
+}
+
+// addToResolution folds one config's resolved feature->collectors into res, routing collectors
+// to the cluster-wide set (no namespaces) or to each listed namespace's set. Sets deduplicate
+// collectors declared by several configs.
+func addToResolution(res map[libovsdbops.SampleFeature]*featureResolution, namespaces []string, featureCollectors map[libovsdbops.SampleFeature][]string) {
+	for feature, collectors := range featureCollectors {
+		if len(collectors) == 0 {
+			continue
+		}
+		fr := res[feature]
+		if fr == nil {
+			fr = &featureResolution{cluster: sets.New[string](), perNS: map[string]sets.Set[string]{}}
+			res[feature] = fr
+		}
+		if len(namespaces) == 0 {
+			fr.cluster.Insert(collectors...)
+			continue
+		}
+		for _, ns := range namespaces {
+			s := fr.perNS[ns]
+			if s == nil {
+				s = sets.New[string]()
+				fr.perNS[ns] = s
+			}
+			s.Insert(collectors...)
+		}
+	}
+}
+
+func collectorConfigFromCR(cr *observabilityconfigv1alpha1.ObservabilityConfig) *collectorConfig {
+	c := &collectorConfig{
+		collectorSetID:      int(cr.Spec.CollectorID),
+		featuresProbability: make(map[libovsdbops.SampleFeature]int),
+	}
+	for _, f := range cr.Spec.Features {
+		sf := observabilityFeatureToSampleFeature(f.Feature)
+		if sf != "" {
+			c.featuresProbability[sf] = int(f.Probability)
+		} else {
+			klog.Warningf("Observability: unknown feature in %s: %s", cr.Name, f.Feature)
+		}
+	}
+	return c
+}
+
+func observabilityFeatureToSampleFeature(f observabilityconfigv1alpha1.ObservabilityFeature) libovsdbops.SampleFeature {
+	switch f {
+	case observabilityconfigv1alpha1.NetworkPolicy:
+		return libovsdbops.NetworkPolicySample
+	case observabilityconfigv1alpha1.AdminNetworkPolicy:
+		return libovsdbops.AdminNetworkPolicySample
+	case observabilityconfigv1alpha1.EgressFirewall:
+		return libovsdbops.EgressFirewallSample
+	case observabilityconfigv1alpha1.UDNIsolation:
+		return libovsdbops.UDNIsolationSample
+	case observabilityconfigv1alpha1.MulticastIsolation:
+		return libovsdbops.MulticastSample
+	default:
+		return ""
+	}
+}
+
+// namespacedObservabilityFeatures are the only features that support Filter.Namespaces (per-namespace filtering).
+var namespacedObservabilityFeatures = map[observabilityconfigv1alpha1.ObservabilityFeature]struct{}{
+	observabilityconfigv1alpha1.NetworkPolicy:  {},
+	observabilityconfigv1alpha1.EgressFirewall: {},
+}
+
+// validateObservabilityConfig returns an error if the CR fails validation (e.g. collectorID/set_id out of range or probability not 0..100).
+// API server CRD validation should enforce these too; this is defense in depth.
+func validateObservabilityConfig(cr *observabilityconfigv1alpha1.ObservabilityConfig) error {
+	if cr.Spec.CollectorID < 1 || cr.Spec.CollectorID > math.MaxUint32 {
+		return fmt.Errorf("ObservabilityConfig %s: collectorID (set_id) must be between 1 and %d, got %d", cr.Name, int64(math.MaxUint32), cr.Spec.CollectorID)
+	}
+	for _, f := range cr.Spec.Features {
+		if f.Probability < 0 || f.Probability > 100 {
+			return fmt.Errorf("ObservabilityConfig %s: feature %s probability must be 0..100, got %d", cr.Name, f.Feature, f.Probability)
+		}
+	}
+	// Namespace filter only applies to namespaced features (NetworkPolicy, EgressFirewall). Reject if any feature is cluster-scoped.
+	if cr.Spec.Filter != nil && len(cr.Spec.Filter.Namespaces) > 0 {
+		for _, f := range cr.Spec.Features {
+			if _, ok := namespacedObservabilityFeatures[f.Feature]; !ok {
+				return fmt.Errorf("ObservabilityConfig %s: Filter.Namespaces can only be used with namespaced features (NetworkPolicy, EgressFirewall); feature %s is cluster-scoped", cr.Name, f.Feature)
+			}
+		}
+	}
 	return nil
 }
 
-func (m *Manager) setDbCollectors() error {
+// applyConfigs ensures collectors exist for every given config and publishes the resolved set.
+// Retrieval, selection and cleanup all happen under one hold of collectorsLock, so a
+// concurrent cleanup cannot delete a collector between retrieval and reuse.
+//
+// One bad config does not abort the others. Invalid ones are skipped with a warning rather
+// than failing the reconcile, since only a user edit can fix them; transient failures are
+// returned so the reconcile requeues with backoff.
+func (m *Manager) applyConfigs(configs []*observabilityconfigv1alpha1.ObservabilityConfig) error {
 	m.collectorsLock.Lock()
-	defer m.collectorsLock.Unlock()
+
+	// Retrieve current active collectors to rebuild the unused list. A failure here is
+	// retriable and leaves the previously published set untouched.
+	if err := m.retrieveDbCollectorsLocked(); err != nil {
+		m.collectorsLock.Unlock()
+		return err
+	}
+
+	var applyErrs []error
+	newResolution := make(map[libovsdbops.SampleFeature]*featureResolution)
+	for _, cr := range configs {
+		if err := validateObservabilityConfig(cr); err != nil {
+			// Non-convergent: skip and log, but don't fail the reconcile.
+			klog.Warningf("Observability: skipping invalid ObservabilityConfig %s: %v", cr.Name, err)
+			continue
+		}
+		conf := collectorConfigFromCR(cr)
+		featureCollectors, err := m.addCollectorLocked(conf)
+		if err != nil {
+			// Transient: collect so the reconcile requeues.
+			applyErrs = append(applyErrs, fmt.Errorf("ObservabilityConfig %s: %w", cr.Name, err))
+			continue
+		}
+		var namespaces []string
+		if cr.Spec.Filter != nil {
+			namespaces = cr.Spec.Filter.Namespaces
+		}
+		addToResolution(newResolution, namespaces, featureCollectors)
+	}
+	// Publish atomically, so readers never see a partially applied state and anything built
+	// from here on picks up the new collectors.
+	m.resolution = newResolution
+	// Re-point the ACLs built before the change, before cleanup: a referenced collector cannot
+	// be deleted.
+	_, syncErr := m.syncSamplingLocked()
+	staleErr := m.deleteStaleCollectorsLocked()
+	m.collectorsLock.Unlock()
+
+	m.scheduleVerification(errors.Join(syncErr, staleErr))
+	// syncErr is also returned so the reconciler requeues it with backoff. staleErr is not: a
+	// collector that cannot be deleted yet is expected, and the timer covers it.
+	return errors.Join(append(applyErrs, syncErr)...)
+}
+
+// retrieveDbCollectorsLocked rebuilds the collector snapshot, marking every observability-owned
+// collector unused until the caller claims the active ones. All three maps are rebuilt from
+// scratch, so a failed retrieval leaves them consistently empty rather than mismatched.
+// Caller must hold m.collectorsLock.
+func (m *Manager) retrieveDbCollectorsLocked() error {
 	clear(m.dbCollectors)
+	clear(m.unusedCollectors)
+	m.takenCollectorIDs.Clear()
 	collectors, err := libovsdbops.ListSampleCollectors(m.nbClient)
 	if err != nil {
 		return fmt.Errorf("error getting sample collectors: %w", err)
 	}
 	for _, collector := range collectors {
+		// Sample_Collector.id is a table-wide index and collectors are created by index lookup,
+		// so reusing another component's id would overwrite its row. Reserve every id, but only
+		// track our own rows for reuse and cleanup.
+		m.takenCollectorIDs.Insert(collector.ID)
+		if _, owned := collector.ExternalIDs[collectorFeaturesExternalID]; !owned {
+			continue
+		}
 		collectorKey := getCollectorKey(collector.SetID, collector.Probability)
 		m.dbCollectors[collectorKey] = collector.UUID
-		m.takenCollectorIDs.Insert(collector.ID)
 		// all collectors are unused, until we update existing configs
 		m.unusedCollectors[collectorKey] = collector.ID
 	}
 	return nil
 }
 
-// Stale collectors can't be deleted until all referencing Samples are deleted.
-// Samples will be deleted asynchronously by different controllers on their init with the new Manager.
-// deleteStaleCollectorsWithRetry will retry, considering deletion should eventually succeed when all controllers
-// update their db entries to use the latest observability config.
-func (m *Manager) deleteStaleCollectorsWithRetry() {
-	if err := m.deleteStaleCollectors(); err != nil {
-		m.collectorsCleanupRetries += 1
-		// allow retries for 1 hour, hopefully it will be enough for all handler to complete initial sync
-		if m.collectorsCleanupRetries > 60 {
-			m.collectorsCleanupRetries = 0
-			klog.Errorf("Cleanup stale collectors failed after 30 retries: %v", err)
-			return
-		}
-		time.AfterFunc(m.unusedCollectorsRetryInterval, m.deleteStaleCollectorsWithRetry)
-		return
+// refreshCollectorsSnapshotLocked rebuilds the snapshot and re-claims the collectors the
+// resolution still refers to. applyConfigs claims them while walking the configs; the retry
+// path has none to walk, and without this would delete the collectors currently in use.
+// Caller must hold m.collectorsLock.
+func (m *Manager) refreshCollectorsSnapshotLocked() error {
+	if err := m.retrieveDbCollectorsLocked(); err != nil {
+		return err
 	}
-	m.collectorsCleanupRetries = 0
-	klog.Infof("Cleanup stale collectors succeeded.")
+	active := sets.New[string]()
+	for _, fr := range m.resolution {
+		active = active.Union(fr.cluster)
+		for _, nsCollectors := range fr.perNS {
+			active = active.Union(nsCollectors)
+		}
+	}
+	for collectorKey, collectorUUID := range m.dbCollectors {
+		if active.Has(collectorUUID) {
+			delete(m.unusedCollectors, collectorKey)
+		}
+	}
+	return nil
 }
 
-func (m *Manager) deleteStaleCollectors() error {
+// currentGeneration must be read before a retry pass starts: a resolution published while it
+// runs makes its result say nothing about the current state.
+func (m *Manager) currentGeneration() uint64 {
+	m.retryLock.Lock()
+	defer m.retryLock.Unlock()
+	return m.generation
+}
+
+// scheduleVerification is called on every resolution change, advancing the generation and
+// always arming a pass. A pass is needed even when the sync found nothing to do: a controller
+// resolves the config while assembling its ops and transacts afterwards, so a write in flight
+// during the change lands with the old collectors, invisible to that sync. Nothing else
+// repairs it, as the informers run with resyncInterval 0.
+// Must be called without holding collectorsLock.
+func (m *Manager) scheduleVerification(err error) {
+	m.retryLock.Lock()
+	defer m.retryLock.Unlock()
+	m.generation++
+	// A new resolution gets a fresh budget, or a run of changes would exhaust it.
+	m.retries = 0
+	m.armRetryLocked(true, err)
+}
+
+// scheduleRetry records the outcome of the pass that ran for generation gen, arming another
+// only if it changed something, so the loop stops once a pass is a no-op. A superseded result
+// is discarded: a config change may have landed while the pass ran, and acting on the older
+// result would cancel the verification it armed.
+// Must be called without holding collectorsLock.
+func (m *Manager) scheduleRetry(gen uint64, rearm bool, err error) {
+	m.retryLock.Lock()
+	defer m.retryLock.Unlock()
+	if gen != m.generation {
+		klog.V(5).Infof("Observability: discarding sampling sync result from generation %d, current is %d",
+			gen, m.generation)
+		return
+	}
+	m.armRetryLocked(rearm, err)
+}
+
+// stopTimerLocked cancels a pending timer. Stop reporting true means the callback never runs,
+// so its slot must be released here. Caller must hold retryLock.
+func (m *Manager) stopTimerLocked() {
+	if m.retryTimer == nil {
+		return
+	}
+	if m.retryTimer.Stop() {
+		m.retryWG.Done()
+	}
+	m.retryTimer = nil
+}
+
+// armRetryLocked (re)arms at most one retry timer. Caller must hold retryLock.
+func (m *Manager) armRetryLocked(rearm bool, err error) {
+	// Only one pending retry timer at a time.
+	m.stopTimerLocked()
+	if err == nil && !rearm {
+		if m.retries > 0 {
+			klog.Infof("Observability: sampling sync converged after %d retries", m.retries)
+		}
+		m.retries = 0
+		return
+	}
+	m.retries++
+	// allow retries for ~1 hour, hopefully enough for all controllers to settle
+	if m.retries > maxSyncRetries {
+		m.retries = 0
+		if err != nil {
+			klog.Errorf("Observability: giving up on sampling sync after %d retries, last error: %v", maxSyncRetries, err)
+		} else {
+			klog.Errorf("Observability: sampling sync still not converged after %d retries, giving up; "+
+				"some ACLs may reference stale collectors until their object is reconciled again", maxSyncRetries)
+		}
+		return
+	}
+	if m.stopped {
+		return
+	}
+	m.retryWG.Add(1)
+	// Bind the generation at arm time: reading it in the callback instead would let a
+	// delayed callback mistake a newer generation for its own and cancel that pass.
+	gen := m.generation
+	m.retryTimer = time.AfterFunc(m.retryInterval, func() { m.runScheduledRetry(gen) })
+}
+
+// runScheduledRetry is the timer callback, releasing the slot stopRetryTimer waits on.
+// retrySync may also be called directly, so the accounting cannot live there.
+func (m *Manager) runScheduledRetry(gen uint64) {
+	defer m.retryWG.Done()
+	m.retrySync(gen)
+}
+
+// retrySync runs one sampling sync plus cleanup pass and reschedules on its outcome. The
+// snapshot is refreshed first, since the pass that armed this retry may have failed to.
+func (m *Manager) retrySync(gen uint64) {
 	m.collectorsLock.Lock()
-	defer m.collectorsLock.Unlock()
-	var lastErr error
+	changed, syncErr := m.syncSamplingLocked()
+	staleErr := m.refreshCollectorsSnapshotLocked()
+	if staleErr == nil {
+		staleErr = m.deleteStaleCollectorsLocked()
+	}
+	m.collectorsLock.Unlock()
+	m.scheduleRetry(gen, changed, errors.Join(syncErr, staleErr))
+}
+
+// stopRetryTimer cancels any pending retry and waits for a callback already running, which
+// Timer.Stop does not do: callers tear the nbClient down right afterwards. The wait is outside
+// both locks, since retrySync takes them.
+func (m *Manager) stopRetryTimer() {
+	m.retryLock.Lock()
+	m.stopped = true
+	m.stopTimerLocked()
+	m.retryLock.Unlock()
+	m.retryWG.Wait()
+}
+
+// syncSamplingLocked re-points every sampled ACL at the collectors the resolution gives it,
+// reporting whether it changed anything. Only SampleNew/SampleEst are written, so no owning
+// controller is involved and no Kubernetes object is re-reconciled. The ACL's external IDs
+// carry its feature and namespace, so even ACLs with no Kubernetes object behind them (node
+// management-port, UDN open ports) are covered.
+//
+// It is a full pass over the ACL table, hence driven only by config changes and their retries.
+// Listing and comparison come from the libovsdb cache and only differing ACLs reach the
+// transaction, so a converged pass does no round-trip.
+// Caller must hold m.collectorsLock for writing.
+func (m *Manager) syncSamplingLocked() (bool, error) {
+	acls, err := libovsdbops.FindACLsWithPredicate(m.nbClient, m.isSampledACL)
+	if err != nil {
+		return false, fmt.Errorf("error listing sampled ACLs: %w", err)
+	}
+	samples, err := libovsdbops.ListSamples(m.nbClient)
+	if err != nil {
+		return false, fmt.Errorf("error listing samples: %w", err)
+	}
+	samplesByUUID := make(map[string]*nbdb.Sample, len(samples))
+	for _, sample := range samples {
+		samplesByUUID[sample.UUID] = sample
+	}
+
+	var updates []libovsdbops.ACLSampling
+	for _, acl := range acls {
+		feature := libovsdbops.GetACLSampleFeature(acl)
+		collectors := m.collectorsForLocked(libovsdbops.GetACLSampleNamespace(acl), feature)
+		if aclSamplingUpToDate(acl, collectors, samplesByUUID) {
+			continue
+		}
+		updates = append(updates, libovsdbops.ACLSampling{ACL: acl, Collectors: collectors})
+	}
+	if len(updates) == 0 {
+		return false, nil
+	}
+
+	ops, err := libovsdbops.UpdateACLsSamplingOps(m.nbClient, nil, updates...)
+	if err != nil {
+		return true, fmt.Errorf("error building sampling update ops for %d ACLs: %w", len(updates), err)
+	}
+	if _, err := libovsdbops.TransactAndCheck(m.nbClient, ops); err != nil {
+		return true, fmt.Errorf("error updating sampling on %d ACLs: %w", len(updates), err)
+	}
+	klog.V(5).Infof("Observability: updated sampling on %d ACLs", len(updates))
+	return true, nil
+}
+
+// isSampledACL reports whether an ACL belongs to a sampled feature and to the controller this
+// Manager governs. EgressFirewall and ANP/BANP stamp that controller on their ACLs too, UDN
+// namespaces included.
+func (m *Manager) isSampledACL(acl *nbdb.ACL) bool {
+	if acl.ExternalIDs[libovsdbops.OwnerControllerKey.String()] != m.controllerName {
+		return false
+	}
+	return libovsdbops.GetACLSampleFeature(acl) != ""
+}
+
+// aclSamplingUpToDate reports whether the ACL already references exactly these collectors; an
+// empty slice means it must not be sampled at all.
+func aclSamplingUpToDate(acl *nbdb.ACL, collectors []string, samplesByUUID map[string]*nbdb.Sample) bool {
+	if len(collectors) == 0 {
+		return acl.SampleNew == nil && acl.SampleEst == nil
+	}
+	if acl.SampleNew == nil || acl.SampleEst == nil || *acl.SampleNew != *acl.SampleEst {
+		return false
+	}
+	sample, found := samplesByUUID[*acl.SampleNew]
+	if !found {
+		return false
+	}
+	// The sample ID covers the ACL's match and action, so either changing needs a new Sample.
+	if sample.Metadata != int(libovsdbops.GetACLSampleID(acl)) {
+		return false
+	}
+	// Collectors is an OVSDB set, so order carries no meaning.
+	return sets.New(sample.Collectors...).Equal(sets.New(collectors...))
+}
+
+// deleteStaleCollectorsLocked deletes every collector currently marked unused, continuing
+// past individual failures and returning them all joined. Caller must hold m.collectorsLock.
+func (m *Manager) deleteStaleCollectorsLocked() error {
+	var errs []error
 	for collectorKey, collectorSetID := range m.unusedCollectors {
 		collectorUUID := m.dbCollectors[collectorKey]
 		err := libovsdbops.DeleteSampleCollector(m.nbClient, &nbdb.SampleCollector{
 			UUID: collectorUUID,
 		})
 		if err != nil {
-			lastErr = err
-			klog.Infof("Error deleting collector with ID=%d: %v", collectorSetID, lastErr)
+			errs = append(errs, fmt.Errorf("collector with ID=%d: %w", collectorSetID, err))
 			continue
 		}
 		delete(m.unusedCollectors, collectorKey)
 		delete(m.dbCollectors, collectorKey)
 		delete(m.takenCollectorIDs, collectorSetID)
 	}
-	return lastErr
+	return errors.Join(errs...)
 }
 
 // Cleanup must be called when observability is no longer needed.
@@ -247,9 +684,9 @@ func (m *Manager) getFreeCollectorID() (int, error) {
 	return 0, fmt.Errorf("no free collector IDs")
 }
 
-func (m *Manager) addCollector(conf *collectorConfig) (map[libovsdbops.SampleFeature][]string, error) {
-	m.collectorsLock.Lock()
-	defer m.collectorsLock.Unlock()
+// addCollectorLocked ensures collectors exist in the DB for the config and returns feature->collector UUIDs.
+// Caller must hold m.collectorsLock.
+func (m *Manager) addCollectorLocked(conf *collectorConfig) (map[libovsdbops.SampleFeature][]string, error) {
 	sampleFeaturesConfig := make(map[libovsdbops.SampleFeature][]string)
 	probabilityConfig := groupByProbability(conf)
 
@@ -281,6 +718,11 @@ func (m *Manager) addCollector(conf *collectorConfig) (map[libovsdbops.SampleFea
 			m.dbCollectors[collectorKey] = collectorUUID
 			m.takenCollectorIDs.Insert(collectorID)
 		} else {
+			// The collector already exists, so it is used regardless of what follows: mark it
+			// used up front. Otherwise a later failure (e.g. the metadata update below) would
+			// leave it flagged unused and the stale-cleanup sweep at the end of applyConfigs
+			// would delete a collector we still want (only to recreate it on the next retry).
+			delete(m.unusedCollectors, collectorKey)
 			// update collector's features
 			collector := &nbdb.SampleCollector{
 				UUID: collectorUUID,
@@ -288,12 +730,9 @@ func (m *Manager) addCollector(conf *collectorConfig) (map[libovsdbops.SampleFea
 					collectorFeaturesExternalID: collectorFeatures,
 				},
 			}
-			err := libovsdbops.UpdateSampleCollectorExternalIDs(m.nbClient, collector)
-			if err != nil {
+			if err := libovsdbops.UpdateSampleCollectorExternalIDs(m.nbClient, collector); err != nil {
 				return sampleFeaturesConfig, err
 			}
-			// collector is used, remove from unused Collectors
-			delete(m.unusedCollectors, collectorKey)
 		}
 		for _, feature := range features {
 			sampleFeaturesConfig[feature] = append(sampleFeaturesConfig[feature], collectorUUID)
