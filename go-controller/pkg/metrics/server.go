@@ -23,6 +23,7 @@ import (
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
 	ovntls "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/tls"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
@@ -74,6 +75,11 @@ type MetricServer struct {
 
 	// Prometheus registry
 	registerer prometheus.Registerer
+
+	// The OVS metrics and the OVN metrics are each published as one snapshot,
+	// refreshed when their updaters finish.
+	ovsSnapshot *snapshotCollector
+	ovnSnapshot *snapshotCollector
 }
 
 // NewMetricServer creates a new MetricServer instance
@@ -118,20 +124,31 @@ func NewMetricServer(opts MetricServerOptions) *MetricServer {
 func (s *MetricServer) registerMetrics() {
 	if s.opts.EnableOVSMetrics {
 		klog.Infof("MetricServer registers OVS metrics")
-		registerOvsMetrics(s.opts.OVSDBClient, s.registerer)
+		s.ovsSnapshot = newSnapshotCollector(types.MetricOvsNamespace, "OVS")
+		registerOvsMetrics(s.opts.OVSDBClient, s.ovsSnapshot)
+		s.registerer.MustRegister(s.ovsSnapshot)
 	}
+	if !s.ovnMetricsEnabled() {
+		return
+	}
+	s.ovnSnapshot = newSnapshotCollector(types.MetricOvnNamespace, "OVN")
 	if s.opts.EnableOVNDBMetrics {
 		klog.Infof("MetricServer registers OVN DB metrics")
-		s.ovsDbProperties, s.opts.dbFoundViaPath = RegisterOvnDBMetrics(s.registerer)
+		s.ovsDbProperties, s.opts.dbFoundViaPath = RegisterOvnDBMetrics(s.ovnSnapshot)
 	}
 	if s.opts.EnableOVNControllerMetrics {
 		klog.Infof("MetricServer registers OVN Controller metrics")
-		RegisterOvnControllerMetrics(s.registerer)
+		RegisterOvnControllerMetrics(s.ovnSnapshot)
 	}
 	if s.opts.EnableOVNNorthdMetrics {
 		klog.Infof("MetricServer registers OVN Northd metrics")
-		RegisterOvnNorthdMetrics(s.registerer)
+		RegisterOvnNorthdMetrics(s.ovnSnapshot)
 	}
+	s.registerer.MustRegister(s.ovnSnapshot)
+}
+
+func (s *MetricServer) ovnMetricsEnabled() bool {
+	return s.opts.EnableOVNDBMetrics || s.opts.EnableOVNControllerMetrics || s.opts.EnableOVNNorthdMetrics
 }
 
 // updateOvsMetrics updates the OVS metrics
@@ -200,6 +217,7 @@ func (s *MetricServer) collect() {
 
 	if s.opts.EnableOVSMetrics {
 		s.updateOvsMetrics()
+		s.ovsSnapshot.refresh()
 	}
 	if s.opts.EnableOVNDBMetrics {
 		s.updateOvnDBMetrics()
@@ -209,6 +227,9 @@ func (s *MetricServer) collect() {
 	}
 	if s.opts.EnableOVNNorthdMetrics {
 		s.updateOvnNorthdMetrics()
+	}
+	if s.ovnMetricsEnabled() {
+		s.ovnSnapshot.refresh()
 	}
 }
 
