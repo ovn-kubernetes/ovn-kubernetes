@@ -7,3 +7,6 @@ cni-mode: privileged
 routeadvertisements: advertise-default
 network-segmentation: enable-network-segmentation
 no-overlay: true
+# Run as three jobs: the BGP configured networks Describe without and with
+# its no-overlay network types, and the rest.
+shards: networks networks-no-overlay rest
