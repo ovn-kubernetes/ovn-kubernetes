@@ -22,6 +22,8 @@ const (
 	PlatformIPv4 Config = "PlatformIPv4"
 	// NoOverlay indicates whether the default network runs without an overlay
 	NoOverlay Config = "NoOverlay"
+	// DefaultNetworkAdvertised indicates whether the default network is advertised over BGP
+	DefaultNetworkAdvertised Config = "DefaultNetworkAdvertised"
 )
 
 type ImageID int

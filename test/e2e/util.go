@@ -1705,6 +1705,12 @@ func isSNATMultipleGWsDisabled() bool {
 	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.SNATMultipleGWsDisabled)
 }
 
+// isAdvertiseDefaultNetworkEnabled reports whether the default network is
+// advertised over BGP.
+func isAdvertiseDefaultNetworkEnabled() bool {
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.DefaultNetworkAdvertised)
+}
+
 // Given a node name, returns the host subnets (IPv4/IPv6) of the node primary interface
 // as annotated by OVN-Kubernetes. The returned slice may contain zero, one, or two CIDRs.
 func getHostSubnetsForNode(cs clientset.Interface, nodeName string) ([]string, error) {

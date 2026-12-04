@@ -115,6 +115,8 @@ func (k *kind) IsConfigurationEnabled(config api.Config) bool {
 		return os.Getenv("PLATFORM_IPV4_SUPPORT") == "true"
 	case api.NoOverlay:
 		return os.Getenv("ENABLE_NO_OVERLAY") == "true"
+	case api.DefaultNetworkAdvertised:
+		return os.Getenv("ADVERTISE_DEFAULT_NETWORK") == "true"
 	default:
 		return false
 	}
