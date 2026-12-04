@@ -114,6 +114,36 @@ shard_filters() {
     network-segmentation*:cnc)
       shard_suite="ClusterNetworkConnect"
       ;;
+    # BGP lanes run the whole control-plane suite: the BGP configured
+    # networks Describe apart from the rest. A shard pattern names a suite or
+    # network type, never a single spec, and --check-shards catches a rename.
+    bgp:networks)
+      shard_suite="*"
+      shard_focus="BGP: For BGP configured networks"
+      ;;
+    bgp-no-overlay:networks)
+      shard_suite="*"
+      shard_focus="BGP: For BGP configured networks"
+      shard_skip="BGP: For BGP configured networks When the tested network is of type [A-Za-z0-9-]+( [A-Za-z0-9-]+)* no-overlay "
+      ;;
+    bgp-no-overlay:networks-no-overlay)
+      shard_suite="*"
+      shard_focus="BGP: For BGP configured networks When the tested network is of type [A-Za-z0-9-]+( [A-Za-z0-9-]+)* no-overlay "
+      ;;
+    bgp*:rest)
+      shard_suite="*"
+      shard_skip="BGP: For BGP configured networks"
+      ;;
+    # EVPN, on three Ginkgo workers: networks with a random VTEP apart from
+    # the rest.
+    evpn:random-vtep)
+      shard_suite="EVPN"
+      shard_focus="random VTEP"
+      ;;
+    evpn:rest)
+      shard_suite="EVPN"
+      shard_skip="random VTEP"
+      ;;
     *)
       echo "no shard ${shard} for target ${target}" >&2
       return 1

@@ -7,3 +7,5 @@ cni-mode: privileged
 routeadvertisements: advertise-default
 network-segmentation: enable-network-segmentation
 dns-name-resolver: enable-dns-name-resolver
+# Run as two jobs: the BGP configured networks Describe, and the rest.
+shards: networks rest
