@@ -4,3 +4,5 @@ ipfamily: ipv4
 disable-snat-multiple-gws: noSnatGW
 second-bridge: 2br
 cni-mode: privileged
+# Run as two jobs, each with half of the control-plane suite by source file.
+shards: a b

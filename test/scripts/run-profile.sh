@@ -290,8 +290,8 @@ esac
 
 # Follow-up suites that CI runs in their own steps; skipped when WHAT narrows the run.
 if [ -z "${WHAT:-}" ]; then
-  # Network policy conformance runs on the IPv4 and dual-stack lanes only.
-  if { [ "${TARGET}" = shard-conformance ] || [ "${TARGET}" = control-plane ]; } && [ "${PLATFORM_IPV4_SUPPORT}" = true ]; then
+  # Network policy conformance: lane-env.sh decides, as in CI.
+  if [ "${E2E_NETPOL_CONFORMANCE}" = true ]; then
     make -C "${REPO_ROOT}/test" conformance
   fi
   if [ -n "${TRAFFIC_FLOW_TESTS}" ]; then

@@ -94,6 +94,7 @@ shard_focus=""
 shard_skip=""
 shard_focus_file=""
 shard_skip_file=""
+control_plane_half_a='/(e2e|service|egress_services|multicast|egressqos|pod|static_pods|multihoming|ipam_claim)\.go$'
 shard_filters() {
   case "${target}:${shard}" in
     # Network Segmentation, split in three, and ClusterNetworkConnect alone.
@@ -133,6 +134,27 @@ shard_filters() {
     bgp*:rest)
       shard_suite="*"
       shard_skip="BGP: For BGP configured networks"
+      ;;
+    # The control-plane suite in two halves by source file, about even on
+    # the control-plane and BGP lanes: a has general connectivity, services
+    # and Multi Homing; b has egress IP, ACL logging, NetworkQoS, uplink and
+    # route advertisements.
+    control-plane:a|bgp*:a)
+      shard_suite="*"
+      shard_focus_file="${control_plane_half_a}"
+      ;;
+    control-plane:b|bgp*:b)
+      shard_suite="*"
+      shard_skip_file="${control_plane_half_a}"
+      ;;
+    # KubeVirt: IP persistence across live migration apart from the rest.
+    kv-live-migration:live-migration)
+      shard_suite="Kubevirt Virtual Machines|Localnet DHCP IPAM"
+      shard_focus="should keep ip after live migration"
+      ;;
+    kv-live-migration:rest)
+      shard_suite="Kubevirt Virtual Machines|Localnet DHCP IPAM"
+      shard_skip="should keep ip after live migration"
       ;;
     # EVPN, on three Ginkgo workers: networks with a random VTEP apart from
     # the rest.
@@ -214,5 +236,6 @@ DYNAMIC_UDN_ALLOCATION=$(flag ends "${target}" -dynamic)
 ENABLE_NO_OVERLAY=$(flag [ -n "${no_overlay}" ])
 ENABLE_NO_OVERLAY_OUTBOUND_SNAT=$(flag eval 'is "${no_overlay}" snat-enabled || is "${no_overlay}" managed')
 ENABLE_NO_OVERLAY_MANAGED_ROUTING=$(flag is "${no_overlay}" managed)
+E2E_NETPOL_CONFORMANCE=$(flag eval '{ is "${target}" shard-conformance || control_plane; } && ! is "${ipfamily}" ipv6 && { [ -z "${shard}" ] || is "${shard}" b; }')
 E2E_RUN_TIMEOUT_MINUTES=$(if is "${target}" shard-conformance || is "${target}" no-uplink || is "${target}" tools || is "${target}" traffic-flow-test-only; then echo 130; else echo 190; fi)
 EOF
