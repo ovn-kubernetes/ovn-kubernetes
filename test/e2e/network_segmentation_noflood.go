@@ -75,11 +75,15 @@ const (
 	// types.GRMACBindingAgeThreshold (300s), which makes every spec that has to
 	// observe a binding expire, or be refreshed, cost minutes. The specs below
 	// are about the controller's mirroring, refreshing and reaping, not about
-	// the shipped value - that one is asserted once, at rest, in BeforeAll - so
+	// the shipped value - that one is asserted at rest, in BeforeEach - so
 	// the suites lower it on their own gateway routers and restore it on the
 	// way out. OVN probes a neighbour in the last 3/16 of the lifetime, i.e.
 	// ~22s here, which is still far longer than an ARP round trip on kind.
 	noFloodTestAgeThreshold = 120
+
+	// noFloodAPICallTimeout bounds a single Kubernetes API request, so a
+	// stalled one cannot hold up the serial suite.
+	noFloodAPICallTimeout = 30 * time.Second
 
 	// Ceiling, not an expected wait. With noFloodTestAgeThreshold applied and
 	// the external container silenced first, a row goes stale within ~60s of
@@ -390,13 +394,14 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 	feature.NetworkSegmentation, func() {
 
 		f := wrappedTestFramework("noflood-macbinding")
-		// Namespaces are created by hand in BeforeAll: the UDN ones need the
-		// primary-UDN label, and the framework must not garbage collect them
-		// between the ordered specs.
-		f.SkipNamespaceCreation = true
 
-		// The ordered container is nested so that the framework's own
-		// BeforeEach - which populates f.ClientSet - runs before BeforeAll.
+		// The container is nested so that the framework's own BeforeEach -
+		// which populates f.ClientSet and creates f.Namespace - runs before
+		// ours.
+		//
+		// Every spec builds its own fixture in BeforeEach and starts the traffic
+		// it asserts on, so each one can run on its own, selected by name, and
+		// in any order.
 		//
 		// Serial because these specs are not parallel safe: they restart
 		// ovnkube-node on the traffic node and retime the MAC bindings of the
@@ -414,7 +419,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 		// Serial spec on that lane. The narrower fix is for e2e-cp.sh to run the
 		// serial specs in a second pass rather than skip them, at which point the
 		// PARALLEL override here can go away.
-		Context("", Ordered, Serial, func() {
+		Context("", Serial, func() {
 
 			var (
 				cs          clientset.Interface
@@ -476,6 +481,30 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				for port, gotMAC := range got {
 					g.Expect(gotMAC).To(Equal(mac), "MAC_Binding for %s on %s must carry MAC %s", ip, port, mac)
 				}
+			}
+
+			// establishMirroredBindings starts sustained CDN-to-A and UDN-to-B
+			// pings and waits for each A/B IP to have the correct MAC on every
+			// expected gateway-router port. It leaves the pings running for
+			// the spec.
+			establishMirroredBindings := func() {
+				GinkgoHelper()
+				By("starting a sustained ping from the CDN pod to A and from the UDN pod to B")
+				for _, ip := range extAIPs {
+					startBackgroundPing(cdnNamespace, cdnPodName, ip, noFloodPingPidFile(ip))
+				}
+				for _, ip := range extBIPs {
+					startBackgroundPing(udnNamespace, udnPodName, ip, noFloodPingPidFile(ip))
+				}
+				By("waiting for A and B's MAC bindings on the expected gateway ports")
+				Eventually(func(g Gomega) {
+					for _, ip := range extAIPs {
+						expectMirroredEverywhere(g, ip, extAMAC, expectedPorts)
+					}
+					for _, ip := range extBIPs {
+						expectMirroredEverywhere(g, ip, extBMAC, expectedPorts)
+					}
+				}, 90*time.Second, 2*time.Second).Should(Succeed())
 			}
 
 			// ovnkPodOnNode returns the ovnkube-node pod owning the given node's
@@ -540,14 +569,14 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				return name
 			}
 
+			// createNamespace creates a namespace the way the framework creates
+			// its own. The framework deletes the namespace after every spec; the CUDN
+			// cleanups below wait for that deletion before deleting their network.
 			createNamespace := func(labels map[string]string) *v1.Namespace {
-				ns, err := cs.CoreV1().Namespaces().Create(context.TODO(), &v1.Namespace{
-					ObjectMeta: metav1.ObjectMeta{GenerateName: f.BaseName + "-", Labels: labels},
-				}, metav1.CreateOptions{})
+				ctx, cancel := context.WithTimeout(context.Background(), noFloodAPICallTimeout)
+				defer cancel()
+				ns, err := f.CreateNamespace(ctx, f.BaseName, labels)
 				Expect(err).NotTo(HaveOccurred(), "must create namespace")
-				DeferCleanup(func() {
-					_ = cs.CoreV1().Namespaces().Delete(context.TODO(), ns.Name, metav1.DeleteOptions{})
-				})
 				return ns
 			}
 
@@ -562,11 +591,12 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				}))
 			}
 
-			BeforeAll(func() {
+			BeforeEach(func() {
 				cs = f.ClientSet
 				if !deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.UDNARPNDPFloodDisabled) {
 					Skip("requires ovnkube-node to run with --disable-udn-arp-ndp-flood (DISABLE_UDN_ARP_NDP_FLOOD=true)")
 				}
+				extAIPs, extBIPs, cudnNames = nil, nil, nil
 
 				By("selecting the node that will carry all the test traffic")
 				nodes, err := e2enode.GetReadySchedulableNodes(context.TODO(), cs)
@@ -624,12 +654,15 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				for i := range otherNodes {
 					purgeDynamicMACBindings(ovnkPodOnNode(otherNodes[i].Name), extIPs)
 				}
-				By("creating the CDN namespace and its client pod")
-				cdnNs := createNamespace(map[string]string{"e2e-framework": f.BaseName})
-				// The framework skipped namespace creation; give it one anyway so
-				// its per-spec hooks have something to work with.
-				f.Namespace = cdnNs
-				cdnNamespace = cdnNs.Name
+				By("using the framework's own namespace for the CDN and creating its client pod")
+				cdnNamespace = f.Namespace.Name
+				// The framework deletes its namespaces after every spec without
+				// waiting for them to go away; wait here so the CDN pod - and any
+				// ping it still runs - is gone before the external containers are
+				// deleted and their IPs reused by the next spec.
+				DeferCleanup(func() {
+					deleteNamespaceAndWait(cdnNamespace)
+				})
 				createPod(cdnNamespace, cdnPodName)
 
 				By("creating three primary CUDNs, one layer3 and two layer2")
@@ -669,11 +702,21 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				}
 				framework.Logf("expecting MAC bindings on: %v", expectedPorts)
 
-				By("shortening the MAC binding lifetime on those gateway routers for the duration of these specs")
+				By("shortening the MAC binding lifetime on those gateway routers for the duration of this spec")
 				withTestMACBindingAgeThreshold(&ovnkPod, func() []string { return gatewayRoutersOf(expectedPorts) })
 
 				cdnStaticIPs = staticMACBindingIPsOn(defaultGatewayRouterExtPortName(trafficNode.Name))
 				framework.Logf("CDN gateway router static bindings at rest: %v", cdnStaticIPs)
+
+				// Safety net for the specs that leave their pings running on
+				// purpose and for the failure paths: no ping may outlive its spec,
+				// or it could keep learning into the next spec's external
+				// containers, which may reuse the same IPs. Registered last so it
+				// runs before every other cleanup of the spec.
+				DeferCleanup(func() {
+					stopBackgroundPings(cdnNamespace, cdnPodName)
+					stopBackgroundPings(udnNamespace, udnPodName)
+				})
 			})
 
 			It("has no MAC bindings for the external containers before any traffic", func() {
@@ -804,13 +847,16 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 			})
 
 			It("never adds a static MAC binding to the default network gateway router", func() {
+				establishMirroredBindings()
+
 				// The controller owns the UDN external ports only; the CDN port
 				// must keep exactly the masquerade bindings the gateway itself
 				// programs (config.IsGatewayStaticMACBindingIP).
 				got := staticMACBindingIPsOn(defaultGatewayRouterExtPortName(trafficNode.Name))
 				Expect(got).To(ConsistOf(cdnStaticIPs),
 					"the static bindings of the CDN gateway router must not change while the controller runs")
-				for _, ip := range append(append([]string{}, extAIPs...), extBIPs...) {
+				mirroredIPs := append(append([]string{}, extAIPs...), extBIPs...)
+				for _, ip := range mirroredIPs {
 					Expect(got).NotTo(ContainElement(ip),
 						"external container IP %s must never be statically bound on the CDN gateway router", ip)
 				}
@@ -820,6 +866,8 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				// shouldTrackNetwork only accepts the default network and primary
 				// layer2/layer3 UDNs, so a secondary network must never become a
 				// mirroring follower.
+				establishMirroredBindings()
+
 				v4, v6 := allocators.GetNthFirstUDNSubnets(5)
 				ns := createNamespace(map[string]string{"e2e-framework": f.BaseName}).Name
 				secName := createCUDN(ns, "layer2", joinStrings(v4[4], v6[4]), "secondary")
@@ -855,6 +903,8 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				if !isIPv4Supported(cs) {
 					Skip("cross-zone isolation is only asserted for IPv4")
 				}
+				establishMirroredBindings()
+
 				for i := range otherNodes {
 					node := &otherNodes[i]
 					rows, err := listDynamicMACBindings(ovnkPodOnNode(node.Name))
@@ -867,6 +917,8 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 			})
 
 			It("keeps the mirrored bindings stable while the traffic lasts", func() {
+				establishMirroredBindings()
+
 				// OVN refreshes a binding's timestamp inside the last 3/16 of the
 				// age threshold, i.e. roughly every 22s here, so this window both
 				// proves the controller does not churn or prematurely drop rows
@@ -883,6 +935,8 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 			})
 
 			It("backfills a CUDN created after the bindings were learned, and reaps it on delete", func() {
+				establishMirroredBindings()
+
 				v4, v6 := allocators.GetNthFirstUDNSubnets(4)
 				ns := createNamespace(map[string]string{
 					"e2e-framework":           f.BaseName,
@@ -931,9 +985,11 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 			})
 
 			It("reconverges after ovnkube-node restarts, without leaving orphan static bindings", func() {
+				establishMirroredBindings()
+
 				framework.ExpectNoError(restartOVNKubeNodePod(cs, deploymentconfig.Get().OVNKubernetesNamespace(), trafficNode.Name))
-				// The pod name changed and every later spec reads the databases
-				// through it.
+				// The pod name changed: the rest of this spec, and the cleanup
+				// restoring the MAC binding lifetime, read the databases through it.
 				ovnkPod = ovnkPodOnNode(trafficNode.Name)
 				// gatewayInit ran again as the pod came back, so the gateway
 				// routers are on the shipped lifetime once more.
@@ -963,6 +1019,17 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 			})
 
 			It("converges every gateway router onto the new MAC when the external container changes it", func() {
+				// The ping keeps running so the gateway routers keep probing A.
+				By("starting a sustained ping from the CDN pod to external container A")
+				for _, ip := range extAIPs {
+					startBackgroundPing(cdnNamespace, cdnPodName, ip, noFloodPingPidFile(ip))
+				}
+				Eventually(func(g Gomega) {
+					for _, ip := range extAIPs {
+						expectMirroredEverywhere(g, ip, extAMAC, expectedPorts)
+					}
+				}, 90*time.Second, 2*time.Second).Should(Succeed())
+
 				shortenAging()
 				iface := infraprovider.Get().ExternalContainerPrimaryInterfaceName()
 				newMAC := "02:00:00:00:00:a1"
@@ -989,20 +1056,23 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 			})
 
 			It("ages out the CDN-triggered binding on every gateway router once traffic stops", func() {
-				// Both pings are stopped, and both containers silenced, here so
-				// the two age-out specs share a single mac_binding_age_threshold
-				// window instead of running two back to back.
+				By("starting a sustained ping from the CDN pod to external container A")
+				for _, ip := range extAIPs {
+					startBackgroundPing(cdnNamespace, cdnPodName, ip, noFloodPingPidFile(ip))
+				}
+				Eventually(func(g Gomega) {
+					for _, ip := range extAIPs {
+						expectMirroredEverywhere(g, ip, extAMAC, expectedPorts)
+					}
+				}, 90*time.Second, 2*time.Second).Should(Succeed())
+
 				shortenAging()
 
 				By("stopping all background pings")
 				stopBackgroundPings(cdnNamespace, cdnPodName)
-				stopBackgroundPings(udnNamespace, udnPodName)
 
-				// Nothing below needs the containers reachable: these are the
-				// last two specs of the ordered container.
-				By("silencing both external containers so they stop answering the refresh probe")
+				By("silencing external container A so it stops answering the refresh probe")
 				silenceExternalContainer(extA)
-				silenceExternalContainer(extB)
 
 				for _, ip := range extAIPs {
 					By(fmt.Sprintf("waiting for %s to age out of all gateway routers", ip))
@@ -1016,6 +1086,24 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 			})
 
 			It("ages out the UDN-triggered binding on every gateway router once traffic stops", func() {
+				By("starting a sustained ping from the UDN pod to external container B")
+				for _, ip := range extBIPs {
+					startBackgroundPing(udnNamespace, udnPodName, ip, noFloodPingPidFile(ip))
+				}
+				Eventually(func(g Gomega) {
+					for _, ip := range extBIPs {
+						expectMirroredEverywhere(g, ip, extBMAC, expectedPorts)
+					}
+				}, 90*time.Second, 2*time.Second).Should(Succeed())
+
+				shortenAging()
+
+				By("stopping the background pings")
+				stopBackgroundPings(udnNamespace, udnPodName)
+
+				By("silencing external container B so it stops answering the refresh probe")
+				silenceExternalContainer(extB)
+
 				for _, ip := range extBIPs {
 					By(fmt.Sprintf("waiting for %s to age out of all gateway routers", ip))
 					Eventually(func(g Gomega) {
@@ -1054,11 +1142,12 @@ func macBindingPortNames(m map[string]string) []string {
 // MAC_Binding rows onto the other CUDNs of the uplink (the followers), which is
 // the only way a follower can reach an external host.
 //
-// All the specs below are Ordered and share one uplink, three CUDNs and two
-// external containers. Background pings started in one spec deliberately keep
-// running into the next ones: they keep the bindings refreshed for the
-// stability spec and are only stopped, with a survivor check, by the final
-// age-out spec.
+// Every spec below builds its own fixture - uplink, CUDNs, external
+// containers - and starts the traffic it asserts on, so each one can run on
+// its own, selected by name, and in any order. The pings a spec starts are
+// stopped by the deferred teardown, with a survivor check, so none outlives
+// its spec and reaches the next spec's external containers, which may reuse
+// the same IPs.
 
 const (
 	// How long the bindings are held under sustained traffic. Longer than the
@@ -1171,13 +1260,13 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 	feature.NetworkSegmentation, feature.Uplink, func() {
 
 		f := wrappedTestFramework("noflood-uplink")
-		// Namespaces are created by hand: the framework would otherwise delete
-		// them after the first spec of the ordered container.
+		// The suite has no use for the framework's own default-network
+		// namespace: every pod lives in a member namespace, created through
+		// f.CreateNamespace in addMember, which the framework deletes after
+		// every spec all the same.
 		f.SkipNamespaceCreation = true
 
-		// Nested so the framework's BeforeEach, which populates f.ClientSet,
-		// runs before BeforeAll.
-		Context("", Ordered, func() {
+		Context("", Serial, func() {
 
 			var (
 				cs          kubernetes.Interface
@@ -1258,6 +1347,18 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 				if pings.Has(key) {
 					return
 				}
+				// One deferred stop per started ping, not per pod: duplicates are
+				// idempotent - the first kills the pings, the rest count zero
+				// survivors. A pod already gone with its member's namespace
+				// counts as stopped.
+				DeferCleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), noFloodAPICallTimeout)
+					defer cancel()
+					if _, err := cs.CoreV1().Pods(m.namespace).Get(ctx, m.podName, metav1.GetOptions{}); apierrors.IsNotFound(err) {
+						return
+					}
+					stopBackgroundPings(m.namespace, m.podName)
+				})
 				startBackgroundPing(m.namespace, m.podName, ip, noFloodPingPidFileForIP(ip))
 				pings.Insert(key)
 			}
@@ -1284,6 +1385,26 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 					}
 				}
 				return noFloodUplinkCUDN{}, fmt.Errorf("steering target %q is not the patch port of a member CUDN", patch)
+			}
+
+			// establishMirroredBindings starts sustained source-to-A and
+			// follower-to-B pings and waits for each A/B IP to have the
+			// correct MAC on every member gateway-router port. It leaves the
+			// pings running for the spec.
+			establishMirroredBindings := func() {
+				GinkgoHelper()
+				By("starting a sustained ping from the source CUDN pod to A and from a follower pod to B")
+				for _, ip := range extAIPs {
+					ensureBackgroundPing(source, ip)
+				}
+				for _, ip := range extBIPs {
+					ensureBackgroundPing(followers()[0], ip)
+				}
+				By("waiting for A and B's MAC bindings on the member gateway ports")
+				Eventually(func(g Gomega) {
+					expectContainerBoundEverywhere(g, extAIPs, extAMAC)
+					expectContainerBoundEverywhere(g, extBIPs, extBMAC)
+				}, 90*time.Second, 2*time.Second).Should(Succeed())
 			}
 
 			createExternalContainer := func(name string) (infraapi.ExternalContainer, string, []string) {
@@ -1324,22 +1445,27 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 			// addMember creates a primary layer3 CUDN bound to the uplink, its
 			// namespace and a client pod on the traffic node, and tracks it.
 			addMember := func(ctx context.Context, name string) noFloodUplinkCUDN {
-				ns, err := cs.CoreV1().Namespaces().Create(ctx, &v1.Namespace{
-					ObjectMeta: metav1.ObjectMeta{
-						GenerateName: name + "-",
-						Labels: map[string]string{
-							"e2e-framework":           f.BaseName,
-							RequiredUDNNamespaceLabel: "",
-						},
-					},
-				}, metav1.CreateOptions{})
+				// f.CreateNamespace gives the namespace the framework's pod
+				// security labels - privileged for wrappedTestFramework, which
+				// the client pods need - and hands it to the framework, which
+				// deletes it after every spec.
+				ns, err := f.CreateNamespace(ctx, f.BaseName, map[string]string{
+					"e2e-framework":           f.BaseName,
+					RequiredUDNNamespaceLabel: "",
+				})
 				framework.ExpectNoError(err, "must create namespace for CUDN %s", name)
-				ictx.AddCleanUpFn(func() error {
-					err := cs.CoreV1().Namespaces().Delete(context.Background(), ns.Name, metav1.DeleteOptions{})
-					if apierrors.IsNotFound(err) {
-						return nil
-					}
-					return err
+				// The member's removal is registered before any setup step that
+				// can fail after creating its resource. It is idempotent - it
+				// no-ops for a member removeMember already removed - so it also
+				// retries a removal that failed halfway. The namespace must drain
+				// before the CUDN is deleted (live pods hold its finalization)
+				// and before the infra cleanups dismantle the bridge; registered
+				// after the infra context, LIFO runs it before those.
+				DeferCleanup(func() {
+					deleteNamespaceAndWait(ns.Name)
+					_, err := e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", name,
+						"--ignore-not-found=true", "--wait", "--timeout=120s")
+					framework.ExpectNoError(err, "must delete CUDN %s", name)
 				})
 				alloc, err := allocators.AllocateBGP(f, ictx)
 				framework.ExpectNoError(err)
@@ -1376,7 +1502,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 				}
 			}
 
-			BeforeAll(func(ctx SpecContext) {
+			BeforeEach(func(ctx SpecContext) {
 				cs = f.ClientSet
 				if !deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.UDNARPNDPFloodDisabled) {
 					Skip("requires ovnkube-node to run with --disable-udn-arp-ndp-flood (DISABLE_UDN_ARP_NDP_FLOOD=true)")
@@ -1389,15 +1515,19 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 				}
 				ipFamilySet = sets.New(getSupportedIPFamiliesSlice(cs)...)
 
+				// Start from scratch, not from the previous spec.
+				members, source, pings = nil, noFloodUplinkCUDN{}, sets.New[string]()
+
 				By("selecting the node that will carry all the test traffic")
 				allNodes, err := cs.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 				framework.ExpectNoError(err)
 				schedulable, err := e2enode.GetReadySchedulableNodes(ctx, cs)
 				framework.ExpectNoError(err)
 				Expect(len(schedulable.Items)).To(BeNumerically(">=", 2), "uplink tests need at least 2 schedulable nodes")
-				// The sibling default-group suite pins its traffic to the first
-				// schedulable node and restarts ovnkube-node there; take the
-				// last one so the two can run in parallel.
+				// Take the last schedulable node, away from the one the sibling
+				// default-group suite pins its traffic to and restarts ovnkube-node
+				// on, so this suite's zone databases are not the ones reconverging
+				// after those restarts.
 				trafficNode = schedulable.Items[len(schedulable.Items)-1]
 				ovnkPods, err := cs.CoreV1().Pods(deploymentconfig.Get().OVNKubernetesNamespace()).List(ctx, metav1.ListOptions{
 					LabelSelector: "app=ovnkube-node",
@@ -1408,12 +1538,6 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 				ovnkPod = &ovnkPods.Items[0]
 
 				ictx = infraprovider.Get().NewTestContext()
-				// The infra cleanups run with the DeferCleanup(All) of this
-				// container, after the framework's own per-spec teardown has
-				// already set f.ClientSet to nil, and the uplink bridge cleanup
-				// needs it to find the ovnkube-node pods. Registered after the
-				// context so it runs first and restores the client.
-				DeferCleanup(func() { f.ClientSet = cs })
 
 				By("setting up the uplink network, bridge and Uplink CR on every node")
 				suffix := framework.RandomSuffix()
@@ -1443,16 +1567,25 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 				}
 				framework.Logf("CUDN gateway router ports on the uplink: %v", memberPorts())
 
-				By("shortening the MAC binding lifetime on the member gateway routers for the duration of these specs")
-				withTestMACBindingAgeThreshold(&ovnkPod, func() []string { return gatewayRoutersOf(memberPorts()) })
-			})
-
-			It("designates exactly one CUDN gateway router as the ARP/NDP source of the uplink", func() {
+				By("resolving which CUDN gateway router is the ARP/NDP source of the uplink")
+				// sourceCUDN only reads OVS state, so resolving here does not prime
+				// the no-traffic baseline of the first spec.
 				Eventually(func() error {
 					var err error
 					source, err = sourceCUDN()
 					return err
 				}, 60*time.Second, 2*time.Second).Should(Succeed())
+
+				By("shortening the MAC binding lifetime on the member gateway routers for the duration of this spec")
+				withTestMACBindingAgeThreshold(&ovnkPod, func() []string { return gatewayRoutersOf(memberPorts()) })
+			})
+
+			It("designates exactly one CUDN gateway router as the ARP/NDP source of the uplink", func() {
+				// The fixture resolved and asserted the designation in BeforeEach:
+				// sourceCUDN fails unless the uplink bridge steers ARP/NDP to a
+				// single port, that port is one member's patch port, and the
+				// pre-no-flood fan-out flow is gone. Here, restate it and assert
+				// the follower set and the quiet baseline.
 				Expect(followers()).To(HaveLen(len(members) - 1))
 				framework.Logf("source: %s (%s), followers: %v", source.name, source.port, followers())
 
@@ -1503,6 +1636,8 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 			})
 
 			It("keeps the uplink group's bindings stable and isolated while the traffic lasts", func() {
+				establishMirroredBindings()
+
 				shortenAging()
 				cdnPort := defaultGatewayRouterExtPortName(trafficNode.Name)
 				Consistently(func(g Gomega) {
@@ -1545,6 +1680,8 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 			})
 
 			It("backfills a CUDN that joins the uplink after the bindings were learned, and reaps it when it leaves", func(ctx SpecContext) {
+				establishMirroredBindings()
+
 				late := addMember(ctx, "upflood-cudn4-"+framework.RandomSuffix())
 
 				By("asserting the late CUDN is backfilled with both containers' bindings")
@@ -1566,6 +1703,8 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 			})
 
 			It("re-designates the source and keeps the followers resolved when the source CUDN leaves the uplink", func() {
+				establishMirroredBindings()
+
 				former := source
 				By(fmt.Sprintf("deleting the source CUDN %s", former.name))
 				removeMember(former)
@@ -1610,6 +1749,8 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 			})
 
 			It("ages out every binding on every member once the traffic stops", func() {
+				establishMirroredBindings()
+
 				shortenAging()
 
 				By("stopping the background pings in every remaining pod")
@@ -1618,8 +1759,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring for multiple UDNs 
 				}
 				pings.Clear()
 
-				// Last spec of the ordered container, so nothing below needs the
-				// containers reachable.
+				// Nothing below needs the containers reachable.
 				By("silencing both external containers so they stop answering the refresh probe")
 				silenceExternalContainer(extA)
 				silenceExternalContainer(extB)
