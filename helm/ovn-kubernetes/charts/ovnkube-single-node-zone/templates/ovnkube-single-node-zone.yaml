@@ -533,7 +533,7 @@ spec:
           value: {{ hasKey .Values.global "enableNetworkQos" | ternary .Values.global.enableNetworkQos false | quote }}
         readinessProbe:
           exec:
-            command: ["/usr/bin/ovn-kube-util", "readiness-probe", "-t", "ovnkube-node"]
+            command: ["/usr/bin/ovn-kube-util", "readiness-probe", "-t", "ovnkube-node-cni"]
           initialDelaySeconds: 30
           timeoutSeconds: 30
           periodSeconds: 60
