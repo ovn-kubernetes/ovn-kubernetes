@@ -2590,6 +2590,10 @@ var _ = ginkgo.Describe("Service Hairpin SNAT", feature.Service, func() {
 	})
 
 	ginkgo.It("Should ensure service hairpin traffic is NOT SNATed to hairpin masquerade IP; GR LB", func() {
+		// buggy tests that don't work in dual stack mode
+		if isAdvertiseDefaultNetworkEnabled() {
+			ginkgo.Skip("Fails when the default network is advertised")
+		}
 
 		ginkgo.By("creating an host-network backend pod on " + backendNodeName)
 		// create hostNeworkedPods
@@ -2654,6 +2658,16 @@ var _ = ginkgo.Describe("Load Balancer Service Tests with MetalLB", feature.Serv
 		nonBackendNodeName string
 		namespaceName      = "default"
 	)
+	// These tests require metallb but the configuration we do for it is not
+	// compatible with the configuration we do to advertise the default network.
+	// TODO: consolidate configuration
+	// Registered before the framework so the skip happens before a
+	// namespace is created for the spec.
+	ginkgo.BeforeEach(func() {
+		if isAdvertiseDefaultNetworkEnabled() {
+			ginkgo.Skip("MetalLB configuration is not compatible with an advertised default network")
+		}
+	})
 	f := wrappedTestFramework(svcName)
 	ginkgo.BeforeEach(func() {
 		nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.TODO(), f.ClientSet, 2)
@@ -2765,6 +2779,11 @@ spec:
 	})
 
 	ginkgo.AfterEach(func() {
+		// The first BeforeEach skips advertised default network lanes before
+		// the configuration is written: nothing to delete.
+		if backendNodeName == "" {
+			return
+		}
 		framework.Logf("Delete the Load Balancer configuration")
 		e2ekubectl.RunKubectlOrDie("default", "delete", "-f", loadBalancerYaml, "--ignore-not-found=true")
 		defer func() {

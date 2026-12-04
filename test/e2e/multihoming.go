@@ -292,6 +292,14 @@ var _ = Describe("Multi Homing", feature.MultiHoming, func() {
 
 		DescribeTable("attached to a localnet network mapped to external primary interface bridge", //nolint:lll
 			func(netConfigParams networkAttachmentConfigParams, clientPodConfig, serverPodConfig podConfiguration, isCollocatedPods bool) {
+				// A pod reached from the default network through its secondary
+				// interface is asymmetric when the default network is advertised;
+				// the configuration does not make sense there.
+				// TODO: perhaps the secondary network attached pods should not be attached to default network
+				clientOnDefaultNetwork := !clientPodConfig.hostNetwork && len(clientPodConfig.attachments) == 0
+				if isAdvertiseDefaultNetworkEnabled() && clientOnDefaultNetwork {
+					Skip("A client on the default network is not supported when the default network is advertised")
+				}
 				By("Get two schedulable nodes and ensure client and server are located on distinct Nodes")
 				nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.Background(), f.ClientSet, 2)
 				framework.ExpectNoError(err, "2 schedulable nodes are required")
@@ -820,6 +828,12 @@ var _ = Describe("Multi Homing", feature.MultiHoming, func() {
 		DescribeTable(
 			"can communicate over the secondary network",
 			func(netConfigParams networkAttachmentConfigParams, clientPodConfig podConfiguration, serverPodConfig podConfiguration) {
+				// Skip IPv6 and dual-stack L3 secondary networks on IPv4-only
+				// clusters whose default network is advertised.
+				ipv4Only := !isPlatformIPv6Enabled()
+				if isAdvertiseDefaultNetworkEnabled() && ipv4Only && netConfigParams.topology == "layer3" && strings.Contains(netConfigParams.cidr, ":") {
+					Skip("IPv6 L3 secondary networks are not run on IPv4-only clusters with an advertised default network")
+				}
 				netConfig := newNetworkAttachmentConfig(netConfigParams)
 
 				netConfig.namespace = f.Namespace.Name

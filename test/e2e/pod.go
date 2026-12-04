@@ -171,6 +171,12 @@ var _ = ginkgo.Describe("Pod to external server PMTUD", func() {
 				}
 			})
 			ginkgo.It("queries to the hostNetworked server pod on another node shall work for UDP", func() {
+				// Expects node SNAT, which does not happen when the default
+				// network is advertised.
+				// TODO: expect the pod IP where it makes sense
+				if isAdvertiseDefaultNetworkEnabled() {
+					ginkgo.Skip("Expects node SNAT, not the pod IP, when the default network is advertised")
+				}
 				if isPlatformIPv6Enabled() {
 					ginkgo.Skip("Not supported on IPv6 clusters yet")
 				}

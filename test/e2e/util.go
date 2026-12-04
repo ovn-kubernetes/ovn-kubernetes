@@ -1708,6 +1708,14 @@ func isSNATMultipleGWsDisabled() bool {
 	return present && val == "true"
 }
 
+// isAdvertiseDefaultNetworkEnabled reports whether the lane advertises the
+// default network over BGP, from ADVERTISE_DEFAULT_NETWORK. Lanes set it only
+// with route advertisements enabled.
+func isAdvertiseDefaultNetworkEnabled() bool {
+	val, present := os.LookupEnv("ADVERTISE_DEFAULT_NETWORK")
+	return present && val == "true"
+}
+
 // Given a node name, returns the host subnets (IPv4/IPv6) of the node primary interface
 // as annotated by OVN-Kubernetes. The returned slice may contain zero, one, or two CIDRs.
 func getHostSubnetsForNode(cs clientset.Interface, nodeName string) ([]string, error) {
