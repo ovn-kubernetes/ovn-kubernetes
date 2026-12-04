@@ -3811,6 +3811,129 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		gomega.Eventually(func() error { return checkRoutes(true) }, timeout, polling).Should(gomega.Succeed(), "waiting for both VTEP routes to return")
 	})
 
+	ginkgo.It("EVPN gateway discovery stays off the MAC-VRF port", feature.EVPN, func() {
+		// 1. Create a Layer 2 EVPN network and a pod for the enabled IP families.
+		// 2. Read the pod's gateway addresses and calculate the gateway MAC.
+		// 3. Send unicast ARP and NS probes to each enabled gateway.
+		// 4. Check that no probe reaches the MAC-VRF port.
+		bgpAlloc, err := allocators.AllocateBGP(f, ictx)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "allocating BGP addresses for the gateway discovery test")
+		networkSpec := layer2MACVRFNetworkSpecGen(bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6, bgpAlloc)
+		networkSpec.Layer2.Subnets = matchL2SubnetsByIPFamilies(ipFamilySet, networkSpec.Layer2.Subnets...)
+		gomega.Expect(networkSpec.Layer2.Subnets).NotTo(gomega.BeEmpty(), "no EVPN subnet matches the cluster's enabled IP families")
+		namespace, _, _ := configureNetworkWithInfra(
+			f, ictx, testBaseName, ipFamilySet, testNetworkName,
+			cudnAdvertisedEVPNUnmanagedRandomVTEP, networkSpec, bgpAlloc,
+		)
+
+		nodes, err := e2enode.GetReadySchedulableNodes(context.Background(), f.ClientSet)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "listing schedulable nodes for the gateway discovery test")
+		var workerName string
+		for _, node := range nodes.Items {
+			_, controlPlane := node.Labels["node-role.kubernetes.io/control-plane"]
+			_, master := node.Labels["node-role.kubernetes.io/master"]
+			if controlPlane || master {
+				continue
+			}
+			workerName = node.Name
+			break
+		}
+		if workerName == "" {
+			e2eskipper.Skipf("gateway discovery test requires a schedulable worker node")
+		}
+
+		probePod := e2epod.PodClientNS(f, namespace.Name).CreateSync(context.Background(), &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "gateway-probe", Namespace: namespace.Name},
+			Spec: corev1.PodSpec{
+				NodeName: workerName,
+				Containers: []corev1.Container{{
+					Name: "netshoot", Image: images.Netshoot(), Command: []string{"sleep", "3600"},
+					SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
+				}},
+			},
+		})
+		podNetwork, err := ovnutil.UnmarshalPodAnnotation(probePod.Annotations, ovnutil.GetNADName(namespace.Name, testNetworkName))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "reading gateway addresses from pod %s's OVN annotation", probePod.Name)
+		gomega.Expect(podNetwork.Gateways).NotTo(gomega.BeEmpty(), "pod %s has no gateway in its OVN annotation", probePod.Name)
+		gatewayMACIP := podNetwork.Gateways[0]
+		for _, gateway := range podNetwork.Gateways {
+			if gateway.To4() != nil {
+				gatewayMACIP = gateway
+				break
+			}
+		}
+		gatewayMAC := ovnutil.IPAddrToHWAddr(gatewayMACIP)
+		statuses, err := podNetworkStatus(probePod, podNetworkStatusByNetConfigPredicate(namespace.Name, testNetworkName, "primary"))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "reading the primary network interface for pod %s", probePod.Name)
+		gomega.Expect(statuses).To(gomega.HaveLen(1), "expected one primary network interface for pod %s, got %v", probePod.Name, statuses)
+		iface := statuses[0].Interface
+		gomega.Expect(iface).NotTo(gomega.BeEmpty(), "primary network interface is missing for pod %s", probePod.Name)
+		macvrfIface := "ovl2-" + testNetworkName
+		gomega.Expect(len(macvrfIface)).To(gomega.BeNumerically("<=", 15), "MAC-VRF interface name %q is too long", macvrfIface)
+
+		for _, family := range []utilnet.IPFamily{utilnet.IPv6, utilnet.IPv4} {
+			if !ipFamilySet.Has(family) {
+				continue
+			}
+			familyFlag := "4"
+			if family == utilnet.IPv6 {
+				familyFlag = "6"
+			}
+			var gatewayIP, podIP net.IP
+			for _, ip := range podNetwork.Gateways {
+				if utilnet.IPFamilyOf(ip) == family {
+					gatewayIP = ip
+				}
+			}
+			for _, ipNet := range podNetwork.IPs {
+				if utilnet.IPFamilyOf(ipNet.IP) == family {
+					podIP = ipNet.IP
+				}
+			}
+			gomega.Expect(gatewayIP).NotTo(gomega.BeNil(), "pod %s has no IPv%s gateway in its OVN annotation", probePod.Name, familyFlag)
+			gomega.Expect(podIP).NotTo(gomega.BeNil(), "pod %s has no IPv%s address in its OVN annotation", probePod.Name, familyFlag)
+			gatewayFilter := fmt.Sprintf("ether src %s and ether dst %s and arp", podNetwork.MAC, gatewayMAC)
+			if family == utilnet.IPv6 {
+				gatewayFilter = fmt.Sprintf("ether src %s and ether dst %s and icmp6 and ip6[40] == 135", podNetwork.MAC, gatewayMAC)
+			}
+			monitorName := "gateway-capture-" + familyFlag
+			startTcpdumpMonitorPodOnNode(f, 2*time.Minute, namespace.Name, monitorName, workerName, macvrfIface, "-nne -l", gatewayFilter)
+			readCapture := func() (string, error) {
+				monitor, err := f.ClientSet.CoreV1().Pods(namespace.Name).Get(context.Background(), monitorName, metav1.GetOptions{})
+				if err != nil {
+					return "", err
+				}
+				if monitor.Status.Phase != corev1.PodRunning {
+					return "", fmt.Errorf("tcpdump monitor %s on %s is %s", monitorName, macvrfIface, monitor.Status.Phase)
+				}
+				return e2ekubectl.NewKubectlCommand(namespace.Name, "logs", monitorName).
+					WithTimeout(time.After(10 * time.Second)).Exec()
+			}
+			gomega.Eventually(readCapture).WithTimeout(30*time.Second).WithPolling(time.Second).
+				Should(gomega.ContainSubstring("listening on"), "tcpdump did not start on %s for the IPv%s gateway probe", macvrfIface, familyFlag)
+			_, sendErr := e2ekubectl.RunKubectl(namespace.Name, "exec", probePod.Name, "--", "python3", "-c", `
+import sys
+from scapy.all import ARP, Ether, IPv6, ICMPv6ND_NS, ICMPv6NDOptSrcLLAddr, sendp
+
+family, iface, pod_mac, pod_ip, gateway_ip, gateway_mac = sys.argv[1:]
+if family == "4":
+    packet = Ether(src=pod_mac, dst=gateway_mac) / ARP(
+        op=1, hwsrc=pod_mac, psrc=pod_ip, hwdst=gateway_mac, pdst=gateway_ip)
+else:
+    packet = Ether(src=pod_mac, dst=gateway_mac) / IPv6(
+        src=pod_ip, dst=gateway_ip, hlim=255) / ICMPv6ND_NS(
+        tgt=gateway_ip) / ICMPv6NDOptSrcLLAddr(lladdr=pod_mac)
+
+sendp(packet, iface=iface, count=3, inter=0.2, verbose=False)
+`,
+				familyFlag, iface, podNetwork.MAC.String(), podIP.String(), gatewayIP.String(), gatewayMAC.String())
+			gomega.Expect(sendErr).NotTo(gomega.HaveOccurred(), "sending the IPv%s unicast gateway probe from pod %s", familyFlag, probePod.Name)
+			gomega.Consistently(readCapture, 5*time.Second, time.Second).
+				ShouldNot(gomega.MatchRegexp(`(?m)^\d{2}:\d{2}:\d{2}\.\d+ `),
+					"IPv%s unicast gateway probe leaked through %s", familyFlag, macvrfIface)
+		}
+	})
+
 	ginkgo.DescribeTable("Validates BUM suppression is in effect for L2 EVPN networks",
 		func(bumTestBaseName string, networkSpecGen func(string, string, allocators.BGPAllocation) *udnv1.NetworkSpec) {
 			if !isLocalGWModeEnabled() {
