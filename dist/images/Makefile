@@ -79,6 +79,13 @@ fedora-image:
 		-t ${IMAGE} \
 		-f Dockerfile.fedora ./../..
 
+# Build the ubuntu image from this checkout and package the chart with it as
+# the default image. IMAGE_REPO sets the repository.
+CHART_DIR ?= _output
+.PHONY: helm-chart
+helm-chart:
+	../../helm/package-chart.sh $(CHART_DIR)
+
 DOCKER_IMAGE_TAG = latest
 
 # Multi-arch the ubuntu based image with fat-manifest
