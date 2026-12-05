@@ -27,6 +27,7 @@ import (
 	apitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/types"
 	udnv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1"
 	udnclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/clientset/versioned"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/csrapprover"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	ovnutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/allocators"
@@ -48,6 +49,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/kubectl/pkg/util/podutils"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
@@ -3776,6 +3779,23 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		}
 		ginkgo.By("observing both nodes' VTEP host routes on external FRR")
 		gomega.Eventually(func() error { return checkRoutes(true) }, timeout, polling).Should(gomega.Succeed(), "waiting for both VTEP routes in external FRR")
+		// With ovnkube-identity deployed, the node admission webhook only lets a
+		// node's own ovnkube-node identity change its VTEP annotation, so patch
+		// as that identity. Without it there is no webhook and no RBAC for that
+		// identity, so the test client patches directly.
+		nodeClient := f.ClientSet
+		_, err = f.ClientSet.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "ovn-kubernetes-admission-webhook-node", metav1.GetOptions{})
+		if err == nil {
+			nodeConfig := rest.CopyConfig(f.ClientConfig())
+			nodeConfig.Impersonate = rest.ImpersonationConfig{
+				UserName: csrapprover.NamePrefix + ":" + nodes.Items[0].Name,
+				Groups:   []string{"system:ovn-nodes", "system:authenticated"},
+			}
+			nodeClient, err = kubernetes.NewForConfig(nodeConfig)
+			framework.ExpectNoError(err, "creating the node identity client")
+		} else if !apierrors.IsNotFound(err) {
+			framework.ExpectNoError(err, "reading the OVN node admission webhook configuration")
+		}
 		patchAnnotation := func(value string) error {
 			patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{
 				"annotations": map[string]string{ovnutil.OVNNodeVTEPs: value},
@@ -3783,7 +3803,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 			if err != nil {
 				return fmt.Errorf("encoding VTEP annotation patch: %w", err)
 			}
-			_, err = f.ClientSet.CoreV1().Nodes().Patch(ctx, nodes.Items[0].Name, k8stypes.MergePatchType, patch, metav1.PatchOptions{}, "status")
+			_, err = nodeClient.CoreV1().Nodes().Patch(ctx, nodes.Items[0].Name, k8stypes.MergePatchType, patch, metav1.PatchOptions{}, "status")
 			if err != nil {
 				return fmt.Errorf("patching node %s VTEP annotation: %w", nodes.Items[0].Name, err)
 			}
