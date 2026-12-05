@@ -3700,8 +3700,17 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		if !ipFamilySet.Has(utilnet.IPv4) {
 			e2eskipper.Skipf("IPv6 VTEPs are not supported")
 		}
+		// Every single API request gets its own deadline, so a stalled
+		// apiserver fails the step instead of holding the spec, or its
+		// cleanup, until the suite timeout. Pod creation keeps ctx: it waits
+		// for the pods to run under the framework's own pod start timeout.
 		ctx := context.Background()
-		nodes, err := e2enode.GetReadySchedulableNodes(ctx, f.ClientSet)
+		apiRequest := func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, 30*time.Second)
+		}
+		listCtx, cancelList := apiRequest()
+		nodes, err := e2enode.GetReadySchedulableNodes(listCtx, f.ClientSet)
+		cancelList()
 		framework.ExpectNoError(err, "listing nodes for VTEP withdrawal test")
 		if len(nodes.Items) < 2 {
 			e2eskipper.Skipf("VTEP withdrawal test requires two schedulable nodes")
@@ -3733,7 +3742,9 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		prefixes := make([]string, 2)
 		gomega.Eventually(func() error {
 			for i, node := range nodes.Items[:2] {
-				current, err := f.ClientSet.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+				getCtx, cancelGet := apiRequest()
+				current, err := f.ClientSet.CoreV1().Nodes().Get(getCtx, node.Name, metav1.GetOptions{})
+				cancelGet()
 				if err != nil {
 					return fmt.Errorf("reading node %s for VTEP prefixes: %w", node.Name, err)
 				}
@@ -3784,7 +3795,9 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		// as that identity. Without it there is no webhook and no RBAC for that
 		// identity, so the test client patches directly.
 		nodeClient := f.ClientSet
-		_, err = f.ClientSet.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "ovn-kubernetes-admission-webhook-node", metav1.GetOptions{})
+		webhookCtx, cancelWebhook := apiRequest()
+		_, err = f.ClientSet.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(webhookCtx, "ovn-kubernetes-admission-webhook-node", metav1.GetOptions{})
+		cancelWebhook()
 		if err == nil {
 			nodeConfig := rest.CopyConfig(f.ClientConfig())
 			nodeConfig.Impersonate = rest.ImpersonationConfig{
@@ -3803,7 +3816,9 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 			if err != nil {
 				return fmt.Errorf("encoding VTEP annotation patch: %w", err)
 			}
-			_, err = nodeClient.CoreV1().Nodes().Patch(ctx, nodes.Items[0].Name, k8stypes.MergePatchType, patch, metav1.PatchOptions{}, "status")
+			patchCtx, cancelPatch := apiRequest()
+			defer cancelPatch()
+			_, err = nodeClient.CoreV1().Nodes().Patch(patchCtx, nodes.Items[0].Name, k8stypes.MergePatchType, patch, metav1.PatchOptions{}, "status")
 			if err != nil {
 				return fmt.Errorf("patching node %s VTEP annotation: %w", nodes.Items[0].Name, err)
 			}
@@ -3815,7 +3830,9 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		ginkgo.By("applying malformed JSON so node-side repair cannot race withdrawal")
 		framework.ExpectNoError(patchAnnotation("not-json"), "injecting a malformed VTEP annotation")
 		gomega.Eventually(func() error {
-			ra, err := raClient.K8sV1().RouteAdvertisements().Get(ctx, testNetworkName, metav1.GetOptions{})
+			getCtx, cancelGet := apiRequest()
+			ra, err := raClient.K8sV1().RouteAdvertisements().Get(getCtx, testNetworkName, metav1.GetOptions{})
+			cancelGet()
 			if err != nil {
 				return fmt.Errorf("reading RouteAdvertisements %s after annotation update: %w", testNetworkName, err)
 			}
