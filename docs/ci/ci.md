@@ -22,7 +22,8 @@ The following tasks are performed:
 - Run a matrix of End-To-End Tests using KinD
 - Ensure that documentation builds successfully
 
-The full matrix of e2e tests found [here](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/.github/workflows/test.yml)
+The full matrix of e2e tests, one lane per profile in
+[test/profiles](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/master/test/profiles),
 are also run periodically (twice daily) using an OVN-Kubernetes build based on the currently merged code base.
 
 The following sections should help you understand (and if needed modify) the set of tests that run and how to run these
@@ -109,6 +110,24 @@ Below is a description of this target:
   - You can focus on a specific test by appending `WHAT=<test name>` to the make command.
   - See bottom of this document for an example.
 
+The runner does not exclude a spec because it is decorated with `Serial`: a
+single Ginkgo worker runs every spec in sequence and, when several workers are
+used, Ginkgo runs the Serial specs after the parallel phase on one worker. Specs
+labeled `Disruptive`, such as node shutdown, run only with `WHAT=Serial` or
+`WHAT=Disruptive`: on some layouts the restarted node stays NotReady or loses
+external connectivity, which fails the specs that run after it. The `serial`
+lane runs them within `WHAT=Serial`. The dual-stack `bgp-managed` lane sets
+`skip-disruptive` in its profile, which becomes `SKIP_DISRUPTIVE=true`:
+its `WHAT=Serial` run drops the `Disruptive` specs, and a final step runs them
+alone with `WHAT=Disruptive`.
+
+Every lane uploads its JUnit XML as a `junit-*` artifact and its Ginkgo JSON
+reports as an `e2e-reports-*` artifact. The `e2e-reports` job reads the JSON
+reports with `test/scripts/e2e-report-summary.sh` and writes to the step log
+and the job summary which `test/e2e` specs no lane executed and which passed
+only on retry. Only the control-plane runner writes JSON reports, so the
+upstream specs of the shard lanes are not summarized.
+
 All local tests are run by `make control-plane`. The local tests are controlled in
 [ovn-kubernetes/test/scripts/e2e-cp.sh](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/test/scripts/e2e-cp.sh)
 and the actual tests are defined in the directory
@@ -128,9 +147,12 @@ Each of these shards and control-plane tests can then be run in a [Github Action
 * Disabled SNAT Multiple Gateways or Enabled SNAT Gateways
 * Single bridge or two bridges
 
-To reduce the explosion of tests being run in CI, the test cases run are limited
-using an `exclude:` statement in 
-[ovn-kubernetes/.github/workflows/test.yml](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/.github/workflows/test.yml).
+To reduce the explosion of tests being run in CI, only the combinations that
+have a profile in
+[test/profiles](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/master/test/profiles)
+run; the `e2e-matrix` job of
+[ovn-kubernetes/.github/workflows/test.yml](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/.github/workflows/test.yml)
+builds the matrix from them.
 
 # CRD Integration Tests
 

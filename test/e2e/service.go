@@ -68,6 +68,15 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 		echoServiceName           = "echo-service"
 	)
 
+	// Registered before the framework so the skip happens before a
+	// namespace is created for the spec.
+	// See https://github.com/ovn-kubernetes/ovn-kubernetes/labels/ci-ipv6 for details.
+	ginkgo.BeforeEach(func() {
+		if isLocalGWModeEnabled() && isPlatformIPv6Enabled() {
+			ginkgo.Skip("Services tests not supported in local gateway mode with IPv6")
+		}
+	})
+
 	f := wrappedTestFramework("services")
 
 	var (
@@ -2581,6 +2590,10 @@ var _ = ginkgo.Describe("Service Hairpin SNAT", feature.Service, func() {
 	})
 
 	ginkgo.It("Should ensure service hairpin traffic is NOT SNATed to hairpin masquerade IP; GR LB", func() {
+		// buggy tests that don't work in dual stack mode
+		if isAdvertiseDefaultNetworkEnabled() {
+			ginkgo.Skip("Fails when the default network is advertised")
+		}
 
 		ginkgo.By("creating an host-network backend pod on " + backendNodeName)
 		// create hostNeworkedPods
@@ -2645,6 +2658,16 @@ var _ = ginkgo.Describe("Load Balancer Service Tests with MetalLB", feature.Serv
 		nonBackendNodeName string
 		namespaceName      = "default"
 	)
+	// These tests require metallb but the configuration we do for it is not
+	// compatible with the configuration we do to advertise the default network.
+	// TODO: consolidate configuration
+	// Registered before the framework so the skip happens before a
+	// namespace is created for the spec.
+	ginkgo.BeforeEach(func() {
+		if isAdvertiseDefaultNetworkEnabled() {
+			ginkgo.Skip("MetalLB configuration is not compatible with an advertised default network")
+		}
+	})
 	f := wrappedTestFramework(svcName)
 	ginkgo.BeforeEach(func() {
 		nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.TODO(), f.ClientSet, 2)
@@ -2756,6 +2779,11 @@ spec:
 	})
 
 	ginkgo.AfterEach(func() {
+		// The first BeforeEach skips advertised default network lanes before
+		// the configuration is written: nothing to delete.
+		if backendNodeName == "" {
+			return
+		}
 		framework.Logf("Delete the Load Balancer configuration")
 		e2ekubectl.RunKubectlOrDie("default", "delete", "-f", loadBalancerYaml, "--ignore-not-found=true")
 		defer func() {
@@ -2847,6 +2875,11 @@ metadata:
 	})
 
 	ginkgo.It("Should ensure load balancer service works with pmtud", func() {
+		// The "Should ensure load balancer service" specs run in local gateway
+		// mode only. See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4138 for details.
+		if !isLocalGWModeEnabled() {
+			ginkgo.Skip("Load balancer service tests require local gateway mode")
+		}
 
 		// TEST LOGIC: This test uses metaLB BGP for advertising routes towards the 3 KIND ovnk cluster nodes
 		// (control-plane, 2 workers) as potential candidates to reach the load balancer service (192.168.10.0 service VIP).
@@ -3028,6 +3061,9 @@ spec:
 	}
 
 	ginkgo.It("Should ensure load balancer service works without node ports when ETP=local", func() {
+		if !isLocalGWModeEnabled() {
+			ginkgo.Skip("Load balancer service tests require local gateway mode")
+		}
 
 		err := WaitForServingAndReadyServiceEndpointsNum(context.TODO(), f.ClientSet, namespaceName, svcName, 4, time.Second, time.Second*180)
 		framework.ExpectNoError(err, fmt.Sprintf("service: %s never had an enpoint, err: %v", svcName, err))
@@ -3077,6 +3113,9 @@ spec:
 	})
 
 	ginkgo.It("Should ensure load balancer service works without node ports when named targetPorts are used and ETP=local", func() {
+		if !isLocalGWModeEnabled() {
+			ginkgo.Skip("Load balancer service tests require local gateway mode")
+		}
 		err := WaitForServingAndReadyServiceEndpointsNum(context.TODO(), f.ClientSet, namespaceName, svcName, 4, time.Second, time.Second*180)
 		framework.ExpectNoError(err, fmt.Sprintf("service: %s never had an endpoint, err: %v", svcName, err))
 
@@ -3135,6 +3174,9 @@ spec:
 	})
 
 	ginkgo.It("Should ensure load balancer service works when ETP=local and session affinity is set", func() {
+		if !isLocalGWModeEnabled() {
+			ginkgo.Skip("Load balancer service tests require local gateway mode")
+		}
 
 		err := WaitForServingAndReadyServiceEndpointsNum(context.TODO(), f.ClientSet, namespaceName, svcName, 4, time.Second, time.Second*180)
 		framework.ExpectNoError(err, fmt.Sprintf("service: %s never had an enpoint, err: %v", svcName, err))
@@ -3257,6 +3299,9 @@ spec:
 		}
 	})
 	ginkgo.It("Should ensure load balancer service works when ETP=local and backend pods are also egressIP served pods", func(ctx ginkgo.SpecContext) {
+		if !isLocalGWModeEnabled() {
+			ginkgo.Skip("Load balancer service tests require local gateway mode")
+		}
 		// TEST LOGIC: This test uses metaLB BGP for advertising routes towards 1 KIND ovnk cluster node
 		// (node where the service backend pods live) as potential candidate to reach the load balancer service (192.168.10.0 service VIP).
 		// There is also a FRR router that sits in front of the KIND cluster through which traffic flows to the service VIP.

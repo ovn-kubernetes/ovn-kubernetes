@@ -542,6 +542,14 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 				gatewayPodName2      string = "e2e-gateway-pod2"
 			)
 
+			// Registered before the framework so the skip happens before a
+			// namespace is created for the spec.
+			ginkgo.BeforeEach(func() {
+				if !isSNATMultipleGWsDisabled() {
+					ginkgo.Skip("Stale conntrack deletion needs OVN_DISABLE_SNAT_MULTIPLE_GWS=true")
+				}
+			})
+
 			f := wrappedTestFramework(svcname)
 
 			var (

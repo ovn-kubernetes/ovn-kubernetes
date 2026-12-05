@@ -1,0 +1,6 @@
+target: external-gateway
+gateway-mode: local
+ipfamily: ipv6
+disable-snat-multiple-gws: noSnatGW
+second-bridge: 1br
+cni-mode: privileged

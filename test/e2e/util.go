@@ -1664,6 +1664,58 @@ func isDNSNameResolverEnabled() bool {
 	return present && val == "true"
 }
 
+// Specs that are not IPv6 ready yet skip themselves with isPlatformIPv6Enabled:
+// Skip tests which are not IPv6 ready yet (see description of https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2276)
+// (Note that netflow v5 is IPv4 only)
+// NOTE: Some of these tests that check connectivity to internet cannot be run.
+// See https://github.com/actions/runner-images/issues/668#issuecomment-1480921915 for details
+// There were some past efforts to re-enable some of these skipped tests, but that never happened and they are
+// still failing v6 lane: https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2505,
+// https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2524, https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2287; so
+// going to skip them again.
+// TODO: Fix metalLB integration with KIND on IPV6 in LGW mode and enable those service tests.See
+// https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4131 for details.
+// TODO: Fix EIP tests. See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4130 for details.
+// TODO: Fix MTU tests. See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4160 for details.
+//
+// isPlatformIPv6Enabled reports whether the lane enables IPv6, alone or in
+// dual-stack, from PLATFORM_IPV6_SUPPORT. Unlike IsIPv6Cluster, which reads
+// the primary family of the kubernetes service, it is true on dual-stack.
+func isPlatformIPv6Enabled() bool {
+	val, present := os.LookupEnv("PLATFORM_IPV6_SUPPORT")
+	return present && val == "true"
+}
+
+// isPlatformIPv4OnlyEnabled reports whether the lane declares an IPv4-only
+// platform: PLATFORM_IPV4_SUPPORT=true and IPv6 not enabled. With neither
+// variable set, as in a local run against an existing cluster, it is false.
+func isPlatformIPv4OnlyEnabled() bool {
+	val, present := os.LookupEnv("PLATFORM_IPV4_SUPPORT")
+	return present && val == "true" && !isPlatformIPv6Enabled()
+}
+
+// isNoOverlayEnabled reports whether the lane runs without an overlay, from
+// ENABLE_NO_OVERLAY.
+func isNoOverlayEnabled() bool {
+	val, present := os.LookupEnv("ENABLE_NO_OVERLAY")
+	return present && val == "true"
+}
+
+// isSNATMultipleGWsDisabled reports whether the cluster runs with
+// OVN_DISABLE_SNAT_MULTIPLE_GWS=true, as the CI lanes export it.
+func isSNATMultipleGWsDisabled() bool {
+	val, present := os.LookupEnv("OVN_DISABLE_SNAT_MULTIPLE_GWS")
+	return present && val == "true"
+}
+
+// isAdvertiseDefaultNetworkEnabled reports whether the lane advertises the
+// default network over BGP, from ADVERTISE_DEFAULT_NETWORK. Lanes set it only
+// with route advertisements enabled.
+func isAdvertiseDefaultNetworkEnabled() bool {
+	val, present := os.LookupEnv("ADVERTISE_DEFAULT_NETWORK")
+	return present && val == "true"
+}
+
 // Given a node name, returns the host subnets (IPv4/IPv6) of the node primary interface
 // as annotated by OVN-Kubernetes. The returned slice may contain zero, one, or two CIDRs.
 func getHostSubnetsForNode(cs clientset.Interface, nodeName string) ([]string, error) {

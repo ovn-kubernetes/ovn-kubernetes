@@ -142,6 +142,9 @@ var _ = ginkgo.Describe("Pod to external server PMTUD", func() {
 		// The payload is transmitted to and echoed from the echo service for both HTTP and UDP tests.
 		ginkgo.When("tests are run towards the agnhost echo server", func() {
 			ginkgo.It("queries to the hostNetworked server pod on another node shall work for TCP", func() {
+				if isPlatformIPv6Enabled() {
+					ginkgo.Skip("Not supported on IPv6 clusters yet")
+				}
 				gomega.Expect(len(externalContainerIPs)).Should(gomega.BeNumerically(">", 0))
 				for _, size := range []string{"small", "large"} {
 					for _, externalContainerIP := range externalContainerIPs {
@@ -168,6 +171,15 @@ var _ = ginkgo.Describe("Pod to external server PMTUD", func() {
 				}
 			})
 			ginkgo.It("queries to the hostNetworked server pod on another node shall work for UDP", func() {
+				// Expects node SNAT, which does not happen when the default
+				// network is advertised.
+				// TODO: expect the pod IP where it makes sense
+				if isAdvertiseDefaultNetworkEnabled() {
+					ginkgo.Skip("Expects node SNAT, not the pod IP, when the default network is advertised")
+				}
+				if isPlatformIPv6Enabled() {
+					ginkgo.Skip("Not supported on IPv6 clusters yet")
+				}
 				providerPrimaryNetwork, err := infraprovider.Get().PrimaryNetwork()
 				framework.ExpectNoError(err, "failed to get primary network")
 				primaryInf, err := infraprovider.Get().GetK8NodeNetworkInterface(clientPodNodeName, providerPrimaryNetwork)
@@ -252,6 +264,19 @@ var _ = ginkgo.Describe("Pod to pod TCP with low MTU", func() {
 		echoClientPodName         = "echo-client-pod"
 		mtu                       = 1400
 	)
+
+	// Registered before the framework so the skips happen before a
+	// namespace is created for the spec.
+	ginkgo.BeforeEach(func() {
+		// This test validates MTU reduction due to Geneve encapsulation overhead (1400->1342).
+		// In no-overlay mode, there is no encapsulation and thus no MTU overhead.
+		if isNoOverlayEnabled() {
+			ginkgo.Skip("Low MTU tests validate Geneve encapsulation overhead not applicable in no-overlay mode")
+		}
+		if isPlatformIPv6Enabled() {
+			ginkgo.Skip("Low MTU tests not supported on IPv6 clusters yet")
+		}
+	})
 
 	f := wrappedTestFramework("pod2pod-tcp-low-mtu")
 	cleanupFn := func() {}
@@ -392,8 +417,23 @@ var _ = ginkgo.Describe("blocking ICMP needs frag", func() {
 	var ipCmd = []string{"ip"}
 	var cs clientset.Interface
 	var echoMtuRegex = regexp.MustCompile(`expires.*mtu.*1400`)
+	// Registered before the framework so the skip happens before a
+	// namespace is created for the spec.
+	ginkgo.BeforeEach(func() {
+		// These specs validate the MTU reduction of overlay mode
+		// (1500->1400); without an overlay, pods use the full MTU.
+		if isNoOverlayEnabled() {
+			ginkgo.Skip("ICMP needs frag tests validate overlay MTU reduction, not applicable in no-overlay mode")
+		}
+	})
+
 	f := wrappedTestFramework("icmp-needs-frag")
 	cleanupFn := func() {
+		// The first BeforeEach skips no-overlay lanes before the framework
+		// creates its client: no route cache to flush.
+		if f.ClientSet == nil {
+			return
+		}
 		flushRouteCacheOnAllNodes(f.ClientSet)
 	}
 

@@ -1,0 +1,11 @@
+target: evpn
+gateway-mode: local
+ipfamily: dualstack
+disable-snat-multiple-gws: noSnatGW
+second-bridge: 1br
+cni-mode: privileged
+routeadvertisements: advertise-default
+network-segmentation: enable-network-segmentation
+evpn: enable-evpn
+# Run as two jobs: EVPN networks with a random VTEP, and the rest.
+shards: random-vtep rest

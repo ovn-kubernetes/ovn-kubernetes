@@ -105,3 +105,21 @@ traffic-flow-tests:
 	TRAFFIC_FLOW_TESTS=$(TRAFFIC_FLOW_TESTS) \
 	./scripts/traffic-flow-tests.sh "$(WHAT)"
 	$(call check-coredumps)
+
+# Run a CI lane locally from its profile in test/profiles.
+# PROFILE=<name> picks the lane; MODE=--list-specs lists its specs instead,
+# MODE=--print-env prints its environment.
+.PHONY: run-profile
+run-profile:
+ifndef PROFILE
+	$(error PROFILE is required. Usage: make run-profile PROFILE=<name> [MODE=--list-specs|--print-env])
+endif
+	./scripts/run-profile.sh $(MODE) $(PROFILE)
+
+# Check that the shards of every sharded profile together select exactly the
+# specs of the whole lane, once each.
+.PHONY: check-shards
+check-shards:
+	@status=0; for p in $$(grep -l '^shards:' profiles/*.yaml); do \
+		./scripts/run-profile.sh --check-shards "$$p" || status=1; \
+	done; exit $$status

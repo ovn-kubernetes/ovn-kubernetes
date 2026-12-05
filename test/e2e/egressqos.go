@@ -96,6 +96,9 @@ var _ = ginkgo.Describe("e2e EgressQoS validation", feature.EgressQos, func() {
 	// creating the pod before or after it (podBeforeQoS param).
 	ginkgo.DescribeTable("Should validate correct DSCP value on EgressQoS resource changes",
 		func(tcpDumpTpl string, dst1IP *string, prefix1 string, dst2IP *string, podBeforeQoS bool) {
+			if tcpDumpTpl == tcpdumpIPv4 && isPlatformIPv6Enabled() {
+				ginkgo.Skip("IPv4 entries are not run on clusters with IPv6 enabled yet")
+			}
 			dscpValue := 50
 			if podBeforeQoS {
 				_, err := createPod(f, srcPodName, srcNode, f.Namespace.Name, []string{}, map[string]string{"app": "test"})
@@ -180,6 +183,9 @@ spec:
 
 	ginkgo.DescribeTable("Should validate correct DSCP value on pod labels changes",
 		func(tcpDumpTpl string, dst1IP *string, prefix1 string, dst2IP *string, prefix2 string) {
+			if tcpDumpTpl == tcpdumpIPv4 && isPlatformIPv6Enabled() {
+				ginkgo.Skip("IPv4 entries are not run on clusters with IPv6 enabled yet")
+			}
 			dscpValue := 50
 			if *dst1IP == "" || *dst2IP == "" {
 				ginkgo.Skip("destination IP(s) are not available")

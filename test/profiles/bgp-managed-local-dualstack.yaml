@@ -1,0 +1,13 @@
+# no-overlay mode cannot be enabled alongside other tests: activating it on the default network requires
+# restarting ovn-k pods (day-2 reconfiguration), which would disrupt any concurrently running test jobs.
+# Dedicated no-overlay jobs are therefore required to cover feature combinations that may interact with
+# no-overlay (e.g. BGP route advertisements, network-segmentation) where implementations are not strictly orthogonal.
+target: bgp-managed
+gateway-mode: local
+ipfamily: dualstack
+disable-snat-multiple-gws: noSnatGW
+second-bridge: 1br
+cni-mode: privileged
+routeadvertisements: managed
+no-overlay: managed
+skip-disruptive: true

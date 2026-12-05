@@ -1,0 +1,10 @@
+target: network-segmentation
+gateway-mode: shared
+ipfamily: dualstack
+disable-snat-multiple-gws: noSnatGW
+second-bridge: 1br
+disable-udn-arp-ndp-flood: true
+cni-mode: privileged
+# Run as four jobs: the core Network Segmentation Describe, EgressIP on UDNs,
+# the other Network Segmentation suites, and ClusterNetworkConnect.
+shards: core egressip rest cnc

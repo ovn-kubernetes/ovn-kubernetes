@@ -188,6 +188,14 @@ func egressFirewallPolicyValidationTests(useUDN bool, udnTopology string) {
 		})
 
 		ginkgo.Context("with external containers", func() {
+			// Tests that specifically expect the node SNAT to happen.
+			// TODO: expect the pod IP where it makes sense
+			ginkgo.BeforeEach(func() {
+				if isAdvertiseDefaultNetworkEnabled() && !useUDN {
+					ginkgo.Skip("Expects node SNAT, not the pod IP, when the default network is advertised")
+				}
+			})
+
 			const (
 				externalContainerName1 = "e2e-egress-fw-external-container1"
 				externalContainerName2 = "e2e-egress-fw-external-container2"

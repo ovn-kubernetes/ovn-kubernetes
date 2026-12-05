@@ -65,6 +65,9 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 			testMulticastUDPTraffic(fr, clientNodeInfo, serverNodeInfo, defaultPodInterface)
 		})
 		ginkgo.It("should be able to receive multicast IGMP query", func() {
+			if isPlatformIPv6Enabled() {
+				ginkgo.Skip("Multicast IGMP query test not supported on IPv6 clusters yet")
+			}
 			testMulticastIGMPQuery(fr, clientNodeInfo, serverNodeInfo)
 		})
 	})
