@@ -6,24 +6,6 @@ creating a pull request.
 
 ## Download and Build Kubernetes Components
 
-### Go Version
-
-Older versions of Kubernetes do not build with newer versions of Go,
-specifically Kubernetes v1.16.4 doesn't build with Go version 1.13.x. If this is
-a version of Kubernetes that needs to be tested with, as a workaround, Go
-version 1.12.1 can be downloaded to a local directory and the $PATH variable
-updated only where kubernetes is being built.
-
-```
-$ go version
-go version go1.13.8 linux/amd64
-
-$ mkdir -p /home/$USER/src/golang/go1-12-1/; cd /home/$USER/src/golang/go1-12-1/
-$ wget https://dl.google.com/go/go1.12.1.linux-amd64.tar.gz
-$ tar -xzf go1.12.1.linux-amd64.tar.gz
-$ PATH=/home/$USER/src/golang/go1-12-1/go/bin:$GOPATH/src/k8s.io/kubernetes/_output/local/bin/linux/amd64:$PATH
-```
-
 ### Download and Build Kubernetes Components (E2E Tests, ginkgo, kubectl):
 
 Determine which version of Kubernetes is currently used in CI (See
@@ -81,8 +63,16 @@ export OVN_DISABLE_SNAT_MULTIPLE_GWS=[true|false]
 export OVN_GATEWAY_MODE=["local"|"shared"]
 export PLATFORM_IPV4_SUPPORT=[true|false]
 export PLATFORM_IPV6_SUPPORT=[true|false]
-# not required for the OVN KinD installation script, but export this already for later
 export OVN_SECOND_BRIDGE=[true|false]
+
+# Feature flags (set to "true" to enable, omit or set to "false" to disable)
+export ENABLE_MULTI_NET=[true|false]
+export ENABLE_NETWORK_SEGMENTATION=[true|false]
+export ENABLE_ROUTE_ADVERTISEMENTS=[true|false]
+export ENABLE_EVPN=[true|false]
+export ENABLE_NO_OVERLAY=[true|false]
+export OVN_NETWORK_QOS_ENABLE=[true|false]
+export OVN_ENABLE_DNSNAMERESOLVER=[true|false]
 ```
 
 You can refer to a recent CI run from any pull request in [https://github.com/ovn-kubernetes/ovn-kubernetes/actions](https://github.com/ovn-kubernetes/ovn-kubernetes/actions) to get a valid set of settings.
@@ -116,8 +106,13 @@ Generic instructions for installing and running OVN-Kubernetes with KinD can be 
 
 Make sure to set the required environment variables first (see section above). Then, deploy KinD:
 ```
+$ make -C test install-kind
+```
+
+Alternatively, you can call `kind-helm.sh` directly for more control:
+```
 $ pushd contrib
-$ ./kind.sh
+$ ./kind-helm.sh
 $ popd
 ```
 
