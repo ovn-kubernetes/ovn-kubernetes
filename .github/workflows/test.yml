@@ -618,8 +618,10 @@ jobs:
   e2e:
     name: e2e
     runs-on: ubuntu-24.04
-    # 30 mins for kind, 180 mins for control-plane tests, 10 minutes for all other steps
-    timeout-minutes: 220
+    # 30 minutes for the kind setup step, 190 for the test step, 55 for the
+    # ClusterNetworkConnect step on the network segmentation lanes, 20 for the
+    # remaining steps including log export
+    timeout-minutes: 295
     strategy:
       fail-fast: false
       matrix:
@@ -912,7 +914,6 @@ jobs:
             WHAT="Kubevirt Virtual Machines|Localnet DHCP IPAM"
         elif [[ "${{ matrix.target }}" == network-segmentation* ]]; then
           run_junit_suite control-plane --report-label network-segmentation WHAT="Network Segmentation"
-          run_junit_suite control-plane --report-label cluster-network-connect WHAT="ClusterNetworkConnect"
         elif [ "${{ matrix.target }}" == "evpn" ]; then
           run_junit_suite control-plane --report-label evpn WHAT="EVPN"
         elif [ "${{ matrix.target }}" == "bgp" ] || [ "${{ matrix.target }}" == "bgp-no-overlay" ] || [ "${{ matrix.target }}" == "bgp-no-overlay-dynamic" ] || [ "${{ matrix.target }}" == "bgp-loose-isolation" ]; then
@@ -939,6 +940,18 @@ jobs:
         if [ -n "${TRAFFIC_FLOW_TESTS}" ]; then
           make -C test traffic-flow-tests WHAT="run"
         fi
+
+    # ClusterNetworkConnect runs on the network segmentation lanes after the
+    # main suite, which has taken up to 138 minutes of its 190. A step of its
+    # own gives it a Ginkgo timeout that does not depend on how long that suite
+    # took; the suite itself takes 18 to 33 minutes.
+    - name: Run ClusterNetworkConnect tests
+      if: startsWith(matrix.target, 'network-segmentation')
+      timeout-minutes: 55
+      run: |
+        export TEST_TIMEOUT=45
+        make -C test control-plane WHAT="ClusterNetworkConnect" \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/cluster-network-connect"
 
     - name: Upload E2E JUnit reports
       if: always()
