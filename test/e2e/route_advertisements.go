@@ -3752,9 +3752,11 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		gomega.Expect(prefixes[0]).NotTo(gomega.Equal(prefixes[1]), "test nodes must have distinct VTEP addresses")
 		checkRoutes := func(targetPresent bool) error {
 			for i, prefix := range prefixes {
+				// The exec helper merges stderr into its result and vtysh warns
+				// on stderr about its missing vtysh.conf, so keep only stdout.
 				output, err := infraprovider.Get().ExecExternalContainerCommand(
 					infraapi.ExternalContainer{Name: routerContainerName},
-					[]string{"vtysh", "-c", "show bgp ipv4 unicast " + prefix + " json"})
+					[]string{"sh", "-c", "vtysh -c 'show bgp ipv4 unicast " + prefix + " json' 2>/dev/null"})
 				if err != nil {
 					return fmt.Errorf("querying external FRR for VTEP prefix %s: %w", prefix, err)
 				}
