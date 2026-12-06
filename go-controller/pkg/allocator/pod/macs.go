@@ -127,7 +127,7 @@ func calculateSubnetsInfraMACAddresses(netInfo util.NetInfo) map[string]net.Hard
 	return reservedMACs
 }
 
-// fetchNetworkPods fetch running pods in to the network NAD namespaces.
+// fetchNetworkPods fetch non-completed pods in to the network NAD namespaces.
 func (allocator *PodAnnotationAllocator) fetchNetworkPods() ([]*corev1.Pod, error) {
 	var netPods []*corev1.Pod
 	for _, ns := range allocator.netInfo.GetNADNamespaces() {
@@ -139,7 +139,8 @@ func (allocator *PodAnnotationAllocator) fetchNetworkPods() ([]*corev1.Pod, erro
 			if pod == nil {
 				continue
 			}
-			if !util.PodRunning(pod) {
+			// Pending pods may already hold an annotated MAC that sync will not reserve again.
+			if util.PodCompleted(pod) {
 				continue
 			}
 			// Check if pod is being deleted and has no finalizers (about to be disposed)

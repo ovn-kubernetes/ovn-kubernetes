@@ -316,6 +316,46 @@ func Test_allocatePodAnnotationWithTunnelIDReturnsUpdatedPod(t *testing.T) {
 	g.Expect(updatedPodAnnotation.GatewayIPv6LLA).To(gomega.Equal(initialGatewayLLA))
 }
 
+func TestInitializeMACRegistryReservesPendingPodMAC(t *testing.T) {
+	g := gomega.NewWithT(t)
+
+	origFeatureConfig := config.OVNKubernetesFeature
+	t.Cleanup(func() {
+		config.OVNKubernetesFeature = origFeatureConfig
+	})
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+
+	const nadKey = "namespace/network"
+	netInfo, err := util.NewNetInfo(&ovncnitypes.NetConf{
+		NetConf: cnitypes.NetConf{Name: "network"}, Topology: types.Layer2Topology,
+		Subnets: "192.168.0.0/24", Role: types.NetworkRolePrimary, NADName: nadKey,
+	})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	mutableNetInfo := util.NewMutableNetInfo(netInfo)
+	mutableNetInfo.SetNADs(nadKey)
+
+	ips := ovntest.MustParseIPNets("192.168.0.3/24")
+	podMAC := util.IPAddrToHWAddr(ips[0].IP)
+	podAnnotations, err := util.MarshalPodAnnotation(nil,
+		&util.PodAnnotation{IPs: ips, MAC: podMAC, Role: types.NetworkRolePrimary}, nadKey)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "namespace", Annotations: podAnnotations},
+		Spec:       corev1.PodSpec{NodeName: "node"},
+		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	g.Expect(podIndexer.Add(pod)).To(gomega.Succeed())
+
+	macRegistry := mac.NewManager()
+	allocator := NewPodAnnotationAllocator(mutableNetInfo, corelisters.NewPodLister(podIndexer), nil, nil,
+		WithMACRegistry(macRegistry))
+	g.Expect(allocator.InitializeMACRegistry()).To(gomega.Succeed())
+
+	g.Expect(macRegistry.Reserve("namespace/other", podMAC)).To(gomega.MatchError(mac.ErrReserveMACConflict))
+}
+
 func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 	randomMac, err := util.GenerateRandMAC()
 	if err != nil {
