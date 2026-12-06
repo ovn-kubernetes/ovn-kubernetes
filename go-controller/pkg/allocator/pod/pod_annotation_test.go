@@ -1186,7 +1186,8 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 				MAC:      util.IPAddrToHWAddr(ovntest.MustParseIPNets("192.168.0.3/24")[0].IP),
 				TunnelID: 100,
 			},
-			wantReleasedIPsOnRollback: ovntest.MustParseIPNets("192.168.0.3/24"),
+			// the IPs are saved in the IPAMClaim, rollback must not release them
+			wantReleasedIPsOnRollback: nil,
 		},
 		{
 			// on networks with ID allocation, expect allocated ID
