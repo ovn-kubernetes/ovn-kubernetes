@@ -1205,17 +1205,19 @@ func (udng *UserDefinedNetworkGateway) addUDNManagementPortIPs(mpLink netlink.Li
 	if err != nil {
 		return fmt.Errorf("failed to list management port addresses on %s for network %s: %w", mpLink.Attrs().Name, udng.GetNetworkName(), err)
 	}
+	var errs []error
 	for _, address := range existingAddresses {
 		if utilnet.IsIPv6(address.IP) && address.IP.IsLinkLocalUnicast() || desiredAddresses.Has(address.IPNet.String()) {
 			continue
 		}
 		if err := util.GetNetLinkOps().AddrDel(mpLink, &address); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
-			return fmt.Errorf("failed to delete stale management port address %s on %s for network %s: %w", address.IPNet, mpLink.Attrs().Name, udng.GetNetworkName(), err)
+			errs = append(errs, fmt.Errorf("failed to delete stale management port address %s on %s for network %s: %w", address.IPNet, mpLink.Attrs().Name, udng.GetNetworkName(), err))
 		}
 	}
 
 	// Re-read desired addresses after deletion: removing an IPv4 primary can
 	// also remove a desired secondary address in the same subnet.
+	// Restore those addresses even if a later deletion failed.
 	for _, subnet := range networkLocalSubnets {
 		if config.IPv6Mode && utilnet.IsIPv6CIDR(subnet) || config.IPv4Mode && utilnet.IsIPv4CIDR(subnet) {
 			ip := udng.GetNodeManagementIP(subnet)
@@ -1228,19 +1230,20 @@ func (udng *UserDefinedNetworkGateway) addUDNManagementPortIPs(mpLink netlink.Li
 			}
 			existingIP, err := util.LinkAddrGetIPNet(mpLink, ip.IP)
 			if err != nil {
-				return fmt.Errorf("failed to find management port IP from subnet %s on netdevice %s for network %s, err: %v",
-					subnet, mpLink.Attrs().Name, udng.GetNetworkName(), err)
+				errs = append(errs, fmt.Errorf("failed to find management port IP from subnet %s on netdevice %s for network %s, err: %v",
+					subnet, mpLink.Attrs().Name, udng.GetNetworkName(), err))
+				continue
 			}
 			if existingIP == nil {
 				err = util.LinkAddrAdd(mpLink, ip, addrFlags, 0, 0)
 			}
 			if err != nil {
-				return fmt.Errorf("failed to add management port IP from subnet %s to netdevice %s for network %s, err: %v",
-					subnet, mpLink.Attrs().Name, udng.GetNetworkName(), err)
+				errs = append(errs, fmt.Errorf("failed to add management port IP from subnet %s to netdevice %s for network %s, err: %v",
+					subnet, mpLink.Attrs().Name, udng.GetNetworkName(), err))
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (udng *UserDefinedNetworkGateway) useNoPrefixRouteManagementPortIPs() bool {
