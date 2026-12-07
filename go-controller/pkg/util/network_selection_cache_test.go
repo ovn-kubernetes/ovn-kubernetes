@@ -209,6 +209,10 @@ func TestNetworkSelectionCacheConcurrentEviction(t *testing.T) {
 func TestNetworkSelectionMappingResolvesCurrentNADs(t *testing.T) {
 	p := selectionPod("ns", "net,net@if2")
 	n := &userDefinedNetInfo{netName: "network"}
+	want := map[string]*nadapi.NetworkSelectionElement{
+		"ns/net":   {Name: "net", Namespace: "ns"},
+		"ns/net/1": {Name: "net", Namespace: "ns", InterfaceRequest: "if2"},
+	}
 	matches := true
 	match := func(string) bool { return matches }
 	for _, expected := range []bool{true, false, true} {
@@ -218,8 +222,8 @@ func TestNetworkSelectionMappingResolvesCurrentNADs(t *testing.T) {
 			t.Fatalf("resolution was cached: on=%v err=%v", on, err)
 		}
 		if expected {
-			if len(mapping) != 2 {
-				t.Fatalf("duplicates lost: %v", mapping)
+			if !reflect.DeepEqual(mapping, want) {
+				t.Fatalf("mapping changed after mutating a previous result: got %v, want %v", mapping, want)
 			}
 			for _, selection := range mapping {
 				selection.Name = "mutated"
