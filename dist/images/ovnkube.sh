@@ -265,6 +265,8 @@ ovn_ipfix_cache_max_flows=${OVN_IPFIX_CACHE_MAX_FLOWS:-} \
 ovn_ipfix_cache_active_timeout=${OVN_IPFIX_CACHE_ACTIVE_TIMEOUT:-} \
 #OVN_STATELESS_NETPOL_ENABLE - enable stateless network policy for ovn-kubernetes
 ovn_stateless_netpol_enable=${OVN_STATELESS_NETPOL_ENABLE:-false}
+#OVN_NETPOL_PORT_GROUP_ADDRESS_SETS_ENABLE - match the pods selected by a network policy by IP address instead of by logical port
+ovn_netpol_port_group_address_sets_enable=${OVN_NETPOL_PORT_GROUP_ADDRESS_SETS_ENABLE:-false}
 #OVN_ENABLE_MULTI_EXTERNAL_GATEWAY - enable multi external gateway
 ovn_enable_multi_external_gateway=${OVN_ENABLE_MULTI_EXTERNAL_GATEWAY:-false}
 #OVN_ENABLE_OVNKUBE_IDENTITY - enable per node cert
@@ -1268,6 +1270,11 @@ ovnkube-controller() {
   fi
   echo "ovn_observ_enable_flag=${ovn_observ_enable_flag}"
 
+  ovn_netpol_port_group_address_sets_enable_flag=
+  if [[ ${ovn_netpol_port_group_address_sets_enable} == "true" ]]; then
+    ovn_netpol_port_group_address_sets_enable_flag="--enable-netpol-port-group-address-sets"
+  fi
+  echo "ovn_netpol_port_group_address_sets_enable_flag=${ovn_netpol_port_group_address_sets_enable_flag}"
 
   ovn_stateless_netpol_enable_flag=
   if [[ ${ovn_stateless_netpol_enable} == "true" ]]; then
@@ -1301,6 +1308,7 @@ ovnkube-controller() {
     ${ovn_acl_logging_rate_limit_flag} \
     ${ovn_enable_svc_template_support_flag} \
     ${ovn_observ_enable_flag} \
+    ${ovn_netpol_port_group_address_sets_enable_flag} \
     ${ovnkube_config_duration_enable_flag} \
     ${ovnkube_local_cert_flags} \
     ${ovnkube_enable_multi_external_gateway_flag} \
@@ -1748,6 +1756,12 @@ ovnkube-controller-with-node() {
   fi
   echo "ovn_observ_enable_flag=${ovn_observ_enable_flag}"
 
+  ovn_netpol_port_group_address_sets_enable_flag=
+  if [[ ${ovn_netpol_port_group_address_sets_enable} == "true" ]]; then
+    ovn_netpol_port_group_address_sets_enable_flag="--enable-netpol-port-group-address-sets"
+  fi
+  echo "ovn_netpol_port_group_address_sets_enable_flag=${ovn_netpol_port_group_address_sets_enable_flag}"
+
   ovn_stateless_netpol_enable_flag=
   if [[ ${ovn_stateless_netpol_enable} == "true" ]]; then
           ovn_stateless_netpol_enable_flag="--enable-stateless-netpol"
@@ -1833,6 +1847,7 @@ ovnkube-controller-with-node() {
     ${ovn_acl_logging_rate_limit_flag} \
     ${ovn_enable_svc_template_support_flag} \
     ${ovn_observ_enable_flag} \
+    ${ovn_netpol_port_group_address_sets_enable_flag} \
     ${ovn_encap_ip_flag} \
     ${ovn_encap_port_flag} \
     ${ovnkube_config_duration_enable_flag} \

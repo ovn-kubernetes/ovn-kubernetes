@@ -582,13 +582,16 @@ type OVNKubernetesFeatureConfig struct {
 	EnableEVPN                      bool `gcfg:"enable-evpn"`
 	EnableMultiNetworkPolicy        bool `gcfg:"enable-multi-networkpolicy"`
 	EnableStatelessNetPol           bool `gcfg:"enable-stateless-netpol"`
-	EnableMultiExternalGateway      bool `gcfg:"enable-multi-external-gateway"`
-	EnablePersistentIPs             bool `gcfg:"enable-persistent-ips"`
-	EnableDNSNameResolver           bool `gcfg:"enable-dns-name-resolver"`
-	EnableServiceTemplateSupport    bool `gcfg:"enable-svc-template-support"`
-	EnableObservability             bool `gcfg:"enable-observability"`
-	EnableNetworkQoS                bool `gcfg:"enable-network-qos"`
-	AllowICMPNetworkPolicy          bool `gcfg:"allow-icmp-network-policy"`
+	// EnableNetPolPortGroupAddressSets makes NetworkPolicy allow ACLs select
+	// the policy's pods by IP address instead of by logical port.
+	EnableNetPolPortGroupAddressSets bool `gcfg:"enable-netpol-port-group-address-sets"`
+	EnableMultiExternalGateway       bool `gcfg:"enable-multi-external-gateway"`
+	EnablePersistentIPs              bool `gcfg:"enable-persistent-ips"`
+	EnableDNSNameResolver            bool `gcfg:"enable-dns-name-resolver"`
+	EnableServiceTemplateSupport     bool `gcfg:"enable-svc-template-support"`
+	EnableObservability              bool `gcfg:"enable-observability"`
+	EnableNetworkQoS                 bool `gcfg:"enable-network-qos"`
+	AllowICMPNetworkPolicy           bool `gcfg:"allow-icmp-network-policy"`
 	// DisableKubevirtLiveMigration turns off KubeVirt live migration on all
 	// networks. A migration is recognized from pod annotations and labels, so
 	// anyone who can create pods in a namespace can claim to be the migration
@@ -1395,6 +1398,15 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Usage:       "Use stateless network policy feature with ovn-kubernetes.",
 		Destination: &cliConfig.OVNKubernetesFeature.EnableStatelessNetPol,
 		Value:       OVNKubernetesFeature.EnableStatelessNetPol,
+	},
+	&cli.BoolFlag{
+		Name: "enable-netpol-port-group-address-sets",
+		Usage: "Match the pods selected by a network policy by IP address instead of by logical port in the " +
+			"policy's allow ACLs, using the address sets OVN derives from the policy port group. " +
+			"This lets ovn-controller process a pod added to a policy incrementally, which matters " +
+			"when many policies select the same pods. Only applies to networks with IPAM.",
+		Destination: &cliConfig.OVNKubernetesFeature.EnableNetPolPortGroupAddressSets,
+		Value:       OVNKubernetesFeature.EnableNetPolPortGroupAddressSets,
 	},
 	&cli.BoolFlag{
 		Name:        "allow-icmp-network-policy",

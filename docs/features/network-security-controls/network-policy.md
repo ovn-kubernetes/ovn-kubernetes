@@ -360,3 +360,31 @@ Rules defined in `spec.Egress` can match on two main sections, 1.`spec.Egress.to
   severity            : []
 
   ```
+
+### Selecting the policy pods by address
+
+The ACL above selects the pods the policy applies to through the policy port
+group (`outport == @a13757631697825269621`). Every time a pod is added to or
+removed from a port group, `ovn-controller` regenerates all the logical flows
+that reference that port group. When many network policies select the same
+pods, each pod starting or stopping on a node makes `ovn-controller` regenerate
+the flows of all these policies, and pod network setup waits for it.
+
+OVN also maintains two address sets for each port group, named after the port
+group with an `_ip4` and `_ip6` suffix, holding the addresses of its ports.
+`ovn-controller` applies addresses added to an address set incrementally. It
+still regenerates the logical flows when an address is removed and several
+policies select the same pod, so pods starting benefit from it, pods stopping
+do not. With the
+`--enable-netpol-port-group-address-sets` option (`OVN_NETPOL_PORT_GROUP_ADDRESS_SETS_ENABLE=true`
+for the container images), the allow ACLs select the policy pods through these
+address sets instead:
+
+  ```
+  match               : "ip4.src == {$a14783882619065065142} && ip4.dst == $a13757631697825269621_ip4"
+  ```
+
+The default-deny ACLs keep selecting the pods through the port groups. The
+option only applies to networks with IPAM, as OVN does not know the addresses of
+the pods on other networks. Existing ACLs are updated when the option is
+changed and `ovnkube-controller` restarts. The option is disabled by default.

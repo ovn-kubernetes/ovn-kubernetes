@@ -13,6 +13,13 @@ func GetPortGroupName(dbIDs *ops.DbObjectIDs) string {
 	return util.HashForOVN(dbIDs.GetExternalIDs()[ops.PrimaryIDKey.String()])
 }
 
+// GetPortGroupAddressSetNames returns the names of the IPv4 and IPv6 address
+// sets that ovn-northd creates for every port group, and keeps in sync with
+// the addresses of the logical switch ports in the group.
+func GetPortGroupAddressSetNames(portGroupName string) (string, string) {
+	return portGroupName + "_ip4", portGroupName + "_ip6"
+}
+
 func BuildPortGroup(pgIDs *ops.DbObjectIDs, ports []*nbdb.LogicalSwitchPort, acls []*nbdb.ACL) *nbdb.PortGroup {
 	externalIDs := pgIDs.GetExternalIDs()
 	pg := nbdb.PortGroup{
