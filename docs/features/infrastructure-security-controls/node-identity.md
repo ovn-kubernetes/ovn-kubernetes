@@ -107,7 +107,7 @@ The allowed annotations list contains both common and feature specific values:
  - When `enable-multi-network` parameter is provided the webhook will validate the user defined network entries that the ovnkube-node component writes to the pod network annotation, see [Pod network entries written by a node](security.md#pod-network-entries-written-by-a-node).
 
 Cluster-manager's allocation annotations, including `k8s.ovn.org/node-id`,
-`k8s.ovn.org/node-transit-switch-port-ifaddr` and
+`k8s.ovn.org/node-transit-switch-port-ifaddr`, `k8s.ovn.org/network-ids` and
 `k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids`, are protected by a
 separate [admission policy](index.md#controller-owned-node-annotations).
 That protection remains active when NodeIdentity is disabled and authorizes
