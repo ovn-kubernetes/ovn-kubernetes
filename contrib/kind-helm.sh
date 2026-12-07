@@ -16,7 +16,6 @@ OVN_HELM_EXTRA_VALUES=()
 
 set_default_params() {
   set_common_default_params
-  check_ipv6
   set_cluster_cidr_ip_families
   DPU_MODE=${DPU_MODE:-none}
   if [[ "${DPU_MODE}" != "none" && "${DPU_MODE}" != "host" && "${DPU_MODE}" != "dpu" ]]; then
@@ -65,6 +64,7 @@ usage() {
     echo "       [ -mtu <mtu> ]"
     echo "       [ --dpu-mode <none|host|dpu> ]"
     echo "       [ -f | --extra-values <file> ]"
+    echo "       [ --package-chart <dir> ]"
     echo "       [ --frr-k8s-remote-kubeconfig <file> ]"
     echo "       [ --frr-k8s-host-kubeconfig <file> ]"
     echo "       [ --frr-k8s-remote-node-map <host=dpu[,host=dpu...]> ]"
@@ -168,6 +168,7 @@ usage() {
     echo "--bgp-server-net-subnet-ipv6                  IPv6 subnet of the external BGP server network. DEFAULT: fc00:f853:ccd:e796::/64"
     echo "--bgp-server-host-port                        Host port published by the external BGP server container. DEFAULT: 18080"
     echo "-nokvipam | --opt-out-kv-ipam                 Skip installing the KubeVirt IPAM controller (requires --install-kubevirt)."
+    echo "--package-chart <dir>                         Build the image and package the chart into <dir> with it as the default image. Creates no cluster."
     echo ""
 
 }
@@ -494,6 +495,15 @@ parse_args() {
                                                   ;;
             -nokvipam | --opt-out-kv-ipam )       KIND_OPT_OUT_KUBEVIRT_IPAM=true
                                                   ;;
+            --package-chart )                     shift
+                                                  if [ -z "$1" ]; then
+                                                    echo "Missing value for --package-chart" >&2
+                                                    usage
+                                                    exit 1
+                                                  fi
+                                                  PACKAGE_CHART_DIR=$1
+                                                  KIND_CREATE=false
+                                                  ;;
             * )                                   usage
                                                   exit 1
         esac
@@ -631,6 +641,34 @@ helm_extra_values_args() {
     printf '%s' "${args}"
 }
 
+# package_chart builds the image and packages the chart into PACKAGE_CHART_DIR
+# with that image as the default, so `helm install` on the tarball deploys it.
+package_chart() {
+    local value_file=values-single-node-zone.yaml image_key=image stage
+    if [ "${DPU_MODE}" == "dpu" ]; then
+      value_file=values-single-node-zone-dpu.yaml image_key=dpuImage
+    fi
+    build_ovn_image
+    # The chart takes a repository and a tag, so a reference without a tag or
+    # with a digest cannot be packaged.
+    if [[ "${OVN_IMAGE##*/}" != *:* || "${OVN_IMAGE}" == *@* ]]; then
+      echo "OVN_IMAGE ${OVN_IMAGE} must be <repository>:<tag>" >&2
+      exit 1
+    fi
+    local repo=${OVN_IMAGE%:*} tag=${OVN_IMAGE##*:}
+    # Lines from "  image:" down to its "    tag:" in the values file.
+    local image_block="/^  ${image_key}:/,/^    tag:/"
+    stage=$(mktemp -d)
+    cp -R "${DIR}/../helm/ovn-kubernetes" "${stage}/"
+    # The chart has no values.yaml; use the values file kind deploys with.
+    sed -e "${image_block}s|^    repository: .*|    repository: ${repo}|" \
+        -e "${image_block}s|^    tag: .*|    tag: \"${tag}\"|" \
+        "${DIR}/../helm/ovn-kubernetes/${value_file}" > "${stage}/ovn-kubernetes/values.yaml"
+    helm package "${stage}/ovn-kubernetes" -d "${PACKAGE_CHART_DIR}"
+    rm -rf "${stage}"
+    echo "Image: ${OVN_IMAGE}"
+}
+
 skip_ovn_image_build_load() {
     [ "${DPU_MODE}" != "none" ] && [ "${#OVN_HELM_EXTRA_VALUES[@]}" -gt 0 ] && [ "${OVN_IMAGE}" == "local" ]
 }
@@ -762,9 +800,15 @@ install_online_ovn_kubernetes_crds() {
   run_kubectl apply -f https://raw.githubusercontent.com/kubernetes-sigs/network-policy-api/v0.1.5/config/crd/experimental/policy.networking.k8s.io_baselineadminnetworkpolicies.yaml
 }
 
-check_dependencies
 parse_args "$@"
+if [ -n "${PACKAGE_CHART_DIR}" ]; then
+  set_default_params
+  package_chart
+  exit
+fi
+check_dependencies
 set_default_params
+check_ipv6
 # --delete runs only after all arguments are parsed and defaults are set, so
 # that name flags (e.g. --frr-container-name) select which BGP scaffolding to
 # tear down.
