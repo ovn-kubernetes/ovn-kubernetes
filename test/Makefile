@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright The OVN-Kubernetes Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-E2E_REPORT_DIR:=$(CURDIR)/_artifacts
+E2E_REPORT_DIR?=$(CURDIR)/_artifacts
 JOB_NAME?="$@"
 
 # CRD integration tests — run against a real kube-apiserver + etcd (envtest).
@@ -58,6 +58,13 @@ define check-coredumps
 	fi
 endef
 
+# Install the tools the lanes use in /usr/local/bin, in the versions CI uses. It
+# replaces the ones already there, and needs sudo.
+.PHONY: install-tools
+install-tools:
+	./scripts/install-tools.sh
+
+# Create a kind cluster. Run install-tools once before.
 .PHONY: install-kind
 install-kind:
 	PLATFORM_IPV4_SUPPORT=$(PLATFORM_IPV4_SUPPORT) \
@@ -86,6 +93,7 @@ control-plane:
 	E2E_REPORT_PREFIX=$(JOB_NAME)_ \
 	PLATFORM_IPV4_SUPPORT=$(PLATFORM_IPV4_SUPPORT) \
 	PLATFORM_IPV6_SUPPORT=$(PLATFORM_IPV6_SUPPORT) \
+	SUITE="$(SUITE)" \
 	./scripts/e2e-cp.sh "$(WHAT)"
 
 .PHONY: conformance
@@ -105,3 +113,36 @@ traffic-flow-tests:
 	TRAFFIC_FLOW_TESTS=$(TRAFFIC_FLOW_TESTS) \
 	./scripts/traffic-flow-tests.sh "$(WHAT)"
 	$(call check-coredumps)
+
+# The lanes of CI, see test/profiles/README.md. LANE is <lane> or <lane>/<job>;
+# SUITE and WHAT narrow it to one suite and a Ginkgo focus.
+LANE_TOOL = go -C lane run .
+
+.PHONY: run-lane test-lane list-specs print-env
+# Run a lane on a local kind cluster, creating it if needed.
+run-lane: COMMAND = run
+# Run the suites of a lane on the cluster of KUBECONFIG.
+test-lane: COMMAND = test
+# List the specs a lane selects, without a cluster.
+list-specs: COMMAND = specs
+# Print the environment of a lane.
+print-env: COMMAND = env
+run-lane test-lane list-specs print-env:
+	$(if $(LANE),,$(error LANE is required, such as "make $@ LANE=bgp-local-ipv6"; "make list-lanes" lists them))
+	@SUITE="$(SUITE)" WHAT="$(WHAT)" $(LANE_TOOL) $(COMMAND) "$(LANE)"
+
+.PHONY: list-lanes
+list-lanes:
+	@$(LANE_TOOL) lanes
+
+# Print the lanes that run the specs whose name matches WHAT, without a cluster.
+.PHONY: find-lanes
+find-lanes:
+	$(if $(WHAT),,$(error WHAT is required, a regular expression for the name of a spec))
+	@$(LANE_TOOL) which "$(WHAT)"
+
+# Check the profiles and suites: that each lane selects specs, and that the jobs
+# of a split lane run each of its specs once.
+.PHONY: check-lanes
+check-lanes:
+	@$(LANE_TOOL) check

@@ -484,6 +484,11 @@ jobs:
     - name: kind setup
       run: |
         export OVN_IMAGE="ovn-daemonset-fedora:dev"
+        # This is the base branch. On one without install-tools, install-kind
+        # installs the tools itself.
+        if grep -q '^install-tools:' test/Makefile; then
+          make -C test install-tools
+        fi
         make -C test install-kind
 
     - name: Check out code into the Go module directory - from PR branch
@@ -546,7 +551,8 @@ jobs:
       run: |
         JOB_NAME="${JOB_NAME}-nodes-first-udn" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/network-segmentation" \
-          WHAT="Network Segmentation can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
+          SUITE=network-segmentation \
+          WHAT="can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
 
     # Default-network features whose protocol spans cluster-manager and node:
     # EgressIP assignment vs. node programming, egress firewall ACLs, ingress
@@ -572,7 +578,8 @@ jobs:
       run: |
         JOB_NAME="${JOB_NAME}-control-plane-last-udn" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/network-segmentation" \
-          WHAT="Network Segmentation can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
+          SUITE=network-segmentation \
+          WHAT="can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
 
     # Default-network features whose protocol spans cluster-manager and node:
     # EgressIP assignment vs. node programming, egress firewall ACLs, ingress
@@ -615,125 +622,83 @@ jobs:
         if-no-files-found: ignore
         retention-days: 1
 
-  e2e:
-    name: e2e
+  e2e-matrix:
+    name: e2e matrix
+    needs: [ changes, go-cache ]
+    if: needs.changes.outputs.run_ci == 'true'
     runs-on: ubuntu-24.04
-    # 30 mins for kind, 180 mins for control-plane tests, 10 minutes for all other steps
-    timeout-minutes: 220
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: ./.github/actions/setup-go
+
+    - name: Build the matrix from test/profiles
+      id: matrix
+      run: |
+        # A separate assignment so that a generator error fails the step.
+        matrix=$(go -C test/lane run . matrix e2e)
+        echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+
+  e2e-lanes:
+    name: e2e lanes
+    # Each lane must select specs, and the jobs of a split lane must together
+    # run each of its specs once. A Ginkgo dry run checks it without a cluster.
+    needs: [ changes, go-cache ]
+    if: needs.changes.outputs.run_ci == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: ./.github/actions/setup-go
+
+    - name: Test the lane tool
+      run: go -C test/lane test ./...
+
+    - name: Check the specs of every lane
+      run: make -C test check-lanes
+
+  e2e:
+    name: e2e (${{ matrix.ref }})
+    runs-on: ubuntu-24.04
+    # 30 minutes for the kind setup step, 20 for the remaining steps including
+    # log export, and up to 245 for the suites (maxRunMinutes in test/lane).
+    timeout-minutes: 295
     strategy:
       fail-fast: false
-      matrix:
-        # Valid options are:
-        # target: ["shard-conformance", "no-uplink", "control-plane", "multi-homing", "node-ip-mac-migration",
-        #          "external-gateway", "kv-live-migration", "network-segmentation",
-        #          "network-segmentation-dynamic", "bgp", "bgp-no-overlay", "bgp-no-overlay-dynamic", "bgp-loose-isolation",
-        #          "evpn", "traffic-flow-test-only", "tools", "serial"]
-        #         shard-conformance: hybrid-overlay = multicast-enable = emptylb-enable = false
-        #         control-plane: hybrid-overlay = multicast-enable = emptylb-enable = true
-        #         targets ending in "-dynamic" run with dynamic UDN allocation enabled
-        # gateway-mode: ["local", "shared"]
-        # ipfamily: ["ipv4", "ipv6", "dualstack"]
-        # disable-snat-multiple-gws: ["noSnatGW", "snatGW"]
-        # second-bridge: ["2br", "1br"]
-        # cni-mode: ["privileged", "unprivileged"]
-        # num-workers : "<integer value>"
-        # forwarding : ["", "disable-forwarding"]
-        # dns-name-resolver : ["", "enable-dns-name-resolver"]
-        # network-segmentation : ["", "enable-network-segmentation"]
-        # observability : ["", "enable-observability"]
-        # traffic-flow-tests : "<tests range. i.e. 1-24>"
-        include:
-          - {"target": "shard-conformance", "gateway-mode": "local",  "ipfamily": "dualstack", "disable-snat-multiple-gws": "snatGW",   "second-bridge": "1br", "cni-mode": "privileged"}
-          # Keep dedicated coverage for a local gateway bridge without a system uplink so gateway initialization
-          # cannot silently fall back to the normal bridge-plus-uplink topology.
-          - {"target": "no-uplink", "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged"}
-          - {"target": "shard-conformance", "gateway-mode": "shared", "ipfamily": "ipv4",      "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "advertise-default"}
-          - {"target": "shard-conformance", "gateway-mode": "local",  "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "advertise-default"}
-          - {"target": "shard-conformance", "gateway-mode": "shared", "ipfamily": "ipv6",      "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "advertise-default", "no-overlay": "true"}
-          - {"target": "shard-conformance", "gateway-mode": "local",  "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "managed", "no-overlay": "managed"}
-          - {"target": "shard-conformance", "gateway-mode": "shared", "ipfamily": "ipv6",      "disable-snat-multiple-gws": "snatGW",   "second-bridge": "1br", "cni-mode": "privileged"}
-          - {"target": "shard-conformance", "gateway-mode": "shared", "ipfamily": "ipv4",      "disable-snat-multiple-gws": "snatGW",   "second-bridge": "1br", "cni-mode": "privileged"}
-          - {"target": "control-plane", "gateway-mode": "shared", "ipfamily": "ipv4",      "disable-snat-multiple-gws": "snatGW",   "second-bridge": "1br", "cni-mode": "privileged", "dns-name-resolver": "enable-dns-name-resolver", "observability": "enable-observability"}
-          - {"target": "control-plane", "gateway-mode": "local",  "ipfamily": "ipv4",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "dns-name-resolver": "enable-dns-name-resolver", "image_family": "ubuntu"}
-          - {"target": "control-plane", "gateway-mode": "local",  "ipfamily": "ipv6",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "observability": "enable-observability"}
-          - {"target": "control-plane", "gateway-mode": "shared", "ipfamily": "ipv4",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "2br", "cni-mode": "privileged"}
-          - {"target": "control-plane", "gateway-mode": "shared", "ipfamily": "ipv6",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "2br", "cni-mode": "unprivileged"}
-          - {"target": "multi-homing", "gateway-mode": "shared",  "ipfamily": "dualstack",      "disable-snat-multiple-gws": "SnatGW",   "second-bridge": "1br", "cni-mode": "privileged"}
-          - {"target": "node-ip-mac-migration", "gateway-mode": "shared", "ipfamily": "ipv4",      "disable-snat-multiple-gws": "SnatGW",   "second-bridge": "1br", "cni-mode": "privileged"}
-          - {"target": "multi-homing", "gateway-mode": "local",  "ipfamily": "dualstack", "disable-snat-multiple-gws": "SnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "network-segmentation": "enable-network-segmentation"}
-          - {"target": "external-gateway", "gateway-mode": "shared", "ipfamily": "ipv4",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "2br", "cni-mode": "privileged"}
-          - {"target": "external-gateway", "gateway-mode": "local",  "ipfamily": "ipv4",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged"}
-          - {"target": "external-gateway", "gateway-mode": "shared", "ipfamily": "ipv6",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "2br", "cni-mode": "privileged"}
-          - {"target": "external-gateway", "gateway-mode": "local",  "ipfamily": "ipv6",      "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged"}
-          - {"target": "kv-live-migration", "gateway-mode": "shared", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "3", "network-segmentation": "enable-network-segmentation", "routeadvertisements": "true"}
-          - {"target": "kv-live-migration", "gateway-mode": "local", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "3", "network-segmentation": "enable-network-segmentation", "routeadvertisements": "true", "evpn": "enable-evpn"}
-          - {"target": "control-plane", "gateway-mode": "shared", "ipfamily": "ipv4", "disable-snat-multiple-gws": "SnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "forwarding": "disable-forwarding"}
-          - {"target": "network-segmentation", "gateway-mode": "shared", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "forwarding": "disable-forwarding", "observability": "enable-observability"}
-          - {"target": "network-segmentation", "gateway-mode": "local", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "unprivileged"}
-          - {"target": "network-segmentation-dynamic", "gateway-mode": "shared", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "unprivileged"}
-          - {"target": "network-segmentation", "gateway-mode": "shared", "ipfamily": "ipv6", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged"}
-          - {"target": "network-segmentation", "gateway-mode": "shared", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "disable-udn-arp-ndp-flood":"true", "cni-mode": "privileged"}
-          - {"target": "bgp", "gateway-mode": "local",  "ipfamily": "dualstack", "disable-snat-multiple-gws": "snatGW", "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "advertise-default", "network-segmentation": "enable-network-segmentation", "dns-name-resolver": "enable-dns-name-resolver"}
-          - {"target": "bgp", "gateway-mode": "shared",  "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "advertise-default", "network-segmentation": "enable-network-segmentation", "dns-name-resolver": "enable-dns-name-resolver"}
-          - {"target": "bgp", "gateway-mode": "local",  "ipfamily": "ipv6", "disable-snat-multiple-gws": "snatGW", "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "advertise-default", "network-segmentation": "enable-network-segmentation"}
-          # no-overlay mode cannot be enabled alongside other tests: activating it on the default network requires
-          # restarting ovn-k pods (day-2 reconfiguration), which would disrupt any concurrently running test jobs.
-          # Dedicated no-overlay jobs are therefore required to cover feature combinations that may interact with
-          # no-overlay (e.g. BGP route advertisements, network-segmentation) where implementations are not strictly orthogonal.
-          - {"target": "bgp-managed", "gateway-mode": "local",  "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "managed", "no-overlay": "managed"}
-          - {"target": "bgp-no-overlay-dynamic", "gateway-mode": "shared", "ipfamily": "dualstack", "disable-snat-multiple-gws": "SnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "advertise-default", "network-segmentation": "enable-network-segmentation", "no-overlay": "snat-enabled"}
-          - {"target": "bgp-no-overlay", "gateway-mode": "local",  "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "advertise-default", "network-segmentation": "enable-network-segmentation", "no-overlay": "true"}
-          - {"target": "bgp-loose-isolation", "gateway-mode": "shared", "ipfamily": "dualstack", "disable-snat-multiple-gws": "snatGW", "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "advertise-default", "network-segmentation": "enable-network-segmentation", "advertised-udn-isolation-mode": "loose"}
-          - {"target": "evpn", "gateway-mode": "local", "ipfamily": "dualstack", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "routeadvertisements": "advertise-default", "network-segmentation": "enable-network-segmentation", "evpn": "enable-evpn"}
-          - {"target": "traffic-flow-test-only", "gateway-mode": "shared", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW", "second-bridge": "1br", "cni-mode": "privileged", "traffic-flow-tests": "1-24", "network-segmentation": "enable-network-segmentation"}
-          - {"target": "tools", "gateway-mode": "local", "ipfamily": "dualstack", "disable-snat-multiple-gws": "SnatGW", "second-bridge": "1br", "cni-mode": "privileged", "network-segmentation": "enable-network-segmentation"}
-          - {"target": "serial", "gateway-mode": "shared", "ipfamily": "ipv4", "disable-snat-multiple-gws": "snatGW", "second-bridge": "1br", "cni-mode": "privileged"}
-    needs: [ changes, build-pr, build-pr-ubuntu ]
-    if: ${{ !cancelled() && needs.changes.outputs.run_ci == 'true' }}
-    env:
-      JOB_NAME: "${{ matrix.target }}-${{ matrix.gateway-mode }}-${{ matrix.ipfamily }}-${{ matrix.disable-snat-multiple-gws }}-${{ matrix.second-bridge }}-${{ matrix.cni-mode }}-${{ matrix.image_family || 'fedora' }}"
-      OVN_HYBRID_OVERLAY_ENABLE: ${{ matrix.target == 'control-plane' && (matrix.ipfamily == 'ipv4' || matrix.ipfamily == 'dualstack' ) }}
-      OVN_MULTICAST_ENABLE:  "${{ matrix.target == 'control-plane' || startsWith(matrix.target, 'network-segmentation') || startsWith(matrix.target, 'bgp') }}"
-      OVN_EMPTY_LB_EVENTS: "${{ matrix.target == 'control-plane' || startsWith(matrix.target, 'bgp') }}"
-      OVN_IMAGE_FAMILY: "${{ matrix.image_family || 'fedora' }}"
-      OVN_IMAGE: "${{ matrix.image_family == 'ubuntu' && 'ovn-daemonset-ubuntu:pr' || 'ovn-daemonset-fedora:pr' }}"
-      CI_E2E_IMAGE_ARTIFACT: "${{ matrix.image_family == 'ubuntu' && 'test-image-pr-ubuntu' || 'test-image-pr' }}"
-      CI_E2E_IMAGE_TAR: "${{ matrix.image_family == 'ubuntu' && 'image-pr-ubuntu.tar' || 'image-pr.tar' }}"
-      OVN_DISABLE_SNAT_MULTIPLE_GWS: "${{ matrix.disable-snat-multiple-gws == 'noSnatGW' }}"
-      KIND_INSTALL_METALLB: "${{ matrix.target == 'control-plane' || startsWith(matrix.target, 'network-segmentation') }}"
-      OVN_GATEWAY_MODE: "${{ matrix.gateway-mode }}"
-      OVN_DUMMY_GATEWAY_BRIDGE: "${{ matrix.target == 'no-uplink' }}"
-      OVN_SECOND_BRIDGE: "${{ matrix.second-bridge == '2br' }}"
-      ENABLE_MULTI_NET: "${{ matrix.target == 'multi-homing' || matrix.target == 'kv-live-migration' || startsWith(matrix.target, 'network-segmentation') || matrix.target == 'tools' || matrix.target == 'traffic-flow-test-only' || matrix.routeadvertisements != '' }}"
-      ENABLE_NETWORK_SEGMENTATION: "${{ startsWith(matrix.target, 'network-segmentation') || matrix.network-segmentation == 'enable-network-segmentation' }}"
-      DISABLE_UDN_ARP_NDP_FLOOD: "${{ matrix.disable-udn-arp-ndp-flood }}"
-      PLATFORM_IPV4_SUPPORT: "${{ matrix.ipfamily == 'ipv4' || matrix.ipfamily == 'dualstack' }}"
-      PLATFORM_IPV6_SUPPORT: "${{ matrix.ipfamily == 'ipv6' || matrix.ipfamily == 'dualstack' }}"
-      KIND_LOCAL_REGISTRY: "${{ matrix.local-kind-registry == 'true' }}"
-      KIND_INSTALL_KUBEVIRT: "${{ matrix.target == 'kv-live-migration' }}"
-      # the DHCP IPAM e2e needs the dhcp CNI plugin binary on every node for
-      # the regular-pod delegation path (contrib/kind-common.sh install_plugins)
-      KIND_INSTALL_PLUGINS: "${{ matrix.target == 'kv-live-migration' }}"
-      KIND_NUM_WORKER: "${{ matrix.num-workers }}"
-      OVN_DISABLE_FORWARDING: "${{ matrix.forwarding == 'disable-forwarding' }}"
-      OVN_ENABLE_DNSNAMERESOLVER: "${{ matrix.dns-name-resolver == 'enable-dns-name-resolver' }}"
-      OVN_OBSERV_ENABLE: "${{ matrix.observability == 'enable-observability' }}"
-      OVN_NETWORK_QOS_ENABLE: "${{ matrix.target == 'control-plane' || matrix.target == 'kv-live-migration' }}"
-      TRAFFIC_FLOW_TESTS: "${{ matrix.traffic-flow-tests }}"
-      ENABLE_ROUTE_ADVERTISEMENTS: "${{ matrix.routeadvertisements != '' }}"
-      ENABLE_EVPN: "${{ matrix.target == 'evpn' || matrix.evpn == 'enable-evpn' }}"
-      ADVERTISE_DEFAULT_NETWORK:  "${{ matrix.routeadvertisements == 'advertise-default' }}"
-      ENABLE_NETWORK_CONNECT: "${{ startsWith(matrix.target, 'network-segmentation') }}"
-      ENABLE_UPLINK: "${{ startsWith(matrix.target, 'network-segmentation') || matrix.network-segmentation == 'enable-network-segmentation' }}"
-      ENABLE_PRE_CONF_UDN_ADDR: "${{ startsWith(matrix.target, 'network-segmentation') || matrix.network-segmentation == 'enable-network-segmentation' }}"
-      ADVERTISED_UDN_ISOLATION_MODE: "${{ matrix.advertised-udn-isolation-mode }}"
-      OVN_UNPRIVILEGED_MODE: "${{ matrix.cni-mode == 'unprivileged' }}"
-      MULTI_POD_SUBNET: true
-      DYNAMIC_UDN_ALLOCATION: "${{ endsWith(matrix.target, '-dynamic') }}"
-      ENABLE_NO_OVERLAY: "${{ matrix.no-overlay != '' }}"
-      ENABLE_NO_OVERLAY_OUTBOUND_SNAT: "${{ matrix.no-overlay == 'snat-enabled' || matrix.no-overlay == 'managed' }}"
-      ENABLE_NO_OVERLAY_MANAGED_ROUTING: "${{ matrix.no-overlay == 'managed' }}"
+      # One lane per profile in test/profiles; see test/profiles/README.md.
+      matrix: ${{ fromJSON(needs.e2e-matrix.outputs.matrix) }}
+    needs: [ changes, e2e-matrix, build-pr, build-pr-ubuntu ]
+    if: ${{ !cancelled() && needs.changes.outputs.run_ci == 'true' && needs.e2e-matrix.result == 'success' }}
     steps:
+    - name: Check out code into the Go module directory
+      uses: actions/checkout@v6
+
+    - name: Set up Go
+      uses: ./.github/actions/setup-go
+      id: go
+
+    # Every later step sees the lane's settings, derived from its profile.
+    - name: Set lane environment
+      env:
+        LANE: ${{ matrix.ref }}
+      run: |
+        # A separate assignment so that an error fails the step before anything
+        # reaches the job environment.
+        lane_env=$(make -s -C test print-env LANE="${LANE}")
+        echo "${lane_env}" | tee -a "$GITHUB_ENV"
+
     - name: Verify selected image build
       env:
         FEDORA_BUILD_RESULT: ${{ needs.build-pr.result }}
@@ -744,9 +709,6 @@ jobs:
         else
           test "${FEDORA_BUILD_RESULT}" = "success"
         fi
-
-    - name: Check out code into the Go module directory
-      uses: actions/checkout@v6
 
     - name: Install VRF kernel module
       run: |
@@ -780,20 +742,11 @@ jobs:
         sudo systemctl start docker docker.socket
         docker system info
 
-    - name: Set up Go
-      uses: ./.github/actions/setup-go
-      id: go
-
     - name: Set up environment
       run: |
         export GOPATH=$(go env GOPATH)
         echo "GOPATH=$GOPATH" >> $GITHUB_ENV
         echo "$GOPATH/bin" >> $GITHUB_PATH
-        if [ $OVN_SECOND_BRIDGE == "true" ]; then
-          # must be "greater" lexigraphically than network "kind", therefore external gateway is named xgw
-          echo OVN_TEST_EX_GW_NETWORK=xgw >> $GITHUB_ENV
-          echo OVN_ENABLE_EX_GW_NETWORK_BRIDGE=true >> $GITHUB_ENV
-        fi
         if [ "$ADVERTISE_DEFAULT_NETWORK" == "true" ]; then
           echo "ADVERTISE_DEFAULT_NETWORK=true" >> $GITHUB_ENV
 
@@ -862,80 +815,14 @@ jobs:
     - name: kind setup
       timeout-minutes: 30
       run: |
+        make -C test install-tools
         make -C test install-kind
 
-    - name: traffic-flow-tests setup
-      timeout-minutes: 5
-      if: env.TRAFFIC_FLOW_TESTS != ''
-      run: make -C test traffic-flow-tests WHAT="setup"
-
     - name: Run Tests
-      # e2e tests take ~60 minutes normally, 120 should be more than enough
-      # set 3 hours for control-plane tests as these might take a while
-      # give 10m extra to give ginkgo chance to timeout before github so that we
-      # get its output
-      timeout-minutes: ${{ startsWith(matrix.target, 'bgp') && 190 || matrix.target == 'evpn' && 190 || matrix.target == 'control-plane' && 190 || matrix.target == 'external-gateway' && 190 || startsWith(matrix.target, 'network-segmentation') && 190 || 130 }}
-      run: |
-        # Filtered runs can override the directory without using the WHAT regex.
-        run_junit_suite() {
-          local target=$1
-          local report_label=$target
-          shift
-          if [ "${1:-}" = --report-label ]; then
-            report_label=$2
-            shift 2
-          fi
-          make -C test "$target" E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/${report_label}" "$@"
-        }
-
-        if [ "${{ matrix.target }}" == "multi-homing" ]; then
-          run_junit_suite control-plane --report-label multi-homing WHAT="Multi Homing"
-        elif [ "${{ matrix.target }}" == "no-uplink" ]; then
-          run_junit_suite shard-network
-        elif [ "${{ matrix.target }}" == "node-ip-mac-migration" ]; then
-          run_junit_suite control-plane --report-label node-ip-mac-migration WHAT="Node IP and MAC address migration"
-        elif [ "${{ matrix.target }}" == "external-gateway" ]; then
-          run_junit_suite control-plane --report-label external-gateway WHAT="External Gateway"
-        elif [ "${{ matrix.target }}" == "kv-live-migration" ]; then
-          # the DHCP IPAM suite (dhcp_ipam.go) rides this lane: it is the one
-          # provisioned with the dhcp CNI plugin (KIND_INSTALL_PLUGINS),
-          # kubevirt and NetworkQoS
-          run_junit_suite control-plane --report-label kubevirt-live-migration-and-localnet-dhcp-ipam \
-            WHAT="Kubevirt Virtual Machines|Localnet DHCP IPAM"
-        elif [[ "${{ matrix.target }}" == network-segmentation* ]]; then
-          run_junit_suite control-plane --report-label network-segmentation WHAT="Network Segmentation"
-          run_junit_suite control-plane --report-label cluster-network-connect WHAT="ClusterNetworkConnect"
-          # the observability specs are not matched by the focus regexes above,
-          # so run them explicitly on the lane that enables sampling
-          if [ "${OVN_OBSERV_ENABLE}" == "true" ]; then
-            run_junit_suite control-plane --report-label observability WHAT="OVN Observability"
-          fi
-        elif [ "${{ matrix.target }}" == "evpn" ]; then
-          run_junit_suite control-plane --report-label evpn WHAT="EVPN"
-        elif [ "${{ matrix.target }}" == "bgp" ] || [ "${{ matrix.target }}" == "bgp-no-overlay" ] || [ "${{ matrix.target }}" == "bgp-no-overlay-dynamic" ] || [ "${{ matrix.target }}" == "bgp-loose-isolation" ]; then
-          run_junit_suite control-plane
-        elif [ "${{ matrix.target }}" == "serial" ] || [ "${{ matrix.target }}" == "bgp-managed" ]; then
-          # Run the Serial suite with the environment's compatibility filters.
-          run_junit_suite control-plane --report-label serial WHAT=Serial
-        elif [ "${{ matrix.target }}" == "tools" ]; then
-          make -C go-controller build
-          make -C test tools
-        elif [ "${{ matrix.target }}" == "traffic-flow-test-only" ]; then
-          # Traffic Flow Tests can be ran as part of a target, as an additional
-          # set of test, set via TRAFFIC_FLOW_TESTS. See below.
-          :
-        else
-          run_junit_suite "${{ matrix.target }}"
-          if [ "${{ matrix.ipfamily }}" != "ipv6" ]; then
-            # This standalone conformance target doesn't write JUnit XML.
-            make -C test conformance
-          fi
-        fi
-
-        # If target also specified traffic flow tests to run, do so now
-        if [ -n "${TRAFFIC_FLOW_TESTS}" ]; then
-          make -C test traffic-flow-tests WHAT="run"
-        fi
+      timeout-minutes: ${{ fromJSON(env.E2E_RUN_TIMEOUT_MINUTES) }}
+      env:
+        LANE: ${{ matrix.ref }}
+      run: make -C test test-lane LANE="${LANE}"
 
     - name: Upload E2E JUnit reports
       if: always()
@@ -950,7 +837,8 @@ jobs:
       if: always()
       run: |
         ./contrib/export-kind-logs.sh
-        if [ -n "${TRAFFIC_FLOW_TESTS}" ]; then
+        # Only the traffic flow lane has this file.
+        if [ -f /tmp/traffic_flow_test_result.json ]; then
             mv -v /tmp/{,kind/logs/}traffic_flow_test_result.json ||:
         fi
 
@@ -1038,6 +926,7 @@ jobs:
     - name: kind IPv4 setup
       run: |
         export OVN_IMAGE="ovn-daemonset-fedora:pr"
+        make -C test install-tools
         make -C test install-kind
 
     - name: Convert IPv4 cluster to Dual Stack

@@ -1,0 +1,5 @@
+cluster:
+  gateway-mode: local
+  ip-family: ipv6
+  disable-snat-multiple-gws: true
+suites: [external-gateway]

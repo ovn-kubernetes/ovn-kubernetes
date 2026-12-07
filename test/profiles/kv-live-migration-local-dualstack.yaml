@@ -1,0 +1,15 @@
+cluster:
+  gateway-mode: local
+  ip-family: dualstack
+  workers: 3
+  cni-plugins: true
+  disable-snat-multiple-gws: true
+  evpn: true
+  kubevirt: true
+  multi-network: true
+  network-qos: true
+  network-segmentation: true
+  preconfigured-udn-addresses: true
+  route-advertisements: true
+  uplink: true
+split: kubevirt

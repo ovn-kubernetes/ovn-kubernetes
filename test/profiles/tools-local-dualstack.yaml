@@ -1,0 +1,8 @@
+cluster:
+  gateway-mode: local
+  ip-family: dualstack
+  multi-network: true
+  network-segmentation: true
+  preconfigured-udn-addresses: true
+  uplink: true
+suites: [tools]

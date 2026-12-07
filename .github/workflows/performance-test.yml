@@ -244,6 +244,7 @@ jobs:
         export KIND_CLUSTER_LOGLEVEL=2
 
         # Use the existing kind infrastructure but with enhanced kubelet health settings
+        make -C test install-tools
         make -C test install-kind
 
         kind get kubeconfig > kconfig

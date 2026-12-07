@@ -1,0 +1,13 @@
+cluster:
+  gateway-mode: shared
+  ip-family: dualstack
+  disable-snat-multiple-gws: true
+  disable-udn-arp-ndp-flood: true
+  metallb: true
+  multi-network: true
+  multicast: true
+  network-connect: true
+  network-segmentation: true
+  preconfigured-udn-addresses: true
+  uplink: true
+split: network-segmentation

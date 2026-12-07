@@ -1,0 +1,12 @@
+cluster:
+  gateway-mode: local
+  ip-family: ipv6
+  advertise-default-network: true
+  empty-lb-events: true
+  multi-network: true
+  multicast: true
+  network-segmentation: true
+  preconfigured-udn-addresses: true
+  route-advertisements: true
+  uplink: true
+suites: [control-plane]

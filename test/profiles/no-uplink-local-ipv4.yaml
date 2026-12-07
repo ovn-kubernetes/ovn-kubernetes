@@ -1,0 +1,8 @@
+# Keep dedicated coverage for a local gateway bridge without a system uplink so gateway initialization
+# cannot silently fall back to the normal bridge-plus-uplink topology.
+cluster:
+  gateway-mode: local
+  ip-family: ipv4
+  disable-snat-multiple-gws: true
+  dummy-gateway-bridge: true
+suites: [upstream-network]

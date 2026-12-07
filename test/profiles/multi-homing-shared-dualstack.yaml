@@ -1,0 +1,5 @@
+cluster:
+  gateway-mode: shared
+  ip-family: dualstack
+  multi-network: true
+suites: [multi-homing]
