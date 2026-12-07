@@ -193,3 +193,48 @@ func TestInvalidatePodForNetworkIsScopedToPodAndOwningNetwork(t *testing.T) {
 		t.Fatalf("invalidation removed another pod's observation: %v", err)
 	}
 }
+
+func TestRemoveAllForNetworkPreservesOtherNetworks(t *testing.T) {
+	stopChan := make(chan struct{})
+	t.Cleanup(func() { close(stopChan) })
+	cache := NewPortCache(stopChan)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "namespace", Name: "pod"}}
+	targetOnlyPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "namespace", Name: "target-only-pod"}}
+	otherOnlyPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "namespace", Name: "other-only-pod"}}
+	const targetNetwork = "target-network"
+	entries := []struct {
+		pod     *corev1.Pod
+		nad     string
+		network string
+	}{
+		{pod, "namespace/target-nad", targetNetwork},
+		{pod, "namespace/second-target-nad", targetNetwork},
+		{pod, "namespace/other-nad", "other-network"},
+		{targetOnlyPod, "namespace/target-nad", targetNetwork},
+		{otherOnlyPod, "namespace/other-nad", "other-network"},
+	}
+	for _, entry := range entries {
+		cache.add(entry.pod, "switch", entry.nad, entry.network, entry.nad, nil, nil)
+	}
+
+	cache.removeAllForNetwork(targetNetwork)
+
+	for _, entry := range entries {
+		info, err := cache.get(entry.pod, entry.nad)
+		if entry.network == targetNetwork {
+			if err == nil {
+				t.Errorf("cleanup retained target-network port for pod %s NAD %s", entry.pod.Name, entry.nad)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("cleanup removed another network's port for pod %s NAD %s: %v", entry.pod.Name, entry.nad, err)
+		}
+		if info.uuid != entry.nad || info.appliedNetworkName != entry.network {
+			t.Errorf("cleanup changed another network's port: %+v", info)
+		}
+	}
+	if _, err := cache.getAll(targetOnlyPod); err == nil {
+		t.Error("cleanup retained an empty pod cache entry")
+	}
+}

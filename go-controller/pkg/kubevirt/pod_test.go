@@ -334,11 +334,14 @@ var _ = Describe("Kubevirt Pod", func() {
 			Expect(failedTarget).To(BeFalse())
 		})
 
-		DescribeTable("classifies an older failed target independently of newer migration attempts",
-			func(newerTargetPhase corev1.PodPhase, newerTargetReady bool) {
+		DescribeTable("cleans up older failed targets without removing a newer target's SNAT or routes",
+			func(newerTargetPhase corev1.PodPhase, newerTargetReady bool, newerTargetNode string, canCleanUp bool) {
 				sourcePod := runningKubevirtPod(t0)
 				failedTargetPod := failedKubevirtPod(t1)
 				newerTarget := newKubevirtPod(newerTargetPhase, t2)
+				sourcePod.Spec.NodeName = "source-node"
+				failedTargetPod.Spec.NodeName = "target-node"
+				newerTarget.Spec.NodeName = newerTargetNode
 				if newerTargetReady {
 					newerTarget.Annotations[kubevirtv1.MigrationTargetReadyTimestamp] = "some-timestamp"
 				}
@@ -356,11 +359,15 @@ var _ = Describe("Kubevirt Pod", func() {
 				)
 
 				Expect(err).NotTo(HaveOccurred())
-				Expect(failedTarget).To(BeTrue())
+				Expect(failedTarget).To(Equal(canCleanUp))
 			},
-			Entry("when the newer target also failed", corev1.PodFailed, false),
-			Entry("when the newer target is ready", corev1.PodRunning, true),
-			Entry("when the newer target is still running", corev1.PodRunning, false),
+			Entry("when the newer target also failed", corev1.PodFailed, false, "another-node", true),
+			Entry("when the newer target is ready", corev1.PodRunning, true, "another-node", true),
+			Entry("when the newer target is still running", corev1.PodRunning, false, "another-node", true),
+			Entry("same node, target pending", corev1.PodPending, false, "target-node", false),
+			Entry("same node, target running", corev1.PodRunning, false, "target-node", false),
+			Entry("same node, target ready", corev1.PodRunning, true, "target-node", false),
+			Entry("same node, target failed", corev1.PodFailed, false, "target-node", true),
 		)
 
 		It("does not classify a successfully completed source as a failed target", func() {
@@ -616,10 +623,11 @@ var _ = Describe("CleanUpFailedLiveMigrationTargetPod", func() {
 		targetNodeTransitIP = "100.88.0.3"
 	)
 
-	It("deletes only the older failed target's remote-zone routes when a newer migration exists", func() {
+	DescribeTable("preserves routes used by a newer migration on the failed target's node", func(zone string, newerTargetNode string, newerTargetPhase corev1.PodPhase) {
 		sourcePod := runningKubevirtPod(time.Duration(0))
 		targetPod := failedKubevirtPod(time.Duration(1))
 		newerTargetPod := domainReadyKubevirtPod(time.Duration(2))
+		newerTargetPod.Status.Phase = newerTargetPhase
 		creationTime := time.Unix(1, 0)
 		sourcePod.CreationTimestamp = metav1.NewTime(creationTime)
 		targetPod.CreationTimestamp = metav1.NewTime(creationTime.Add(time.Second))
@@ -629,6 +637,7 @@ var _ = Describe("CleanUpFailedLiveMigrationTargetPod", func() {
 		}
 		sourcePod.Spec.NodeName = sourceNodeName
 		targetPod.Spec.NodeName = targetNodeName
+		newerTargetPod.Spec.NodeName = newerTargetNode
 
 		Expect(config.PrepareTestConfig()).To(Succeed())
 		fakeClient := util.GetOVNClientset().GetOVNKubeControllerClientset()
@@ -645,7 +654,7 @@ var _ = Describe("CleanUpFailedLiveMigrationTargetPod", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: targetNodeName,
 				Annotations: map[string]string{
-					"k8s.ovn.org/node-transit-switch-port-ifaddr": `{"ipv4":"` + targetNodeTransitIP + `/16"}`,
+					"k8s.ovn.org/node-transit-switch-port-ifaddr": `{"ipv4":"` + targetNodeTransitIP + `/16","ipv6":"fd88::3/64"}`,
 				},
 			},
 		}
@@ -654,12 +663,12 @@ var _ = Describe("CleanUpFailedLiveMigrationTargetPod", func() {
 		Expect(wf.Start()).To(Succeed())
 
 		vmRouteExternalIDs := map[string]string{
-			OvnZoneExternalIDKey:         OvnRemoteZone,
+			OvnZoneExternalIDKey:         zone,
 			VirtualMachineExternalIDsKey: vmName,
 			NamespaceExternalIDsKey:      corev1.NamespaceDefault,
 		}
-		// The VM's active route still points at the source pod's node and must
-		// survive the failed-target cleanup.
+		// Source routes must always survive. Target routes also survive if a
+		// newer, still-running target on the same node can use them.
 		sourceRoute := &nbdb.LogicalRouterStaticRoute{
 			UUID:        "source-route-UUID",
 			IPPrefix:    "10.128.2.5",
@@ -674,26 +683,53 @@ var _ = Describe("CleanUpFailedLiveMigrationTargetPod", func() {
 			Policy:      &nbdb.LogicalRouterStaticRoutePolicyDstIP,
 			ExternalIDs: vmRouteExternalIDs,
 		}
+		sourceRouteV6 := *sourceRoute
+		sourceRouteV6.UUID = "source-route-v6-UUID"
+		sourceRouteV6.IPPrefix = "fd10::5"
+		sourceRouteV6.Nexthop = "fd88::2"
+		targetRouteV6 := *targetRoute
+		targetRouteV6.UUID = "target-route-v6-UUID"
+		targetRouteV6.IPPrefix = "fd10::5"
+		targetRouteV6.Nexthop = "fd88::3"
+		if zone == OvnLocalZone {
+			sourceOutputPort := ovntypes.RouterToSwitchPrefix + sourceNodeName
+			targetOutputPort := ovntypes.RouterToSwitchPrefix + targetNodeName
+			for _, route := range []*nbdb.LogicalRouterStaticRoute{sourceRoute, &sourceRouteV6} {
+				route.OutputPort = &sourceOutputPort
+				route.Nexthop = route.IPPrefix
+			}
+			for _, route := range []*nbdb.LogicalRouterStaticRoute{targetRoute, &targetRouteV6} {
+				route.OutputPort = &targetOutputPort
+				route.Nexthop = route.IPPrefix
+			}
+		}
 		clusterRouter := &nbdb.LogicalRouter{
 			UUID:         "cluster-router-UUID",
 			Name:         ovntypes.OVNClusterRouter,
-			StaticRoutes: []string{sourceRoute.UUID, targetRoute.UUID},
+			StaticRoutes: []string{sourceRoute.UUID, targetRoute.UUID, sourceRouteV6.UUID, targetRouteV6.UUID},
 		}
 		nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{
-			NBData: []libovsdbtest.TestData{sourceRoute, targetRoute, clusterRouter},
+			NBData: []libovsdbtest.TestData{sourceRoute, targetRoute, &sourceRouteV6, &targetRouteV6, clusterRouter},
 		}, nil)
 		Expect(err).ToNot(HaveOccurred())
 		defer cleanup.Cleanup()
 
-		Expect(CleanUpFailedLiveMigrationTargetPod(nbClient, wf, &targetPod, OvnRemoteZone)).To(Succeed())
+		Expect(CleanUpFailedLiveMigrationTargetPod(nbClient, wf, &targetPod, zone)).To(Succeed())
 
-		Eventually(nbClient).Should(libovsdbtest.HaveData(
-			sourceRoute,
-			&nbdb.LogicalRouter{
-				UUID:         "cluster-router-UUID",
-				Name:         ovntypes.OVNClusterRouter,
-				StaticRoutes: []string{sourceRoute.UUID},
-			},
-		))
-	})
+		expectedRouter := *clusterRouter
+		expectedRouter.StaticRoutes = []string{sourceRoute.UUID, sourceRouteV6.UUID}
+		expectedData := []libovsdbtest.TestData{sourceRoute, &sourceRouteV6, &expectedRouter}
+		if newerTargetNode == targetNodeName && newerTargetPhase == corev1.PodRunning {
+			expectedRouter.StaticRoutes = clusterRouter.StaticRoutes
+			expectedData = append(expectedData, targetRoute, &targetRouteV6)
+		}
+		Eventually(nbClient).Should(libovsdbtest.HaveData(expectedData...))
+	},
+		Entry("local routes, newer target on another node", OvnLocalZone, "node4", corev1.PodRunning),
+		Entry("remote routes, newer target on another node", OvnRemoteZone, "node4", corev1.PodRunning),
+		Entry("local routes, newer target on the same node", OvnLocalZone, targetNodeName, corev1.PodRunning),
+		Entry("remote routes, newer target on the same node", OvnRemoteZone, targetNodeName, corev1.PodRunning),
+		Entry("local routes, newer target also failed", OvnLocalZone, targetNodeName, corev1.PodFailed),
+		Entry("remote routes, newer target also failed", OvnRemoteZone, targetNodeName, corev1.PodFailed),
+	)
 })

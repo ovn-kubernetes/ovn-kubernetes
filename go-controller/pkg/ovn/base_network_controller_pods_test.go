@@ -58,6 +58,40 @@ func TestBaseNetworkController_GetLocalNode(t *testing.T) {
 	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
 }
 
+func TestSameIPSet(t *testing.T) {
+	v4 := ovntest.MustParseIPNet("10.0.0.1/24")
+	v4FullMask := ovntest.MustParseIPNet("10.0.0.1/32")
+	otherV4 := ovntest.MustParseIPNet("10.0.0.2/24")
+	v6 := ovntest.MustParseIPNet("fd00::1/64")
+	for _, tc := range []struct {
+		name string
+		a, b []*net.IPNet
+		want bool
+	}{
+		{name: "empty sets", want: true},
+		{name: "reordered dual stack", a: []*net.IPNet{v4, v6}, b: []*net.IPNet{v6, v4}, want: true},
+		{name: "different masks", a: []*net.IPNet{v4}, b: []*net.IPNet{v4FullMask}, want: true},
+		{name: "different addresses", a: []*net.IPNet{v4}, b: []*net.IPNet{otherV4}},
+		{name: "missing address", a: []*net.IPNet{v4, v6}, b: []*net.IPNet{v4}},
+		{name: "extra address", a: []*net.IPNet{v4}, b: []*net.IPNet{v4, v6}},
+		{name: "duplicates on left", a: []*net.IPNet{v4, v4}, b: []*net.IPNet{v4}, want: true},
+		{name: "duplicates on right", a: []*net.IPNet{v4}, b: []*net.IPNet{v4, v4}, want: true},
+		{name: "duplicate hides missing address", a: []*net.IPNet{v4, v6}, b: []*net.IPNet{v4, v4}},
+		{name: "duplicate hides extra address", a: []*net.IPNet{v4, v4}, b: []*net.IPNet{v4, v6}},
+		{name: "nil on left", a: []*net.IPNet{nil, v4}, b: []*net.IPNet{v4}, want: true},
+		{name: "nil on right", a: []*net.IPNet{v4}, b: []*net.IPNet{v4, nil}, want: true},
+		{name: "nil entries only", a: []*net.IPNet{nil}, b: []*net.IPNet{nil}, want: true},
+		{name: "nil is not an address", a: []*net.IPNet{nil}, b: []*net.IPNet{v4}},
+		{name: "address is not nil", a: []*net.IPNet{v4}, b: []*net.IPNet{nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sameIPSet(tc.a, tc.b); got != tc.want {
+				t.Errorf("sameIPSet(%v, %v) = %t, want %t", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPodIPOwner(t *testing.T) {
 	g := gomega.NewWithT(t)
 	bnc := &BaseNetworkController{ReconcilableNetInfo: &util.DefaultNetInfo{}}

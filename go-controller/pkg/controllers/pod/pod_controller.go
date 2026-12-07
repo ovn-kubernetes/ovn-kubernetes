@@ -876,6 +876,8 @@ func (c *Controller) teardownPod(netName, podKey string) (*corev1.Pod, interface
 func (c *Controller) finishTeardown(netName, podKey string, pod *corev1.Pod) bool {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
+	// Completed pods may have only a deduplication record left when deleted.
+	c.clearTerminalPodProcessedLocked(netName, podKey)
 	pods := c.entries[netName]
 	if pods == nil {
 		return false
@@ -885,7 +887,6 @@ func (c *Controller) finishTeardown(netName, podKey string, pod *corev1.Pod) boo
 		return false
 	}
 	if pod == nil {
-		c.clearTerminalPodProcessedLocked(netName, podKey)
 		delete(pods, podKey)
 		if len(pods) == 0 {
 			delete(c.entries, netName)
@@ -905,7 +906,6 @@ func (c *Controller) finishTeardown(netName, podKey string, pod *corev1.Pod) boo
 		entry.bootstrap = nil
 	}
 	entry.teardownComplete = false
-	c.clearTerminalPodProcessedLocked(netName, podKey)
 	if podEntryUID(entry) != "" {
 		return true
 	}

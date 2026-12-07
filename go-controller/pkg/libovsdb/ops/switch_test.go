@@ -152,20 +152,30 @@ func BenchmarkFindLogicalSwitchPortsByNamespaceAndNetwork(b *testing.B) {
 			b.Cleanup(cleanup.Cleanup)
 			for _, indexed := range []bool{false, true} {
 				b.Run(fmt.Sprintf("indexed=%t", indexed), func(b *testing.B) {
-					b.ReportAllocs()
-					for i := 0; i < b.N; i++ {
-						var ports []*nbdb.LogicalSwitchPort
-						var err error
-						if indexed {
-							ports, err = FindLogicalSwitchPortsByNamespaceAndNetwork(nbClient, "ns-0", "other-network")
-						} else {
-							ports, err = FindLogicalSwitchPortWithPredicate(nbClient, func(p *nbdb.LogicalSwitchPort) bool {
-								return p.ExternalIDs["namespace"] == "ns-0" && p.ExternalIDs[ovntypes.NetworkExternalID] == "other-network"
-							})
-						}
-						if err != nil || len(ports) != 0 {
-							b.Fatalf("unexpected ports: %v, %v", ports, err)
-						}
+					for _, lookup := range []struct {
+						name, network string
+						wantCount     int
+					}{
+						{name: "hit", network: "net-0", wantCount: 2},
+						{name: "miss", network: "other-network"},
+					} {
+						b.Run(lookup.name, func(b *testing.B) {
+							b.ReportAllocs()
+							for i := 0; i < b.N; i++ {
+								var ports []*nbdb.LogicalSwitchPort
+								var err error
+								if indexed {
+									ports, err = FindLogicalSwitchPortsByNamespaceAndNetwork(nbClient, "ns-0", lookup.network)
+								} else {
+									ports, err = FindLogicalSwitchPortWithPredicate(nbClient, func(p *nbdb.LogicalSwitchPort) bool {
+										return p.ExternalIDs["namespace"] == "ns-0" && p.ExternalIDs[ovntypes.NetworkExternalID] == lookup.network
+									})
+								}
+								if err != nil || len(ports) != lookup.wantCount {
+									b.Fatalf("unexpected ports: %v, %v; want %d", ports, err, lookup.wantCount)
+								}
+							}
+						})
 					}
 				})
 			}

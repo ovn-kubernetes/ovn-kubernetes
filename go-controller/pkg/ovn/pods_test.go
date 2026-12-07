@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -60,6 +61,28 @@ func (c *podCleanupFailureClient) Transact(ctx context.Context, ops ...ovsdb.Ope
 
 type failPodPolicyCleanupClient struct {
 	libovsdbclient.Client
+}
+
+type pausePodSNATDeleteClient struct {
+	libovsdbclient.Client
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *pausePodSNATDeleteClient) Transact(ctx context.Context, operations ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	for _, operation := range operations {
+		if operation.Table == nbdb.NATTable && operation.Op == ovsdb.OperationDelete {
+			c.once.Do(func() { close(c.started) })
+			select {
+			case <-c.release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			break
+		}
+	}
+	return c.Client.Transact(ctx, operations...)
 }
 
 func (c *failPodPolicyCleanupClient) Transact(ctx context.Context, operations ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
@@ -498,11 +521,104 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 	})
 
 	ginkgo.Context("during execution", func() {
-		ginkgo.It("reconciles UDN open ports from committed state and retries failed updates", func() {
+		ginkgo.It("serializes failed migration target SNAT cleanup with a newer target on the same node", func() {
+			config.Gateway.DisableSNATMultipleGWs = true
+			t := newTPod(node1Name, "10.128.1.0/24", "10.128.1.2", "10.128.1.1",
+				"failed-target", "10.128.1.3", "0a:58:0a:80:01:03", "namespace1")
+			failed := ovntest.NewPod(t.namespace, t.podName, t.nodeName, t.podIP)
+			setPodAnnotations(failed, t)
+			failed.Labels = map[string]string{kubevirtv1.VirtualMachineNameLabel: "vm1", kubevirtv1.AppLabel: "virt-launcher"}
+			failed.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+			failed.Annotations[kubevirtv1.DomainAnnotation] = "vm1"
+			failed.Status.Phase = corev1.PodFailed
+			failed.CreationTimestamp = metav1.NewTime(time.Unix(2, 0))
+			source := failed.DeepCopy()
+			source.Name, source.UID = "source", "source"
+			source.Spec.NodeName = node2Name
+			source.Status.Phase = corev1.PodRunning
+			source.CreationTimestamp = metav1.NewTime(time.Unix(1, 0))
+			newer := failed.DeepCopy()
+			newer.Name, newer.UID = "newer-target", "newer-target"
+			newer.Status.Phase = corev1.PodRunning
+			newer.CreationTimestamp = metav1.NewTime(time.Unix(3, 0))
+
+			nat := &nbdb.NAT{UUID: uuid.NewString(), Type: nbdb.NATTypeSNAT, LogicalIP: t.podIP, ExternalIP: "192.0.2.10"}
+			router := &nbdb.LogicalRouter{UUID: uuid.NewString(), Name: ovntypes.GWRouterPrefix + node1Name, Nat: []string{nat.UUID}}
+			initialDB.NBData = append(getDefaultNetExpectedPodsAndSwitches([]testPod{t}, []string{node1Name}), router, nat)
+			node := newNode(node1Name, "192.0.2.10/24")
+			node.Annotations[util.OvnNodeL3GatewayConfig] = `{"default":{"mode":"local","mac-address":"7e:57:f8:f0:3c:51","ip-addresses":["192.0.2.10/24"]}}`
+			dns := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Namespace: config.Kubernetes.DNSServiceNamespace, Name: config.Kubernetes.DNSServiceName},
+				Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.10", ClusterIPs: []string{"10.96.0.10"}},
+			}
+			fakeOvn.startWithDBSetup(initialDB, source, failed, dns, node, ovntest.NewNamespace(t.namespace))
+			t.populateLogicalSwitchCache(fakeOvn)
+			oc := fakeOvn.controller
+			gomega.Expect(oc.WatchNamespaces()).To(gomega.Succeed())
+
+			paused := &pausePodSNATDeleteClient{Client: fakeOvn.nbClient, started: make(chan struct{}), release: make(chan struct{})}
+			oc.nbClient = paused
+			release := sync.OnceFunc(func() { close(paused.release) })
+			var workers sync.WaitGroup
+			ginkgo.DeferCleanup(func() {
+				release()
+				done := make(chan struct{})
+				go func() { workers.Wait(); close(done) }()
+				gomega.Eventually(done, 5*time.Second).Should(gomega.BeClosed())
+			})
+			deleted := make(chan error, 1)
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				deleted <- oc.deleteLogicalPort(failed, nil)
+			}()
+			gomega.Eventually(paused.started).Should(gomega.BeClosed())
+
+			// The new target appears after cleanup checked its VM siblings.
+			// Its SNAT must be installed after the pending delete commits.
+			_, err := fakeOvn.fakeClient.KubeClient.CoreV1().Pods(newer.Namespace).Create(context.Background(), newer, metav1.CreateOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Eventually(func() error {
+				_, err := oc.watchFactory.GetPod(newer.Namespace, newer.Name)
+				return err
+			}).Should(gomega.Succeed())
+			attempted, added := make(chan struct{}), make(chan error, 1)
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				close(attempted)
+				_, err := oc.addLogicalPort(context.Background(), newer)
+				added <- err
+			}()
+			gomega.Eventually(attempted).Should(gomega.BeClosed())
+			gomega.Consistently(added, 100*time.Millisecond).ShouldNot(gomega.Receive())
+			release()
+			gomega.Eventually(deleted).Should(gomega.Receive(gomega.Succeed()))
+			gomega.Eventually(added).Should(gomega.Receive(gomega.Succeed()))
+			gomega.Eventually(func() ([]nbdb.NAT, error) {
+				var nats []nbdb.NAT
+				err := fakeOvn.nbClient.List(context.Background(), &nats)
+				return nats, err
+			}).Should(gomega.ConsistOf(gomega.SatisfyAll(
+				gomega.HaveField("LogicalIP", t.podIP), gomega.HaveField("ExternalIP", "192.0.2.10"),
+			)))
+			_, err = libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient,
+				&nbdb.LogicalSwitchPort{Name: util.GetLogicalPortName(newer.Namespace, newer.Name)})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		})
+
+		ginkgo.DescribeTable("reconciles UDN open ports from committed state and retries failed updates", func(ipv6 bool) {
 			config.OVNKubernetesFeature.EnableMultiNetwork = true
 			config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+			config.IPv4Mode, config.IPv6Mode = !ipv6, ipv6
 			t := newTPod(node1Name, "10.128.1.0/24", "10.128.1.2", "10.128.1.1",
 				"pod", "10.128.1.3", "0a:58:0a:80:01:03", "namespace1")
+			primarySubnet := "100.128.0.0/16"
+			if ipv6 {
+				t = newTPod(node1Name, "fd00::/64", "fd00::2", "fd00::1",
+					"pod", "fd00::3", "0a:58:00:00:00:03", "namespace1")
+				primarySubnet = "fd01::/48"
+			}
 			pod := ovntest.NewPod(t.namespace, t.podName, t.nodeName, t.podIP)
 			setPodAnnotations(pod, t)
 			pod.Annotations[util.UDNOpenPortsAnnotationName] = `[{"protocol":"tcp","port":80}]`
@@ -510,7 +626,7 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 			t.populateLogicalSwitchCache(fakeOvn)
 			oc := fakeOvn.controller
 			primaryNetwork, err := util.ParseNADInfo(ovntest.GenerateNAD("primary", "primary", pod.Namespace,
-				ovntypes.Layer3Topology, "100.128.0.0/16", ovntypes.NetworkRolePrimary))
+				ovntypes.Layer3Topology, primarySubnet, ovntypes.NetworkRolePrimary))
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			oc.networkManager = &networkmanager.FakeNetworkManager{
 				PrimaryNetworks: map[string]util.NetInfo{pod.Namespace: primaryNetwork},
@@ -602,7 +718,10 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 			oc.nbClient = &failPodPolicyCleanupClient{Client: fakeOvn.nbClient}
 			_, err = oc.ReconcilePod(context.Background(), pod, pod, nil)
 			gomega.Expect(err).To(gomega.Succeed())
-		})
+		},
+			ginkgo.Entry("IPv4", false),
+			ginkgo.Entry("IPv6", true),
+		)
 
 		ginkgo.It("preserves a new IP owner when policy cleanup is retried", func() {
 			t := newTPod(node1Name, "10.128.1.0/24", "10.128.1.2", "10.128.1.1",
@@ -1407,9 +1526,6 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 				)
 				pod := ovntest.NewPod(podTest.namespace, podTest.podName, podTest.nodeName, podTest.podIP)
 
-				key, err := retry.GetResourceKey(pod)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
 				fakeOvn.startWithDBSetup(initialDB,
 					&corev1.NamespaceList{
 						Items: []corev1.Namespace{
@@ -1427,7 +1543,7 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 				)
 
 				podTest.populateLogicalSwitchCache(fakeOvn)
-				err = fakeOvn.controller.WatchNamespaces()
+				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Eventually(fakeOvn.controller.nbClient).Should(
 					libovsdbtest.HaveData(getDefaultNetExpectedPodsAndSwitches([]testPod{}, []string{"node1"})...))
@@ -1448,7 +1564,6 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 
 				defer cancel()
 				resetNBClient(connCtx, fakeOvn.controller.nbClient)
-				fakeOvn.controller.podReconciler.ReconcileNetwork(key, ovntypes.DefaultNetworkName)
 
 				_, err = fakeOvn.fakeClient.KubeClient.CoreV1().Pods(podTest.namespace).Get(context.TODO(), podTest.podName, metav1.GetOptions{})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -1476,8 +1591,6 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 				)
 				pod := ovntest.NewPod(podTest.namespace, podTest.podName, podTest.nodeName, podTest.podIP)
 				expectedData := []libovsdbtest.TestData{getDefaultNetExpectedPodsAndSwitches([]testPod{podTest}, []string{"node1"})}
-				key, err := retry.GetResourceKey(pod)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.startWithDBSetup(initialDB,
 					&corev1.NamespaceList{
 						Items: []corev1.Namespace{
@@ -1495,7 +1608,7 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 				)
 
 				podTest.populateLogicalSwitchCache(fakeOvn)
-				err = fakeOvn.controller.WatchNamespaces()
+				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.controller.WatchPods()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -1520,7 +1633,6 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 
 				defer cancel()
 				resetNBClient(connCtx, fakeOvn.controller.nbClient)
-				fakeOvn.controller.podReconciler.ReconcileNetwork(key, ovntypes.DefaultNetworkName)
 
 				gomega.Eventually(fakeOvn.controller.nbClient).Should(
 					libovsdbtest.HaveData(getDefaultNetExpectedPodsAndSwitches([]testPod{}, []string{"node1"})...))
@@ -2916,10 +3028,9 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
 				// should fail to update a port on the wrong switch
+				_, err = fakeOvn.controller.ReconcilePod(context.Background(), nil, pod1, nil)
+				gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("failed to locate existing logical port")))
 				gomega.Eventually(func(g gomega.Gomega) {
 					lsp, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient, &nbdb.LogicalSwitchPort{
 						Name: util.GetLogicalPortName(t1.namespace, t1.podName),
@@ -3176,10 +3287,8 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-				// check that the pod is handled successfully in WatchPods
+				_, err = fakeOvn.controller.ReconcilePod(context.Background(), myPod, nil, nil)
+				gomega.Expect(err).To(gomega.Succeed())
 				gomega.Eventually(fakeOvn.nbClient).Should(
 					libovsdbtest.HaveData(getDefaultNetExpectedPodsAndSwitches([]testPod{}, []string{"node1"})...))
 				return nil

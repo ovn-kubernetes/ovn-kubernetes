@@ -11,6 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/onsi/gomega"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -169,17 +171,9 @@ func (l *blockingPodLister) List(selector labels.Selector) ([]*corev1.Pod, error
 func newPodControllerForTest(t *testing.T, pods ...*corev1.Pod) *Controller {
 	t.Helper()
 	return &Controller{
-		name:      "pod-test",
-		podLister: newPodLister(t, pods...),
-		podController: controller.NewController("pod-test-controller", &controller.ControllerConfig[corev1.Pod]{
-			RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
-			Reconcile:   func(context.Context, string) error { return nil },
-			Threadiness: 1,
-			Lister: func(labels.Selector) ([]*corev1.Pod, error) {
-				return nil, nil
-			},
-			ObjNeedsUpdate: func(_, _ *corev1.Pod) bool { return true },
-		}),
+		name:           "pod-test",
+		podLister:      newPodLister(t, pods...),
+		podController:  &controller.FakeController{},
 		podLocks:       syncmap.NewSyncMap[struct{}](),
 		networkLocks:   syncmap.NewSyncMap[struct{}](),
 		networks:       map[string]*activeNetwork{},
@@ -293,6 +287,67 @@ func TestRegisterNetworkControllerBarrierClosesOnFailedAttempts(t *testing.T) {
 	}
 }
 
+func TestPodWorkerRetriesBeyondDefaultLimit(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		name := "add"
+		if deleting {
+			name = "delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			pod := newPod("ns", "pod", "uid")
+			c := newPodControllerForTest(t, pod)
+			handler := &fakePodHandler{
+				netName:      "net-a",
+				expect:       map[string]bool{"ns/pod": true},
+				reconcileErr: errors.New("dependency unavailable"),
+			}
+			if deleting {
+				c.podLister = newPodLister(t)
+				c.markApplied(handler.netName, "ns/pod", pod, "applied")
+			}
+			attempts := 0
+			recovered := make(chan struct{})
+			c.podController = controller.NewController("pod-retry-test", &controller.ControllerConfig[corev1.Pod]{
+				RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Millisecond, time.Millisecond),
+				MaxAttempts: controller.InfiniteAttempts,
+				Threadiness: 1,
+				Reconcile: func(ctx context.Context, key string) error {
+					attempts++
+					if attempts > controller.DefaultMaxAttempts+1 {
+						handler.reconcileErr = nil
+					}
+					err := c.reconcilePod(ctx, key)
+					if err == nil {
+						close(recovered)
+					}
+					return err
+				},
+			})
+			t.Cleanup(c.Stop)
+			if _, err := c.RegisterNetworkController(handler); err != nil {
+				t.Fatalf("register network: %v", err)
+			}
+			// Queue once before starting workers. Recovery must use only retries.
+			c.ReconcileNetwork("ns/pod", handler.netName)
+			if err := c.Start(); err != nil {
+				t.Fatalf("start controller: %v", err)
+			}
+			gomega.NewWithT(t).Eventually(recovered, time.Second).Should(gomega.BeClosed(), "worker stopped retrying before recovery")
+			c.Stop()
+			if attempts != controller.DefaultMaxAttempts+2 {
+				t.Fatalf("expected recovery beyond the default retry limit, got %d attempts", attempts)
+			}
+			if deleting {
+				if handler.deleteCalls != 1 || handler.lastState != "applied" {
+					t.Fatalf("expected successful teardown with retained state, deletes=%d state=%v", handler.deleteCalls, handler.lastState)
+				}
+			} else if handler.reconcileCalls != 1 {
+				t.Fatalf("expected successful add after recovery, got %d", handler.reconcileCalls)
+			}
+		})
+	}
+}
+
 func TestRegisterNetworkControllerPublishesBeforeBlockedSync(t *testing.T) {
 	pod := newPod("ns", "pod", "uid")
 	c := newPodControllerForTest(t, pod)
@@ -303,6 +358,8 @@ func TestRegisterNetworkControllerPublishesBeforeBlockedSync(t *testing.T) {
 		syncContinue:     make(chan struct{}),
 		reconcileStarted: make(chan struct{}),
 	}
+	releaseSync := sync.OnceFunc(func() { close(handler.syncContinue) })
+	defer releaseSync()
 
 	registerErr := make(chan error, 1)
 	go func() {
@@ -314,17 +371,20 @@ func TestRegisterNetworkControllerPublishesBeforeBlockedSync(t *testing.T) {
 	if c.getNetwork(handler.netName) == nil {
 		t.Fatal("expected network to be published while SyncPods is blocked")
 	}
+	reconcileAttempted := make(chan struct{})
 	reconcileErr := make(chan error, 1)
 	go func() {
+		close(reconcileAttempted)
 		reconcileErr <- c.reconcilePod(context.Background(), "ns/pod|net-a")
 	}()
+	<-reconcileAttempted
 	select {
 	case <-handler.reconcileStarted:
 		t.Fatal("scoped reconcile ran before network bootstrap completed")
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	close(handler.syncContinue)
+	releaseSync()
 	if err := <-registerErr; err != nil {
 		t.Fatalf("unexpected register error: %v", err)
 	}
@@ -347,6 +407,8 @@ func TestReconcileNetworkWithInvalidationWaitsForInFlightPodReconcile(t *testing
 		reconcileStarted:  make(chan struct{}),
 		reconcileContinue: make(chan struct{}),
 	}
+	releaseReconcile := sync.OnceFunc(func() { close(handler.reconcileContinue) })
+	defer releaseReconcile()
 	if _, err := c.RegisterNetworkController(handler); err != nil {
 		t.Fatalf("unexpected register error: %v", err)
 	}
@@ -374,7 +436,7 @@ func TestReconcileNetworkWithInvalidationWaitsForInFlightPodReconcile(t *testing
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	close(handler.reconcileContinue)
+	releaseReconcile()
 	if err := <-reconcileErr; err != nil {
 		t.Fatalf("unexpected reconcile error: %v", err)
 	}
@@ -731,40 +793,37 @@ func TestDeregisterCleanupFinishesBeforeSameNameRegistration(t *testing.T) {
 	if oldNetwork == nil || !oldNetwork.enter() {
 		t.Fatal("failed to reserve an old-generation in-flight operation")
 	}
+	releaseOldNetwork := sync.OnceFunc(oldNetwork.leave)
+	defer releaseOldNetwork()
 	deregisterDone := make(chan struct{})
 	go func() {
 		c.DeregisterNetworkController(oldHandler.netName)
 		close(deregisterDone)
 	}()
-	deadline := time.After(time.Second)
-	for c.getNetwork(oldHandler.netName) != nil {
-		select {
-		case <-deadline:
-			oldNetwork.leave()
-			t.Fatal("deregistration did not remove the old network")
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
+	gomega.NewWithT(t).Eventually(func() *activeNetwork {
+		return c.getNetwork(oldHandler.netName)
+	}, time.Second, time.Millisecond).Should(gomega.BeNil(), "deregistration did not remove the old network")
 
 	c.podLister = newPodLister(t, newPod)
 	newHandler := &fakePodHandler{
 		netName:     oldHandler.netName,
 		syncStarted: make(chan struct{}),
 	}
+	registerAttempted := make(chan struct{})
 	registerErr := make(chan error, 1)
 	go func() {
+		close(registerAttempted)
 		_, err := c.RegisterNetworkController(newHandler)
 		registerErr <- err
 	}()
+	<-registerAttempted
 	select {
 	case <-newHandler.syncStarted:
-		oldNetwork.leave()
 		t.Fatal("same-name registration started before old-generation cleanup")
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	oldNetwork.leave()
+	releaseOldNetwork()
 	select {
 	case <-deregisterDone:
 	case <-time.After(time.Second):
@@ -797,6 +856,8 @@ func TestFailedRegistrationCleanupFinishesBeforeSameNameRegistration(t *testing.
 		syncContinue: make(chan struct{}),
 		syncErr:      errors.New("bootstrap failed"),
 	}
+	releaseSync := sync.OnceFunc(func() { close(oldHandler.syncContinue) })
+	defer releaseSync()
 	oldRegisterErr := make(chan error, 1)
 	go func() {
 		_, err := c.RegisterNetworkController(oldHandler)
@@ -809,19 +870,21 @@ func TestFailedRegistrationCleanupFinishesBeforeSameNameRegistration(t *testing.
 		netName:     oldHandler.netName,
 		syncStarted: make(chan struct{}),
 	}
+	registerAttempted := make(chan struct{})
 	newRegisterErr := make(chan error, 1)
 	go func() {
+		close(registerAttempted)
 		_, err := c.RegisterNetworkController(newHandler)
 		newRegisterErr <- err
 	}()
+	<-registerAttempted
 	select {
 	case <-newHandler.syncStarted:
-		close(oldHandler.syncContinue)
 		t.Fatal("same-name registration started before failed-generation cleanup")
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	close(oldHandler.syncContinue)
+	releaseSync()
 	if err := <-oldRegisterErr; err == nil {
 		t.Fatal("expected old-generation bootstrap failure")
 	}
@@ -1091,6 +1154,9 @@ func TestReconcileCompletedUnexpectedPodDeleteDedupedByUID(t *testing.T) {
 	if handler.deleteCalls != 1 {
 		t.Fatalf("expected repeated completed reconcile to be ignored, got %d deletes", handler.deleteCalls)
 	}
+	if uid := c.terminalPodUID[handler.netName]["ns/pod"]; uid != pod.UID {
+		t.Fatalf("expected completed pod UID to remain while the pod exists, got %q", uid)
+	}
 
 	c.podLister = newPodLister(t)
 	c.refreshLastSeen(pod)
@@ -1099,6 +1165,9 @@ func TestReconcileCompletedUnexpectedPodDeleteDedupedByUID(t *testing.T) {
 	}
 	if handler.deleteCalls != 1 {
 		t.Fatalf("expected delete event for completed pod to be ignored, got %d deletes", handler.deleteCalls)
+	}
+	if len(c.terminalPodUID) != 0 {
+		t.Fatalf("expected deleted pod's terminal record to be removed, got %v", c.terminalPodUID)
 	}
 
 	recreatedPod := newPod("ns", "pod", "new")
@@ -1322,8 +1391,6 @@ func TestDeregisterWaitsForInFlightRelatedPodLookup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pod := newPod("ns", "pod", "uid")
 		c := newPodControllerForTest(t, pod)
-		controller.Stop(c.podController)
-		c.podController = &controller.FakeController{}
 		handler := &fakePodHandler{
 			netName:         "net-a",
 			relatedStarted:  make(chan struct{}),
@@ -1435,6 +1502,8 @@ func TestStopWaitsForBlockedNetworkBootstrap(t *testing.T) {
 		syncStarted:  make(chan struct{}),
 		syncContinue: make(chan struct{}),
 	}
+	releaseSync := sync.OnceFunc(func() { close(handler.syncContinue) })
+	defer releaseSync()
 
 	registerErr := make(chan error, 1)
 	go func() {
@@ -1449,22 +1518,16 @@ func TestStopWaitsForBlockedNetworkBootstrap(t *testing.T) {
 		close(stopDone)
 	}()
 	// Stop removes the registration before waiting on the bootstrap gate.
-	deadline := time.After(time.Second)
-	for c.getNetwork(handler.netName) != nil {
-		select {
-		case <-deadline:
-			t.Fatal("Stop did not begin closing the bootstrapping network")
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
+	gomega.NewWithT(t).Eventually(func() *activeNetwork {
+		return c.getNetwork(handler.netName)
+	}, time.Second, time.Millisecond).Should(gomega.BeNil(), "Stop did not begin closing the bootstrapping network")
 	select {
 	case <-stopDone:
 		t.Fatal("Stop returned while SyncPods was still in flight")
 	default:
 	}
 
-	close(handler.syncContinue)
+	releaseSync()
 	if err := <-registerErr; err == nil {
 		t.Fatal("expected registration canceled by Stop to fail")
 	}

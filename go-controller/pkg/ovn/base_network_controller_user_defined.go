@@ -336,18 +336,6 @@ func (bsnc *BaseUserDefinedNetworkController) releaseStaleCachedPodIPsForReplace
 	return nil
 }
 
-// GetInternalCacheEntryForUserDefinedNetwork returns the internal cache entry for this object, given an object and its type.
-// This is now used only for pods, which will get their the logical port cache entry.
-func (bsnc *BaseUserDefinedNetworkController) GetInternalCacheEntryForUserDefinedNetwork(objType reflect.Type, obj interface{}) interface{} {
-	switch objType {
-	case factory.PodType:
-		pod := obj.(*corev1.Pod)
-		return bsnc.GetPodState(pod)
-	default:
-		return nil
-	}
-}
-
 func (bsnc *BaseUserDefinedNetworkController) SyncPods(pods []*corev1.Pod) (sets.Set[apitypes.UID], error) {
 	if err := bsnc.syncPodsForUserDefinedNetwork(context.Background(), podsToInterfaces(pods)); err != nil {
 		return nil, err

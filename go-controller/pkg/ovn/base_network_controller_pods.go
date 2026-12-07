@@ -389,23 +389,20 @@ func (bnc *BaseNetworkController) shouldEnsurePodLogicalPort(pod *corev1.Pod, na
 	return !sameIPSet(portInfo.ips, podIPs)
 }
 
+// sameIPSet compares addresses, ignoring masks, duplicate entries, and nil IPNets.
 func sameIPSet(a, b []*net.IPNet) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	ips := sets.New[string]()
+	aIPs, bIPs := sets.New[string](), sets.New[string]()
 	for _, ipNet := range a {
-		if ipNet == nil {
-			continue
+		if ipNet != nil {
+			aIPs.Insert(ipNet.IP.String())
 		}
-		ips.Insert(ipNet.IP.String())
 	}
 	for _, ipNet := range b {
-		if ipNet == nil || !ips.Has(ipNet.IP.String()) {
-			return false
+		if ipNet != nil {
+			bIPs.Insert(ipNet.IP.String())
 		}
 	}
-	return true
+	return aIPs.Equal(bIPs)
 }
 
 func (bnc *BaseNetworkController) getExpectedSwitchName(pod *corev1.Pod) (string, error) {

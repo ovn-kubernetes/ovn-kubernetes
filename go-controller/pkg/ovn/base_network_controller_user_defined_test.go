@@ -185,18 +185,6 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		return fakeOVN, fakeOVN.userDefinedNetworkControllers[deleteTestNetworkName]
 	}
 
-	It("allows the retry framework to process unscheduled UDN pods", func() {
-		pod := ovntest.NewPod(deleteTestNADNamespace, deleteTestPodName, "", "")
-		retryEligibilityChecks := map[string]func(interface{}) bool{
-			"layer3":   (&Layer3UserDefinedNetworkControllerEventHandler{objType: factory.PodType}).IsResourceScheduled,
-			"layer2":   (&layer2UserDefinedNetworkControllerEventHandler{objType: factory.PodType}).IsResourceScheduled,
-			"localnet": (&LocalnetUserDefinedNetworkControllerEventHandler{objType: factory.PodType}).IsResourceScheduled,
-		}
-		for topology, isResourceScheduled := range retryEligibilityChecks {
-			Expect(isResourceScheduled(pod)).To(BeTrue(), "%s UDN handler must allow retry processing for unscheduled pods", topology)
-		}
-	})
-
 	It("only reports bootstrap pods without retained network state as empty", func() {
 		config.OVNKubernetesFeature.EnableMultiNetwork = true
 		nad := ovntest.GenerateNAD(deleteTestNetworkName, deleteTestNADName, deleteTestNADNamespace,

@@ -72,10 +72,9 @@ func (h *layer2UserDefinedNetworkControllerEventHandler) AreResourcesEqual(obj1,
 	return h.baseHandler.areResourcesEqual(h.objType, obj1, obj2)
 }
 
-// GetInternalCacheEntry returns the internal cache entry for this object, given an object and its type.
-// This is now used only for pods, which will get their the logical port cache entry.
-func (h *layer2UserDefinedNetworkControllerEventHandler) GetInternalCacheEntry(obj interface{}) interface{} {
-	return h.oc.GetInternalCacheEntryForUserDefinedNetwork(h.objType, obj)
+// GetInternalCacheEntry returns nil; these resources do not retain retry state.
+func (h *layer2UserDefinedNetworkControllerEventHandler) GetInternalCacheEntry(_ interface{}) interface{} {
+	return nil
 }
 
 // GetResourceFromInformerCache returns the latest state of the object, given an object key and its type.
@@ -108,14 +107,8 @@ func (h *layer2UserDefinedNetworkControllerEventHandler) RecordSuccessEvent(obj 
 func (h *layer2UserDefinedNetworkControllerEventHandler) RecordErrorEvent(_ interface{}, _ string, _ error) {
 }
 
-// IsResourceScheduled lets the retry framework process unscheduled UDN pods.
-// Their reconcile path performs identity-based policy cleanup without trying
-// to create an LSP. A pending replacement may never be scheduled, so a cleanup
-// failure must remain retryable without waiting for a scheduling event.
+// IsResourceScheduled delegates scheduling checks for this resource type.
 func (h *layer2UserDefinedNetworkControllerEventHandler) IsResourceScheduled(obj interface{}) bool {
-	if h.objType == factory.PodType {
-		return true
-	}
 	return h.baseHandler.isResourceScheduled(h.objType, obj)
 }
 

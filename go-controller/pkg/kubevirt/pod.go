@@ -163,7 +163,7 @@ func EnsurePodAnnotationForVM(ctx context.Context, watchFactory *factory.WatchFa
 	}
 
 	var podAnnotation *util.PodAnnotation
-	err := withLiveMigrationVMLock(pod, func() error {
+	err := WithLiveMigrationVMLock(pod, func() error {
 		var err error
 		podAnnotation, err = ensurePodAnnotationForVMLocked(ctx, watchFactory, kube, pod, nadKey)
 		return err
@@ -207,7 +207,12 @@ func ensurePodAnnotationForVMLocked(ctx context.Context, watchFactory *factory.W
 	return podAnnotation, nil
 }
 
-func withLiveMigrationVMLock(pod *corev1.Pod, fn func() error) error {
+// WithLiveMigrationVMLock serializes changes to state shared by a VM's launcher
+// pods. Non-migratable pods run fn without taking a VM lock.
+func WithLiveMigrationVMLock(pod *corev1.Pod, fn func() error) error {
+	if !IsPodLiveMigratable(pod) {
+		return fn()
+	}
 	vmDescription, err := NewVMDescriptionFromPod(pod)
 	if err != nil {
 		return err
@@ -414,7 +419,7 @@ func CleanUpLiveMigratablePod(nbClient libovsdbclient.Client, watchFactory *fact
 		return nil
 	}
 
-	return withLiveMigrationVMLock(pod, func() error {
+	return WithLiveMigrationVMLock(pod, func() error {
 		if err := DeleteDHCPOptions(nbClient, pod); err != nil {
 			return err
 		}
@@ -425,11 +430,10 @@ func CleanUpLiveMigratablePod(nbClient libovsdbclient.Client, watchFactory *fact
 	})
 }
 
-// IsFailedLiveMigrationTarget returns true when pod is a terminal target pod
-// of a failed live migration. A newer migration attempt does not change the
-// identity of an older failed target, so classify the supplied pod relative to
-// its older, still-running VM siblings instead of only considering the newest
-// pod returned by DiscoverLiveMigrationStatus.
+// IsFailedLiveMigrationTarget reports whether a terminal migration target's
+// node-local resources can be cleaned up while an older VM pod is still active.
+// A newer live target on the same node can reuse its SNAT and routes, so those
+// resources must remain until that target is cleaned up.
 func IsFailedLiveMigrationTarget(podLister listersv1.PodLister, pod *corev1.Pod) (bool, error) {
 	if !IsPodLiveMigratable(pod) || !util.PodCompleted(pod) {
 		return false, nil
@@ -447,15 +451,20 @@ func IsFailedLiveMigrationTarget(podLister listersv1.PodLister, pod *corev1.Pod)
 		return false, err
 	}
 
+	failedTarget := false
 	for _, vmPod := range vmPods {
-		if samePod(vmPod, pod) {
+		if samePod(vmPod, pod) || util.PodCompleted(vmPod) {
 			continue
 		}
-		if !util.PodCompleted(vmPod) && vmPod.CreationTimestamp.Time.Before(pod.CreationTimestamp.Time) {
-			return true, nil
+		if pod.Spec.NodeName != "" && vmPod.Spec.NodeName == pod.Spec.NodeName &&
+			vmPod.CreationTimestamp.After(pod.CreationTimestamp.Time) {
+			return false, nil
+		}
+		if vmPod.CreationTimestamp.Time.Before(pod.CreationTimestamp.Time) {
+			failedTarget = true
 		}
 	}
-	return false, nil
+	return failedTarget, nil
 }
 
 // CleanUpFailedLiveMigrationTargetPod removes local OVN state created for a
@@ -506,7 +515,16 @@ func CleanUpFailedLiveMigrationTargetPod(nbClient libovsdbclient.Client, watchFa
 		}
 	}
 
-	return withLiveMigrationVMLock(pod, func() error {
+	return WithLiveMigrationVMLock(pod, func() error {
+		// A newer migration may have reused this node while cleanup waited
+		// for route setup to release the VM lock.
+		failedTarget, err := IsFailedLiveMigrationTarget(watchFactory.PodCoreInformer().Lister(), pod)
+		if err != nil {
+			return err
+		}
+		if !failedTarget {
+			return nil
+		}
 		routePredicate := func(item *nbdb.LogicalRouterStaticRoute) bool {
 			return item.ExternalIDs[OvnZoneExternalIDKey] == zone &&
 				externalIDsContainsVM(item.ExternalIDs, ptr.To(vmDescription.Key())) &&

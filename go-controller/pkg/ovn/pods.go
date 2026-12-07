@@ -170,20 +170,29 @@ func (oc *DefaultNetworkController) deleteLogicalPort(pod *corev1.Pod, portInfo 
 		return nil
 	}
 
-	canCleanup, err := oc.canCleanupPodIPResources(pod, pInfo.logicalSwitch, pInfo.ips)
-	if err != nil {
-		return fmt.Errorf("cannot determine if IP resources can be cleaned up for pod %s: %w", podDesc, err)
-	}
-	failedMigrationTarget, err := kubevirt.IsFailedLiveMigrationTarget(oc.watchFactory.PodCoreInformer().Lister(), pod)
+	var canCleanup, cleanupPodNetworkState bool
+	// A newer target on this node can reuse the same SNAT. Keep the ownership
+	// check and deletion serialized with its SNAT setup transaction.
+	err = kubevirt.WithLiveMigrationVMLock(pod, func() error {
+		var err error
+		canCleanup, err = oc.canCleanupPodIPResources(pod, pInfo.logicalSwitch, pInfo.ips)
+		if err != nil {
+			return fmt.Errorf("cannot determine if IP resources can be cleaned up for pod %s: %w", podDesc, err)
+		}
+		failedMigrationTarget, err := kubevirt.IsFailedLiveMigrationTarget(oc.watchFactory.PodCoreInformer().Lister(), pod)
+		if err != nil {
+			return err
+		}
+		cleanupPodNetworkState = canCleanup || failedMigrationTarget
+		if config.Gateway.DisableSNATMultipleGWs && cleanupPodNetworkState {
+			if err := oc.deletePodSNAT(pInfo.logicalSwitch, []*net.IPNet{}, pInfo.ips); err != nil {
+				return fmt.Errorf("cannot delete GR SNAT for pod %s: %w", podDesc, err)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return err
-	}
-	cleanupPodNetworkState := canCleanup || failedMigrationTarget
-
-	if config.Gateway.DisableSNATMultipleGWs && cleanupPodNetworkState {
-		if err := oc.deletePodSNAT(pInfo.logicalSwitch, []*net.IPNet{}, pInfo.ips); err != nil {
-			return fmt.Errorf("cannot delete GR SNAT for pod %s: %w", podDesc, err)
-		}
 	}
 
 	if cleanupPodNetworkState {
@@ -318,26 +327,34 @@ func (oc *DefaultNetworkController) addLogicalPortWithAnnotation(ctx context.Con
 		return nil, false, err
 	}
 
-	if config.Gateway.DisableSNATMultipleGWs {
-		// Add NAT rules to pods if disable SNAT is set. External gateway routes
-		// (and the associated per-pod SNAT removal) are programmed by the
-		// AdminPolicyBasedExternalRoute controller.
-		snatOps, err := oc.AddPodSNATOps(pod.Spec.NodeName, podAnnotation.IPs)
-		if err != nil {
-			return nil, false, err
+	// Build and commit VM SNATs under the same lock as failed-target cleanup.
+	// Annotation allocation above takes this lock separately, before this step.
+	err = kubevirt.WithLiveMigrationVMLock(pod, func() error {
+		if config.Gateway.DisableSNATMultipleGWs {
+			// External gateway routes and their per-pod SNAT removal are managed
+			// by the AdminPolicyBasedExternalRoute controller.
+			snatOps, err := oc.AddPodSNATOps(pod.Spec.NodeName, podAnnotation.IPs)
+			if err != nil {
+				return err
+			}
+			ops = append(ops, snatOps...)
 		}
-		ops = append(ops, snatOps...)
-	}
 
-	recordOps, txOkCallBack, _, err := oc.AddConfigDurationRecord("pod", pod.Namespace, pod.Name)
-	if err != nil {
-		klog.Errorf("Config duration recorder: %v", err)
-	}
-	ops = append(ops, recordOps...)
+		recordOps, txOkCallBack, _, err := oc.AddConfigDurationRecord("pod", pod.Namespace, pod.Name)
+		if err != nil {
+			klog.Errorf("Config duration recorder: %v", err)
+		}
+		ops = append(ops, recordOps...)
 
-	transactStart := time.Now()
-	policyReconciled, err = oc.transactPodLogicalPort(pod, nadKey, switchName, lsp, podAnnotation, ops)
-	libovsdbExecuteTime = time.Since(transactStart)
+		transactStart := time.Now()
+		policyReconciled, err = oc.transactPodLogicalPort(pod, nadKey, switchName, lsp, podAnnotation, ops)
+		libovsdbExecuteTime = time.Since(transactStart)
+		if err != nil {
+			return err
+		}
+		txOkCallBack()
+		return nil
+	})
 	if err != nil {
 		return nil, false, err
 	}
@@ -345,7 +362,6 @@ func (oc *DefaultNetworkController) addLogicalPortWithAnnotation(ctx context.Con
 		// Setup and retries commit fail-closed ACLs just like updates.
 		oc.recordPodErrorEvent(pod, openPortsErr)
 	}
-	txOkCallBack()
 	oc.podRecorder.AddLSP(pod.UID, oc.GetNetInfo())
 
 	if oc.onLogicalPortCacheAdd != nil {

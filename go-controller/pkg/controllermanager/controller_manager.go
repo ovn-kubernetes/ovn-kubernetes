@@ -291,7 +291,6 @@ func NewControllerManager(nodeName string, ovnClient *util.OVNClientset, wf *fac
 		}
 	}
 	cm.nodeController = nodecontroller.NewNodeController(cm.watchFactory, cm.networkManager.Interface(), cm.nodeName)
-	cm.podController = podcontroller.NewPodController(cm.watchFactory)
 
 	if util.IsRouteAdvertisementsEnabled() {
 		if util.IsUplinkEnabled() {
@@ -381,8 +380,9 @@ func (cm *ControllerManager) Start(ctx context.Context) error {
 	klog.Info("Starting the ovnkube controller")
 	config.Layer2UsesTransitRouter = true
 
-	// Configure metrics early so workqueue provider is set before any workqueues are created
+	// Install the workqueue metrics provider before creating the shared pod queue.
 	cm.configureMetrics(cm.stopChan)
+	cm.podController = podcontroller.NewPodController(cm.watchFactory)
 
 	err := cm.watchFactory.Start()
 	if err != nil {

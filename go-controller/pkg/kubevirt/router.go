@@ -66,7 +66,7 @@ func DeleteRoutingForMigratedPod(nbClient libovsdbclient.Client, pod *corev1.Pod
 // when the migration target is ready.
 func EnsureDefaultNetworkForLocalMigratablePod(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client,
 	lsManager *logicalswitchmanager.LogicalSwitchManager, pod *corev1.Pod, podAnnotation *util.PodAnnotation, clusterSubnets []config.CIDRNetworkEntry) error {
-	return withLiveMigrationVMLock(pod, func() error {
+	return WithLiveMigrationVMLock(pod, func() error {
 		if err := ensureLocalZonePodAddressesToNodeRoute(watchFactory, nbClient, lsManager, pod, podAnnotation, types.DefaultNetworkName, clusterSubnets); err != nil {
 			return fmt.Errorf("failed ensuring local-zone migration routes for pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
@@ -183,7 +183,7 @@ func reconcileIPv4GatewayForMigratablePod(watchFactory *factory.WatchFactory, po
 //   - A dst-ip with live migrated pod ip as prefix and nexthop the pod's
 //     current node transit switch port.
 func EnsureRemoteZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod) error {
-	return withLiveMigrationVMLock(pod, func() error {
+	return WithLiveMigrationVMLock(pod, func() error {
 		return ensureRemoteZonePodAddressesToNodeRouteLocked(watchFactory, nbClient, pod)
 	})
 }
