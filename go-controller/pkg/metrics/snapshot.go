@@ -37,6 +37,25 @@ func newSnapshotCollector(namespace, component string) *snapshotCollector {
 	}
 }
 
+// newCollectionDuration returns the histogram that records how long one
+// collection of a component's metrics took.
+func newCollectionDuration(namespace, subsystem, component string) prometheus.Histogram {
+	return prometheus.NewHistogram(prometheus.HistogramOpts{
+		Namespace: namespace,
+		Subsystem: subsystem,
+		Name:      "metrics_collection_duration_seconds",
+		Help:      "The time it took to collect the " + component + " metrics in one collection cycle.",
+		Buckets:   []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60},
+	})
+}
+
+// timeCollection runs update and records how long it took.
+func timeCollection(duration prometheus.Histogram, update func()) {
+	start := time.Now()
+	update()
+	duration.Observe(time.Since(start).Seconds())
+}
+
 func (c *snapshotCollector) Register(collector prometheus.Collector) error {
 	c.sources = append(c.sources, collector)
 	return nil

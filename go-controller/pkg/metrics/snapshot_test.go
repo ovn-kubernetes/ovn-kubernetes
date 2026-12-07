@@ -21,6 +21,7 @@ var _ = ginkgo.Describe("snapshotCollector", func() {
 	)
 
 	const timestampName = "test_metrics_last_collection_timestamp_seconds"
+	const durationName = "test_group_metrics_collection_duration_seconds"
 
 	// scrapeAll returns the value of every series in the registry, keyed by the
 	// metric name followed by its label values.
@@ -49,6 +50,20 @@ var _ = ginkgo.Describe("snapshotCollector", func() {
 		values := scrapeAll()
 		delete(values, timestampName)
 		return values
+	}
+
+	// scrapeDuration returns the number of collections recorded in the duration
+	// histogram and the sum of their durations.
+	scrapeDuration := func() (uint64, float64) {
+		families, err := registry.Gather()
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		for _, family := range families {
+			if family.GetName() == durationName {
+				histogram := family.GetMetric()[0].GetHistogram()
+				return histogram.GetSampleCount(), histogram.GetSampleSum()
+			}
+		}
+		return 0, 0
 	}
 
 	ginkgo.BeforeEach(func() {
@@ -81,6 +96,32 @@ var _ = ginkgo.Describe("snapshotCollector", func() {
 		time.Sleep(time.Millisecond)
 		snapshot.refresh()
 		gomega.Expect(scrapeAll()[timestampName]).To(gomega.BeNumerically(">", first))
+	})
+
+	ginkgo.It("publishes a collection duration with the values of the same collection", func() {
+		const updateTime = 20 * time.Millisecond
+		duration := newCollectionDuration("test", "group", "test")
+		snapshot.MustRegister(duration)
+
+		timeCollection(duration, func() {
+			ports.Set(2)
+			time.Sleep(updateTime)
+		})
+		// Nothing is visible until the snapshot is refreshed.
+		count, _ := scrapeDuration()
+		gomega.Expect(count).To(gomega.BeZero())
+
+		snapshot.refresh()
+		count, sum := scrapeDuration()
+		gomega.Expect(count).To(gomega.Equal(uint64(1)))
+		gomega.Expect(sum).To(gomega.BeNumerically(">=", updateTime.Seconds()))
+		gomega.Expect(scrapeAll()).To(gomega.HaveKeyWithValue("test_ports", float64(2)))
+
+		timeCollection(duration, func() { time.Sleep(updateTime) })
+		snapshot.refresh()
+		count, sum = scrapeDuration()
+		gomega.Expect(count).To(gomega.Equal(uint64(2)))
+		gomega.Expect(sum).To(gomega.BeNumerically(">=", 2*updateTime.Seconds()))
 	})
 
 	ginkgo.It("exposes the values of the wrapped collectors after a refresh", func() {

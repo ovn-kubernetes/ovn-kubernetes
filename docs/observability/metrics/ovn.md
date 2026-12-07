@@ -29,6 +29,7 @@ All metrics in this section are rooted at `ovn_db_`.
 | Name | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `build_info` | Gauge | `version`, `nb_schema_version`, `sb_schema_version` | ovsdb-server and OVN schema version information. The value is always `1`. |
+| `metrics_collection_duration_seconds` | Histogram | None | Time one collection cycle took to collect the `ovn_db_*` metrics. Use it to see the collection overhead and to find slow collections, see [OVN and OVS metric collection](../metrics.md#ovn-and-ovs-metric-collection). |
 | `jsonrpc_server_sessions` | Gauge | `db_name` | Active JSON-RPC server sessions. |
 | `ovsdb_monitors` | Gauge | `db_name` | OVSDB monitors running on the server. |
 | `db_size_bytes` | Gauge | `db_name` | Size of the database file. |
@@ -43,6 +44,7 @@ All metrics in this section are rooted at `ovn_controller_`.
 | Name | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `build_info` | Gauge | `version`, `ovs_lib_version` | OVN and Open vSwitch library version information. The value is always `1`. |
+| `metrics_collection_duration_seconds` | Histogram | None | Time one collection cycle took to collect the `ovn_controller_*` metrics. Use it to see the collection overhead and to find slow collections, see [OVN and OVS metric collection](../metrics.md#ovn-and-ovs-metric-collection). |
 | `southbound_database_connected` | Gauge | None | Whether ovn-controller is connected to the southbound database: `1` for connected and `0` otherwise. |
 | `remote_probe_interval_seconds` | Gauge | None | Inactivity probe interval for the southbound database connection. |
 | `openflow_probe_interval_seconds` | Gauge | None | Inactivity probe interval for the integration bridge OpenFlow connection. |
@@ -123,6 +125,7 @@ parsed.
 | Name | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `build_info` | Gauge | `version`, `ovs_lib_version` | OVN and Open vSwitch library version information. The value is always `1`. |
+| `metrics_collection_duration_seconds` | Histogram | None | Time one collection cycle took to collect the `ovn_northd_*` metrics. Use it to see the collection overhead and to find slow collections, see [OVN and OVS metric collection](../metrics.md#ovn-and-ovs-metric-collection). |
 | `status` | Gauge | None | Instance status: `0` standby, `1` active, `2` paused, and `-1` unknown. |
 | `nb_connection_status` | Gauge | None | Northbound connection: `0` disconnected, `1` connected, and `-1` unknown. |
 | `sb_connection_status` | Gauge | None | Southbound connection: `0` disconnected, `1` connected, and `-1` unknown. |

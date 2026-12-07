@@ -57,6 +57,14 @@ Other consequences:
   of the Open vSwitch group and of the OVN group were taken. Each timestamp is
   part of its snapshot, so it always belongs to the values returned by the
   same scrape.
+- `ovs_metrics_collection_duration_seconds`,
+  `ovn_db_metrics_collection_duration_seconds`,
+  `ovn_controller_metrics_collection_duration_seconds` and
+  `ovn_northd_metrics_collection_duration_seconds` are histograms of how long
+  the collection of each component took. The three OVN durations are measured
+  separately, although their values are published in one snapshot. Like the
+  timestamp, the duration of a collection is published in the snapshot that
+  it produced.
 - These metrics are absent until the first collection completes.
 - If a command fails or times out, its metrics keep the values from the
   previous cycle, while the rest of the group is updated.
@@ -79,10 +87,29 @@ An age that keeps growing beyond a few collection intervals means that
 collection no longer completes. A single command that fails or times out does
 not stop the timestamp, because the cycle still completes.
 
+### Checking how long collection takes
+
+The duration histograms show the overhead of collection and reveal slow
+collections, for example when a daemon answers slowly or a command runs into
+its timeout. There is one histogram per component, so a slow daemon can be
+told apart from the others. The 99th percentile of the collection time over
+the last hour is:
+
+```promql
+histogram_quantile(0.99, rate(ovs_metrics_collection_duration_seconds_bucket[1h]))
+histogram_quantile(0.99, rate(ovn_db_metrics_collection_duration_seconds_bucket[1h]))
+histogram_quantile(0.99, rate(ovn_controller_metrics_collection_duration_seconds_bucket[1h]))
+histogram_quantile(0.99, rate(ovn_northd_metrics_collection_duration_seconds_bucket[1h]))
+```
+
+A collection that takes longer than the collection interval delays the next
+one, so the exported values are refreshed less often than configured.
+
 ## Change log
 This list is to help notify if there are additions, changes or removals to metrics. Latest changes are at the top of this list.
 
 - Publish the `ovs_*` metrics as one snapshot, and the `ovn_db_*`, `ovn_controller_*` and `ovn_northd_*` metrics as another, at the end of their collection, see [OVN and OVS metric collection](#ovn-and-ovs-metric-collection). These metrics are absent until the first collection completes
+- Add the `ovs_metrics_collection_duration_seconds`, `ovn_db_metrics_collection_duration_seconds`, `ovn_controller_metrics_collection_duration_seconds` and `ovn_northd_metrics_collection_duration_seconds` histograms, the time one collection of the metrics of each component took
 - Add `ovs_metrics_last_collection_timestamp_seconds` and `ovn_metrics_last_collection_timestamp_seconds`, the time the last collection of OVS metrics and of OVN metrics completed, exported when the corresponding metric groups are enabled
 
 - Change the `workqueue_queue_duration_seconds` and `workqueue_work_duration_seconds` histogram buckets of both `ovnkube_clustermanager_workqueue_*` and `ovnkube_controller_workqueue_*` from six base-10 buckets spanning 10ms to 1000s to twenty base-2 buckets spanning 1ms to ~524s. Queries that read the `_bucket` series by `le` must use the new boundaries
