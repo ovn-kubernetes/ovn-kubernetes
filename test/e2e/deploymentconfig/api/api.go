@@ -19,6 +19,8 @@ const (
 	// NetworkSegmentationConfig indicates whether user defined network segmentation is enabled.
 	// The UDN CRDs are always installed, so their presence cannot be used to detect it.
 	NetworkSegmentationConfig Config = "NetworkSegmentation"
+	// NoOverlay indicates whether the default network runs without an overlay
+	NoOverlay Config = "NoOverlay"
 )
 
 type ImageID int

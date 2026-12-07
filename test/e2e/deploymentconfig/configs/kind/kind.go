@@ -111,6 +111,8 @@ func (k *kind) IsConfigurationEnabled(config api.Config) bool {
 		return os.Getenv("OVN_OBSERV_ENABLE") == "true"
 	case api.NetworkSegmentationConfig:
 		return os.Getenv("ENABLE_NETWORK_SEGMENTATION") == "true"
+	case api.NoOverlay:
+		return os.Getenv("ENABLE_NO_OVERLAY") == "true"
 	default:
 		return false
 	}
