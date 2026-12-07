@@ -608,6 +608,22 @@ func ServiceTypeHasNodePort(service *corev1.Service) bool {
 		(service.Spec.Type == corev1.ServiceTypeLoadBalancer && LoadBalancerServiceHasNodePortAllocation(service))
 }
 
+// ServicePortHasNodePort tells whether the service exposes the port as a
+// NodePort: the nodePort is set and the service is of type NodePort or
+// LoadBalancer. A LoadBalancer service with allocateLoadBalancerNodePorts set
+// to false still exposes the NodePorts that it already had and the ones that
+// the user requests. An ExternalName service can carry a nodePort value too,
+// but it does not expose it.
+func ServicePortHasNodePort(service *corev1.Service, svcPort *corev1.ServicePort) bool {
+	return svcPort.NodePort > 0 && ServiceExposesNodePorts(service)
+}
+
+// ServiceExposesNodePorts tells whether the service is of a type that exposes
+// the nodePort values of its ports: NodePort or LoadBalancer.
+func ServiceExposesNodePorts(service *corev1.Service) bool {
+	return service.Spec.Type == corev1.ServiceTypeNodePort || service.Spec.Type == corev1.ServiceTypeLoadBalancer
+}
+
 // ServiceTypeHasLoadBalancer checks if the service has an associated LoadBalancer or not
 func ServiceTypeHasLoadBalancer(service *corev1.Service) bool {
 	return service.Spec.Type == corev1.ServiceTypeLoadBalancer

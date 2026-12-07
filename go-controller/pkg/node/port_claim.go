@@ -161,7 +161,11 @@ func (p *portClaimWatcher) AddService(_ context.Context, svc *corev1.Service) er
 }
 
 func (p *portClaimWatcher) UpdateService(_ context.Context, old, new *corev1.Service) error {
-	if reflect.DeepEqual(old.Spec.ExternalIPs, new.Spec.ExternalIPs) && reflect.DeepEqual(old.Spec.Ports, new.Spec.Ports) {
+	// The claims depend on the external IPs, on the ports and on whether the
+	// service type exposes the nodePort of its ports: an ExternalName service
+	// that becomes a NodePort service can keep the same ports.
+	if reflect.DeepEqual(old.Spec.ExternalIPs, new.Spec.ExternalIPs) && reflect.DeepEqual(old.Spec.Ports, new.Spec.Ports) &&
+		util.ServiceExposesNodePorts(old) == util.ServiceExposesNodePorts(new) {
 		return nil
 	}
 	var errors, raw_errors []error
@@ -192,12 +196,12 @@ func (p *portClaimWatcher) SyncServices(_ context.Context, _ []interface{}) erro
 
 func handleService(svc *corev1.Service, handler handler) []error {
 	errors := []error{}
-	if !util.ServiceTypeHasNodePort(svc) && len(svc.Spec.ExternalIPs) == 0 {
+	if !util.ServiceExposesNodePorts(svc) && len(svc.Spec.ExternalIPs) == 0 {
 		return errors
 	}
 
 	for _, svcPort := range svc.Spec.Ports {
-		if util.ServiceTypeHasNodePort(svc) {
+		if util.ServicePortHasNodePort(svc, &svcPort) {
 			klog.V(5).Infof("Handle NodePort service %s port %d", svc.Name, svcPort.NodePort)
 			if err := handlePort(getDescription(svcPort.Name, svc, true), svc, "", svcPort.NodePort, svcPort.Protocol, handler); err != nil {
 				errors = append(errors, err)
