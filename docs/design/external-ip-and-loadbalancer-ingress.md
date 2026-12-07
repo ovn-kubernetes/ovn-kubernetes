@@ -36,6 +36,7 @@ A NodePort or an External IP port of a service must not be taken by another proc
 
 * A NodePort is claimed on all the node addresses for as long as the port of a `NodePort` or `LoadBalancer` service has a `nodePort`. A `LoadBalancer` service with `allocateLoadBalancerNodePorts: false` keeps the claims of the node ports that are still in its spec, and releases the claim of a port once its `nodePort` is removed.
 * An External IP port is claimed on the External IP, and only on the nodes that had that IP among their addresses when ovnkube-node started. An External IP that is added to a node later is not claimed until ovnkube-node restarts.
+* An External IP port with the same number and protocol as a NodePort of the same service is not claimed: the NodePort claim, which is on all the node addresses, already covers it, and the same port cannot be opened twice. This holds also when the NodePort claim itself fails.
 * Only TCP and UDP ports are claimed.
 
 Claims are released when the service is deleted. When a port cannot be claimed, because another process on the node is already using it, a `PortClaim` warning event is emitted for the service.
