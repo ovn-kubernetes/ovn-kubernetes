@@ -1308,7 +1308,7 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 		},
 		{
 			// on networks with ID allocation, expect allocated ID
-			name:              "expect ID allocation",
+			name:               "expect ID allocation",
 			tunnelIDAllocation: true,
 			args: args{
 				idAllocator: &idAllocatorStub{
