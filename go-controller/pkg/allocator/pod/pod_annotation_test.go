@@ -84,11 +84,21 @@ type persistentIPsStub struct {
 	datastore map[string]ipamclaimsapi.IPAMClaim
 	// deleteOnReconcile simulates a claim deleted while its IPs are allocated
 	deleteOnReconcile bool
+	// replaceOnReconcile simulates a claim deleted and created again with the
+	// same name while its IPs are allocated
+	replaceOnReconcile bool
 }
 
 func (c *persistentIPsStub) Reconcile(_ context.Context, _ *ipamclaimsapi.IPAMClaim, newIPAMClaim *ipamclaimsapi.IPAMClaim, _ persistentips.IPReleaser) error {
 	if c.deleteOnReconcile {
 		delete(c.datastore, ipamClaimKey(newIPAMClaim.Namespace, newIPAMClaim.Name))
+		return nil
+	}
+	if c.replaceOnReconcile {
+		replacement := newIPAMClaim.DeepCopy()
+		replacement.UID = "replacement-claim-uid"
+		replacement.Status = ipamclaimsapi.IPAMClaimStatus{}
+		c.datastore[ipamClaimKey(newIPAMClaim.Namespace, newIPAMClaim.Name)] = *replacement
 		return nil
 	}
 	c.datastore[ipamClaimKey(newIPAMClaim.Namespace, newIPAMClaim.Name)] = *newIPAMClaim
@@ -337,7 +347,7 @@ func TestInitializeMACRegistryReservesPendingPodMAC(t *testing.T) {
 		NetConf: cnitypes.NetConf{Name: "network"}, Topology: types.Layer2Topology,
 		Subnets: "192.168.0.0/24", Role: types.NetworkRolePrimary, NADName: nadKey,
 	})
-	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create network info")
 	mutableNetInfo := util.NewMutableNetInfo(netInfo)
 	mutableNetInfo.SetNADs(nadKey)
 
@@ -345,21 +355,22 @@ func TestInitializeMACRegistryReservesPendingPodMAC(t *testing.T) {
 	podMAC := util.IPAddrToHWAddr(ips[0].IP)
 	podAnnotations, err := util.MarshalPodAnnotation(nil,
 		&util.PodAnnotation{IPs: ips, MAC: podMAC, Role: types.NetworkRolePrimary}, nadKey)
-	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to marshal pod annotation")
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "namespace", Annotations: podAnnotations},
 		Spec:       corev1.PodSpec{NodeName: "node"},
 		Status:     corev1.PodStatus{Phase: corev1.PodPending},
 	}
 	podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	g.Expect(podIndexer.Add(pod)).To(gomega.Succeed())
+	g.Expect(podIndexer.Add(pod)).To(gomega.Succeed(), "failed to add pod to the indexer")
 
 	macRegistry := mac.NewManager()
 	allocator := NewPodAnnotationAllocator(mutableNetInfo, corelisters.NewPodLister(podIndexer), nil, nil,
 		WithMACRegistry(macRegistry))
-	g.Expect(allocator.InitializeMACRegistry()).To(gomega.Succeed())
+	g.Expect(allocator.InitializeMACRegistry()).To(gomega.Succeed(), "failed to initialize MAC registry")
 
-	g.Expect(macRegistry.Reserve("namespace/other", podMAC)).To(gomega.MatchError(mac.ErrReserveMACConflict))
+	g.Expect(macRegistry.Reserve("namespace/other", podMAC)).To(gomega.MatchError(mac.ErrReserveMACConflict),
+		"pending pod MAC should already be reserved")
 }
 
 func Test_allocatePodAnnotationWithRollback(t *testing.T) {
@@ -390,13 +401,14 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 	}
 
 	type args struct {
-		ipAllocator  subnet.IPAllocator
-		idAllocator  id.NamedAllocator
-		macRegistry  *macRegistryStub
-		network      *nadapi.NetworkSelectionElement
-		ipamClaim    *ipamclaimsapi.IPAMClaim
-		claimDeleted bool
-		reallocate   bool
+		ipAllocator   subnet.IPAllocator
+		idAllocator   id.NamedAllocator
+		macRegistry   *macRegistryStub
+		network       *nadapi.NetworkSelectionElement
+		ipamClaim     *ipamclaimsapi.IPAMClaim
+		claimDeleted  bool
+		claimReplaced bool
+		reallocate    bool
 	}
 	tests := []struct {
 		name                            string
@@ -1266,8 +1278,37 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			wantReleasedIPsOnRollback: ovntest.MustParseIPNets("192.168.0.200/24"),
 		},
 		{
+			// a claim replaced during the allocation by one with the same name
+			// no longer holds the IPs, expect rollback to release them
+			name:                   "IPAM persistent IPs, IPAMClaim replaced during allocation",
+			ipam:                   true,
+			persistentIPAllocation: true,
+			args: args{
+				network: &nadapi.NetworkSelectionElement{
+					IPAMClaimReference: "my-ipam-claim",
+				},
+				ipamClaim: &ipamclaimsapi.IPAMClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "my-ipam-claim",
+					},
+					Status: ipamclaimsapi.IPAMClaimStatus{
+						IPs: []string{"192.168.0.200/24"},
+					},
+				},
+				claimReplaced: true,
+				ipAllocator:   &ipAllocatorStub{},
+			},
+			wantUpdatedPod: true,
+			wantPodAnnotation: &util.PodAnnotation{
+				IPs:      ovntest.MustParseIPNets("192.168.0.200/24"),
+				MAC:      util.IPAddrToHWAddr(ovntest.MustParseIPNets("192.168.0.200/24")[0].IP),
+				TunnelID: 100,
+			},
+			wantReleasedIPsOnRollback: ovntest.MustParseIPNets("192.168.0.200/24"),
+		},
+		{
 			// on networks with ID allocation, expect allocated ID
-			name:               "expect ID allocation",
+			name:              "expect ID allocation",
 			tunnelIDAllocation: true,
 			args: args{
 				idAllocator: &idAllocatorStub{
@@ -1481,8 +1522,9 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			}
 
 			claimsReconciler = &persistentIPsStub{
-				datastore:         dummyDatastore,
-				deleteOnReconcile: tt.args.claimDeleted,
+				datastore:          dummyDatastore,
+				deleteOnReconcile:  tt.args.claimDeleted,
+				replaceOnReconcile: tt.args.claimReplaced,
 			}
 
 			pod, podAnnotation, rollback, err := allocatePodAnnotationWithRollback(
