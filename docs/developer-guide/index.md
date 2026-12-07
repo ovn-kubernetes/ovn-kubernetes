@@ -52,6 +52,14 @@ Building and publishing ovnkube container images.
 
 Writing and previewing documentation for the OVN-Kubernetes website.
 
+**[Testing Guide](testing.md)**
+
+Add or change end-to-end tests, and the CI lanes that run them.
+
+**[Testing Reference](testing-reference.md)**
+
+All CI lanes, test suites and cluster settings.
+
 **[Local Testing Guide](local_testing_guide.md)**
 
 Run unit and end-to-end tests locally using KinD clusters.

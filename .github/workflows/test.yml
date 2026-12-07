@@ -622,6 +622,9 @@ jobs:
     - name: Test the lane tool
       run: go -C test/lane test ./...
 
+    - name: Check the generated documentation
+      run: make -C test verify-reference
+
     - name: Check the specs of every lane
       run: make -C test check-lanes
 

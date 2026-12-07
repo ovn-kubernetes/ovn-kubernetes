@@ -566,3 +566,22 @@ func TestCallersImage(t *testing.T) {
 		}
 	}
 }
+
+func TestReference(t *testing.T) {
+	var out bytes.Buffer
+	mustLoad(t).printReference(&out)
+	for _, want := range []string{
+		"### CI job e2e\n\n2 lanes in 3 jobs.",
+		"| `split` | local | ipv6 | `workers=3`, `second-bridge` | a: `all/a`<br>b: `all/b`, `upstream` |",
+		"| `whole` | local | ipv6 | `workers=3`, `second-bridge` | `netseg`, `upstream` |",
+		"| `netseg` | `Feature:NetworkSegmentation \\|\\| Feature:Uplink` | `Feature:NetworkSegmentation` | 3 | 50 |",
+		"| `named` | 2 names |",
+		"| `upstream` | `make upstream` |  |  | 20 |",
+		"- `Feature:NetworkSegmentation`, unless the spec also has `Feature:RouteAdvertisements`",
+		"| `multi-pod-subnet` | `true`, `false` | `true` | `MULTI_POD_SUBNET` |",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the reference lacks %q", want)
+		}
+	}
+}

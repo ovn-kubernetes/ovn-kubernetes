@@ -147,6 +147,18 @@ find-lanes:
 check-lanes:
 	@$(LANE_TOOL) check
 
+# The tables of the lanes, suites and settings in the documentation.
+REFERENCE = ../docs/developer-guide/testing-reference.md
+
+.PHONY: update-reference
+update-reference:
+	$(LANE_TOOL) reference > $(REFERENCE)
+
+.PHONY: verify-reference
+verify-reference:
+	@$(LANE_TOOL) reference | diff -u $(REFERENCE) - || \
+		{ echo "$(REFERENCE) is out of date: run make -C test update-reference" >&2; exit 1; }
+
 # Compare the specs that ran in CI with test/uncovered.yaml. REPORTS is a
 # directory with the e2e-reports-* artifacts of a run.
 .PHONY: check-coverage

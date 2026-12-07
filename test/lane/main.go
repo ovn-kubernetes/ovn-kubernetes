@@ -24,6 +24,7 @@ import (
 const usage = `Usage: lane <command> [argument]
 
   lanes               list the lanes
+  reference           print docs/developer-guide/testing-reference.md
   matrix <ci-job>     print the matrix of a CI job as JSON: e2e, upgrade,
                       dualstack-conversion or performance
   env <lane>[/<job>]  print the environment of a lane, as NAME=value lines
@@ -61,7 +62,7 @@ func execute(ctx context.Context, args []string, out io.Writer) error {
 	}
 	command, args := args[0], args[1:]
 	takesArg := map[string]bool{
-		"lanes": false, "check": false, "matrix": true,
+		"lanes": false, "check": false, "reference": false, "matrix": true,
 		"env": true, "specs": true, "run": true, "test": true, "suite": true, "coverage": true, "which": true,
 	}
 	needsArg, ok := takesArg[command]
@@ -85,6 +86,9 @@ func execute(ctx context.Context, args []string, out io.Writer) error {
 		for _, l := range c.lanes {
 			fmt.Fprintln(out, l.name)
 		}
+		return nil
+	case "reference":
+		c.printReference(out)
 		return nil
 	case "matrix":
 		if !slices.Contains(ciJobs, args[0]) {

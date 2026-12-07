@@ -137,6 +137,8 @@ nav:
       - Coding Guide: developer-guide/developer.md
       - OVN-Kubernetes Container Images: developer-guide/image-build.md
       - Documentation Guide: developer-guide/documentation.md
+      - Testing Guide: developer-guide/testing.md
+      - Testing Reference: developer-guide/testing-reference.md
       - Local Testing Guide: developer-guide/local_testing_guide.md
       - CI Testing Guide: ci/ci.md
       - Debugging: developer-guide/debugging.md
