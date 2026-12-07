@@ -35,12 +35,15 @@ const usage = `Usage: lane <command> [argument]
   check               check all profiles and suites, that each lane selects specs,
                       and that each split runs every spec of its lane once
   which <regexp>      print the lanes and jobs that select the matching specs
+  coverage <directory>
+                      compare the specs that ran in CI, from the e2e-reports-*
+                      artifacts of a run, with test/uncovered.yaml
   suite <suite>[/<part>]
                       print what a suite selects, for test/scripts/e2e-cp.sh
 
 run, test and specs take SUITE, one suite of the lane, and WHAT, a Ginkgo focus,
 from the environment. test also takes STAGE, which keeps the reports of several
-runs of a lane apart.
+runs of a lane apart. With ALL_PASSED=true, coverage fails when a report is missing.
 `
 
 func main() {
@@ -59,7 +62,7 @@ func execute(ctx context.Context, args []string, out io.Writer) error {
 	command, args := args[0], args[1:]
 	takesArg := map[string]bool{
 		"lanes": false, "check": false, "matrix": true,
-		"env": true, "specs": true, "run": true, "test": true, "suite": true, "which": true,
+		"env": true, "specs": true, "run": true, "test": true, "suite": true, "coverage": true, "which": true,
 	}
 	needsArg, ok := takesArg[command]
 	if !ok {
@@ -94,6 +97,8 @@ func execute(ctx context.Context, args []string, out io.Writer) error {
 		return c.printSuite(args[0], out)
 	case "which":
 		return c.printLanesOf(ctx, root, args[0], out)
+	case "coverage":
+		return c.checkCoverage(filepath.Join(root, "test"), args[0], os.Getenv("ALL_PASSED") == "true", out)
 	}
 
 	l, j, err := c.find(args[0])

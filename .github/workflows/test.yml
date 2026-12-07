@@ -805,6 +805,16 @@ jobs:
         name: kind-logs-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ strategy.job-index }}
         path: /tmp/kind/logs
 
+    - name: Upload e2e reports
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: e2e-reports-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+        # The JUnit XML goes in the junit-* artifact; this one carries the
+        # Ginkgo JSON reports the e2e-reports job summarizes.
+        path: test/_artifacts/junit/**/*_report.json
+        if-no-files-found: ignore
+
     - name: Upload coredumps for post-processing
       if: failure()
       continue-on-error: true
@@ -942,6 +952,38 @@ jobs:
       with:
         name: kind-ovndbs-${{ env.JOB_NAME }}-${{ github.run_id }}
         path: /tmp/kind/ovndbs
+
+  e2e-reports:
+    name: e2e spec coverage and flakes
+    # Fails when no lane ran a spec that test/uncovered.yaml does not list, or a
+    # lane ran one that it lists. The summary also has the specs that passed only
+    # on retry.
+    if: ${{ !cancelled() && needs.changes.outputs.run_ci == 'true' }}
+    needs: [ changes, go-cache, e2e ]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - name: Check out code
+      uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+
+    - name: Set up Go
+      uses: ./.github/actions/setup-go
+
+    - name: Download e2e reports
+      uses: actions/download-artifact@v8
+      with:
+        pattern: e2e-reports-*
+        path: /tmp/e2e-reports
+
+    - name: Check spec coverage
+      # A failed lane may not report all its suites. When none failed, a missing
+      # report is an error too.
+      env:
+        ALL_PASSED: ${{ needs.e2e.result == 'success' }}
+      shell: bash
+      run: make -s -C test check-coverage REPORTS=/tmp/e2e-reports | tee -a "$GITHUB_STEP_SUMMARY"
 
   coredump-stacktraces:
     name: Collect coredump stack traces
