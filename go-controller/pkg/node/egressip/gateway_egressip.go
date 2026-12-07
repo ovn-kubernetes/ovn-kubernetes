@@ -246,20 +246,26 @@ func (g *BridgeEIPAddrManager) UpdateEgressIP(oldEIP, newEIP *egressipv1.EgressI
 		return false, fmt.Errorf("unable to parse and validate new EgressIP: %v", err)
 	}
 
-	// Both should be skipped - no change
-	if oldSkip && newSkip {
+	// An address this manager configured earlier must be cleaned up even if it is no
+	// longer considered part of the OVN network, because the subnet reported for the
+	// node may have changed while the address was configured.
+	deleteOld := !oldSkip || g.isConfigured(oldIP)
+	addNew := !newSkip
+
+	// Nothing was configured and nothing is to be configured - no change
+	if !deleteOld && !addNew {
 		return false, nil
 	}
 
 	// Both exist and are the same - no change
-	if !oldSkip && !newSkip && oldIP.Equal(newIP) {
+	if deleteOld && addNew && oldIP.Equal(newIP) {
 		return false, nil
 	}
 
 	var isUpdated bool
 
 	// Delete old from bridge and cache if it exists
-	if !oldSkip {
+	if deleteOld {
 		if err = g.deleteIPBridge(oldIP); err != nil {
 			return isUpdated, fmt.Errorf("failed to update EgressIP gateway config because failed to delete address from link: %v", err)
 		}
@@ -268,17 +274,17 @@ func (g *BridgeEIPAddrManager) UpdateEgressIP(oldEIP, newEIP *egressipv1.EgressI
 	}
 
 	// Add new to cache before annotation update
-	if !newSkip {
+	if addNew {
 		g.cache.insertMarkIP(newMark, newIP)
 	}
 
 	// Combined annotation update: delete old and add new in a single patch
 	// to avoid stale-lister races between consecutive patches.
 	var addIPs, delIPs []net.IP
-	if !oldSkip {
+	if deleteOld {
 		delIPs = []net.IP{oldIP}
 	}
-	if !newSkip {
+	if addNew {
 		addIPs = []net.IP{newIP}
 	}
 	if err = g.updateAnnotationIPs(addIPs, delIPs); err != nil {
@@ -286,7 +292,7 @@ func (g *BridgeEIPAddrManager) UpdateEgressIP(oldEIP, newEIP *egressipv1.EgressI
 	}
 
 	// Add new to bridge if it exists
-	if !newSkip {
+	if addNew {
 		if err = g.addIPBridge(newIP); err != nil {
 			return isUpdated, fmt.Errorf("failed to update EgressIP gateway config because failed to add address to link: %v", err)
 		}
@@ -301,8 +307,9 @@ func (g *BridgeEIPAddrManager) DeleteEgressIP(eip *egressipv1.EgressIP) (bool, e
 	if err != nil {
 		return false, fmt.Errorf("failed to delete EgressIP gateway config because unable to parse and validate EgressIP: %v", err)
 	}
-	// Skip secondary network IPs. Cleanup of stale secondary IPs from old code is handled in SyncEgressIP.
-	if shouldSkip {
+	// Skip secondary network IPs, unless this manager configured the address earlier.
+	// Cleanup of stale secondary IPs from old code is handled in SyncEgressIP.
+	if shouldSkip && !g.isConfigured(ip) {
 		return false, nil
 	}
 	if err = g.deleteIPBridge(ip); err != nil {
@@ -455,18 +462,43 @@ func (g *BridgeEIPAddrManager) getAnnotationIPs() ([]net.IP, error) {
 	return ips, nil
 }
 
+// isConfigured reports whether this manager already configured the argument address, as
+// recorded by the packet mark cache or the Node annotation.
+//
+// Removing an address must be driven by this state rather than by isOVNNetworkIP: the
+// subnet reported for the node may change while an address is configured, and an address
+// that is no longer part of the OVN network must still be removed from the bridge, the
+// cache and the annotation once its EgressIP is deleted or reassigned. The OVN network
+// check only decides whether an address may be newly configured.
+func (g *BridgeEIPAddrManager) isConfigured(ip net.IP) bool {
+	if len(ip) == 0 {
+		return false
+	}
+	if g.cache.IsIPPresent(ip) {
+		return true
+	}
+	g.nodeAnnotationMu.Lock()
+	defer g.nodeAnnotationMu.Unlock()
+	return g.annotationIPs.Has(ip.String())
+}
+
 // isOVNNetworkIP checks if the given IP belongs to the OVN (primary) network
 // Returns true if the IP is on the OVN network, false if it's on a secondary network
+//
+// Use GetNodeEIPConfig to resolve the primary network: on cloud platforms the subnet
+// that may host an EgressIP comes from the cloud egress IP config annotation, not the
+// node primary interface address, which some clouds set to a /32. This also matches
+// what the cluster manager uses to decide a node may host an EgressIP.
 func (g *BridgeEIPAddrManager) isOVNNetworkIP(ip net.IP) (bool, error) {
 	node, err := g.nodeLister.Get(g.nodeName)
 	if err != nil {
 		return false, fmt.Errorf("failed to get node %s: %v", g.nodeName, err)
 	}
-	nodePrimaryIPs, err := util.ParseNodePrimaryIfAddr(node)
+	eIPConfig, err := util.GetNodeEIPConfig(node)
 	if err != nil {
-		return false, fmt.Errorf("failed to parse node primary interface address for node %s: %v", g.nodeName, err)
+		return false, fmt.Errorf("failed to get egress IP config for node %s: %w", g.nodeName, err)
 	}
-	return util.IsOVNNetwork(nodePrimaryIPs, ip), nil
+	return util.IsOVNNetwork(eIPConfig, ip), nil
 }
 
 // parseAndValidateEIP parses and validates an EgressIP for this node
