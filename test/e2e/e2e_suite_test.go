@@ -18,6 +18,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/diagnostics"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/label"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/requires"
 
 	deploymentkind "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig/configs/kind"
 	infraproviderkind "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/providers/kind"
@@ -110,5 +111,7 @@ func TestE2E(t *testing.T) {
 		}
 	}
 	gomega.RegisterFailHandler(framework.Fail)
-	ginkgo.RunSpecs(t, "E2E Suite", label.ComponentName())
+	suiteConfig, reporterConfig := ginkgo.GinkgoConfiguration()
+	suiteConfig.LabelFilter = requires.LabelFilter(suiteConfig.LabelFilter)
+	ginkgo.RunSpecs(t, "E2E Suite", label.ComponentName(), suiteConfig, reporterConfig)
 }

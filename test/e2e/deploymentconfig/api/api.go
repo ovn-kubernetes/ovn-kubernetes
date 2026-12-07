@@ -19,8 +19,26 @@ const (
 	// NetworkSegmentationConfig indicates whether user defined network segmentation is enabled.
 	// The UDN CRDs are always installed, so their presence cannot be used to detect it.
 	NetworkSegmentationConfig Config = "NetworkSegmentation"
+	// SNATMultipleGWsDisabled indicates whether pods with multiple external gateways are not SNATed to the node IP
+	SNATMultipleGWsDisabled Config = "SNATMultipleGWsDisabled"
+	// PlatformIPv6 indicates whether the platform has IPv6 enabled, alone or in dual-stack
+	PlatformIPv6 Config = "PlatformIPv6"
+	// PlatformIPv4 indicates whether the platform has IPv4 enabled, alone or in dual-stack
+	PlatformIPv4 Config = "PlatformIPv4"
 	// NoOverlay indicates whether the default network runs without an overlay
 	NoOverlay Config = "NoOverlay"
+	// DefaultNetworkAdvertised indicates whether the default network is advertised over BGP
+	DefaultNetworkAdvertised Config = "DefaultNetworkAdvertised"
+	// AdvertisedUDNIsolationLoose indicates whether advertised user defined networks can reach each other
+	AdvertisedUDNIsolationLoose Config = "AdvertisedUDNIsolationLoose"
+	// DynamicUDNAllocation indicates whether nodes get a user defined network only when they need it
+	DynamicUDNAllocation Config = "DynamicUDNAllocation"
+	// HybridOverlay indicates whether the hybrid overlay is enabled
+	HybridOverlay Config = "HybridOverlay"
+	// NetworkQoS indicates whether NetworkQoS is enabled
+	NetworkQoS Config = "NetworkQoS"
+	// PacketMTUCheckDisabled indicates whether the gateway does not check the size of packets
+	PacketMTUCheckDisabled Config = "PacketMTUCheckDisabled"
 )
 
 type ImageID int

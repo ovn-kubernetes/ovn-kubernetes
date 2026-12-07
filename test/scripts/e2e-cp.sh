@@ -9,32 +9,6 @@ set -ex
 export KUBERNETES_CONFORMANCE_TEST=y
 export KUBECONFIG=${KUBECONFIG:-${HOME}/ovn.conf}
 
-# Skip tests which are not IPv6 ready yet (see description of https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2276)
-# (Note that netflow v5 is IPv4 only)
-# NOTE: Some of these tests that check connectivity to internet cannot be run.
-#       See https://github.com/actions/runner-images/issues/668#issuecomment-1480921915 for details
-# There were some past efforts to re-enable some of these skipped tests, but that never happened and they are
-# still failing v6 lane: https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2505,
-# https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2524, https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2287; so
-# going to skip them again.
-# TODO: Fix metalLB integration with KIND on IPV6 in LGW mode and enable those service tests.See
-# https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4131 for details.
-# TODO: Fix EIP tests. See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4130 for details.
-# TODO: Fix MTU tests. See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4160 for details.
-IPV6_SKIPPED_TESTS="Should be allowed by externalip services|\
-should provide connection to external host by DNS name from a pod|\
-should provide Internet connection continuously when ovnkube-node pod is killed|\
-should provide Internet connection continuously when pod running leader instance of ovnkube-control-plane is killed|\
-should provide Internet connection continuously when all pods are killed on node running leader instance of ovnkube-control-plane|\
-should provide Internet connection continuously when all ovnkube-control-plane pods are killed|\
-Should validate flow data of br-int is sent to an external gateway with netflow v5|\
-should be able to receive multicast IGMP query|\
-test node readiness according to its defaults interface MTU size|\
-Pod to pod TCP with low MTU|\
-queries to the hostNetworked server pod on another node shall work for TCP|\
-queries to the hostNetworked server pod on another node shall work for UDP|\
-ipv4 pod"
-
 SKIPPED_TESTS=""
 skip() {
   if [ "$SKIPPED_TESTS" != "" ]; then
@@ -58,53 +32,8 @@ require_label() {
   LABELED_TESTS+="$*"
 }
 
-if [ "$PLATFORM_IPV4_SUPPORT" == true ]; then
-  if  [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
-	  # No support for these features in dual-stack yet
-	   skip "hybrid.overlay"
-  else
-	  # Skip sflow in IPv4 since it's a long test (~5 minutes)
-	  # We're validating netflow v5 with an ipv4 cluster, sflow with an ipv6 cluster
-	  skip "Should validate flow data of br-int is sent to an external gateway with sflow|ipv6 pod"
-  fi
-fi
-
-if [ "$PLATFORM_IPV4_SUPPORT" == false ]; then
-  skip "\[IPv4\]"
-fi
-
-if [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
-  # No support for these tests in IPv6 mode yet
-  skip "$IPV6_SKIPPED_TESTS"
-fi
-
-if [ "$OVN_DISABLE_SNAT_MULTIPLE_GWS" == false ]; then
-  skip "e2e multiple external gateway stale conntrack entry deletion validation"
-fi
-
-if [ "$OVN_GATEWAY_MODE" == "shared" ]; then
-  # See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4138 for details
-  skip "Should ensure load balancer service|LGW"
-fi
-
-if [ "$OVN_GATEWAY_MODE" == "local" ]; then
-  # See https://github.com/ovn-kubernetes/ovn-kubernetes/labels/ci-ipv6 for details
-  if [ "$PLATFORM_IPV6_SUPPORT" == true ]; then
-    skip "Should be allowed by nodeport services"
-    skip "Should successfully create then remove a static pod"
-    skip "Should validate connectivity from a pod to a non-node host address on same node"
-    skip "Should validate connectivity within a namespace of pods on separate nodes"
-    skip "Services"
-  fi
-fi
-
-# skipping the egress ip legacy health check test because it requires two
-# sequenced rollouts of OVN-Kubernetes control plane components that take a lot
-# of time.
-skip "disabling egress nodes impeding Legacy health check"
-
 if [ "$ENABLE_MULTI_NET" != "true" ]; then
-  skip "Multi Homing"
+  skip_label "Feature:MultiHoming"
 fi
 
 if [ "$OVN_ENABLE_PERSISTENT_IPS" != "true" ]; then
@@ -112,8 +41,12 @@ if [ "$OVN_ENABLE_PERSISTENT_IPS" != "true" ]; then
 fi
 
 if [ "$OVN_NETWORK_QOS_ENABLE" != "true" ]; then
-  skip "e2e NetworkQoS validation"
+  skip_label "Feature:NetworkQos"
 fi
+
+# Specs labeled Slow take too long for CI, such as the egress IP legacy health
+# check, which needs two sequenced rollouts of the control plane components.
+skip_label "Slow"
 
 # Only run Node IP/MAC address migration tests if they are explicitly requested
 IP_MIGRATION_TESTS="Node IP and MAC address migration"
@@ -224,76 +157,26 @@ if [ "$ENABLE_ROUTE_ADVERTISEMENTS" != true ] || [ "$DYNAMIC_UDN_ALLOCATION" != 
   skip_label "Feature:RouteAdvertisementsDynamicUDN"
 fi
 
-# The "BGP: For BGP configured networks" tests (VRF-Lite and EVPN CUDNs) only
-# run in local gateway mode, while dynamic UDN allocation is only covered in
-# shared gateway mode lanes, so the two never overlap in CI. Skip them
-# explicitly on dynamic UDN clusters regardless: they set up and expect
-# per-network topology on every node, which does not hold with dynamic UDN
-# allocation (okep-5552).
-if [ "$DYNAMIC_UDN_ALLOCATION" == true ]; then
-  skip "BGP: For BGP configured networks"
-fi
-
-# Managed routing provides an internal full mesh, without the external FRR
-# router and bgpnet server required by this default-network advertisement suite.
-if [ "$ENABLE_NO_OVERLAY_MANAGED_ROUTING" == true ]; then
-  skip "BGP: When default podNetwork is advertised"
-fi
-
 if [ "$ENABLE_ROUTE_ADVERTISEMENTS" != true ]; then
   skip_label "Feature:RouteAdvertisements"
-else
-  if [ "$ADVERTISE_DEFAULT_NETWORK" = true ]; then
-    # Some test don't work when the default network is advertised, either because
-    # the configuration that the test exercises does not make sense for an advertised network, or
-    # there is some bug or functional gap
-    # call out case by case
+elif [ "$ADVERTISE_DEFAULT_NETWORK" = true ]; then
+  # Some test don't work when the default network is advertised, either because
+  # the configuration that the test exercises does not make sense for an advertised network, or
+  # there is some bug or functional gap.
+  # Single specs require DefaultNetworkNotAdvertised (test/e2e/requires) or skip
+  # themselves; whole suites are left out here by label.
 
-    # pod reached from default network through secondary interface, asymmetric, configuration does not make sense
-    # TODO: perhaps the secondary network attached pods should not be attached to default network
-    skip "Multi Homing A single pod with an OVN-K secondary network attached to a localnet network mapped to external primary interface bridge can be reached by a client pod in the default network on the same node"
-    skip "Multi Homing A single pod with an OVN-K secondary network attached to a localnet network mapped to external primary interface bridge can be reached by a client pod in the default network on a different node"
-    if [ "$PLATFORM_IPV6_SUPPORT" == true ] && [ "$PLATFORM_IPV4_SUPPORT" == false ]; then
-      # Skip all Multi Homing tests in BGP IPv6 only mode
-      # TODO: The tests are doing weird static ipv4, ipv6, dualstack specific ginkgo entries instead of relying on
-      # cluster family type to make a dynamic determination. These tests need to be refactored to be family-friendly
-      # instead of assuming only single stack v4 or dualstack lanes exist.
-      # https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5569
-      skip "Multi Homing"
-    fi
-    if [ "$PLATFORM_IPV4_SUPPORT" == true ] && [ "$PLATFORM_IPV6_SUPPORT" == false ]; then
-      # Skip IPv6/dual-stack multihoming secondary network tests in IPv4-only clusters.
-      skip "Multi Homing.*L3 - routed - secondary network with IPv6 subnet"
-      skip "Multi Homing.*L3 - routed - secondary network with a dual stack configuration"
-    fi
-    # these tests require metallb but the configuration we do for it is not compatible with the configuration we do to advertise the default network
-    # TODO: consolidate configuration
-    skip "Load Balancer Service Tests with MetalLB"
-    skip "EgressService"
+  # these tests require metallb but the configuration we do for it is not compatible with the configuration we do to advertise the default network
+  # TODO: consolidate configuration
+  skip_label "Feature:EgressService"
 
-    # tests that specifically expect the node SNAT to happen
-    # TODO: expect the pod IP where it makes sense
-    skip "e2e egress firewall policy validation with external containers"
-    skip "e2e egress IP validation on network of type Cluster Default \[OVN network\] Using different methods to disable a node's availability for egress Should validate the egress IP functionality against remote hosts"
-    skip "e2e egress IP validation on network of type Cluster Default \[OVN network\] Should validate the egress IP SNAT functionality against host-networked pods"
-    skip "e2e egress IP validation on network of type Cluster Default Should validate egress IP logic when one pod is managed by more than one egressIP object"
-    skip "e2e egress IP validation on network of type Cluster Default Should re-assign egress IPs when node readiness / reachability goes down/up"
-    skip "Pod to external server PMTUD when a client ovnk pod targeting an external server is created when tests are run towards the agnhost echo server queries to the hostNetworked server pod on another node shall work for UDP"
-    skip "e2e egress IP validation on network of type Cluster Default Should handle EIP reassignment correctly on namespace and pod label updates, and EIP object updates"
-
-    # https://issues.redhat.com/browse/OCPBUGS-55028
-    skip "e2e egress IP validation on network of type Cluster Default \[secondary-host-eip\]"
-
-
-    # https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5240
-    skip "e2e control plane test node readiness according to its defaults interface MTU size should get node not ready with a too small MTU"
-
-    # buggy tests that don't work in dual stack mode
-    skip "Service Hairpin SNAT Should ensure service hairpin traffic is NOT SNATed to hairpin masquerade IP; GR LB"
-    skip "Services when a nodePort service targeting a pod with hostNetwork:false is created when tests are run towards the agnhost echo service queries to the nodePort service shall work for TCP"
-    skip "Services when a nodePort service targeting a pod with hostNetwork:true is created when tests are run towards the agnhost echo service queries to the nodePort service shall work for TCP"
-    skip "Services when a nodePort service targeting a pod with hostNetwork:false is created when tests are run towards the agnhost echo service queries to the nodePort service shall work for UDP"
-    skip "Services when a nodePort service targeting a pod with hostNetwork:true is created when tests are run towards the agnhost echo service queries to the nodePort service shall work for UDP"
+  if [ "$PLATFORM_IPV6_SUPPORT" == true ] && [ "$PLATFORM_IPV4_SUPPORT" == false ]; then
+    # Skip all Multi Homing tests in BGP IPv6 only mode
+    # TODO: The tests are doing weird static ipv4, ipv6, dualstack specific ginkgo entries instead of relying on
+    # cluster family type to make a dynamic determination. These tests need to be refactored to be family-friendly
+    # instead of assuming only single stack v4 or dualstack lanes exist.
+    # https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5569
+    skip_label "Feature:MultiHoming"
   fi
 fi
 
@@ -308,12 +191,6 @@ if [ "$ENABLE_NO_OVERLAY" == true ]; then
   skip_label "Feature:Multicast"
   skip_label "Feature:EgressIP"
   skip_label "Feature:EgressService"
-  # This test validates MTU reduction behavior specific to overlay mode (1500->1400).
-  # In no-overlay mode, pods use the full underlying network MTU without reduction.
-  skip "blocking ICMP needs frag"
-  # This test validates MTU reduction due to Geneve encapsulation overhead (1400->1342).
-  # In no-overlay mode, there is no encapsulation and thus no MTU overhead.
-  skip "Pod to pod TCP with low MTU"
 fi
 
 # setting these is required to make RuntimeClass tests work ... :/

@@ -37,6 +37,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/requires"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -90,6 +91,15 @@ var _ = ginkgo.Describe("BGP: When default podNetwork is advertised", feature.Ro
 	var serverContainerIPs []string
 	var frrContainerIPv4, frrContainerIPv6 string
 	var nodes *corev1.NodeList
+	// Registered before the framework so the skip happens before a
+	// namespace is created for the spec.
+	ginkgo.BeforeEach(func() {
+		// Managed routing provides an internal full mesh, without the external
+		// FRR router and bgpnet server this suite needs.
+		if isManagedRoutingEnabled() {
+			ginkgo.Skip("Default network advertisement specs need the external FRR router, absent with managed routing")
+		}
+	})
 	f := wrappedTestFramework("pod2external-route-advertisements")
 	defaultNetworkRAName := defaultNetworkRouteAdvertisementName()
 
@@ -1286,16 +1296,13 @@ var _ = ginkgo.Describe("BGP: Pod to external server when CUDN network is advert
 // A pod-network RouteAdvertisements selecting such a network must not wait for
 // subnets on the remaining nodes to reach the Accepted status, and must start
 // advertising a node as soon as the network is activated on it.
-var _ = ginkgo.Describe("BGP: When an advertised CUDN network is dynamically allocated", feature.RouteAdvertisementsDynamicUDN, func() {
+var _ = ginkgo.Describe("BGP: When an advertised CUDN network is dynamically allocated", feature.RouteAdvertisementsDynamicUDN, requires.DynamicUDNAllocation, func() {
 	var nodes *corev1.NodeList
 
 	f := wrappedTestFramework("dynamic-udn-route-advertisements")
 	f.SkipNamespaceCreation = true
 
 	ginkgo.BeforeEach(func() {
-		if !isDynamicUDNEnabled() {
-			ginkgo.Skip("test requires DYNAMIC_UDN_ALLOCATION=true")
-		}
 		namespace, err := f.CreateNamespace(context.TODO(), f.BaseName, map[string]string{
 			"e2e-framework":           f.BaseName,
 			RequiredUDNNamespaceLabel: "",
@@ -1961,7 +1968,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 						// Test behavior depends on the ADVERTISED_UDN_ISOLATION_MODE environment variable:
 						// - "loose": Pod connectivity is allowed, test expects success
 						// - anything else (including unset): Treated as "strict", pod connectivity is blocked
-						if os.Getenv("ADVERTISED_UDN_ISOLATION_MODE") == "loose" {
+						if deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.AdvertisedUDNIsolationLoose) {
 							clientPodStatus, err := getPodAnnotationForAttachment(clientPod, namespacedName(clientPod.Namespace, cudnA.Name))
 							framework.ExpectNoError(err)
 
@@ -1988,7 +1995,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 							curlOutput string
 							curlErr    bool
 						)
-						if os.Getenv("ADVERTISED_UDN_ISOLATION_MODE") == "loose" {
+						if deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.AdvertisedUDNIsolationLoose) {
 							clientPodStatus, err := getPodAnnotationForAttachment(clientPod, namespacedName(clientPod.Namespace, cudnA.Name))
 							framework.ExpectNoError(err)
 
@@ -2583,6 +2590,14 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 })
 
 var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdvertisements, func() {
+	// These specs (VRF-Lite and EVPN CUDNs) set up and expect per-network
+	// topology on every node, which does not hold with dynamic UDN allocation
+	// (okep-5552). Registered before any framework of this container.
+	ginkgo.BeforeEach(func() {
+		if isDynamicUDNEnabled() {
+			ginkgo.Skip("BGP configured network specs need per-network topology on every node, not dynamic UDN allocation")
+		}
+	})
 
 	// infra constants
 	const (
