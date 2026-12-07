@@ -29,7 +29,7 @@ func main() {
 	}()
 	enableDecoder := flag.Bool("enable-enrichment", true, "Enrich samples with nbdb data.")
 	logCookie := flag.Bool("log-cookie", false, "Print raw sample cookie with psample group_id.")
-	printPacket := flag.Bool("print-full-packet", false, "Print full received packet. When false, only src and dst ips are printed with every sample.")
+	printPacket := flag.Bool("print-full-packet", false, "Print full received packet. When false, only src and dst ips are printed with every sample, or \"non-IP packet\" when it has none.")
 	addOVSCollector := flag.Bool("add-ovs-collector", false, "Add ovs collector to enable sampling. Use with caution. Make sure no one else is using observability.")
 	outputFile := flag.String("output-file", "", "Output file to write the samples to.")
 	filterSrcIP := flag.String("filter-src-ip", "", "Filter in only packets from a given source ip.")
