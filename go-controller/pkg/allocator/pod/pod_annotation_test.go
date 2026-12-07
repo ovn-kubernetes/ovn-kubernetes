@@ -82,9 +82,15 @@ func (a *idAllocatorStub) ReleaseID() int {
 
 type persistentIPsStub struct {
 	datastore map[string]ipamclaimsapi.IPAMClaim
+	// deleteOnReconcile simulates a claim deleted while its IPs are allocated
+	deleteOnReconcile bool
 }
 
 func (c *persistentIPsStub) Reconcile(_ context.Context, _ *ipamclaimsapi.IPAMClaim, newIPAMClaim *ipamclaimsapi.IPAMClaim, _ persistentips.IPReleaser) error {
+	if c.deleteOnReconcile {
+		delete(c.datastore, ipamClaimKey(newIPAMClaim.Namespace, newIPAMClaim.Name))
+		return nil
+	}
 	c.datastore[ipamClaimKey(newIPAMClaim.Namespace, newIPAMClaim.Name)] = *newIPAMClaim
 	return nil
 }
@@ -384,12 +390,13 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 	}
 
 	type args struct {
-		ipAllocator subnet.IPAllocator
-		idAllocator id.NamedAllocator
-		macRegistry *macRegistryStub
-		network     *nadapi.NetworkSelectionElement
-		ipamClaim   *ipamclaimsapi.IPAMClaim
-		reallocate  bool
+		ipAllocator  subnet.IPAllocator
+		idAllocator  id.NamedAllocator
+		macRegistry  *macRegistryStub
+		network      *nadapi.NetworkSelectionElement
+		ipamClaim    *ipamclaimsapi.IPAMClaim
+		claimDeleted bool
+		reallocate   bool
 	}
 	tests := []struct {
 		name                            string
@@ -1230,6 +1237,35 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			wantReleasedIPsOnRollback: nil,
 		},
 		{
+			// a claim deleted during the allocation no longer holds the IPs,
+			// expect rollback to release them
+			name:                   "IPAM persistent IPs, IPAMClaim deleted during allocation",
+			ipam:                   true,
+			persistentIPAllocation: true,
+			args: args{
+				network: &nadapi.NetworkSelectionElement{
+					IPAMClaimReference: "my-ipam-claim",
+				},
+				ipamClaim: &ipamclaimsapi.IPAMClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "my-ipam-claim",
+					},
+					Status: ipamclaimsapi.IPAMClaimStatus{
+						IPs: []string{"192.168.0.200/24"},
+					},
+				},
+				claimDeleted: true,
+				ipAllocator:  &ipAllocatorStub{},
+			},
+			wantUpdatedPod: true,
+			wantPodAnnotation: &util.PodAnnotation{
+				IPs:      ovntest.MustParseIPNets("192.168.0.200/24"),
+				MAC:      util.IPAddrToHWAddr(ovntest.MustParseIPNets("192.168.0.200/24")[0].IP),
+				TunnelID: 100,
+			},
+			wantReleasedIPsOnRollback: ovntest.MustParseIPNets("192.168.0.200/24"),
+		},
+		{
 			// on networks with ID allocation, expect allocated ID
 			name:               "expect ID allocation",
 			tunnelIDAllocation: true,
@@ -1445,7 +1481,8 @@ func Test_allocatePodAnnotationWithRollback(t *testing.T) {
 			}
 
 			claimsReconciler = &persistentIPsStub{
-				datastore: dummyDatastore,
+				datastore:         dummyDatastore,
+				deleteOnReconcile: tt.args.claimDeleted,
 			}
 
 			pod, podAnnotation, rollback, err := allocatePodAnnotationWithRollback(

@@ -426,6 +426,10 @@ sequenceDiagram
 Managing the life-cycle of the `IPAMClaim`s objects is the responsibility of the
 client application that created them in the first place. In this case, KubeVirt.
 
+Once the IP addresses are saved in the `IPAMClaim` status, they belong to the
+claim. They stay reserved if updating the pod's annotation then fails or the pod
+is deleted, and are released when the `IPAMClaim` is deleted.
+
 This feature is described in detail in the following KubeVirt
 [design proposal](https://github.com/kubevirt/community/pull/279).
 

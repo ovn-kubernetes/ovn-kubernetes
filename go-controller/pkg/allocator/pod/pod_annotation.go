@@ -475,8 +475,14 @@ func allocatePodAnnotationWithRollback(
 			err = errors.Join(err, fmt.Errorf("failed to reconcile IPAM claim %s/%s: %w", ipamClaim.Namespace, ipamClaim.Name, reconcileErr))
 		} else if err == nil && len(updatedClaim.Status.IPs) > 0 {
 			// the IPAMClaim now holds the IPs, a later rollback must not
-			// release them; they are released when the claim is deleted
-			releaseIPs = nil
+			// release them; they are released when the claim is deleted.
+			// If the claim is already gone from the cache, its deletion may
+			// have been handled before we allocated the IPs, so keep them
+			// for rollback to release.
+			currentClaim, findErr := claimsReconciler.FindIPAMClaim(ipamClaim.Name, ipamClaim.Namespace)
+			if findErr == nil && currentClaim.UID == ipamClaim.UID {
+				releaseIPs = nil
+			}
 		}
 	}()
 
