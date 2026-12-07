@@ -4,22 +4,22 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/containernetworking/plugins/pkg/testutils"
 	"github.com/onsi/gomega"
+	"github.com/stretchr/testify/mock"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
-
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
+	utilmocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/mocks"
 )
 
 func TestUDNManagementPortSubnetChange(t *testing.T) {
@@ -52,11 +52,8 @@ func TestUDNManagementPortSubnetChange(t *testing.T) {
 			}
 			netInfo, err := util.ParseNADInfo(nad)
 			g.Expect(err).NotTo(gomega.HaveOccurred(), "parse the blue network configuration")
-			gateway := &UserDefinedNetworkGateway{NetInfo: netInfo, node: &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{Name: "node1", Annotations: map[string]string{
-					"k8s.ovn.org/node-subnets": `{"blue":["172.18.2.0/24","fd00:2::/64"]}`,
-				}},
-			}}
+			gateway := &UserDefinedNetworkGateway{NetInfo: netInfo}
+			subnets := ovntest.MustParseIPNets("172.18.2.0/24", "fd00:2::/64")
 			testNS, err := testutils.NewNS()
 			g.Expect(err).NotTo(gomega.HaveOccurred(), "create the test network namespace")
 			t.Cleanup(func() {
@@ -73,7 +70,7 @@ func TestUDNManagementPortSubnetChange(t *testing.T) {
 					g.Expect(netlink.AddrAdd(link, addr)).To(gomega.Succeed(), "add initial address %s", cidr)
 				}
 				for range 2 {
-					g.Expect(gateway.addUDNManagementPortIPs(link)).To(gomega.Succeed(), "reconcile management addresses")
+					g.Expect(gateway.addUDNManagementPortIPs(link, subnets)).To(gomega.Succeed(), "reconcile management addresses")
 					addrs, err := netlink.AddrList(link, netlink.FAMILY_ALL)
 					g.Expect(err).NotTo(gomega.HaveOccurred(), "list reconciled management addresses")
 					var got []string
@@ -89,4 +86,41 @@ func TestUDNManagementPortSubnetChange(t *testing.T) {
 			})).To(gomega.Succeed(), "run management-address reconciliation in the test network namespace")
 		})
 	}
+}
+
+func TestUDNManagementPortRestoresAddressesAfterCleanupFailure(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "initialize test configuration")
+	t.Cleanup(func() { g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "restore test configuration") })
+	config.IPv4Mode, config.IPv6Mode = true, true
+	nad := ovntest.GenerateNAD("blue", "blue", "ns1", types.Layer3Topology, "172.18.0.0/16/24,fd00::/16/64", types.NetworkRolePrimary)
+	netInfo, err := util.ParseNADInfo(nad)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "parse the blue network configuration")
+	gateway := &UserDefinedNetworkGateway{NetInfo: netInfo}
+	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "mp-test"}}
+	subnets := ovntest.MustParseIPNets("172.18.2.0/24", "fd00:2::/64")
+	oldPrimary := netlink.Addr{IPNet: ovntest.MustParseIPNet("172.18.2.3/24")}
+	desiredV4 := netlink.Addr{IPNet: gateway.GetNodeManagementIP(subnets[0])}
+	staleV6 := netlink.Addr{IPNet: ovntest.MustParseIPNet("fd00:1::2/64")}
+	otherStaleV6 := netlink.Addr{IPNet: ovntest.MustParseIPNet("fd00:3::2/64")}
+	desiredV6 := netlink.Addr{IPNet: gateway.GetNodeManagementIP(subnets[1])}
+	netlinkOps := utilmocks.NewNetLinkOps(t)
+	originalNetlinkOps := util.GetNetLinkOps()
+	util.SetNetLinkOpMockInst(netlinkOps)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(originalNetlinkOps) })
+
+	// Deleting the primary also removes the desired IPv4 secondary. An error
+	// deleting the next address must not prevent its restoration.
+	mock.InOrder(
+		netlinkOps.On("AddrList", link, netlink.FAMILY_ALL).Return([]netlink.Addr{oldPrimary, desiredV4, staleV6, otherStaleV6}, nil).Once(),
+		netlinkOps.On("AddrDel", link, &oldPrimary).Return(nil).Once(),
+		netlinkOps.On("AddrDel", link, &staleV6).Return(unix.EBUSY).Once(),
+		netlinkOps.On("AddrDel", link, &otherStaleV6).Return(nil).Once(),
+		netlinkOps.On("AddrList", link, netlink.FAMILY_V4).Return([]netlink.Addr{}, nil).Once(),
+		netlinkOps.On("AddrAdd", link, &desiredV4).Return(nil).Once(),
+		netlinkOps.On("AddrList", link, netlink.FAMILY_V6).Return([]netlink.Addr{}, nil).Once(),
+		netlinkOps.On("AddrAdd", link, &desiredV6).Return(nil).Once(),
+	)
+	err = gateway.addUDNManagementPortIPs(link, subnets)
+	g.Expect(errors.Is(err, unix.EBUSY)).To(gomega.BeTrue(), "return the deletion error after restoring desired addresses: %v", err)
 }
