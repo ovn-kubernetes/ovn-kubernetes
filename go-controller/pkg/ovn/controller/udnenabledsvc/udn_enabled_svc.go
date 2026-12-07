@@ -169,9 +169,7 @@ func (c *Controller) fullResync() error {
 			continue
 		}
 		allClusterIPs = append(allClusterIPs, service.Spec.ClusterIPs...)
-		clusterIPs := make([]string, 0, len(service.Spec.ClusterIPs))
-		copy(clusterIPs, service.Spec.ClusterIPs)
-		c.cache[namespacedName] = clusterIPs
+		c.cache[namespacedName] = slices.Clone(service.Spec.ClusterIPs)
 	}
 	return c.addressSet.SetAddresses(allClusterIPs)
 }
