@@ -95,6 +95,20 @@ annotations:
     }
 ```
 
+### Completed Pods After Subnet Reallocation
+
+A completed Layer 3 pod can retain an annotation from an earlier node subnet
+allocation. During startup, its addresses are reserved only if they belong to
+the node switch's current subnets. Default-network cleanup uses the same
+filtered set for IP-keyed state, so obsolete addresses do not block cleanup
+of the addresses still owned by the pod. If only one address family changed,
+the other family's address still needs normal reservation and cleanup.
+
+Subnet membership alone does not prove ownership: another pod may have reused
+an address within the current subnet. The logical switch manager tracks the
+reservation owner, and release by a different owner leaves the reservation
+untouched. The stored pod annotation is not rewritten by this filtering.
+
 ### OVN NorthBound DB Objects
 
 `addLogicalPortToNetwork()` creates/updates the following in a single
