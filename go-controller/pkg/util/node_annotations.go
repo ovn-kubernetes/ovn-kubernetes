@@ -126,6 +126,11 @@ const (
 	// Deprecated: new code must not write or consume this annotation.
 	OvnNodeZoneName = "k8s.ovn.org/zone-name"
 
+	// OvnNodeMigratedZoneName is retained only so the admission webhook can allow
+	// updates from older ovnkube-node versions during a rolling upgrade.
+	// Deprecated: new code must not write or consume this annotation.
+	OvnNodeMigratedZoneName = "k8s.ovn.org/remote-zone-migrated"
+
 	// OvnTransitSwitchPortAddr is the annotation to store the node Transit switch port ips.
 	// It is set by cluster manager.
 	OvnTransitSwitchPortAddr = "k8s.ovn.org/node-transit-switch-port-ifaddr"

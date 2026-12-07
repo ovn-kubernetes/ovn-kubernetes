@@ -428,6 +428,62 @@ func TestNodeAdmission_ValidateUpdate(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeAdmission_ValidateRemoteZoneMigrated(t *testing.T) {
+	const annotation = "k8s.ovn.org/remote-zone-migrated"
+	adm := NewNodeAdmissionWebhook(false)
+	ctx := admission.NewContextWithRequest(t.Context(), admission.Request{
+		AdmissionRequest: v1.AdmissionRequest{
+			Operation:   v1.Update,
+			SubResource: "status",
+			UserInfo:    authenticationv1.UserInfo{Username: userName},
+		},
+	})
+	invalidUpdate := fmt.Sprintf("user: %q is not allowed to set %s on node %q: %s can only be set to %s, it cannot be removed",
+		userName, annotation, nodeName, annotation, nodeName)
+
+	tests := []struct {
+		name           string
+		oldAnnotations map[string]string
+		newAnnotations map[string]string
+		wantErr        string
+	}{
+		{
+			name:           "set the marker on a new node",
+			newAnnotations: map[string]string{annotation: nodeName},
+		},
+		{
+			name:           "change the marker to the node name",
+			oldAnnotations: map[string]string{annotation: "old-node"},
+			newAnnotations: map[string]string{annotation: nodeName},
+		},
+		{
+			name:           "reject a different node name",
+			newAnnotations: map[string]string{annotation: "other-node"},
+			wantErr:        invalidUpdate,
+		},
+		{
+			name:           "reject removal",
+			oldAnnotations: map[string]string{annotation: nodeName},
+			wantErr:        invalidUpdate,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName, Annotations: tt.oldAnnotations}}
+			newNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName, Annotations: tt.newAnnotations}}
+			_, err := adm.ValidateUpdate(ctx, oldNode, newNode)
+			var gotErr string
+			if err != nil {
+				gotErr = err.Error()
+			}
+			if gotErr != tt.wantErr {
+				t.Errorf("ValidateUpdate() error = %q, want %q", gotErr, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestNodeAdmission_ValidateUpdateHybridOverlay(t *testing.T) {
 	adm := NewNodeAdmissionWebhook(true)
 	tests := []struct {
