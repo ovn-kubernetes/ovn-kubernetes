@@ -50,69 +50,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Valid options are:
-        # target: ["shard-conformance", "control-plane", "multi-homing", "node-ip-mac-migration", "serial"]
-        #         shard-conformance: hybrid-overlay = multicast-enable = emptylb-enable = false
-        #         control-plane: hybrid-overlay = multicast-enable = emptylb-enable = true
+        # lane: the profile in test/profiles with the settings of the cluster.
         # perf-test: ["all","kubelet-density-cni", "udn-density-l2-pods", "cudn-density-l2-pods-netpol", "udn-density-l2-pods-netpol", "udn-density-l3-pods-netpol"]
-        #            the perf-tests for udns can also be prefixed with "dynamic_" to test dynamic UDNs.
-        # gateway-mode: ["local", "shared"]
-        # ipfamily: ["ipv4", "ipv6", "dualstack"]
-        # disable-snat-multiple-gws: ["noSnatGW", "snatGW"]
-        # second-bridge: ["2br", "1br"]
-        # cni-mode: ["privileged", "unprivileged"]
-        # num-workers : "<integer value>"
-        # forwarding : ["", "disable-forwarding"]
-        # dns-name-resolver : ["", "enable-dns-name-resolver"]
-        # network-segmentation : ["", "enable-network-segmentation"]
-        # traffic-flow-tests : "<tests range. i.e. 1-24>"
+        #            the perf-tests for udns can also be prefixed with "dynamic_" to test dynamic UDNs,
+        #            on the lane with dynamic UDN allocation.
         include:
           # Generic test
-          - {"target": "control-plane", perf-test: "kubelet-density-cni","iterations": 800, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
+          - {"lane": "performance-local-ipv4", "perf-test": "kubelet-density-cni", "iterations": 800}
           # Dynamic UDN test
-          - {"target": "control-plane", perf-test: "dynamic_udn-density-l2-pods","iterations": 750, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          - {"target": "control-plane", perf-test: "dynamic_cudn-density-l2-pods-netpol","iterations": 750, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          - {"target": "control-plane", perf-test: "dynamic_udn-density-l2-pods-netpol","iterations": 750, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          - {"target": "control-plane", perf-test: "dynamic_udn-density-l3-pods-netpol", "iterations": 750, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
+          - {"lane": "performance-local-ipv4-dynamic", "perf-test": "dynamic_udn-density-l2-pods", "iterations": 750}
+          - {"lane": "performance-local-ipv4-dynamic", "perf-test": "dynamic_cudn-density-l2-pods-netpol", "iterations": 750}
+          - {"lane": "performance-local-ipv4-dynamic", "perf-test": "dynamic_udn-density-l2-pods-netpol", "iterations": 750}
+          - {"lane": "performance-local-ipv4-dynamic", "perf-test": "dynamic_udn-density-l3-pods-netpol", "iterations": 750}
           # Non-dynamic udn test
-          - {"target": "control-plane", perf-test: "udn-density-l2-pods","iterations": 250, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          - {"target": "control-plane", perf-test: "cudn-density-l2-pods-netpol","iterations": 250, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          - {"target": "control-plane", perf-test: "udn-density-l2-pods-netpol","iterations": 250, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
+          - {"lane": "performance-local-ipv4", "perf-test": "udn-density-l2-pods", "iterations": 250}
+          - {"lane": "performance-local-ipv4", "perf-test": "cudn-density-l2-pods-netpol", "iterations": 250}
+          - {"lane": "performance-local-ipv4", "perf-test": "udn-density-l2-pods-netpol", "iterations": 250}
           # Using a different number of iterations just for l3 due to l3 being harder on the control-plane aspects (annotations, etc)
-          - {"target": "control-plane", perf-test: "udn-density-l3-pods-netpol","iterations": 150,"churn": "false", "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
+          - {"lane": "performance-local-ipv4", "perf-test": "udn-density-l3-pods-netpol", "iterations": 150, "churn": "false"}
     env:
       ES_SERVER: "${{ secrets.PERF_DATASTORE }}"
-      JOB_NAME: "${{ matrix.target }}-${{ matrix.gateway-mode }}-${{ matrix.ipfamily }}-${{ matrix.disable-snat-multiple-gws }}-${{ matrix.second-bridge }}-${{ matrix.cni-mode }}"
-      OVN_HYBRID_OVERLAY_ENABLE: "false"
       ITERATIONS: "${{ matrix.iterations }}"
-      CNI_MODE: "${{ matrix.cni-mode }}"
+      # For the metadata of the results.
+      CNI_MODE: "privileged"
       # unique name to store artifacts.
       PERF_ARTIFACT_KEY: "${{ matrix.perf-test }}"
-      OVN_MULTICAST_ENABLE:  "${{ matrix.target == 'control-plane' || matrix.target == 'control-plane-helm' || matrix.target == 'network-segmentation' || matrix.target == 'bgp' || matrix.target == 'bgp-loose-isolation' }}"
-      OVN_EMPTY_LB_EVENTS: "${{ matrix.target == 'control-plane' || matrix.target == 'control-plane-helm' || matrix.target == 'bgp' || matrix.target == 'bgp-loose-isolation' }}"
-      OVN_DISABLE_SNAT_MULTIPLE_GWS: "${{ matrix.disable-snat-multiple-gws == 'noSnatGW' }}"
-      DYNAMIC_UDN_ALLOCATION: "${{ startsWith(matrix.perf-test, 'dynamic_') }}"
-      KIND_INSTALL_METALLB: "false"
       CHURN: "${{ matrix.churn || true }}"
-      OVN_GATEWAY_MODE: "${{ matrix.gateway-mode }}"
-      OVN_SECOND_BRIDGE: "${{ matrix.second-bridge == '2br' }}"
-      ENABLE_MULTI_NET: true
-      ENABLE_NETWORK_SEGMENTATION: true
-      PLATFORM_IPV4_SUPPORT: "${{ matrix.ipfamily == 'IPv4' || matrix.ipfamily == 'dualstack' }}"
-      PLATFORM_IPV6_SUPPORT: "${{ matrix.ipfamily == 'IPv6' || matrix.ipfamily == 'dualstack' }}"
-      KIND_INSTALL_KUBEVIRT: "${{ matrix.target == 'kv-live-migration' }}"
-      KIND_NUM_WORKER: "${{ matrix.num-workers }}"
-      OVN_DISABLE_FORWARDING: "${{ matrix.forwarding == 'disable-forwarding' }}"
-      OVN_ENABLE_DNSNAMERESOLVER: "${{ matrix.dns-name-resolver == 'enable-dns-name-resolver' }}"
-      OVN_NETWORK_QOS_ENABLE: "${{ matrix.target == 'control-plane' || matrix.target == 'control-plane-helm' }}"
-      TRAFFIC_FLOW_TESTS: "${{ matrix.traffic-flow-tests }}"
-      ENABLE_ROUTE_ADVERTISEMENTS: "${{ matrix.routeadvertisements != '' }}"
-      ADVERTISE_DEFAULT_NETWORK:  "${{ matrix.routeadvertisements == 'advertise-default' }}"
-      ENABLE_PRE_CONF_UDN_ADDR: "${{ matrix.target == 'network-segmentation' || matrix.network-segmentation == 'enable-network-segmentation' }}"
-      ENABLE_NETWORK_CONNECT: "${{ matrix.target == 'network-segmentation' }}"
-      ADVERTISED_UDN_ISOLATION_MODE: "${{ matrix.advertised-udn-isolation-mode }}"
-      OVN_UNPRIVILEGED_MODE: "${{ matrix.cni-mode == 'unprivileged' }}"
-      MULTI_POD_SUBNET: true
       # Performance test specific settings
       KIND_NUM_INFRA: "2"
       KIND_INSTALL_PROMETHEUS: "true"
@@ -131,16 +94,21 @@ jobs:
       uses: ./.github/actions/setup-go
       id: go
 
+    # Every later step sees the settings of the cluster, from the profile.
+    - name: Set lane environment
+      env:
+        LANE: ${{ matrix.lane }}
+      run: |
+        # A separate assignment so that an error fails the step before anything
+        # reaches the job environment.
+        lane_env=$(make -s -C test print-env LANE="${LANE}")
+        echo "${lane_env}" | tee -a "$GITHUB_ENV"
+
     - name: Set up environment
       run: |
         export GOPATH=$(go env GOPATH)
         echo "GOPATH=$GOPATH" >> $GITHUB_ENV
         echo "$GOPATH/bin" >> $GITHUB_PATH
-        if [ $OVN_SECOND_BRIDGE == "true" ]; then
-          # must be "greater" lexigraphically than network "kind", therefore external gateway is named xgw
-          echo OVN_TEST_EX_GW_NETWORK=xgw >> $GITHUB_ENV
-          echo OVN_ENABLE_EX_GW_NETWORK_BRIDGE=true >> $GITHUB_ENV
-        fi
         if [ "$ADVERTISE_DEFAULT_NETWORK" == "true" ]; then
           echo "ADVERTISE_DEFAULT_NETWORK=true" >> $GITHUB_ENV
 

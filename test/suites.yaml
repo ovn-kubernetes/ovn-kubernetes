@@ -134,6 +134,55 @@ suites:
     include: [Disruptive]
     timeout: 30
 
+  # The upgrade lanes run these two after each stage of an upgrade. A label would
+  # change the names of specs that OpenShift runs, so they select by name.
+  #
+  # Primary UDN east/west, isolation, overlapping CIDRs, services, node
+  # annotations and the UDN/CUDN controllers: the state that crosses the
+  # cluster-manager/node boundary. Table names are used instead of the
+  # "a user defined primary network" context because that string also
+  # matches the pod2Egress and services contexts. Isolation runs for one
+  # creation method only (CUDN), since the method does not change the
+  # node-side behaviour, and overlapping CIDRs runs only its L2 entry: the
+  # L3 entry probes 20x20 pod pairs with 2s connect timeouts and takes 4 to
+  # 8 minutes for the same isolation check.
+  upgrade-network-segmentation:
+    labels: Feature:NetworkSegmentation
+    include: [Feature:NetworkSegmentation]
+    focus:
+    - 'can perform east/west traffic between nodes'
+    - 'created using ClusterUserDefinedNetwork is isolated from the default network'
+    - 'isolates overlapping CIDRs with L2 primary UDN'
+    - 'Network Segmentation: services'
+    - 'Network Segmentation: Node Annotations'
+    - 'UserDefinedNetwork CRD Controller'
+    - 'ClusterUserDefinedNetwork CRD Controller'
+    timeout: 60
+
+  # Default-network features whose protocol spans cluster-manager and node:
+  # EgressIP assignment vs. node programming, egress firewall ACLs, and ingress
+  # and NodePort service paths.
+  # Narrowed to named tests to keep each stage around 40 minutes.
+  upgrade-control-plane:
+    focus:
+    - 'Should validate the egress IP functionality against remote hosts'
+    - 'Should re-assign egress IPs when node readiness / reachability goes down/up'
+    - 'Should validate the egress firewall policy functionality for allowed IP'
+    - 'Should validate the egress firewall policy functionality for allowed CIDR and port'
+    - 'Validating ingress traffic'
+    - 'queries to the nodePort service shall work'
+    - 'Creates a host-network service'
+    - 'session-affinity'
+    - 'Maintains service connectivity during rolling update'
+    - 'e2e network policy hairpinning validation'
+    - 'Network Policy: ICMP bypass'
+    timeout: 60
+
+  # After the conversion of a cluster from IPv4 to dual-stack.
+  dualstack-conversion:
+    focus: [DualStack]
+    timeout: 20
+
   # Uplink and DPU run in the DPU simulator workflow, kind-dpu-offload.yml.
   uplink:
     labels: Feature:Uplink
@@ -153,6 +202,13 @@ suites:
     commands: [make -C test shard-network]
     tools: [e2e.test, ginkgo]
     timeout: 120
+
+  # The profile describes the cluster before the conversion. The converted one is
+  # dual-stack, so lift the dual-stack-only skips here.
+  upstream-dualstack-conversion:
+    commands: ['PLATFORM_IPV6_SUPPORT=true make -C test shard-test WHAT="Networking Granular Checks|DualStack"']
+    tools: [e2e.test, ginkgo]
+    timeout: 30
 
   network-policy-conformance:
     commands: [make -C test conformance]
@@ -210,6 +266,16 @@ splits:
     suites: [kubevirt/live-migration]
   - name: rest
     suites: [kubevirt/rest]
+
+  # Each job upgrades its own cluster, so that the upgrades do not take longer
+  # than the other lanes.
+  upgrade:
+  - name: conformance
+    suites: [upstream-conformance]
+  - name: network-segmentation
+    suites: [upgrade-network-segmentation]
+  - name: control-plane
+    suites: [upgrade-control-plane]
 
   network-segmentation:
   - name: core
