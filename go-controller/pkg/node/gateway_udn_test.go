@@ -3952,18 +3952,12 @@ func TestAddUDNMasqIPNeighbors(t *testing.T) {
 				m.On("LinkByName", bridgeName).Return(link, nil)
 				m.On("LinkSetUp", link).Return(nil)
 				m.On("NeighList", linkIndex, netlink.FAMILY_V4).Return([]netlink.Neigh{}, nil)
-				m.On("NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
-					return n.IP.Equal(v4IP)
-				})).Return(nil).Once()
 				m.On("NeighSet", mock.MatchedBy(func(n *netlink.Neigh) bool {
 					return n.IP.Equal(v4IP) && n.LinkIndex == linkIndex &&
 						n.HardwareAddr.String() == v4MAC.String() &&
 						n.State == netlink.NUD_PERMANENT
 				})).Return(nil).Once()
 				m.On("NeighList", linkIndex, netlink.FAMILY_V6).Return([]netlink.Neigh{}, nil)
-				m.On("NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
-					return n.IP.Equal(v6IP)
-				})).Return(nil).Once()
 				m.On("NeighSet", mock.MatchedBy(func(n *netlink.Neigh) bool {
 					return n.IP.Equal(v6IP) && n.LinkIndex == linkIndex &&
 						n.HardwareAddr.String() == v6MAC.String() &&
@@ -3978,9 +3972,6 @@ func TestAddUDNMasqIPNeighbors(t *testing.T) {
 				m.On("LinkByName", bridgeName).Return(link, nil)
 				m.On("LinkSetUp", link).Return(nil)
 				m.On("NeighList", linkIndex, netlink.FAMILY_V4).Return([]netlink.Neigh{}, nil)
-				m.On("NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
-					return n.IP.Equal(v4IP)
-				})).Return(nil).Once()
 				m.On("NeighSet", mock.MatchedBy(func(n *netlink.Neigh) bool {
 					return n.IP.Equal(v4IP) && n.State == netlink.NUD_PERMANENT
 				})).Return(nil).Once()
@@ -3993,9 +3984,6 @@ func TestAddUDNMasqIPNeighbors(t *testing.T) {
 				m.On("LinkByName", bridgeName).Return(link, nil)
 				m.On("LinkSetUp", link).Return(nil)
 				m.On("NeighList", linkIndex, netlink.FAMILY_V6).Return([]netlink.Neigh{}, nil)
-				m.On("NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
-					return n.IP.Equal(v6IP)
-				})).Return(nil).Once()
 				m.On("NeighSet", mock.MatchedBy(func(n *netlink.Neigh) bool {
 					return n.IP.Equal(v6IP) && n.State == netlink.NUD_PERMANENT
 				})).Return(nil).Once()
@@ -4028,17 +4016,11 @@ func TestAddUDNMasqIPNeighbors(t *testing.T) {
 				m.On("NeighList", linkIndex, netlink.FAMILY_V4).Return([]netlink.Neigh{
 					{IP: v4IP, HardwareAddr: staleMAC, State: netlink.NUD_REACHABLE, LinkIndex: linkIndex},
 				}, nil)
-				m.On("NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
-					return n.IP.Equal(v4IP)
-				})).Return(nil).Once()
 				m.On("NeighSet", mock.MatchedBy(func(n *netlink.Neigh) bool {
 					return n.IP.Equal(v4IP) && n.HardwareAddr.String() == v4MAC.String()
 				})).Return(nil).Once()
 				// v6: no entry
 				m.On("NeighList", linkIndex, netlink.FAMILY_V6).Return([]netlink.Neigh{}, nil)
-				m.On("NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
-					return n.IP.Equal(v6IP)
-				})).Return(nil).Once()
 				m.On("NeighSet", mock.MatchedBy(func(n *netlink.Neigh) bool {
 					return n.IP.Equal(v6IP)
 				})).Return(nil).Once()
@@ -4051,7 +4033,6 @@ func TestAddUDNMasqIPNeighbors(t *testing.T) {
 				m.On("LinkByName", bridgeName).Return(link, nil)
 				m.On("LinkSetUp", link).Return(nil)
 				m.On("NeighList", linkIndex, netlink.FAMILY_V4).Return([]netlink.Neigh{}, nil)
-				m.On("NeighDel", mock.Anything).Return(nil)
 				m.On("NeighSet", mock.Anything).Return(fmt.Errorf("permission denied"))
 			},
 			wantErr: "failed to add neighbor",
