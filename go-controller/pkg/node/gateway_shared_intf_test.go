@@ -185,6 +185,45 @@ func TestMasqueradeLinkOperationsAreSerialized(t *testing.T) {
 	netlinkMock.AssertExpectations(t)
 }
 
+func TestAddHostMACBindingsReplacesWithoutDelete(t *testing.T) {
+	if err := config.PrepareTestConfig(); err != nil {
+		t.Fatalf("failed to prepare test config: %v", err)
+	}
+	t.Cleanup(func() { _ = config.PrepareTestConfig() })
+	config.IPv4Mode = true
+	config.IPv6Mode = false
+
+	netlinkMock := new(utilMocks.NetLinkOps)
+	originalNetlinkOps := util.GetNetLinkOps()
+	util.SetNetLinkOpMockInst(netlinkMock)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(originalNetlinkOps) })
+
+	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "breth0", Index: 3}}
+	ovnMasqIP := config.Gateway.MasqueradeIPs.V4OVNMasqueradeIP
+	nextHopIP := config.Gateway.MasqueradeIPs.V4DummyNextHopMasqueradeIP
+	staleMAC, _ := net.ParseMAC("aa:bb:cc:dd:ee:ff")
+
+	netlinkMock.On("LinkByName", "breth0").Return(link, nil)
+	netlinkMock.On("LinkSetUp", link).Return(nil)
+	// ovnMasqIP has no entry, nextHopIP has a stale one; both must be set
+	// directly, without a NeighDel (which would fail with ENOENT if missing).
+	netlinkMock.On("NeighList", link.Index, netlink.FAMILY_V4).Return([]netlink.Neigh{
+		{IP: nextHopIP, HardwareAddr: staleMAC, State: netlink.NUD_STALE, LinkIndex: link.Index},
+	}, nil)
+	for _, ip := range []net.IP{ovnMasqIP, nextHopIP} {
+		netlinkMock.On("NeighSet", mock.MatchedBy(func(n *netlink.Neigh) bool {
+			return n.IP.Equal(ip) && n.LinkIndex == link.Index &&
+				n.HardwareAddr.String() == util.IPAddrToHWAddr(ip).String() &&
+				n.State == netlink.NUD_PERMANENT
+		})).Return(nil).Once()
+	}
+
+	if err := addHostMACBindings("breth0"); err != nil {
+		t.Fatalf("addHostMACBindings failed: %v", err)
+	}
+	netlinkMock.AssertExpectations(t)
+}
+
 func TestHostNetworkServiceOpenFlowsUsesGroupForMultipleHostNetworkTargetPorts(t *testing.T) {
 	if err := config.PrepareTestConfig(); err != nil {
 		t.Fatalf("failed to prepare test config: %v", err)

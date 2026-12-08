@@ -72,7 +72,6 @@ type NetLinkOps interface {
 	RuleListFiltered(family int, filter *netlink.Rule, filterMask uint64) ([]netlink.Rule, error)
 	RuleAdd(rule *netlink.Rule) error
 	RuleDel(rule *netlink.Rule) error
-	NeighAdd(neigh *netlink.Neigh) error
 	NeighSet(neigh *netlink.Neigh) error
 	NeighDel(neigh *netlink.Neigh) error
 	NeighList(linkIndex, family int) ([]netlink.Neigh, error)
@@ -282,10 +281,6 @@ func (defaultNetLinkOps) RuleAdd(rule *netlink.Rule) error {
 
 func (defaultNetLinkOps) RuleDel(rule *netlink.Rule) error {
 	return netlink.RuleDel(rule)
-}
-
-func (defaultNetLinkOps) NeighAdd(neigh *netlink.Neigh) error {
-	return netlink.NeighAdd(neigh)
 }
 
 func (defaultNetLinkOps) NeighSet(neigh *netlink.Neigh) error {
@@ -766,22 +761,6 @@ func LinkNeighExists(link netlink.Link, neighIP net.IP, neighMAC net.HardwareAdd
 				(neigh.State&netlink.NUD_PERMANENT) == netlink.NUD_PERMANENT {
 				return true, nil
 			}
-		}
-	}
-	return false, nil
-}
-
-// LinkNeighIPExists checks to see if the IP exists in IP neighbour cache
-func LinkNeighIPExists(link netlink.Link, neighIP net.IP) (bool, error) {
-	neighs, err := netLinkOps.NeighList(link.Attrs().Index, getFamily(neighIP))
-	if err != nil {
-		return false, fmt.Errorf("failed to get the list of neighbour entries for link %s",
-			link.Attrs().Name)
-	}
-
-	for _, neigh := range neighs {
-		if neigh.IP.Equal(neighIP) {
-			return true, nil
 		}
 	}
 	return false, nil

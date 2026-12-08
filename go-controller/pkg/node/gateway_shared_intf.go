@@ -2238,12 +2238,7 @@ func addHostMACBindings(bridgeName string) error {
 		klog.Infof("Ensuring IP Neighbor entry for: %s", ip)
 		dummyNextHopMAC := util.IPAddrToHWAddr(net.ParseIP(ip))
 		if exists, err := util.LinkNeighExists(link, net.ParseIP(ip), dummyNextHopMAC); err == nil && !exists {
-			// LinkNeighExists checks if the mac also matches, but it is possible there is a stale entry
-			// still in the neighbor cache which would prevent add. Therefore execute a delete first.
-			if err = util.LinkNeighDel(link, net.ParseIP(ip)); err != nil {
-				klog.Warningf("Failed to remove IP neighbor entry for ip %s, on iface %s: %v",
-					ip, bridgeName, err)
-			}
+			// NeighSet uses NLM_F_REPLACE, overwriting any stale entry for this IP.
 			if err = util.LinkNeighSet(link, net.ParseIP(ip), dummyNextHopMAC); err != nil {
 				return fmt.Errorf("failed to configure neighbor: %s, on iface %s: %v",
 					ip, bridgeName, err)
