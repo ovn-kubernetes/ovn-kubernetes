@@ -172,3 +172,54 @@ func TestSecondaryVethDelSkipsAmbiguousAttachment(t *testing.T) {
 	require.Empty(t, rows[0].Rows, "ambiguous attachment must not skip orphan QoS cleanup")
 	links.AssertExpectations(t)
 }
+
+func TestVethDelWithoutNamespace(t *testing.T) {
+	for _, network := range []string{"default", "secondary"} {
+		for _, namespace := range []string{"missing", "unmounted", "access failure"} {
+			t.Run(network+"/"+namespace, func(t *testing.T) {
+				c, pr, links := secondaryVethDelFixture(t)
+				pr.Netns = filepath.Join(t.TempDir(), "netns")
+				switch namespace {
+				case "unmounted":
+					require.NoError(t, os.WriteFile(pr.Netns, nil, 0600))
+				case "access failure":
+					file := filepath.Join(t.TempDir(), "file")
+					require.NoError(t, os.WriteFile(file, nil, 0600))
+					pr.Netns = filepath.Join(file, "netns") // Statfs fails with ENOTDIR.
+				}
+				target := "secondary-veth"
+				if network == "default" {
+					pr.netName = types.DefaultNetworkName
+					pr.IfName = "eth0"
+					target = vethDelSandbox[:15]
+				}
+				pr.CNIConf.PrevResult = &current.Result{CNIVersion: "1.0.0", IPs: []*current.IPConfig{{
+					Address: net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(24, 32)},
+				}}}
+				links.On("LinkByName", target).Return(nil, fmt.Errorf("host link absent")).Once()
+				links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(1), nil).Once()
+				err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil)
+				if namespace == "access failure" {
+					require.ErrorContains(t, err, "failed to Statfs")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Eventually(t, func() bool {
+					_, lookupErr := ovsops.GetOVSPort(c, target)
+					return errors.Is(lookupErr, client.ErrNotFound)
+				}, time.Second, time.Millisecond)
+				for _, name := range []string{vethDelSandbox[:15], "secondary-veth", "sibling-veth", "foreign-veth", "other-veth"} {
+					if name != target {
+						_, err = ovsops.GetOVSPort(c, name)
+						require.NoError(t, err, "unrelated attachment %s must remain", name)
+						links.AssertNotCalled(t, "LinkByName", name)
+					}
+				}
+				rows, err := ovsops.TransactAndCheck(c, []ovsdb.Operation{{Op: ovsdb.OperationSelect, Table: vswitchd.QoSTable}})
+				require.NoError(t, err)
+				require.Empty(t, rows[0].Rows)
+				links.AssertExpectations(t)
+			})
+		}
+	}
+}
