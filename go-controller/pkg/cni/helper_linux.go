@@ -1212,13 +1212,31 @@ func (pr *PodRequest) hasUnsweptInterfaces(ovsClient client.Client, swept []*vsw
 	// Bound this fallback read like the direct representor lookup during DEL.
 	ctx, cancel := context.WithTimeout(context.Background(), types.OVSDBTimeout)
 	defer cancel()
-	results, err := ovsops.TransactAndCheckWithContext(ctx, ovsClient, []ovsdb.Operation{{
-		Op: ovsdb.OperationSelect, Table: vswitchd.InterfaceTable, Columns: []string{"_uuid"}, Where: where,
-	}})
+	iface := &vswitchd.Interface{}
+	ops, err := ovsClient.Select(iface, &iface.Name)
+	if err != nil {
+		return false, fmt.Errorf("failed to build remaining interface lookup: %w", err)
+	}
+	ops[0].Where = where
+	results, err := ovsops.TransactAndCheckWithContext(ctx, ovsClient, ops)
 	if err != nil {
 		return false, fmt.Errorf("failed to check remaining OVS interfaces for sandbox %s: %w", pr.SandboxID, err)
 	}
-	return len(results[0].Rows) != 0, nil
+	var ifaces []*vswitchd.Interface
+	if err = ovsClient.GetSelectResults(ops, results, &ifaces); err != nil {
+		return false, fmt.Errorf("failed to decode remaining OVS interfaces: %w", err)
+	}
+	// A retry cannot remove a port that DEL deliberately leaves on another bridge.
+	for _, candidate := range ifaces {
+		port, portErr := getPodPortForCleanup(ctx, ovsClient, candidate, true)
+		if portErr != nil {
+			return false, portErr
+		}
+		if port != nil {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (pr *PodRequest) deletePodConntrack(podLister corev1listers.PodLister, pod *corev1.Pod) {
@@ -1329,6 +1347,64 @@ const (
 	cleanupUnmarkedPort
 )
 
+// getPodPortForCleanup skips bonds and ports on other bridges.
+// The br-int port must have the same name as its only interface.
+func getPodPortForCleanup(ctx context.Context, ovsClient client.Client, iface *vswitchd.Interface, retryTopology bool) (*vswitchd.Port, error) {
+	port, err := ovsops.GetOVSPort(ovsClient, iface.Name)
+	if err != nil && !errors.Is(err, client.ErrNotFound) {
+		return nil, fmt.Errorf("failed to look up OVS port %s: %w", iface.Name, err)
+	}
+	// VF DEL reads the Interface directly from OVSDB. The monitor may
+	// still be missing the Port or show its previous Interface UUID.
+	if retryTopology && (err != nil || (len(port.Interfaces) == 1 && port.Interfaces[0] != iface.UUID)) {
+		return nil, fmt.Errorf("OVS monitor port %s does not yet reference interface %s; retry VF cleanup", iface.Name, iface.UUID)
+	}
+	if err != nil || len(port.Interfaces) != 1 || port.Interfaces[0] != iface.UUID {
+		klog.Warningf("Leaving interface %s untouched: not a matching single-interface OVS port", iface.Name)
+		return nil, nil
+	}
+	bridge, err := ovsops.GetBridge(ovsClient, "br-int")
+	if err != nil && !errors.Is(err, client.ErrNotFound) {
+		return nil, fmt.Errorf("failed to look up br-int for interface %s: %w", iface.Name, err)
+	}
+	if err == nil && slices.Contains(bridge.Ports, port.UUID) {
+		return port, nil
+	}
+	if retryTopology {
+		if err != nil {
+			return nil, fmt.Errorf("OVS monitor bridge br-int is missing for port %s; retry VF cleanup", iface.Name)
+		}
+		// The monitor may lag, but retrying a port on another bridge would
+		// block DEL indefinitely. Check both rows in one OVSDB snapshot.
+		// OVS can replace the Port while keeping the same Interface.
+		portUUID := ovsdb.UUID{GoUUID: port.UUID}
+		results, readErr := ovsops.TransactAndCheckWithContext(ctx, ovsClient, []ovsdb.Operation{{
+			Op: ovsdb.OperationSelect, Table: vswitchd.PortTable, Columns: []string{"_uuid"},
+			Where: []ovsdb.Condition{
+				ovsdb.NewCondition("_uuid", ovsdb.ConditionEqual, portUUID),
+				ovsdb.NewCondition("name", ovsdb.ConditionEqual, iface.Name),
+				ovsdb.NewCondition("interfaces", ovsdb.ConditionEqual, ovsdb.UUID{GoUUID: iface.UUID}),
+			},
+		}, {
+			Op: ovsdb.OperationSelect, Table: vswitchd.BridgeTable, Columns: []string{"_uuid"},
+			Where: []ovsdb.Condition{
+				ovsdb.NewCondition("name", ovsdb.ConditionEqual, "br-int"),
+				ovsdb.NewCondition("ports", ovsdb.ConditionExcludes, portUUID),
+			},
+		}})
+		if readErr != nil {
+			return nil, fmt.Errorf("failed to check br-int membership for port %s: %w", iface.Name, readErr)
+		}
+		// Skip cleanup only if the cached Port still matches this Interface
+		// and br-int exists without that Port.
+		if len(results[0].Rows) == 0 || len(results[1].Rows) == 0 {
+			return nil, fmt.Errorf("OVS monitor topology for port %s differs from OVSDB; retry VF cleanup", iface.Name)
+		}
+	}
+	klog.Warningf("Leaving interface %s untouched: pod port is not attached to br-int", iface.Name)
+	return nil, nil
+}
+
 // deletePort skips unowned or unsuitable ports and returns OVS and locking
 // failures so DEL can be retried. Host-link cleanup remains best effort.
 func (pr *PodRequest) deletePort(ovsClient client.Client, ifaceName, podNamespace, podName string) error {
@@ -1353,7 +1429,8 @@ func (pr *PodRequest) deletePortWithCleanup(ovsClient client.Client, ifaceName, 
 		link, linkErr = util.GetNetLinkOps().LinkByName(ifaceName)
 		isVFDevice = linkErr == nil && link.Type() != "veth"
 	}
-	// A failed lookup can hide a representor unless the link is gone.
+	// A failed lookup can hide a representor. Keep VF locking and topology
+	// retries unless the error confirms the link is gone.
 	var missingLink netlink.LinkNotFoundError
 	mayBeVF := isVFDevice || (linkErr != nil && !errors.As(linkErr, &missingLink))
 	if mayBeVF {
@@ -1398,22 +1475,9 @@ func (pr *PodRequest) deletePortWithCleanup(ovsClient client.Client, ifaceName, 
 			klog.V(5).Infof("Leaving interface %s untouched: owned by a different sandbox", ifaceName)
 			return nil
 		}
-		port, portErr := ovsops.GetOVSPort(ovsClient, ifaceName)
-		if portErr != nil && !errors.Is(portErr, client.ErrNotFound) {
-			return fmt.Errorf("failed to look up OVS port %s: %w", ifaceName, portErr)
-		}
-		if portErr != nil ||
-			len(port.Interfaces) != 1 || port.Interfaces[0] != iface.UUID {
-			klog.Warningf("Leaving interface %s untouched: not a single-interface OVS port owned by sandbox %s", ifaceName, pr.SandboxID)
-			return nil
-		}
-		bridge, bridgeErr := ovsops.GetBridge(ovsClient, "br-int")
-		if bridgeErr != nil && !errors.Is(bridgeErr, client.ErrNotFound) {
-			return fmt.Errorf("failed to look up br-int for interface %s: %w", ifaceName, bridgeErr)
-		}
-		if bridgeErr != nil || !slices.Contains(bridge.Ports, port.UUID) {
-			klog.Warningf("Leaving interface %s untouched: pod port is not attached to br-int", ifaceName)
-			return nil
+		port, portErr := getPodPortForCleanup(ctx, ovsClient, iface, pr.Command == CNIDel && mayBeVF)
+		if portErr != nil || port == nil {
+			return portErr
 		}
 		portOps, err = clearPodBandwidthOps(ovsClient, pr.SandboxID, ifaceName)
 		if err == nil {

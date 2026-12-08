@@ -56,6 +56,11 @@ func readQoSRows(t *testing.T, c client.Client, msgAndArgs ...any) []ovsdb.Row {
 
 func newVFDelFixture(t *testing.T, network string) (*PodRequest, client.Client, *utilmocks.NetLinkOps) {
 	t.Helper()
+	return newVFDelFixtureOnBridge(t, network, "br-int")
+}
+
+func newVFDelFixtureOnBridge(t *testing.T, network, bridge string) (*PodRequest, client.Client, *utilmocks.NetLinkOps) {
+	t.Helper()
 	require.NoError(t, config.PrepareTestConfig(), "initialize VF DEL test configuration")
 	t.Cleanup(func() { require.NoError(t, config.PrepareTestConfig(), "reset VF DEL test configuration") })
 	// A VF representor must be resolved by device ID even with a short sandbox ID.
@@ -67,14 +72,20 @@ func newVFDelFixture(t *testing.T, network string) (*PodRequest, client.Client, 
 		ids[types.NADExternalID] = util.GetIndexedNADKey("ns/"+network, 1)
 	}
 	qos := "port_qos"
-	c, _ := newShimOVSTestServer(t, []libovsdbtest.TestData{
-		&vswitchd.OpenvSwitch{UUID: "root", Bridges: []string{"bridge"}},
-		&vswitchd.Bridge{UUID: "bridge", Name: "br-int", Ports: []string{"port"}},
+	root := &vswitchd.OpenvSwitch{UUID: "root", Bridges: []string{"bridge"}}
+	data := []libovsdbtest.TestData{
+		root,
+		&vswitchd.Bridge{UUID: "bridge", Name: bridge, Ports: []string{"port"}},
 		&vswitchd.Port{UUID: "port", Name: "rep0", Interfaces: []string{"iface"}, QOS: &qos},
 		&vswitchd.Interface{UUID: "iface", Name: "rep0", ExternalIDs: ids},
 		&vswitchd.QoS{UUID: qos, Type: "linux-htb", ExternalIDs: map[string]string{"sandbox": sandbox}},
 		&vswitchd.QoS{UUID: "orphan", Type: "linux-htb", ExternalIDs: map[string]string{"sandbox": sandbox}},
-	})
+	}
+	if bridge != "br-int" {
+		root.Bridges = append(root.Bridges, "integration")
+		data = append(data, &vswitchd.Bridge{UUID: "integration", Name: "br-int"})
+	}
+	c, _ := newShimOVSTestServer(t, data)
 	originalSriov, originalNetlink := util.GetSriovnetOps(), util.GetNetLinkOps()
 	t.Cleanup(func() {
 		util.SetSriovnetOpsInst(originalSriov)
@@ -191,6 +202,24 @@ func TestDefaultVFDelRetriesMissedPort(t *testing.T) {
 	_, err = ovsops.GetOVSInterfaceFromDB(t.Context(), c, "rep0")
 	require.ErrorIs(t, err, client.ErrNotFound, "the sweep must remove the unresolved default VF")
 	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 3)
+}
+
+func TestVFDelSkipsPortOutsideBrInt(t *testing.T) {
+	for _, network := range []string{types.DefaultNetworkName, "blue"} {
+		t.Run(network, func(t *testing.T) {
+			pr, c, links := newVFDelFixtureOnBridge(t, network, "br-other")
+			sriovOps := new(utilmocks.SriovnetOps)
+			sriovOps.On("GetUplinkRepresentor", pr.CNIConf.DeviceID).Return("", os.ErrNotExist).Once()
+			util.SetSriovnetOpsInst(sriovOps)
+			err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil)
+			require.NoError(t, err, "a port on another bridge must not block DEL")
+			bridge, err := ovsops.GetPortBridge(c, "rep0")
+			require.NoError(t, err, "the port must remain attached")
+			require.Equal(t, "br-other", bridge.Name, "DEL must preserve the foreign bridge's port")
+			links.AssertNotCalled(t, "LinkByName", "rep0")
+			sriovOps.AssertExpectations(t)
+		})
+	}
 }
 
 func TestUnconfigureWithMissingAuxiliaryDevice(t *testing.T) {

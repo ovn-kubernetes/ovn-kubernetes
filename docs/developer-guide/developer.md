@@ -85,6 +85,11 @@ ownership under the lock. If the link lookup fails, DEL limits cleanup to
 OVS for that port. DEL finishes the scan before reporting OVS or locking
 failures for retry.
 
+VF cleanup reads the Interface directly under the representor lock. The OVS
+monitor may still be missing its Port or Bridge, or the Port may refer to an
+older Interface UUID. DEL returns an error in those cases so a retry can use
+the updated topology. A port not attached to `br-int` is left untouched
+without retry because it may legitimately belong to another bridge.
 If representor lookup fails, DEL checks OVSDB for interfaces missed by
 the monitor. Default DEL excludes rows already considered by the sweep
 so a deliberately skipped port cannot block teardown. Secondary DEL
