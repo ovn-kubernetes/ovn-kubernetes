@@ -21,7 +21,6 @@ import (
 	netlisters "k8s.io/client-go/listers/networking/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
-	anplister "sigs.k8s.io/network-policy-api/pkg/client/listers/apis/v1alpha1"
 
 	networkconnectlister "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/clusternetworkconnect/v1/apis/listers/clusternetworkconnect/v1"
 	egressfirewalllister "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressfirewall/v1/apis/listers/egressfirewall/v1"
@@ -34,6 +33,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics"
 	multinetworkpolicylister "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/multi-networkpolicy/v1beta1/apis/listers/k8s.cni.cncf.io/v1beta1"
 	networkattachmentdefinitionlister "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/listers/k8s.cni.cncf.io/v1"
+	anplister "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-policy-api/v1alpha1/apis/listers/apis/v1alpha1"
 )
 
 // Use a pool of internal informers to allow multiplexing of events

@@ -13,8 +13,9 @@ import (
 	"k8s.io/client-go/tools/pager"
 	"k8s.io/klog/v2"
 	anpapi "sigs.k8s.io/network-policy-api/apis/v1alpha1"
-	anpapiapply "sigs.k8s.io/network-policy-api/pkg/client/applyconfiguration/apis/v1alpha1"
-	anpclientset "sigs.k8s.io/network-policy-api/pkg/client/clientset/versioned"
+
+	anpapiapply "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-policy-api/v1alpha1/apis/applyconfiguration/apis/v1alpha1"
+	anpclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-policy-api/v1alpha1/apis/clientset/versioned"
 )
 
 // anpZoneDeleteCleanupManager is NOT like other status managers
