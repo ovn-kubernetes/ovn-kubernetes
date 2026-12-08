@@ -5,7 +5,9 @@ package egressfirewall
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -181,6 +184,26 @@ func newSyncTestHarness(t *testing.T, subnets string, ef *egressfirewallapi.Egre
 	}
 }
 
+// aclsByRuleIndex returns the egress firewall ACLs of syncTestNamespace found in NB,
+// keyed by rule index, after checking that the namespace port group references
+// exactly those ACLs.
+func (h *syncTestHarness) aclsByRuleIndex(t *testing.T, msg string) map[string]*nbdb.ACL {
+	t.Helper()
+	p := libovsdbops.GetPredicate[*nbdb.ACL](h.oc.GetEgressFirewallACLDbIDsNoRule(syncTestNamespace), nil)
+	acls, err := libovsdbops.FindACLsWithPredicate(h.nbClient, p)
+	require.NoError(t, err, "failed to list egress firewall ACLs %s", msg)
+	byIndex := make(map[string]*nbdb.ACL, len(acls))
+	uuids := make([]string, 0, len(acls))
+	for _, acl := range acls {
+		byIndex[acl.ExternalIDs[libovsdbops.RuleIndex.String()]] = acl
+		uuids = append(uuids, acl.UUID)
+	}
+	pg, err := libovsdbops.GetPortGroup(h.nbClient, &nbdb.PortGroup{Name: h.pgName})
+	require.NoError(t, err, "failed to get port group %s", msg)
+	require.ElementsMatch(t, uuids, pg.ACLs, "expected the port group to reference the egress firewall ACLs %s", msg)
+	return byIndex
+}
+
 func TestEFControllerSync_UpdatesOnSubnetChangeAndSkipsWhenUnchanged(t *testing.T) {
 	ef := newSyncTestEF(egressfirewallapi.EgressFirewallRule{
 		Type: egressfirewallapi.EgressFirewallRuleAllow,
@@ -302,4 +325,62 @@ func TestEFControllerSync_AddsCIDRExclusionWhenPrimaryNetworkAddsOverlappingSubn
 	require.True(t, ok)
 	require.Equal(t, pgName, entry.pgName)
 	require.True(t, util.IsIPNetsEqual(subnetsForNetInfo(netInfoAfter), entry.subnets))
+}
+
+func TestEFControllerSync_KeepsACLsWhenActiveNetworkLookupFails(t *testing.T) {
+	ef := newSyncTestEF(egressfirewallapi.EgressFirewallRule{
+		Type: egressfirewallapi.EgressFirewallRuleDeny,
+		To:   egressfirewallapi.EgressFirewallDestination{CIDRSelector: "1.2.3.0/24"},
+	})
+	h := newSyncTestHarness(t, "10.128.0.0/14", ef)
+
+	// Store each status patch in the lister with a new resource version, as the
+	// informer would, so the next sync sees the status that was written.
+	var statusMessages []string
+	efClient := &egressfirewallfake.Clientset{}
+	efClient.AddReactor("patch", "egressfirewalls", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		patch := &egressfirewallapi.EgressFirewall{}
+		if err := json.Unmarshal(action.(k8stesting.PatchAction).GetPatch(), patch); err != nil {
+			return true, nil, err
+		}
+		statusMessages = append(statusMessages, patch.Status.Messages...)
+		current, _, err := h.efIndexer.GetByKey(syncTestKey)
+		if err != nil {
+			return true, nil, err
+		}
+		updated := current.(*egressfirewallapi.EgressFirewall).DeepCopy()
+		updated.Status = patch.Status
+		updated.ResourceVersion = strconv.Itoa(len(statusMessages) + 1)
+		return true, updated, h.efIndexer.Update(updated)
+	})
+	h.oc.kube = &kube.KubeOVN{EgressFirewallClient: efClient}
+
+	require.NoError(t, h.oc.sync(syncTestKey), "failed to program the egress firewall")
+	require.Len(t, h.aclsByRuleIndex(t, "after the first sync"), 1, "expected one ACL after the first sync")
+	programmedEntry, ok := h.oc.cache.Load(syncTestNamespace)
+	require.True(t, ok, "expected a cache entry after the first sync")
+
+	// The lookup now fails with an error that is not InvalidPrimaryNetworkError.
+	h.networkManager.Lock()
+	h.networkManager.NotFoundNamespaces.Insert(syncTestNamespace)
+	h.networkManager.Unlock()
+
+	err := h.oc.sync(syncTestKey)
+	require.True(t, apierrors.IsNotFound(err), "expected the lookup error to be returned for retry, got: %v", err)
+	require.Len(t, h.aclsByRuleIndex(t, "while the lookup fails"), 1, "expected the ACL to be kept while the lookup fails")
+	entry, ok := h.oc.cache.Load(syncTestNamespace)
+	require.True(t, ok, "expected the cache entry to be kept while the lookup fails")
+	require.Same(t, programmedEntry, entry, "expected the cache entry to be unchanged while the lookup fails")
+	require.Len(t, statusMessages, 1, "expected the lookup error to be reported in the egress firewall status")
+	require.Contains(t, statusMessages[0], types.EgressFirewallErrorMsg, "expected an error status message")
+
+	// The lookup works again: the retry keeps the rule and clears the error status.
+	h.networkManager.Lock()
+	h.networkManager.NotFoundNamespaces.Delete(syncTestNamespace)
+	h.networkManager.Unlock()
+
+	require.NoError(t, h.oc.sync(syncTestKey), "failed to sync once the lookup succeeds again")
+	require.Len(t, h.aclsByRuleIndex(t, "after the lookup recovered"), 1, "expected the ACL to be kept after recovery")
+	require.Len(t, statusMessages, 2, "expected the status to be updated after recovery")
+	require.Contains(t, statusMessages[1], EgressFirewallAppliedCorrectly, "expected the error status to be cleared")
 }
