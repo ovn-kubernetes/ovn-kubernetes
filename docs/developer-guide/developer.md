@@ -152,6 +152,12 @@ Controllers should be using the pkg/controller Reconciler framework to
 implement their level-driven controllers, which are fed keys externally
 from NAD Controller.
 
+At startup, the NAD controller syncs mappings before starting its pod and
+EgressIP trackers. With local dynamic UDN filtering, it syncs again after the
+trackers are ready so stale-network cleanup sees the networks they found active.
+NAD events stay queued until both syncs finish, preventing an older snapshot
+from overwriting a newer worker update.
+
 ### Guidelines
 
 We prefer level-driven controllers built with `pkg/controller/controller.go`. When adding a new controller:

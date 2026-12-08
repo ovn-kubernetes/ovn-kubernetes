@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +41,138 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
+
+type startupNADLister struct {
+	nadlisters.NetworkAttachmentDefinitionLister
+	lists      atomic.Int32
+	secondList chan struct{}
+	resume     chan struct{}
+}
+
+func (l *startupNADLister) List(selector labels.Selector) ([]*nettypes.NetworkAttachmentDefinition, error) {
+	nads, err := l.NetworkAttachmentDefinitionLister.List(selector)
+	// Hold the second snapshot while the test checks that the worker has not started.
+	if l.lists.Add(1) == 2 {
+		close(l.secondList)
+		<-l.resume
+	}
+	return nads, err
+}
+
+func TestStartupPreservesActiveDynamicNetworks(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprintf("async=%t", async), func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			t.Setenv("KUBE_FEATURE_WatchListClient", "false")
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			t.Cleanup(func() { g.Expect(config.PrepareTestConfig()).To(gomega.Succeed()) })
+			config.OVNKubernetesFeature.EnableMultiNetwork = true
+			config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+			config.OVNKubernetesFeature.EnableDynamicUDNAllocation = true
+
+			nad, err := ovntesting.BuildNAD("nad", "ns", &ovncnitypes.NetConf{
+				NetConf:  cnitypes.NetConf{Name: "live-network", Type: "ovn-k8s-cni-overlay"},
+				Topology: types.Layer3Topology, Role: types.NetworkRolePrimary,
+				Subnets: "10.200.0.0/16/24", MTU: 1400, NADName: "ns/nad",
+			})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			nad.Annotations = map[string]string{types.OvnNetworkIDAnnotation: "2"}
+			owned := true
+			nad.OwnerReferences = []metav1.OwnerReference{{Kind: "UserDefinedNetwork", Name: "network", Controller: &owned}}
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: "ns", Labels: map[string]string{types.RequiredUDNNamespaceLabel: ""},
+			}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns"}, Spec: corev1.PodSpec{NodeName: "node1"}}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
+			clients := util.GetOVNClientset(ns, nad, pod, node).GetClusterManagerClientset()
+			wf, err := factory.NewClusterManagerWatchFactory(clients)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(wf.Start()).To(gomega.Succeed())
+			t.Cleanup(wf.Shutdown)
+			cm := &testControllerManager{controllers: map[string]NetworkController{}}
+			cm.defaultNetwork = &testNetworkController{ReconcilableNetInfo: &util.DefaultNetInfo{}, tcm: cm}
+			c, err := newController("test", "node1", cm, wf, nil, nil, nil, "node1", async)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			lister := &startupNADLister{NetworkAttachmentDefinitionLister: c.nadLister, secondList: make(chan struct{}), resume: make(chan struct{})}
+			c.nadLister = lister
+			var resumeOnce sync.Once
+
+			// Keep NAD refreshes queued until startup cleanup has taken its inventory.
+			gate := make(chan struct{})
+			workerStarted := make(chan struct{}, 1)
+			c.controller = controller.NewController(c.name, &controller.ControllerConfig[nettypes.NetworkAttachmentDefinition]{
+				Informer: wf.NADInformer().Informer(), Lister: c.nadLister.List,
+				ObjNeedsUpdate: c.nadNeedsUpdate, Threadiness: 1,
+				RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
+				Reconcile: func(ctx context.Context, key string) error {
+					select {
+					case workerStarted <- struct{}{}:
+					default:
+					}
+					<-gate
+					return c.sync(ctx, key)
+				},
+			})
+			started := make(chan error, 1)
+			startDone := make(chan struct{})
+			t.Cleanup(func() {
+				resumeOnce.Do(func() { close(lister.resume) })
+				close(gate)
+				<-startDone
+				c.Stop()
+			})
+			go func() {
+				defer close(startDone)
+				started <- c.Start()
+			}()
+			g.Eventually(lister.secondList).Should(gomega.BeClosed())
+			g.Consistently(workerStarted, 200*time.Millisecond).ShouldNot(gomega.Receive(), "NAD worker must wait for the second sync")
+			resumeOnce.Do(func() { close(lister.resume) })
+			g.Eventually(started).Should(gomega.Receive(gomega.Succeed()))
+			g.Expect(c.podTracker.NodeHasNAD("node1", "ns/nad")).To(gomega.BeTrue())
+			names := sets.New[string]()
+			for _, network := range cm.valid {
+				names.Insert(network.GetNetworkName())
+			}
+			g.Expect(names.Has("live-network")).To(gomega.BeTrue(), "cleanup must preserve networks with active pods")
+		})
+	}
+}
+
+func TestStartupFailureStopsControllers(t *testing.T) {
+	g := gomega.NewWithT(t)
+	t.Setenv("KUBE_FEATURE_WatchListClient", "false")
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	t.Cleanup(func() { g.Expect(config.PrepareTestConfig()).To(gomega.Succeed()) })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+
+	nad, err := ovntesting.BuildNAD("nad", "ns", &ovncnitypes.NetConf{
+		NetConf:  cnitypes.NetConf{Name: "network", Type: "ovn-k8s-cni-overlay"},
+		Topology: types.Layer3Topology, Subnets: "10.200.0.0/16/24", MTU: 1400, NADName: "ns/nad",
+	})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	nad.Annotations = map[string]string{types.OvnNetworkIDAnnotation: "2"}
+	clients := util.GetOVNClientset(nad).GetClusterManagerClientset()
+	wf, err := factory.NewClusterManagerWatchFactory(clients)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	t.Cleanup(wf.Shutdown)
+	g.Expect(wf.Start()).To(gomega.Succeed())
+	startErr := fmt.Errorf("network startup failed")
+	cm := &testControllerManager{
+		controllers: map[string]NetworkController{}, raiseErrorWhenStartingController: startErr,
+	}
+	cm.defaultNetwork = &testNetworkController{ReconcilableNetInfo: &util.DefaultNetInfo{}, tcm: cm}
+	c, err := newController("test", "node1", cm, wf, nil, nil, nil, "node1", false)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	t.Cleanup(c.Stop)
+
+	g.Expect(c.Start()).To(gomega.MatchError(gomega.ContainSubstring(startErr.Error())))
+	select {
+	case <-c.stopChan:
+	default:
+		t.Fatal("startup failure did not stop the NAD controller")
+	}
+}
 
 func TestNADNeedsUpdate_NotifiesReconcilersOnNoopUpdate(t *testing.T) {
 	g := gomega.NewWithT(t)
@@ -1596,6 +1729,54 @@ func TestSyncAllNetworkRenamePreservesOtherIDs(t *testing.T) {
 	untouched, err := client.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").Get(context.Background(), "untouched", metav1.GetOptions{})
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Expect(untouched.Annotations[types.OvnNetworkIDAnnotation]).To(gomega.Equal("2"))
+}
+
+func TestSyncAllReplacesDeletedPrimaryNAD(t *testing.T) {
+	g := gomega.NewWithT(t)
+	t.Setenv("KUBE_FEATURE_WatchListClient", "false")
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	t.Cleanup(func() { g.Expect(config.PrepareTestConfig()).To(gomega.Succeed()) })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+	config.OVNKubernetesFeature.EnableDynamicUDNAllocation = true
+
+	makeNAD := func(namespace, name, network, id string) *nettypes.NetworkAttachmentDefinition {
+		key := util.GetNADName(namespace, name)
+		nad, err := ovntesting.BuildNAD(name, namespace, &ovncnitypes.NetConf{
+			NetConf:  cnitypes.NetConf{Name: network, Type: "ovn-k8s-cni-overlay"},
+			Topology: types.Layer3Topology, Role: types.NetworkRolePrimary,
+			Subnets: "10.200.0.0/16/24", MTU: 1400, NADName: key,
+		})
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		nad.Annotations = map[string]string{types.OvnNetworkIDAnnotation: id}
+		return nad
+	}
+	old := makeNAD("ns", "old", "old-network", "2")
+	replacement := makeNAD("ns", "new", "new-network", "3")
+	unchanged := makeNAD("other", "nad", "other-network", "4")
+	clients := util.GetOVNClientset().GetClusterManagerClientset()
+	wf, err := factory.NewClusterManagerWatchFactory(clients)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	t.Cleanup(wf.Shutdown)
+	g.Expect(wf.Start()).To(gomega.Succeed())
+	cm := &testControllerManager{controllers: map[string]NetworkController{}}
+	cm.defaultNetwork = &testNetworkController{ReconcilableNetInfo: &util.DefaultNetInfo{}, tcm: cm}
+	c, err := newController("test", "node1", cm, wf, nil, nil, nil, "node1", false)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	t.Cleanup(c.Stop)
+	lister := &fakeNADLister{nadList: []*nettypes.NetworkAttachmentDefinition{old, unchanged}}
+	c.nadLister = lister
+	g.Expect(c.syncAll()).To(gomega.Succeed())
+	g.Expect(c.primaryNADs).To(gomega.HaveKeyWithValue("ns", "ns/old"))
+	g.Expect(c.networkController.getNetwork("old-network")).NotTo(gomega.BeNil())
+
+	lister.nadList = []*nettypes.NetworkAttachmentDefinition{replacement, unchanged}
+	g.Expect(c.syncAll()).To(gomega.Succeed())
+	g.Expect(c.primaryNADs).To(gomega.HaveKeyWithValue("ns", "ns/new"))
+	g.Expect(c.primaryNADs).To(gomega.HaveKeyWithValue("other", "other/nad"))
+	g.Expect(c.nads).NotTo(gomega.HaveKey("ns/old"))
+	g.Expect(c.nads).To(gomega.HaveKeyWithValue("ns/new", "new-network"))
+	g.Expect(c.networkController.getNetwork("old-network")).To(gomega.BeNil())
 }
 
 func TestSyncAll(t *testing.T) {
