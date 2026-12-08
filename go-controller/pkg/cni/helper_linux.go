@@ -594,6 +594,24 @@ func findInterfacesWithSandbox(ovsClient client.Client, sandboxID, podIfName str
 	return names, nil
 }
 
+// findSecondaryPodInterfaces identifies an attachment without the Pod's indexed
+// NAD key. The container interface name distinguishes repeated uses of one NAD.
+func findSecondaryPodInterfaces(ovsClient client.Client, sandboxID, podIfName, nadName string) ([]string, error) {
+	ifaces, err := ovsops.FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
+		nad, _, nadErr := util.GetNadFromIndexedNADKey(iface.ExternalIDs[types.NADExternalID])
+		return nadErr == nil && nad == nadName && iface.ExternalIDs["sandbox"] == sandboxID &&
+			iface.ExternalIDs["pod-if-name"] == podIfName
+	})
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(ifaces))
+	for _, iface := range ifaces {
+		names = append(names, iface.Name)
+	}
+	return names, nil
+}
+
 func findPodInterfaces(ovsClient client.Client, sandboxID, podIfName, netName, nadKey string) ([]string, error) {
 	ifaces, err := ovsops.FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
 		return iface.ExternalIDs["sandbox"] == sandboxID &&
@@ -1109,11 +1127,7 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 		if isSecondary && pr.CNIConf.DeviceID == "" && ifnameSuffix == "" {
 			// Without the container index, the derived name selects the default
 			// veth. Use the attachment recorded in OVS, including repeated NADs.
-			ifaces, err := ovsops.FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
-				nadName, _, nadErr := util.GetNadFromIndexedNADKey(iface.ExternalIDs[types.NADExternalID])
-				return nadErr == nil && nadName == pr.nadName && iface.ExternalIDs["sandbox"] == pr.SandboxID &&
-					iface.ExternalIDs["pod-if-name"] == pr.IfName
-			})
+			ifaces, err := findSecondaryPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.nadName)
 			hostIfName = ""
 			switch {
 			case err != nil:
@@ -1121,7 +1135,7 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 			case len(ifaces) == 0:
 				klog.V(5).Infof("No OVS interface found for secondary attachment %s, sandbox %s interface %s", podDesc, pr.SandboxID, pr.IfName)
 			case len(ifaces) == 1:
-				hostIfName = ifaces[0].Name
+				hostIfName = ifaces[0]
 			default:
 				klog.Warningf("Skipping ambiguous secondary attachment %s, sandbox %s interface %s: found %d OVS interfaces", podDesc, pr.SandboxID, pr.IfName, len(ifaces))
 			}
