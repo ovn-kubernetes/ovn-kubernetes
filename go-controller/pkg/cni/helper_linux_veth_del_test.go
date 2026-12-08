@@ -127,24 +127,24 @@ func TestSecondaryVethDelContinuesAfterAttachmentLookupFailure(t *testing.T) {
 	links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(1), nil).Twice()
 	ops := &defaultPodRequestInterfaceOps{}
 	err := ops.UnconfigureInterface(pr, &vfDelSandboxListErrorClient{Client: c}, &PodInterfaceInfo{}, nil, nil)
-	require.ErrorContains(t, err, "failed to find secondary attachment")
-	require.ErrorContains(t, err, "unexpected sandbox interface scan")
+	require.ErrorContains(t, err, "failed to find secondary attachment", "DEL must report the attachment lookup failure")
+	require.ErrorContains(t, err, "unexpected sandbox interface scan", "DEL must preserve the underlying lookup failure")
 	for _, name := range []string{vethDelSandbox[:15], "secondary-veth", "sibling-veth", "foreign-veth", "other-veth"} {
 		_, err = ovsops.GetOVSPort(c, name)
 		require.NoError(t, err, "lookup failure must not delete %s", name)
 	}
 	rows, err := ovsops.TransactAndCheck(c, []ovsdb.Operation{{Op: ovsdb.OperationSelect, Table: vswitchd.QoSTable}})
-	require.NoError(t, err)
+	require.NoError(t, err, "read QoS rows after the attachment lookup failure")
 	require.Empty(t, rows[0].Rows, "orphaned QoS cleanup must run despite the lookup failure")
 	links.AssertNotCalled(t, "LinkByName", mock.Anything)
 	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
 
 	links.On("LinkByName", "secondary-veth").Return(nil, fmt.Errorf("host link absent")).Once()
-	require.NoError(t, ops.UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil))
+	require.NoError(t, ops.UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil), "retry secondary DEL after lookup recovers")
 	require.Eventually(t, func() bool {
 		_, lookupErr := ovsops.GetOVSPort(c, "secondary-veth")
 		return errors.Is(lookupErr, client.ErrNotFound)
-	}, time.Second, time.Millisecond)
+	}, time.Second, time.Millisecond, "the retry must remove the secondary port")
 	links.AssertExpectations(t)
 }
 
@@ -153,22 +153,73 @@ func TestSecondaryVethDelSkipsAmbiguousAttachment(t *testing.T) {
 	ops, err := ovsops.CreateOrUpdateOVSPortOps(c, nil, "br-int", "duplicate", &vswitchd.Port{}, &vswitchd.Interface{
 		ExternalIDs: map[string]string{"sandbox": vethDelSandbox, "pod-if-name": "net1", types.NADExternalID: "ns/blue"},
 	})
-	require.NoError(t, err)
+	require.NoError(t, err, "build a second interface for the same attachment")
 	_, err = ovsops.TransactAndCheck(c, ops)
-	require.NoError(t, err)
+	require.NoError(t, err, "create the ambiguous attachment fixture")
 	pr.CNIConf.PrevResult = &current.Result{CNIVersion: "1.0.0", IPs: []*current.IPConfig{{
 		Address: net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(24, 32)},
 	}}}
 	links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(1), nil).Once()
 	err = (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil)
-	require.NoError(t, err)
+	require.NoError(t, err, "skip ambiguous secondary attachment cleanup")
 	for _, name := range []string{vethDelSandbox[:15], "secondary-veth", "duplicate"} {
 		_, err = ovsops.GetOVSPort(c, name)
-		require.NoError(t, err)
+		require.NoError(t, err, "port %s must survive ambiguous lookup", name)
 		links.AssertNotCalled(t, "LinkByName", name)
 	}
 	rows, err := ovsops.TransactAndCheck(c, []ovsdb.Operation{{Op: ovsdb.OperationSelect, Table: vswitchd.QoSTable}})
-	require.NoError(t, err)
+	require.NoError(t, err, "read orphan QoS after ambiguous lookup")
 	require.Empty(t, rows[0].Rows, "ambiguous attachment must not skip orphan QoS cleanup")
 	links.AssertExpectations(t)
+}
+
+func TestVethDelWithoutNamespace(t *testing.T) {
+	for _, network := range []string{"default", "secondary"} {
+		for _, namespace := range []string{"missing", "unmounted", "access failure"} {
+			t.Run(network+"/"+namespace, func(t *testing.T) {
+				c, pr, links := secondaryVethDelFixture(t)
+				pr.Netns = filepath.Join(t.TempDir(), "netns")
+				switch namespace {
+				case "unmounted":
+					require.NoError(t, os.WriteFile(pr.Netns, nil, 0600))
+				case "access failure":
+					file := filepath.Join(t.TempDir(), "file")
+					require.NoError(t, os.WriteFile(file, nil, 0600))
+					pr.Netns = filepath.Join(file, "netns") // Statfs fails with ENOTDIR.
+				}
+				target := "secondary-veth"
+				if network == "default" {
+					pr.netName = types.DefaultNetworkName
+					pr.IfName = "eth0"
+					target = vethDelSandbox[:15]
+				}
+				pr.CNIConf.PrevResult = &current.Result{CNIVersion: "1.0.0", IPs: []*current.IPConfig{{
+					Address: net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(24, 32)},
+				}}}
+				links.On("LinkByName", target).Return(nil, fmt.Errorf("host link absent")).Once()
+				links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(1), nil).Once()
+				err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil)
+				if namespace == "access failure" {
+					require.ErrorContains(t, err, "failed to Statfs", "namespace access failures must be retried")
+				} else {
+					require.NoError(t, err, "a missing namespace must not block host cleanup")
+				}
+				require.Eventually(t, func() bool {
+					_, lookupErr := ovsops.GetOVSPort(c, target)
+					return errors.Is(lookupErr, client.ErrNotFound)
+				}, time.Second, time.Millisecond, "wait for the selected attachment %s to be removed", target)
+				for _, name := range []string{vethDelSandbox[:15], "secondary-veth", "sibling-veth", "foreign-veth", "other-veth"} {
+					if name != target {
+						_, err = ovsops.GetOVSPort(c, name)
+						require.NoError(t, err, "unrelated attachment %s must remain", name)
+						links.AssertNotCalled(t, "LinkByName", name)
+					}
+				}
+				rows, err := ovsops.TransactAndCheck(c, []ovsdb.Operation{{Op: ovsdb.OperationSelect, Table: vswitchd.QoSTable}})
+				require.NoError(t, err, "read QoS rows after namespace failure")
+				require.Empty(t, rows[0].Rows, "orphan QoS must be removed")
+				links.AssertExpectations(t)
+			})
+		}
+	}
 }

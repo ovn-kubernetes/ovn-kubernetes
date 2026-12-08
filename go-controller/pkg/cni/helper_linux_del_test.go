@@ -336,15 +336,12 @@ func TestUnconfigureVFReturnsCleanupErrors(t *testing.T) {
 }
 
 func TestUnconfigureNamespaceErrorScope(t *testing.T) {
-	for _, mode := range []string{"local VF", "veth", "DPU host"} {
+	for _, mode := range []string{"local VF", "DPU host"} {
 		t.Run(mode, func(t *testing.T) {
 			pr, c, links := newVFDelFixture(t, types.DefaultNetworkName)
 			pr.Netns = filepath.Join(t.TempDir(), "netns")
 			// The runtime can unmount the namespace before removing its file.
 			require.NoError(t, os.WriteFile(pr.Netns, nil, 0600))
-			if mode == "veth" {
-				pr.CNIConf.DeviceID = ""
-			}
 			err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, &PodInterfaceInfo{IsDPUHostMode: mode == "DPU host"}, nil, nil)
 			if mode == "local VF" {
 				require.NoError(t, err)

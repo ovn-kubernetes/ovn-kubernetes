@@ -1022,20 +1022,19 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 	if !pr.IsVFIO {
 		netns, err := ns.GetNS(pr.Netns)
 		if err != nil {
-			// A missing path or unmounted netns file no longer permits VF
-			// recovery, but representor ports still need OVS cleanup.
-			if pr.CNIConf.DeviceID == "" || ifInfo.IsDPUHostMode {
+			// Local host cleanup can use OVS metadata without the namespace.
+			// DPU-host teardown still needs it to return devices to the host.
+			if ifInfo.IsDPUHostMode {
 				return fmt.Errorf("failed to get container namespace %s: %v", podDesc, err)
 			}
 			var missingNS ns.NSPathNotExistErr
 			var unmountedNS ns.NSPathNotNSErr
 			if !errors.As(err, &missingNS) && !errors.As(err, &unmountedNS) {
-				// The VF may still need recovery from an existing namespace.
-				// Preserve this failure even if host-side cleanup succeeds.
+				// Preserve access failures for retry even if host cleanup succeeds.
 				namespaceErr := fmt.Errorf("failed to get container namespace %s: %w", podDesc, err)
 				defer func() { retErr = errors.Join(namespaceErr, retErr) }()
 			}
-			klog.Warningf("Failed to get container namespace %s: %v; continuing VF representor cleanup", podDesc, err)
+			klog.Warningf("Failed to get container namespace %s: %v; continuing host-side cleanup", podDesc, err)
 		} else {
 			defer netns.Close()
 
