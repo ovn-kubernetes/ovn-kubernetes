@@ -340,6 +340,12 @@ func (pr *PodRequest) cmdDel(clientset *ClientSet, ovsClient client.Client) (*Re
 		}
 	}
 
+	// A delayed DEL can find a replacement Pod with a different NAD order.
+	// Its annotations cannot describe the sandbox being removed.
+	if pod != nil && pr.PodUID != "" && string(pod.UID) != pr.PodUID {
+		klog.V(5).Infof("Ignoring replacement pod %s/%s UID %s during DEL for UID %s", pr.PodNamespace, pr.PodName, pod.UID, pr.PodUID)
+		pod = nil
+	}
 	if pod != nil && pr.netName != types.DefaultNetworkName {
 		nadKey, err := GetCNINADKey(pod, pr.IfName, pr.nadName)
 		if err != nil {
@@ -379,8 +385,8 @@ func (pr *PodRequest) cmdDel(clientset *ClientSet, ovsClient client.Client) (*Re
 		if config.IsModeDPUHost() {
 			var dpuCD *util.DPUConnectionDetails
 			if pod == nil {
-				// no need to update DPU connection-details annotation if pod is already removed
-				klog.Warningf("Failed to get pod %s/%s: %v", pr.PodNamespace, pr.PodName, err)
+				// The original Pod was deleted or replaced; leave current annotations alone.
+				klog.V(5).Infof("Original pod %s/%s UID %s is unavailable; skipping DPU connection-details cleanup", pr.PodNamespace, pr.PodName, pr.PodUID)
 			} else {
 				dpuCD, err = util.UnmarshalPodDPUConnDetails(pod.Annotations, pr.nadKey)
 				if err != nil {
@@ -432,7 +438,13 @@ func (pr *PodRequest) cmdDel(clientset *ClientSet, ovsClient client.Client) (*Re
 			}
 		} else {
 			// Find the hostInterface name
-			ovsIfNames, err := findPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.netName, pr.nadKey)
+			var ovsIfNames []string
+			// Without the Pod, a secondary attachment's indexed NAD key is unknown.
+			if pod == nil && pr.netName != types.DefaultNetworkName {
+				ovsIfNames, err = findSecondaryPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.nadName)
+			} else {
+				ovsIfNames, err = findPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.netName, pr.nadKey)
+			}
 			if err != nil || len(ovsIfNames) != 1 {
 				klog.Warningf("Couldn't find the OVS interface for pod %s/%s NAD key %s: %v",
 					pr.PodNamespace, pr.PodName, pr.nadKey, err)

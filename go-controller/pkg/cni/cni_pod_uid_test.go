@@ -181,6 +181,49 @@ func TestCmdDelDPUPodUIDMismatch(t *testing.T) {
 	}
 }
 
+func TestCmdDelDPUWithInitiallyReplacedPod(t *testing.T) {
+	for _, network := range []string{ovntypes.DefaultNetworkName, "secondary"} {
+		t.Run(network, func(t *testing.T) {
+			require.NoError(t, config.PrepareTestConfig())
+			t.Cleanup(func() { require.NoError(t, config.PrepareTestConfig()) })
+			config.OvnKubeNode.Mode = ovntypes.NodeModeDPUHost
+			originalOps := podRequestInterfaceOps
+			stub := &podRequestInterfaceOpsStub{}
+			podRequestInterfaceOps = stub
+			t.Cleanup(func() { podRequestInterfaceOps = originalOps })
+			pr := &PodRequest{
+				Command: CNIDel, PodNamespace: "namespace", PodName: "pod", PodUID: "old-uid",
+				SandboxID: "old-sandbox", IfName: "net1", netName: network,
+				nadName: "namespace/secondary", CNIConf: &ovncnitypes.NetConf{DeviceID: "0000:05:00.4"},
+			}
+			replacement := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Namespace: pr.PodNamespace, Name: pr.PodName, UID: "new-uid",
+				Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": `[{"name":"other","interface":"net1"}]`},
+			}}
+			if network == ovntypes.DefaultNetworkName {
+				pr.nadName, pr.IfName = ovntypes.DefaultNetworkName, "eth0"
+			}
+			var err error
+			replacement.Annotations, err = util.MarshalPodDPUConnDetails(replacement.Annotations,
+				&util.DPUConnectionDetails{SandboxId: "new-sandbox", VfNetdevName: "new-vf"}, pr.nadName)
+			require.NoError(t, err)
+			snapshot := replacement.DeepCopy()
+			podLister := &v1mocks.PodLister{}
+			namespaceLister := &v1mocks.PodNamespaceLister{}
+			podLister.On("Pods", pr.PodNamespace).Return(namespaceLister)
+			namespaceLister.On("Get", pr.PodName).Return(replacement, nil).Once()
+			client := fake.NewSimpleClientset(replacement.DeepCopy())
+			response, err := pr.cmdDel(&ClientSet{kclient: client, podLister: podLister}, nil)
+			require.NoError(t, err)
+			require.NotNil(t, response.Result)
+			require.Empty(t, stub.unconfiguredInterfaces)
+			require.Empty(t, client.Actions(), "must not update the replacement Pod")
+			require.Equal(t, snapshot, replacement)
+			namespaceLister.AssertExpectations(t)
+		})
+	}
+}
+
 func TestUpdatePodDPUConnDetailsRejectsReplacement(t *testing.T) {
 	for _, deleting := range []bool{false, true} {
 		t.Run(fmt.Sprintf("deleting=%t", deleting), func(t *testing.T) {
