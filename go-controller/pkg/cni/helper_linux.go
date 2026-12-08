@@ -1107,6 +1107,26 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 					pr.CNIConf.DeviceID, podDesc, lookupErr)
 			}
 		}
+		if isSecondary && pr.CNIConf.DeviceID == "" && ifnameSuffix == "" {
+			// Without the container index, the derived name selects the default
+			// veth. Use the attachment recorded in OVS, including repeated NADs.
+			ifaces, err := ovsops.FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
+				nadName, _, nadErr := util.GetNadFromIndexedNADKey(iface.ExternalIDs[types.NADExternalID])
+				return nadErr == nil && nadName == pr.nadName && iface.ExternalIDs["sandbox"] == pr.SandboxID &&
+					iface.ExternalIDs["pod-if-name"] == pr.IfName
+			})
+			hostIfName = ""
+			switch {
+			case err != nil:
+				lookupErr = fmt.Errorf("failed to find secondary attachment %s: %w", podDesc, err)
+			case len(ifaces) == 0:
+				klog.V(5).Infof("No OVS interface found for secondary attachment %s, sandbox %s interface %s", podDesc, pr.SandboxID, pr.IfName)
+			case len(ifaces) == 1:
+				hostIfName = ifaces[0].Name
+			default:
+				klog.Warningf("Skipping ambiguous secondary attachment %s, sandbox %s interface %s: found %d OVS interfaces", podDesc, pr.SandboxID, pr.IfName, len(ifaces))
+			}
+		}
 		// Delete the known interface even if discovering other attachments fails.
 		var deleteErr, primaryErr error
 		if hostIfName != "" {
