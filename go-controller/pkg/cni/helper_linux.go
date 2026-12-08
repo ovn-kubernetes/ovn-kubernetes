@@ -1304,11 +1304,23 @@ func (pr *PodRequest) deletePortForDevice(ovsClient client.Client, ifaceName, po
 				return nil
 			}
 		}
+		if iface.ExternalIDs["sandbox"] != pr.SandboxID {
+			klog.V(5).Infof("Leaving interface %s untouched: owned by a different sandbox", ifaceName)
+			return nil
+		}
+		// The direct VF Interface read can see a new row while the monitor
+		// still has the old Port or lacks Port/Bridge rows. Retry DEL until
+		// those rows are available and the Port refers to this Interface.
+		retryTopology := pr.Command == CNIDel && isVFDevice
 		port, portErr := ovsops.GetOVSPort(ovsClient, ifaceName)
 		if portErr != nil && !errors.Is(portErr, client.ErrNotFound) {
 			return fmt.Errorf("failed to look up OVS port %s: %w", ifaceName, portErr)
 		}
-		if portErr != nil || iface.ExternalIDs["sandbox"] != pr.SandboxID ||
+		if retryTopology && (portErr != nil ||
+			(len(port.Interfaces) == 1 && port.Interfaces[0] != iface.UUID)) {
+			return fmt.Errorf("OVS monitor port %s does not yet reference interface %s; retry VF cleanup", ifaceName, iface.UUID)
+		}
+		if portErr != nil ||
 			len(port.Interfaces) != 1 || port.Interfaces[0] != iface.UUID {
 			klog.Warningf("Leaving interface %s untouched: not a single-interface OVS port owned by sandbox %s", ifaceName, pr.SandboxID)
 			return nil
@@ -1316,6 +1328,9 @@ func (pr *PodRequest) deletePortForDevice(ovsClient client.Client, ifaceName, po
 		bridge, bridgeErr := ovsops.GetBridge(ovsClient, "br-int")
 		if bridgeErr != nil && !errors.Is(bridgeErr, client.ErrNotFound) {
 			return fmt.Errorf("failed to look up br-int for interface %s: %w", ifaceName, bridgeErr)
+		}
+		if retryTopology && bridgeErr != nil {
+			return fmt.Errorf("OVS monitor bridge br-int is missing for port %s; retry VF cleanup", ifaceName)
 		}
 		if bridgeErr != nil || !slices.Contains(bridge.Ports, port.UUID) {
 			klog.Warningf("Leaving interface %s untouched: pod port is not attached to br-int", ifaceName)
