@@ -25,6 +25,11 @@ packets based on arbitrary match criteria for a logical switch.
    traffic on the NIC on the K8s Node.
 3. Provide above mechanisms on all networks attached to K8s Pods.
 
+The original `to-lport` design does not meet these goals on primary Layer2 User
+Defined Networks (UDNs); see the
+[limitation](#primary-layer2-udn-enforcement) and the proposed
+[primary Layer2 UDN behavior](#primary-layer2-udn-behavior).
+
 ## Non-Goals
 
 1. Ingress Network QoS.
@@ -47,6 +52,11 @@ virtualization in OVN occurs on the K8s node (also known as the OVN chassis), ba
 enforcement for matched traffic occurs on the node itself. This allows OVN-K8s to provide API to
 regulate NIC's bandwidth between the workloads running on the same or different namespaces
 within a K8s node, even before the traffic reaches network fabric through the overlay.
+That source-side enforcement is not guaranteed by the primary Layer2 UDN
+topology under `to-lport` enforcement, as explained under
+[Primary Layer2 UDN enforcement](#primary-layer2-udn-enforcement); the
+behavior proposed for those networks is described in
+[Primary Layer2 UDN behavior](#primary-layer2-udn-behavior).
 Additionally, the network fabric can do its own regulation of network bandwidth, however how it
 is done is outside the scope of this proposal.
 
@@ -513,6 +523,133 @@ relevant NetworkQoS object that will result in a similar flow to this on the pod
  cookie=0x6d99cb18, duration=63.310s, table=18, n_packets=0, n_bytes=0, idle_age=63, priority=555,ipv6,metadata=0x4,ipv6_src=fd00:10:244:2::3,ipv6_dst=2001:db8:85a3::8a2e:370:7330/124 actions=mod_nw_tos:192,resubmit(,19)
 ```
 
+### Primary Layer2 UDN enforcement
+
+**Tracking bug: TBD (to be opened).**
+
+NetworkQoS should limit a workload's outgoing traffic before it consumes
+cross-node bandwidth. On primary Layer2 UDNs, `to-lport` enforcement applies
+too late.
+
+**Why?** The original design uses OVN's `to-lport` stage, which runs when a
+packet leaves a logical switch. Layer2 uses one logical switch spanning the
+nodes, so direct cross-node traffic reaches this stage on the destination node:
+
+```text
+Source node                            Destination node
+Pod A --> from-lport --> [ tunnel ] --> to-lport --> Pod B
+          Proposed QoS                 Existing QoS
+          before the tunnel            after the tunnel
+```
+
+Dropping excess traffic at the destination cannot protect bandwidth already
+used by the tunnel. DSCP marking at the destination happens after the tunnel
+and cannot affect the packet's cross-node transit. The default network does not have this
+layout: its per-node switches allow `to-lport` QoS before leaving the source
+switch toward the router. On Layer2, traffic leaving the shared switch toward
+a source-local router can also reach `to-lport` on the source node. The
+cross-node limitation above concerns traffic staying on the same Layer2 switch.
+
+This is a pre-existing Layer2 limitation, not a consequence of switching to
+source port groups. It is not specific to primary networks: every Layer2
+UDN uses the one spanning switch, so the same applies on secondary Layer2
+UDNs. The proposed behavior addresses it by enforcing at the source; see
+[Primary Layer2 UDN behavior](#primary-layer2-udn-behavior). The
+options considered and their tradeoffs are recorded in the
+[addendum](#addendum-primary-layer2-udn-options-considered).
+
+### Primary Layer2 UDN behavior
+
+The currently unmerged [PR
+#7150](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/7150) is changing
+primary Layer2 UDN behavior by enforcing at `from-lport`: instead of the
+`to-lport` enforcement described above, rules are evaluated when a packet
+enters the network's single logical switch at the source pod's port, before
+cross-node traffic is tunneled. DSCP marking and bandwidth limiting both take
+effect there: excess traffic is dropped before it consumes cross-node
+bandwidth, and marking is in place inside the tunnel.
+
+That still poses an issue for Service traffic load-balanced on this logical
+switch: source-side QoS does not consistently see post-DNAT headers. In the
+cited OVN [pipeline stage
+order](https://github.com/ovn-org/ovn/blob/da7afdb1bffa5ff752f2e8ae50ffd7aecd2907f3/northd/northd.h#L537-L545),
+`ls_in_pre_stateful` runs before `ls_in_qos`, but backend selection for a new
+connection runs later, in `ls_in_lb`. The pre-stateful
+[`ct_lb_mark;` action](https://github.com/ovn-org/ovn/blob/da7afdb1bffa5ff752f2e8ae50ffd7aecd2907f3/northd/northd.c#L7179-L7184)
+has no backend arguments: it reapplies an existing conntrack NAT mapping,
+rather than selecting a backend for a fresh connection (see the
+[`ct_lb_mark` semantics](https://github.com/ovn-org/ovn/blob/da7afdb1bffa5ff752f2e8ae50ffd7aecd2907f3/ovn-sb.xml#L2214-L2239)).
+Consequently:
+
+- A packet starting a connection without a NAT mapping reaches ingress QoS
+  with the Service VIP and Service port. Backend selection and DNAT happen
+  afterward.
+- Subsequent forward packets using the committed mapping are DNAT'd before
+  ingress QoS, which sees the backend IP and target port instead.
+
+A destination pod/namespace selector containing the selected backend can
+therefore miss the first packet but match later packets of the same connection.
+An `ipBlock` containing only the VIP has the opposite problem. Matching the
+backend actually selected by load balancing is expected selector behavior;
+the problem here is that the headers seen by QoS change within a connection.
+
+To address this, this enhancement suggests rejecting NetworkQoS rules with a
+destination `podSelector` or `namespaceSelector`, including empty ones, on
+primary Layer2 UDNs, with `Accepted=False` (see
+[Reporting unsupported configurations](#reporting-unsupported-configurations)):
+they cannot consistently classify Service traffic by its selected backend at
+this stage. The previous `to-lport` enforcement saw Service traffic after load
+balancing, while direct same-switch cross-node traffic reached it after the
+tunnel (see
+[Primary Layer2 UDN enforcement](#primary-layer2-udn-enforcement)). Rejecting
+these selectors is an explicit support restriction, not a claim that their
+previous matching was unusable.
+
+The remaining destination configurations are not rejected. A rule without
+destination or port restrictions matches both forms of Service packet.
+`ipBlock` still matches direct pod or node traffic whose destination is not
+rewritten. For Service traffic, however, a CIDR covering only the VIP or only
+the backend can match different packets of the same connection at `from-lport`.
+Keeping `ipBlock` accepted does not guarantee unchanged post-DNAT Service
+matching semantics. Port restrictions have a related issue, discussed under
+[Decision and follow-up](#decision-and-follow-up).
+
+Rejecting destination selectors alone does not exclude direct same-switch
+cross-node traffic: a catch-all rule (`classifier: {}`), or an `ipBlock`
+covering the Layer2 pod subnet, can still match it. Keeping `to-lport` would
+retain destination-side enforcement for that traffic. Whether to accept that
+limitation instead of moving to `from-lport` remains under discussion.
+
+Secondary Layer2 UDNs share the same single logical switch, so the proposed
+`from-lport` enforcement would cover them as well. They have no
+Services, so destination `podSelector`/`namespaceSelector` retain direct pod-IP
+matching and are not rejected by the primary Layer2 restriction.
+
+The restriction is deliberately narrow so it can be lifted once a source-side
+enforcement design with consistent post-load-balancing classification is
+validated (an after-LB QoS stage or the leaf/spine topology, see the
+[addendum](#addendum-primary-layer2-udn-options-considered)). Preserving
+post-DNAT selector semantics is a requirement for that design. Full Layer2
+support is targeted soon after the level-driven controller refactor lands.
+
+### Reporting unsupported configurations
+
+Extend the `Accepted` condition proposed in
+[OKEP-6815](okep-6815-network-qos-ipamless.md#api-details):
+
+- Set `Accepted=False` for an unsupported configuration on a selected network.
+  Name the affected networks and rules in the reason/message.
+- Reject the whole policy across all selected networks. Do not silently omit
+  unsupported actions or apply only part of the policy.
+- Remove any previously installed rules for a rejected policy, and do not
+  report it as ready.
+
+Per-zone readiness continues to report whether accepted rules were applied.
+
+On primary Layer2 UDNs this rejects rules using destination `podSelector` or
+`namespaceSelector` (see
+[Primary Layer2 UDN behavior](#primary-layer2-udn-behavior)).
+
 ### Testing Details
 
 * Unit tests coverage
@@ -545,11 +682,45 @@ relevant NetworkQoS object that will result in a similar flow to this on the pod
   * Traffic to an pod IP address not contained in the destination pod selector, Protocol and Port
     should not be rate limited with specified bandwidth parameters.
 
+* IPv4/IPv6 E2E that validates Service traffic from a namespace is marked with
+  the correct DSCP value and rate limited by creating and deleting
+  `NetworkQoS`, setting up src pods and backend destination pods behind a
+  Service.
+  * Traffic to the Service VIP should be marked and rate limited, including
+    after load balancing, on same-node and cross-node backend paths.
+
+* Primary Layer2 UDN E2E that validates egress traffic is enforced on the
+  source node, before the cross-node tunnel:
+  * Direct pod-to-pod traffic should be marked with the correct DSCP value and
+    rate limited with the specified bandwidth parameters.
+  * Service traffic from selected pods should be marked and rate limited by a
+    rule without a destination classifier, which matches all traffic
+    including Service traffic.
+  * A NetworkQoS using destination pod/namespace selectors that selects a
+    primary Layer2 UDN should be rejected with `Accepted=False`.
+
 ### Documentation Details
 
 To be discussed.
 
 ## Risks, Known Limitations and Mitigations
+
+### Default-network coexistence with EgressQoS
+
+With source-port-group matching, EgressQoS can overwrite NetworkQoS DSCP marking
+on default-network Service traffic, even when NetworkQoS has higher priority.
+After Service routing, the packet can reenter a switch through a router port.
+NetworkQoS no longer matches that `inport`, but EgressQoS still matches the
+source IP. Priority cannot help when the NetworkQoS rule does not match.
+
+**Proposal:** document overlapping NetworkQoS and EgressQoS policies on the
+default network as an unsupported combination until EgressQoS is formally
+deprecated and coexistence support is retired. Users would need to migrate
+overlapping policies to NetworkQoS rather than rely on priority.
+
+This needs maintainer agreement. Until then, coexistence remains a requirement,
+and its tests should stay. Accepting the limitation would not, by itself,
+deprecate EgressQoS or add automatic overlap detection.
 
 ## OVN-Kubernetes Version Skew
 
@@ -557,6 +728,197 @@ To be discussed.
 
 ## Alternatives
 
-N/A
+For primary Layer2 UDNs, destination pod/namespace selector rejection is the
+agreed short-term restriction, while source-side `from-lport` enforcement
+remains proposed; see
+[Primary Layer2 UDN behavior](#primary-layer2-udn-behavior). The options
+considered and their tradeoffs are recorded in the
+[addendum](#addendum-primary-layer2-udn-options-considered) below.
+
+## Addendum: Primary Layer2 UDN options considered
+
+Maintainers agreed on rejecting destination pod/namespace selectors as the
+short-term primary Layer2 UDN restriction in the thread linked under
+[References](#references). Whether that restriction is sufficient while
+retaining `to-lport`, or whether source-side `from-lport` enforcement is also
+needed, remains under discussion. The proposal in
+[Primary Layer2 UDN behavior](#primary-layer2-udn-behavior) and the alternatives
+are recorded here with their tradeoffs.
+
+Each option gives up part of the original behavior or requires a larger change.
+Keeping destination-side policing alone would not address the source's
+cross-node bandwidth usage.
+
+### Option A: Do not support NetworkQoS on primary Layer2 UDNs (rejected)
+
+**Behavior change:** reject any NetworkQoS policy selecting a primary Layer2
+UDN with `Accepted=False`, and remove its installed rules. Neither DSCP marking
+nor bandwidth limiting would be available on this topology. Under all-or-nothing
+acceptance, a policy selecting both primary Layer2 and other networks would
+also stop applying to those other networks.
+
+**Pros:**
+
+- A clear support boundary.
+- No new packet-classification semantics.
+
+**Cons:**
+
+- Removes working DSCP marking and classification, not just the faulty
+  source-side bandwidth protection. That is a backward compatibility break.
+- Existing policies would be rejected on upgrade and lose all enforcement,
+  including on other selected networks.
+
+### Option B: Use source-side `from-lport` enforcement (proposed)
+
+**Behavior change:** move both DSCP marking and bandwidth limiting from the
+destination node to the source node, before cross-node traffic enters the
+tunnel for direct same-switch cross-node traffic. Both actions remain supported.
+For Service traffic load-balanced on this switch, headers at this stage depend
+on whether a conntrack NAT mapping already exists (see
+[Primary Layer2 UDN behavior](#primary-layer2-udn-behavior)):
+
+- Direct pod-IP traffic still matches destination pod/namespace selectors.
+- For Service traffic load-balanced on the switch, a selector containing the
+  selected backend can miss the first packet and match subsequent packets
+  using the committed NAT mapping. An `ipBlock` covering only the backend
+  behaves similarly; one covering only the VIP has the opposite behavior.
+- Port classifiers see the Service port before a NAT mapping exists, and the
+  backend target port once the mapping is applied before ingress QoS. When
+  those ports differ, a port-restricted rule can match only part of a connection.
+
+These header changes do not affect classification by rules without destination
+or port restrictions; their enforcement location still changes.
+
+**Pros:**
+
+- Marks and limits traffic on the source node, before the tunnel.
+- Each node only needs its selected local pods' ports in its source port groups;
+  there is no need to track remote source ports for enforcement on that node.
+
+**Cons:**
+
+- Changes working Service matching, a backward compatibility break separate
+  from fixing the enforcement location.
+- In the cited switch pipeline, neither a backend-only nor a VIP-only
+  destination match consistently classifies every packet of a Service
+  connection.
+- Port restrictions can likewise match different packets before and after a
+  Service NAT mapping exists.
+- Affected classifiers need reviewing after upgrade; until then, policies may
+  remain accepted while matching Service traffic inconsistently.
+- The same classifier has different Service semantics on different network types.
+
+Document the changed selector semantics and migration steps. Do not silently
+change which traffic affected selectors match.
+
+**Proposed outcome:** use `from-lport` enforcement for primary Layer2 UDNs
+while rejecting destination pod/namespace selectors, rather than silently
+changing those selectors' matching semantics. The enforcement direction still
+needs agreement, and accepted `ipBlock` and port-restricted rules still require
+review of their changed Service matching (see
+[Primary Layer2 UDN behavior](#primary-layer2-udn-behavior)).
+
+### Option C: Keep `to-lport`, but support DSCP marking only (rejected)
+
+**Behavior change:** keep DSCP marking at `to-lport`, on the destination node
+for cross-node traffic, and retain post-load-balancing backend and target-port
+matching. Reject any policy containing bandwidth actions that selects a primary
+Layer2 UDN with `Accepted=False`, and remove its installed rules. This includes
+policies combining DSCP and bandwidth: neither action would apply until the
+bandwidth configuration is removed. All-or-nothing rejection also applies to
+any other networks selected by that policy.
+
+**Pros:**
+
+- Retains DSCP marking and backend-selector semantics without promising
+  source-side bandwidth protection.
+- Preserves existing DSCP-only policy behavior.
+
+**Cons:**
+
+- Withdraws destination-side policing, which does not meet the intended
+  source-side bandwidth contract but may still be useful to users.
+- Rejecting combined policies also removes their working DSCP marking, a
+  backward compatibility break.
+- All-or-nothing rejection removes enforcement on other selected networks too.
+- Cross-node DSCP marking still happens after the tunnel.
+- The NetworkQoS port-group implementation must also add the destination
+  node's representation of each selected remote source pod's LSP to its source
+  port group, rather than adding only local source pods' LSPs.
+
+### Longer-term option: Leaf/spine topology (deferred)
+
+Give each node a local leaf switch, connected through a spine, and apply
+`to-lport` QoS on the source leaf. OVN supports directly connected logical
+switches, but this is not yet a validated OVN-Kubernetes QoS solution.
+
+**Intended behavior change:** move marking and bandwidth limiting to the source
+node while preserving post-load-balancing backend and target-port matching.
+Whether this can preserve existing policies unchanged depends on the
+topology and load-balancer design.
+
+**Pros:**
+
+- Could combine source-side enforcement with backend classification.
+- Aims to preserve existing policy configuration.
+- May improve scalability.
+
+**Cons:**
+
+- Requires a substantial topology and upgrade change.
+- Fixing the enforcement location is not itself a backward compatibility break,
+  but preserving existing classification and providing a safe upgrade need
+  validation.
+- Load-balancer placement, source identity, and interconnect also need validation.
+
+**Why a post-load-balancing enforcement point is needed:** in the cited
+switch pipeline, `from-lport` QoS runs after conntrack lookup but before
+backend selection for a new Service connection (see
+[Primary Layer2 UDN behavior](#primary-layer2-udn-behavior)), so
+it cannot consistently classify all packets by the selected backend and
+target port. Applying an existing NAT mapping in pre-stateful does not
+translate a fresh connection before QoS. A new QoS stage after load balancing
+(similar to the existing after-LB ACL stage) was proposed as an OVN-side
+alternative to changing the topology. Leaf/spine and an after-LB QoS stage
+both need validation for source-side enforcement with consistent
+post-load-balancing classification.
+
+### Decision and follow-up
+
+- Maintainers agreed on destination pod/namespace selector rejection as the
+  short-term primary Layer2 UDN restriction. The proposed `from-lport`
+  enforcement direction still needs agreement: selector rejection does not
+  exclude same-switch cross-node traffic matched by catch-all or `ipBlock`
+  rules (see
+  [Primary Layer2 UDN behavior](#primary-layer2-udn-behavior)). Full Layer2
+  support is targeted soon after the level-driven controller refactor, pending
+  validation of the longer-term design.
+- Maintainers must explicitly agree whether to accept the default-network
+  EgressQoS coexistence limitation.
+- Whether rules with destination `ports` are also rejected on primary Layer2
+  UDNs is open. For Service traffic load-balanced on the switch, ingress QoS
+  sees the Service port before a NAT mapping exists and the backend target
+  port on subsequent packets using the mapping. Previous `to-lport` matching
+  was after DNAT, so moving to `from-lport` can change port matching when the
+  Service and target ports differ. `ports` can be set without any destination
+  selector, so destination-selector rejection does not cover this case.
+- The level-driven controller refactor can proceed independently if it
+  preserves existing behavior.
+- Update the examples, status rules, and upgrade guidance to match the chosen
+  behavior.
+- Verify DSCP and bandwidth separately, using direct and Service traffic on
+  same-node and cross-node paths, and IPv4/IPv6. On primary Layer2, also
+  cover the destination-selector rejection and Service traffic matched by a
+  rule without a destination classifier. Include existing-policy upgrades
+  and ensure new E2Es run in a CI lane with the required topology.
 
 ## References
+
+- [IPAM-less NetworkQoS enhancement](okep-6815-network-qos-ipamless.md)
+- [Implementation investigation](https://gist.github.com/RamLavi/a770cab6ee2a53c4b6cc687eae52e078)
+- [NetworkQoS Service packet-path trace](https://pastebin.com/17qQEtXM)
+- [OVN-Kubernetes discussion of classification and compatibility](https://cloud-native.slack.com/archives/C08452HR8V6/p1794231419332369?thread_ts=1793621840.114719&cid=C08452HR8V6)
+- [OVN discussion of Layer2 enforcement and topology alternatives](https://cloud-native.slack.com/archives/C083DD4K8J1/p1794227128209249?thread_ts=1794224917.255519&cid=C083DD4K8J1)
+- [OVN support for directly connected logical switches](https://github.com/ovn-org/ovn/commit/a2db2b2)
+- [OVN-Kubernetes discussion of primary Layer2 UDN NetworkQoS behavior](https://cloud-native.slack.com/archives/C08452HR8V6/p1794907197692939?thread_ts=1794907197.692939&cid=C08452HR8V6)
