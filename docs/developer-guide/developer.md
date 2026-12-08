@@ -62,9 +62,9 @@ process exit releases the kernel lock. After acquiring it, read ownership from
 OVS directly because another client's monitor may still show the old sandbox.
 Release the lock before waiting for OVN flow installation.
 
-Local VF DEL still cleans up OVS when it cannot open the namespace.
+Local CNI DEL still cleans up OVS when it cannot open the namespace.
 
-Local VF DEL treats a missing path or an unmounted namespace file as already
+Local DEL treats a missing path or an unmounted namespace file as already
 gone. It returns other open errors after host cleanup so the runtime can
 retry. DPU-host device recovery accepts a missing path but returns an
 error immediately if the file is unmounted or opening it otherwise fails.

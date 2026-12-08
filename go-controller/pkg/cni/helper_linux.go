@@ -1048,14 +1048,14 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 		var err error
 		netns, err = ns.GetNS(pr.Netns)
 		if err != nil {
-			if ifInfo.IsDPUHostMode || pr.CNIConf.DeviceID == "" {
-				if ifInfo.IsDPUHostMode && isMissingNetNS(err) {
+			if ifInfo.IsDPUHostMode {
+				if isMissingNetNS(err) {
 					// A repeated DEL may arrive after the old sandbox is gone.
 					return nil
 				}
 				return fmt.Errorf("failed to get container namespace %s: %v", podDesc, err)
 			}
-			// The VF representor still needs host cleanup without the namespace.
+			// Local host cleanup can use OVS metadata without the namespace.
 			var unmountedNS ns.NSPathNotNSErr
 			if !isMissingNetNS(err) && !errors.As(err, &unmountedNS) {
 				// Preserve access failures for retry even if host cleanup succeeds.
@@ -1502,8 +1502,9 @@ func (pr *PodRequest) deletePortWithCleanup(ovsClient client.Client, ifaceName, 
 		}
 	} else if !errors.Is(err, client.ErrNotFound) {
 		return fmt.Errorf("failed to look up pod %q interface %s before deletion: %w", podDesc, ifaceName, err)
-	} else if cleanup == cleanupUnmarkedPort {
-		// Another DEL may have already removed this port.
+	} else if cleanup == cleanupUnmarkedPort || (cleanup == cleanupVethPort && pr.Command == CNIDel) {
+		// Without the OVS owner, a delayed DEL cannot distinguish a reused
+		// veth name. ADD rollback still owns the link it just created.
 		return nil
 	} else if _, portErr := ovsops.GetOVSPort(ovsClient, ifaceName); !errors.Is(portErr, client.ErrNotFound) {
 		if portErr != nil {

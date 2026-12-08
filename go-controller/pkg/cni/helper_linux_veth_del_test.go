@@ -5,6 +5,7 @@ package cni
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -16,6 +17,7 @@ import (
 	current "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 
 	"github.com/ovn-kubernetes/libovsdb/client"
 
@@ -115,6 +117,62 @@ func TestSecondaryVethDelWithoutContainerIndex(t *testing.T) {
 	}
 }
 
+func TestVethDelPortFailure(t *testing.T) {
+	for _, network := range []string{types.DefaultNetworkName, "blue"} {
+		t.Run(network, func(t *testing.T) {
+			c, pr, links := secondaryVethDelFixture(t)
+			pr.Netns = filepath.Join(t.TempDir(), "gone")
+			target := "secondary-veth"
+			if network == types.DefaultNetworkName {
+				pr.netName, pr.nadName, pr.IfName = network, network, "eth0"
+				target = vethDelSandbox[:15]
+				for _, name := range []string{"secondary-veth", "sibling-veth", "other-veth"} {
+					links.On("LinkByName", name).Return(nil, netlink.LinkNotFoundError{}).Once()
+				}
+			}
+			iface, err := ovsops.GetOVSInterface(c, target)
+			require.NoError(t, err, "find %s for OVS deletion failure injection", target)
+			failure := errors.New("injected OVS delete failure")
+			failing := &sandboxPortDeleteErrorClient{Client: c, uuid: iface.UUID, err: failure}
+			links.On("LinkByName", target).Return(nil, netlink.LinkNotFoundError{})
+			ops := &defaultPodRequestInterfaceOps{}
+			err = ops.UnconfigureInterface(pr, failing, &PodInterfaceInfo{}, nil, nil)
+			require.ErrorIs(t, err, failure, "DEL must report the OVS deletion failure for %s", target)
+			_, err = ovsops.GetOVSInterfaceFromDB(t.Context(), c, target)
+			require.NoError(t, err, "the failed transaction must leave %s in OVS", target)
+			require.NoError(t, ops.UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil), "repeat DEL after OVS recovers")
+			_, err = ovsops.GetOVSInterfaceFromDB(t.Context(), c, target)
+			require.ErrorIs(t, err, client.ErrNotFound, "repeated DEL must remove %s", target)
+			links.AssertExpectations(t)
+		})
+	}
+}
+
+func TestSecondaryVethDelContinuesAfterAttachmentLookupFailure(t *testing.T) {
+	c, pr, links := secondaryVethDelFixture(t)
+	pr.Netns = filepath.Join(t.TempDir(), "gone")
+	pr.CNIConf.PrevResult = &current.Result{CNIVersion: "1.0.0", IPs: []*current.IPConfig{{
+		Address: net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(24, 32)},
+	}}}
+	links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(1), nil).Twice()
+	ops := &defaultPodRequestInterfaceOps{}
+	err := ops.UnconfigureInterface(pr, &vfDelSandboxListErrorClient{Client: c}, &PodInterfaceInfo{}, nil, nil)
+	require.ErrorContains(t, err, "failed to find secondary attachment", "DEL must report the attachment lookup failure")
+	require.ErrorContains(t, err, "unexpected sandbox interface scan", "DEL must preserve the underlying lookup failure")
+	for _, name := range []string{vethDelSandbox[:15], "secondary-veth", "sibling-veth", "foreign-veth", "other-veth"} {
+		_, err = ovsops.GetOVSPort(c, name)
+		require.NoError(t, err, "lookup failure must not delete %s", name)
+	}
+	require.Empty(t, readQoSRows(t, c, "read QoS rows after the attachment lookup failure"), "orphaned QoS cleanup must run despite the lookup failure")
+	links.AssertNotCalled(t, "LinkByName", mock.Anything)
+	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
+
+	links.On("LinkByName", "secondary-veth").Return(nil, fmt.Errorf("host link absent")).Once()
+	require.NoError(t, ops.UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil), "retry secondary DEL after lookup recovers")
+	requirePortRemoved(t, c, "secondary-veth", "the retry must remove the secondary port")
+	links.AssertExpectations(t)
+}
+
 func TestSecondaryVethDelSkipsAmbiguousAttachment(t *testing.T) {
 	c, pr, links := secondaryVethDelFixture(t)
 	ops, err := ovsops.CreateOrUpdateOVSPortOps(c, nil, "br-int", "duplicate", &vswitchd.Port{}, &vswitchd.Interface{
@@ -136,4 +194,71 @@ func TestSecondaryVethDelSkipsAmbiguousAttachment(t *testing.T) {
 	}
 	require.Empty(t, readQoSRows(t, c, "read orphan QoS after ambiguous lookup"), "ambiguous attachment must not skip orphan QoS cleanup")
 	links.AssertExpectations(t)
+}
+
+func TestDefaultVethDelAfterPortRemoval(t *testing.T) {
+	c, pr, links := secondaryVethDelFixture(t)
+	pr.netName, pr.nadName, pr.IfName = types.DefaultNetworkName, types.DefaultNetworkName, "eth0"
+	pr.Netns = filepath.Join(t.TempDir(), "gone")
+	pr.SandboxID = "old-sandbox-0123456789"
+	name := pr.SandboxID[:types.MaxInterfaceNameLength]
+	// A delayed DEL can find an unrelated veth using the old host name.
+	link := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name}}
+	links.On("LinkByName", name).Return(link, nil).Maybe()
+	links.On("LinkDelete", link).Return(nil).Maybe()
+	err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil)
+	require.NoError(t, err, "DEL must succeed after the OVS port is gone")
+	links.AssertNotCalled(t, "LinkDelete", mock.Anything)
+}
+
+func TestVethDelWithoutNamespace(t *testing.T) {
+	for _, network := range []string{"default", "secondary"} {
+		for _, namespace := range []string{"missing", "unmounted", "access failure"} {
+			t.Run(network+"/"+namespace, func(t *testing.T) {
+				c, pr, links := secondaryVethDelFixture(t)
+				pr.Netns = filepath.Join(t.TempDir(), "netns")
+				switch namespace {
+				case "unmounted":
+					require.NoError(t, os.WriteFile(pr.Netns, nil, 0600), "create the unmounted namespace file")
+				case "access failure":
+					file := filepath.Join(t.TempDir(), "file")
+					require.NoError(t, os.WriteFile(file, nil, 0600), "create a non-directory to trigger ENOTDIR")
+					pr.Netns = filepath.Join(file, "netns") // Statfs fails with ENOTDIR.
+				}
+				target := "secondary-veth"
+				if network == "default" {
+					pr.netName = types.DefaultNetworkName
+					pr.IfName = "eth0"
+					target = vethDelSandbox[:15]
+					for _, name := range []string{"secondary-veth", "sibling-veth", "other-veth"} {
+						links.On("LinkByName", name).Return(nil, netlink.LinkNotFoundError{}).Once()
+					}
+				}
+				pr.CNIConf.PrevResult = &current.Result{CNIVersion: "1.0.0", IPs: []*current.IPConfig{{
+					Address: net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(24, 32)},
+				}}}
+				links.On("LinkByName", target).Return(nil, fmt.Errorf("host link absent")).Once()
+				links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(1), nil).Once()
+				err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil)
+				if namespace == "access failure" {
+					require.ErrorContains(t, err, "failed to Statfs", "namespace access failures must be retried")
+				} else {
+					require.NoError(t, err, "a missing namespace must not block host cleanup")
+				}
+				requirePortRemoved(t, c, target, "wait for the selected attachment %s to be removed", target)
+				for _, name := range []string{vethDelSandbox[:15], "secondary-veth", "sibling-veth", "foreign-veth", "other-veth"} {
+					if network == "default" && name != "foreign-veth" {
+						_, err = ovsops.GetOVSInterfaceFromDB(t.Context(), c, name)
+						require.ErrorIs(t, err, client.ErrNotFound, "default DEL must sweep %s", name)
+					} else if name != target {
+						_, err = ovsops.GetOVSPort(c, name)
+						require.NoError(t, err, "unrelated attachment %s must remain", name)
+						links.AssertNotCalled(t, "LinkByName", name)
+					}
+				}
+				require.Empty(t, readQoSRows(t, c, "read QoS rows after namespace failure"), "orphan QoS must be removed")
+				links.AssertExpectations(t)
+			})
+		}
+	}
 }
