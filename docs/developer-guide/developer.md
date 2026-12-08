@@ -71,7 +71,12 @@ error immediately if the file is unmounted or opening it otherwise fails.
 
 If a secondary veth's container link is unavailable, local DEL looks up its
 OVS interface by sandbox ID, container interface name, and base NAD name.
-It skips ambiguous matches.
+It skips ambiguous matches. For a secondary VF, local DEL uses the same
+lookup to avoid relying on a replacement Pod's attachment order. It reads
+`vf-netdev-name` only from a unique match. DPU-host DEL uses the Pod's
+connection details for the matching sandbox when available. If the original
+name is unknown when moving the VF back to the host, DEL tries the link
+alias, then a placeholder derived from the sandbox ID and link index.
 
 Default DEL first removes its own port, then sweeps the sandbox for
 remaining ports. Multus calls it last even if a secondary DEL failed.

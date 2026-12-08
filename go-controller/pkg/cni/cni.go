@@ -340,16 +340,18 @@ func (pr *PodRequest) cmdDel(clientset *ClientSet, ovsClient client.Client) (*Re
 			return nil, fmt.Errorf("failed to get pod %s/%s: %w", pr.PodNamespace, pr.PodName, err)
 		}
 	}
-	// The request owns the old sandbox and device. A same-name replacement
-	// must not supply its network selection or device annotations for cleanup.
+	// A same-name replacement may have a different NAD order. Ignore its
+	// network and DPU metadata when cleaning up the old sandbox.
 	// Static pods use a config hash instead of the mirror Pod UID; check their
 	// sandbox ID below, and use the mirror UID to guard annotation updates.
-	replacedSandbox := config.IsModeDPUHost() && pod != nil && pr.PodUID != "" && string(pod.UID) != pr.PodUID && !IsStaticPod(pod)
+	replacedSandbox := pod != nil && pr.PodUID != "" && string(pod.UID) != pr.PodUID && !IsStaticPod(pod)
 	if replacedSandbox {
+		klog.V(5).Infof("Ignoring replacement pod %s/%s UID %s during DEL for UID %s", pr.PodNamespace, pr.PodName, pod.UID, pr.PodUID)
 		pod = nil
 	}
 
-	if pod != nil && pr.netName != types.DefaultNetworkName {
+	// Only DPU-host DEL needs the indexed NAD key to update Pod annotations.
+	if config.IsModeDPUHost() && pod != nil && pr.netName != types.DefaultNetworkName {
 		nadKey, err := GetCNINADKey(pod, pr.IfName, pr.nadName)
 		if err != nil {
 			return nil, err
@@ -389,8 +391,8 @@ func (pr *PodRequest) cmdDel(clientset *ClientSet, ovsClient client.Client) (*Re
 		if config.IsModeDPUHost() {
 			var dpuCD *util.DPUConnectionDetails
 			if pod == nil {
-				// no need to update DPU connection-details annotation if pod is already removed
-				klog.Warningf("Failed to get pod %s/%s: %v", pr.PodNamespace, pr.PodName, err)
+				// The original Pod was deleted or replaced; leave current annotations alone.
+				klog.V(5).Infof("Original pod %s/%s UID %s is unavailable; skipping DPU connection-details cleanup", pr.PodNamespace, pr.PodName, pr.PodUID)
 			} else {
 				dpuCD, err = util.UnmarshalPodDPUConnDetails(pod.Annotations, pr.nadKey)
 				if err != nil {
@@ -430,8 +432,14 @@ func (pr *PodRequest) cmdDel(clientset *ClientSet, ovsClient client.Client) (*Re
 				}
 			}
 		} else {
-			// Find the hostInterface name
-			ovsIfNames, err := findPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.netName, pr.nadKey)
+			var ovsIfNames []string
+			// A replacement Pod can reorder NADs, and DEL may omit the UID.
+			// Use the interface name recorded in OVS for this sandbox.
+			if pr.netName != types.DefaultNetworkName {
+				ovsIfNames, err = findSecondaryPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.nadName)
+			} else {
+				ovsIfNames, err = findPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.netName, pr.nadKey)
+			}
 			if err != nil || len(ovsIfNames) != 1 {
 				klog.Warningf("Couldn't find the OVS interface for pod %s/%s NAD key %s: %v",
 					pr.PodNamespace, pr.PodName, pr.nadKey, err)
