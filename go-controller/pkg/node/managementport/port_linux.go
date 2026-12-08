@@ -329,16 +329,7 @@ func setupManagementPortIPFamilyConfig(link netlink.Link, mpcfg *managementPortC
 	// source protocol address to be in the Logical Switch's subnet.
 	if exists, err = util.LinkNeighExists(link, cfg.gwIP, mpcfg.gwMAC); err == nil && !exists {
 		klog.Warningf("Missing arp entry for MAC/IP binding (%s/%s) on link %s", mpcfg.gwMAC.String(), cfg.gwIP, types.K8sMgmtIntfName)
-		// LinkNeighExists checks if the mac also matches, but it is possible there is a stale entry
-		// still in the neighbor cache which would prevent add. Therefore execute a delete first if an IP entry exists.
-		if exists, err = util.LinkNeighIPExists(link, cfg.gwIP); err != nil {
-			klog.Warningf("Could not detect if stale IP neighbor entry exists for IP %s, on iface %s: %v", cfg.gwIP.String(), types.K8sMgmtIntfName, err)
-		} else if exists {
-			klog.Warningf("Found stale neighbor entry IP binding (%s) on link %s", cfg.gwIP.String(), types.K8sMgmtIntfName)
-			if err = util.LinkNeighDel(link, cfg.gwIP); err != nil {
-				klog.Warningf("Could not remove remove stale IP neighbor entry for IP %s, on iface %s: %v", cfg.gwIP.String(), types.K8sMgmtIntfName, err)
-			}
-		}
+		// NeighSet uses NLM_F_REPLACE, overwriting any stale entry for this IP.
 		err = util.LinkNeighSet(link, cfg.gwIP, mpcfg.gwMAC)
 	}
 	if err != nil {
