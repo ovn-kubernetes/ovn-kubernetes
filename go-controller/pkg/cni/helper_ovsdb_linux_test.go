@@ -48,7 +48,7 @@ func TestOVSClientInterfaceLookupErrors(t *testing.T) {
 	lookupErr := errors.New("cache unavailable")
 	c := &interfaceLookupErrorClient{err: lookupErr}
 
-	_, err := findInterfacesWithSandbox(c, "sandbox-id")
+	_, err := findInterfacesWithSandbox(c, "sandbox-id", "")
 	require.ErrorIs(t, err, lookupErr)
 	require.ErrorContains(t, err, "sandbox-id")
 
@@ -178,9 +178,12 @@ func TestOVSClientInterfaceLookups(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(cleanup.Cleanup)
 
-	names, err := findInterfacesWithSandbox(ovsClient, "sandbox-id")
+	names, err := findInterfacesWithSandbox(ovsClient, "sandbox-id", "")
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"veth-default", "veth-blue"}, names)
+	names, err = findInterfacesWithSandbox(ovsClient, "sandbox-id", "net1")
+	require.NoError(t, err)
+	require.Equal(t, []string{"veth-blue"}, names)
 
 	names, err = findPodInterfaces(ovsClient, "sandbox-id", "eth0", types.DefaultNetworkName, types.DefaultNetworkName)
 	require.NoError(t, err)
