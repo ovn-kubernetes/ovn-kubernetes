@@ -60,8 +60,31 @@ socket, whose directory must be shared between these processes. Files remain
 in place after unlocking to avoid creating competing locks on different inodes;
 process exit releases the kernel lock. After acquiring it, read ownership from
 OVS directly because another client's monitor may still show the old sandbox.
-Release the lock before waiting for OVN flow installation. Ordinary veth
-attachments do not use these locks.
+Release the lock before waiting for OVN flow installation.
+
+Local VF DEL still cleans up OVS when it cannot open the namespace.
+
+Local VF DEL treats a missing path or an unmounted namespace file as already
+gone. It returns other open errors after host cleanup so the runtime can
+retry. DPU-host device recovery accepts a missing path but returns an
+error immediately if the file is unmounted or opening it otherwise fails.
+
+Default DEL first removes its own port, then sweeps the sandbox for
+remaining ports. Multus calls it last even if a secondary DEL failed.
+The sweep also covers the primary UDN, which has no separate DEL.
+
+The default request's device ID describes only its own attachment. A
+vhost-vDPA representor can lack VF metadata in OVS, so DEL checks the host
+link type for unmarked ports. Local CNI attaches only veths and representors.
+DEL deletes confirmed veths and brings down representors after verifying
+ownership under the lock. If the link lookup fails, DEL limits cleanup to
+OVS for that port. DEL finishes the scan before reporting OVS or locking
+failures for retry.
+
+If representor lookup fails, DEL checks OVSDB for interfaces missed by
+the monitor. Default DEL excludes rows already considered by the sweep
+so a deliberately skipped port cannot block teardown. Secondary DEL
+checks only its own container interface in the sandbox.
 
 Periodic failed-ofport cleanup only removes same-named, single-interface pod
 ports on `br-int` with sandbox, pod UID, and logical interface ownership metadata.

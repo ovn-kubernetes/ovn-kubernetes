@@ -188,8 +188,9 @@ func cniRequestToPodRequest(cr *Request, ctx context.Context) (*PodRequest, erro
 	if !ok {
 		return nil, fmt.Errorf("missing CNI_CONTAINERID")
 	}
+	// DEL can arrive after the runtime has removed the namespace.
 	req.Netns, ok = cr.Env["CNI_NETNS"]
-	if !ok {
+	if !ok && req.Command != CNIDel {
 		return nil, fmt.Errorf("missing CNI_NETNS")
 	}
 

@@ -579,18 +579,14 @@ func getExistingIfaceMeta(ctx context.Context, ovsClient client.Client, name str
 	return existing.ExternalIDs["iface-id"], nadKey, true, nil
 }
 
-func findInterfacesWithSandbox(ovsClient client.Client, sandboxID string) ([]string, error) {
+func findInterfacesWithSandbox(ovsClient client.Client, sandboxID string) ([]*vswitchd.Interface, error) {
 	ifaces, err := ovsops.FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
 		return iface.ExternalIDs["sandbox"] == sandboxID
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to find OVS interfaces for sandbox %s: %w", sandboxID, err)
 	}
-	names := make([]string, 0, len(ifaces))
-	for _, iface := range ifaces {
-		names = append(names, iface.Name)
-	}
-	return names, nil
+	return ifaces, nil
 }
 
 func findPodInterfaces(ovsClient client.Client, sandboxID, podIfName, netName, nadKey string) ([]string, error) {
@@ -878,7 +874,9 @@ func (*defaultPodRequestInterfaceOps) ConfigureInterface(pr *PodRequest, ovsClie
 	if !ifInfo.IsDPUHostMode {
 		err = ConfigureOVS(pr.ctx, ovsClient, pr.PodNamespace, pr.PodName, pr.IfName, hostIface.Name, ifInfo, pr.SandboxID, pr.CNIConf.DeviceID, pr.IsVFIO, getter)
 		if err != nil {
-			pr.deletePort(ovsClient, hostIface.Name, pr.PodNamespace, pr.PodName)
+			if cleanupErr := pr.deletePort(ovsClient, hostIface.Name, pr.PodNamespace, pr.PodName); cleanupErr != nil {
+				klog.Warningf("Failed to clean up interface after ADD failure: %v", cleanupErr)
+			}
 			return nil, err
 		}
 	}
@@ -998,6 +996,13 @@ func returnSimulatedNetdevsToHost(netns, hostNS ns.NetNS) error {
 	})
 }
 
+// GetNS returns NSPathNotExistErr at Statfs, but os.Open returns ENOENT
+// if the runtime removes the namespace between the two calls.
+func isMissingNetNS(err error) bool {
+	var missingNS ns.NSPathNotExistErr
+	return errors.As(err, &missingNS) || errors.Is(err, os.ErrNotExist)
+}
+
 func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsClient client.Client, ifInfo *PodInterfaceInfo, podLister corev1listers.PodLister, pod *corev1.Pod) error {
 	podDesc := fmt.Sprintf("for pod %s/%s NAD %s", pr.PodNamespace, pr.PodName, pr.nadName)
 	klog.V(5).Infof("Tear down interface (%+v) %s", *pr, podDesc)
@@ -1015,17 +1020,30 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 
 	ifnameSuffix := ""
 	isSecondary := pr.netName != types.DefaultNetworkName
+	var netns ns.NetNS
+	var namespaceErr error
 	// nothing needs to be done for the VFIO case in the container namespace
 	if !pr.IsVFIO {
-		netns, err := ns.GetNS(pr.Netns)
+		var err error
+		netns, err = ns.GetNS(pr.Netns)
 		if err != nil {
-			var missingNS ns.NSPathNotExistErr
-			if ifInfo.IsDPUHostMode && errors.As(err, &missingNS) {
-				// A repeated DEL may arrive after the old sandbox is gone.
-				return nil
+			if ifInfo.IsDPUHostMode || pr.CNIConf.DeviceID == "" {
+				if ifInfo.IsDPUHostMode && isMissingNetNS(err) {
+					// A repeated DEL may arrive after the old sandbox is gone.
+					return nil
+				}
+				return fmt.Errorf("failed to get container namespace %s: %v", podDesc, err)
 			}
-			return fmt.Errorf("failed to get container namespace %s: %v", podDesc, err)
+			// The VF representor still needs host cleanup without the namespace.
+			var unmountedNS ns.NSPathNotNSErr
+			if !isMissingNetNS(err) && !errors.As(err, &unmountedNS) {
+				// Preserve access failures for retry even if host cleanup succeeds.
+				namespaceErr = fmt.Errorf("failed to get container namespace %s: %w", podDesc, err)
+			}
+			klog.Warningf("Failed to get container namespace %s: %v; continuing host-side cleanup", podDesc, err)
 		}
+	}
+	if netns != nil {
 		defer netns.Close()
 
 		hostNS, err := ns.GetCurrentNS()
@@ -1098,46 +1116,73 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 	}
 
 	if !ifInfo.IsDPUHostMode {
-		var err error
-		// host side interface deletion
 		var hostIfName string
-		if !util.IsNetworkSegmentationSupportEnabled() || isSecondary {
-			// this is a secondary network (not primary) or segmentation is not enabled
-			hostIfName = pr.SandboxID[:(15-len(ifnameSuffix))] + ifnameSuffix
-		}
+		var lookupErr error
 		if pr.CNIConf.DeviceID != "" {
-			hostIfName, err = util.GetFunctionRepresentorName(pr.CNIConf.DeviceID)
-			if err != nil {
-				klog.Errorf("Failed to get the representor name for DeviceID %s for pod %s: %v",
-					pr.CNIConf.DeviceID, podDesc, err)
+			hostIfName, lookupErr = util.GetFunctionRepresentorName(pr.CNIConf.DeviceID)
+			if lookupErr != nil {
+				lookupErr = fmt.Errorf("failed to get the representor name for DeviceID %s %s: %w", pr.CNIConf.DeviceID, podDesc, lookupErr)
 			}
-		}
-		portList, err := findInterfacesWithSandbox(ovsClient, pr.SandboxID)
-		if err != nil {
-			return fmt.Errorf("failed to list interfaces in OVS during delete for sandbox: %s, err: %w",
-				pr.SandboxID, err)
-		}
-		// hostIfName is not empty if using device ID, a secondary network, or segmentation not enabled
-		// delete the port in traditional fashion
-		if hostIfName != "" {
-			pr.deletePort(ovsClient, hostIfName, pr.PodNamespace, pr.PodName)
 		} else {
-			// this is a primary interface deletion and segmentation is enabled, delete all ports
-			// delete happens in reverse order for attached networks, so this is the final deletion
-			// In other words we dont have to worry about accidentally deleting a secondary network interface at
-			// this point.
-			if len(portList) > 1 {
-				klog.V(5).Infof("Removing multiple interfaces for primary network segmentation (%+v) %s: %s",
-					*pr, podDesc, strings.Join(portList, ","))
+			// ADD uses a full-length veth name. A shorter name could target an unrelated host link.
+			prefixLen := types.MaxInterfaceNameLength - len(ifnameSuffix)
+			if len(pr.SandboxID) >= prefixLen {
+				hostIfName = pr.SandboxID[:prefixLen] + ifnameSuffix
 			}
-			pr.deletePorts(ovsClient, portList, pr.PodNamespace, pr.PodName)
 		}
-		if err = clearOrphanedPodQoS(ovsClient, pr.SandboxID); err != nil {
+		// Delete the known interface even if discovering other attachments fails.
+		var deleteErr, sweepErr error
+		if hostIfName != "" {
+			deleteErr = pr.deletePort(ovsClient, hostIfName, pr.PodNamespace, pr.PodName)
+		}
+		var swept []*vswitchd.Interface
+		if !isSecondary {
+			// Multus calls default DEL last, even after a secondary DEL fails.
+			// The sweep also covers primary UDNs and a missing default VF.
+			swept, sweepErr = pr.deleteSandboxPorts(ovsClient)
+		}
+		if lookupErr != nil && pr.CNIConf.DeviceID != "" && sweepErr == nil {
+			// A removed device cannot supply its representor name on retry.
+			// Only retry if OVSDB still has work the monitor missed.
+			remaining, err := pr.hasUnsweptInterfaces(ovsClient, swept)
+			if err != nil {
+				lookupErr = errors.Join(lookupErr, err)
+			} else if !remaining {
+				lookupErr = nil
+			}
+		}
+		if err := clearOrphanedPodQoS(ovsClient, pr.SandboxID); err != nil {
 			klog.Errorf("Failed to clear orphaned QoS for sandbox %v %s: %v", pr.SandboxID, podDesc, err)
 		}
 		pr.deletePodConntrack(podLister, pod)
+		return errors.Join(namespaceErr, lookupErr, deleteErr, sweepErr)
 	}
 	return nil
+}
+
+func (pr *PodRequest) hasUnsweptInterfaces(ovsClient client.Client, swept []*vswitchd.Interface) (bool, error) {
+	ids := map[string]string{"sandbox": pr.SandboxID}
+	if pr.netName != types.DefaultNetworkName {
+		// Other attachments can still be live during secondary DEL.
+		ids["pod-if-name"] = pr.IfName
+	}
+	owner, _ := ovsdb.NewOvsMap(ids)
+	where := []ovsdb.Condition{ovsdb.NewCondition("external_ids", ovsdb.ConditionIncludes, owner)}
+	// A bond member or a port on another bridge was deliberately left
+	// alone. Retrying the same row would block DEL indefinitely.
+	for _, iface := range swept {
+		where = append(where, ovsdb.NewCondition("_uuid", ovsdb.ConditionNotEqual, ovsdb.UUID{GoUUID: iface.UUID}))
+	}
+	// Bound this fallback read like the direct representor lookup during DEL.
+	ctx, cancel := context.WithTimeout(context.Background(), types.OVSDBTimeout)
+	defer cancel()
+	results, err := ovsops.TransactAndCheckWithContext(ctx, ovsClient, []ovsdb.Operation{{
+		Op: ovsdb.OperationSelect, Table: vswitchd.InterfaceTable, Columns: []string{"_uuid"}, Where: where,
+	}})
+	if err != nil {
+		return false, fmt.Errorf("failed to check remaining OVS interfaces for sandbox %s: %w", pr.SandboxID, err)
+	}
+	return len(results[0].Rows) != 0, nil
 }
 
 func (pr *PodRequest) deletePodConntrack(podLister corev1listers.PodLister, pod *corev1.Pod) {
@@ -1240,16 +1285,47 @@ func (pr *PodRequest) migrationPreservedIPs(podLister corev1listers.PodLister, p
 	return preservedIPs
 }
 
-func (pr *PodRequest) deletePort(ovsClient client.Client, ifaceName, podNamespace, podName string) {
+type podPortCleanup int
+
+const (
+	cleanupVethPort podPortCleanup = iota
+	cleanupVFPort
+	cleanupUnmarkedPort
+)
+
+// deletePort skips unowned or unsuitable ports and returns OVS and locking
+// failures so DEL can be retried. Host-link cleanup remains best effort.
+func (pr *PodRequest) deletePort(ovsClient client.Client, ifaceName, podNamespace, podName string) error {
+	cleanup := cleanupVethPort
+	if pr.CNIConf.DeviceID != "" {
+		cleanup = cleanupVFPort
+	}
+	return pr.deletePortWithCleanup(ovsClient, ifaceName, podNamespace, podName, cleanup)
+}
+
+func (pr *PodRequest) deletePortWithCleanup(ovsClient client.Client, ifaceName, podNamespace, podName string, cleanup podPortCleanup) error {
 	podDesc := fmt.Sprintf("%s/%s", podNamespace, podName)
 	// Rollback may run with the ADD context already canceled.
 	ctx, cancel := context.WithTimeout(context.Background(), types.OVSDBTimeout)
 	defer cancel()
-	if pr.CNIConf.DeviceID != "" {
+	isVFDevice := cleanup == cleanupVFPort
+	var link netlink.Link
+	var linkErr error
+	if cleanup == cleanupUnmarkedPort {
+		// Local CNI attaches only veths and representors. A vhost-vDPA
+		// representor can lack both VF markers, so check the host link.
+		link, linkErr = util.GetNetLinkOps().LinkByName(ifaceName)
+		isVFDevice = linkErr == nil && link.Type() != "veth"
+	}
+	// A failed lookup can hide a representor unless the link is gone.
+	var missingLink netlink.LinkNotFoundError
+	mayBeVF := isVFDevice || (linkErr != nil && !errors.As(linkErr, &missingLink))
+	if mayBeVF {
+		// The lock keeps ADD from reclaiming a representor during LinkSetDown.
+		// The OVSDB wait guards deletion even if the link lookup races with ADD.
 		release, err := ovsops.LockOVSInterfaces(ctx, ovsClient, ifaceName)
 		if err != nil {
-			klog.Warningf("Failed to lock pod %q interface %s for deletion: %v", podDesc, ifaceName, err)
-			return
+			return fmt.Errorf("failed to lock pod %q interface %s for deletion: %w", podDesc, ifaceName, err)
 		}
 		defer release()
 	}
@@ -1260,13 +1336,14 @@ func (pr *PodRequest) deletePort(ovsClient client.Client, ifaceName, podNamespac
 	// bond member to its enclosing port would remove the entire bond.
 	var iface *vswitchd.Interface
 	var err error
-	if pr.CNIConf.DeviceID != "" {
+	if cleanup != cleanupVethPort {
+		// A stale monitor can make a reclaimed port look owned by this sandbox.
 		iface, err = ovsops.GetOVSInterfaceFromDB(ctx, ovsClient, ifaceName)
 	} else {
 		iface, err = ovsops.GetOVSInterface(ovsClient, ifaceName)
 	}
 	if err == nil {
-		// DEL of a segmented primary network intentionally removes multiple
+		// Default DEL intentionally removes attachments from multiple
 		// NADs. ADD rollback, however, must not undo an attachment that failed
 		// ConfigureOVS's iface-id or NAD ownership check.
 		if pr.Command == CNIAdd {
@@ -1278,19 +1355,29 @@ func (pr *PodRequest) deletePort(ovsClient client.Client, ifaceName, podNamespac
 			}
 			if iface.ExternalIDs["iface-id"] != expectedIfaceID || iface.ExternalIDs[types.NADExternalID] != expectedNAD {
 				klog.Warningf("Leaving interface %s untouched: it belongs to a different pod attachment", ifaceName)
-				return
+				return nil
 			}
 		}
+		if iface.ExternalIDs["sandbox"] != pr.SandboxID {
+			klog.V(5).Infof("Leaving interface %s untouched: owned by a different sandbox", ifaceName)
+			return nil
+		}
 		port, portErr := ovsops.GetOVSPort(ovsClient, ifaceName)
-		if portErr != nil || iface.ExternalIDs["sandbox"] != pr.SandboxID ||
+		if portErr != nil && !errors.Is(portErr, client.ErrNotFound) {
+			return fmt.Errorf("failed to look up OVS port %s: %w", ifaceName, portErr)
+		}
+		if portErr != nil ||
 			len(port.Interfaces) != 1 || port.Interfaces[0] != iface.UUID {
 			klog.Warningf("Leaving interface %s untouched: not a single-interface OVS port owned by sandbox %s", ifaceName, pr.SandboxID)
-			return
+			return nil
 		}
 		bridge, bridgeErr := ovsops.GetBridge(ovsClient, "br-int")
+		if bridgeErr != nil && !errors.Is(bridgeErr, client.ErrNotFound) {
+			return fmt.Errorf("failed to look up br-int for interface %s: %w", ifaceName, bridgeErr)
+		}
 		if bridgeErr != nil || !slices.Contains(bridge.Ports, port.UUID) {
 			klog.Warningf("Leaving interface %s untouched: pod port is not attached to br-int", ifaceName)
-			return
+			return nil
 		}
 		portOps, err = clearPodBandwidthOps(ovsClient, pr.SandboxID, ifaceName)
 		if err == nil {
@@ -1311,31 +1398,29 @@ func (pr *PodRequest) deletePort(ovsClient client.Client, ifaceName, podNamespac
 			portOps, err = ovsops.DeletePortWithInterfacesOps(ovsClient, portOps, port, "br-int")
 		}
 		if err != nil {
-			klog.Warningf("Failed to build cleanup for pod %q interface %s: %v", podDesc, ifaceName, err)
-			return
+			return fmt.Errorf("failed to build cleanup for pod %q interface %s: %w", podDesc, ifaceName, err)
 		}
 	} else if !errors.Is(err, client.ErrNotFound) {
-		klog.Warningf("Failed to look up pod %q interface %s before deletion: %v", podDesc, ifaceName, err)
-		return
+		return fmt.Errorf("failed to look up pod %q interface %s before deletion: %w", podDesc, ifaceName, err)
+	} else if cleanup == cleanupUnmarkedPort {
+		// Another DEL may have already removed this port.
+		return nil
 	} else if _, portErr := ovsops.GetOVSPort(ovsClient, ifaceName); !errors.Is(portErr, client.ErrNotFound) {
+		if portErr != nil {
+			return fmt.Errorf("failed to look up OVS port %s: %w", ifaceName, portErr)
+		}
 		klog.Warningf("Leaving port %s untouched: no matching pod interface", ifaceName)
-		return
+		return nil
 	}
 
-	var isVFDevice bool
-	link, err := util.GetNetLinkOps().LinkByName(ifaceName)
-	if err != nil {
-		klog.Warningf("Failed to find host-side link %s for pod %q: %v", ifaceName, podDesc, err)
-	} else if pr.CNIConf.DeviceID != "" {
-		isVFDevice = true
+	if cleanup != cleanupUnmarkedPort {
+		link, linkErr = util.GetNetLinkOps().LinkByName(ifaceName)
+		if linkErr != nil {
+			klog.Warningf("Failed to find host-side link %s for pod %q: %v", ifaceName, podDesc, linkErr)
+		}
 	}
 
-	if isVFDevice {
-		// SR-IOV case: bring down the representor before removing from OVS.
-		// The device plugin can re-allocate a VF to a new pod before this
-		// CmdDel completes. The shared representor lock keeps a new ADD
-		// from claiming the interface between the ownership check and
-		// LinkSetDown. The transaction also guards the OVS ownership.
+	if isVFDevice && linkErr == nil {
 		if err = util.GetNetLinkOps().LinkSetDown(link); err != nil {
 			klog.Warningf("Failed to bring down pod %q interface %s: %v", podDesc, ifaceName, err)
 		}
@@ -1344,20 +1429,42 @@ func (pr *PodRequest) deletePort(ovsClient client.Client, ifaceName, podNamespac
 	// Delete the checked port and its QoS only while the interface still
 	// belongs to this sandbox.
 	if _, err := ovsops.TransactAndCheck(ovsClient, portOps); err != nil {
-		klog.Warningf("Failed to delete pod %q OVS port %s: %v", podDesc, ifaceName, err)
-		return
+		// An ownership change is a safe skip, rather than a cleanup failure.
+		if iface != nil {
+			owner, lookupErr := ovsops.GetOVSInterfaceFromDB(ctx, ovsClient, ifaceName)
+			if errors.Is(lookupErr, client.ErrNotFound) || (lookupErr == nil &&
+				(owner.UUID != iface.UUID || owner.ExternalIDs["sandbox"] != pr.SandboxID)) {
+				klog.V(5).Infof("Skipping deletion of interface %s: OVS ownership changed", ifaceName)
+				return nil
+			}
+		}
+		return fmt.Errorf("failed to delete pod %q OVS port %s: %w", podDesc, ifaceName, err)
 	}
 
-	// skip deleting representor ports
-	if link != nil && !isVFDevice {
-		if err = util.LinkDelete(ifaceName); err != nil {
+	// Delete only the veth we checked. A different link may now have its name.
+	if linkErr == nil && !isVFDevice && link.Type() == "veth" {
+		if err = util.GetNetLinkOps().LinkDelete(link); err != nil {
 			klog.Warningf("Failed to delete pod %q interface %s: %v", podDesc, ifaceName, err)
 		}
 	}
+	return nil
 }
 
-func (pr *PodRequest) deletePorts(ovsClient client.Client, ifaces []string, podNamespace, podName string) {
-	for _, iface := range ifaces {
-		pr.deletePort(ovsClient, iface, podNamespace, podName)
+// deleteSandboxPorts returns the monitor rows it considered, including
+// ports skipped by the ownership and topology checks.
+func (pr *PodRequest) deleteSandboxPorts(ovsClient client.Client) ([]*vswitchd.Interface, error) {
+	ifaces, err := findInterfacesWithSandbox(ovsClient, pr.SandboxID)
+	if err != nil {
+		return nil, err
 	}
+	var sweepErr error
+	for _, iface := range ifaces {
+		// The default request's DeviceID describes only its own attachment.
+		cleanup := cleanupUnmarkedPort
+		if iface.ExternalIDs["vf-netdev-name"] != "" || iface.ExternalIDs["vf-is-vfio"] == "true" {
+			cleanup = cleanupVFPort
+		}
+		sweepErr = errors.Join(sweepErr, pr.deletePortWithCleanup(ovsClient, iface.Name, pr.PodNamespace, pr.PodName, cleanup))
+	}
+	return ifaces, sweepErr
 }

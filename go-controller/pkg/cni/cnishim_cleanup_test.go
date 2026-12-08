@@ -46,7 +46,7 @@ func (s *failedPrimaryUDNInterfaceOps) ConfigureInterface(pr *PodRequest, c clie
 	require.ErrorContains(s.t, err, "failed to find interface rep0")
 	_, lookupErr := ovsops.GetOVSPort(c, "rep0")
 	require.NoError(s.t, lookupErr, "ADD must have created its port before failing")
-	pr.deletePort(c, "rep0", pr.PodNamespace, pr.PodName)
+	require.NoError(s.t, pr.deletePort(c, "rep0", pr.PodNamespace, pr.PodName), "roll back the failed primary UDN ADD")
 	_, lookupErr = ovsops.GetOVSPort(c, "rep0")
 	require.ErrorIs(s.t, lookupErr, client.ErrNotFound, "rollback must remove its primary UDN port")
 	return nil, err
@@ -99,6 +99,8 @@ func TestUnconfigureInterfaceOrphanQoS(t *testing.T) {
 			})
 			c := newShimOVSClientForTest(t, server, CNIDel)
 			netlinkOps := new(utilmocks.NetLinkOps)
+			// The sweep checks the link type before it can rule out a representor.
+			netlinkOps.On("LinkByName", sandbox).Return(&netlink.Veth{}, nil).Once()
 			old := util.GetNetLinkOps()
 			util.SetNetLinkOpMockInst(netlinkOps)
 			t.Cleanup(func() { util.SetNetLinkOpMockInst(old) })
@@ -109,7 +111,8 @@ func TestUnconfigureInterfaceOrphanQoS(t *testing.T) {
 			rows, err := ovsops.TransactAndCheck(c, []ovsdb.Operation{{Op: ovsdb.OperationSelect, Table: vswitchd.QoSTable}})
 			require.NoError(t, err)
 			require.Len(t, rows[0].Rows, 1, "only referenced QoS should remain")
-			netlinkOps.AssertNotCalled(t, "LinkByName", mock.Anything)
+			netlinkOps.AssertNotCalled(t, "LinkDelete", mock.Anything)
+			netlinkOps.AssertNotCalled(t, "LinkSetDown", mock.Anything)
 			// Also cover retry after Port/Interface have already disappeared.
 			// The DEL client only monitors br-int; fixture changes need the full client.
 			require.NoError(t, ovsops.DeletePortWithInterfaces(server, "br-other", sandbox))

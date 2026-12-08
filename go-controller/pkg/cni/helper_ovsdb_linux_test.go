@@ -31,6 +31,14 @@ type interfaceLookupErrorClient struct {
 	err error
 }
 
+func testInterfaceNames(ifaces []*vswitchd.Interface) []string {
+	names := make([]string, 0, len(ifaces))
+	for _, iface := range ifaces {
+		names = append(names, iface.Name)
+	}
+	return names
+}
+
 func (c *interfaceLookupErrorClient) WhereCache(interface{}) libovsdbclient.ConditionalAPI {
 	return &interfaceLookupErrorQuery{err: c.err}
 }
@@ -178,11 +186,11 @@ func TestOVSClientInterfaceLookups(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(cleanup.Cleanup)
 
-	names, err := findInterfacesWithSandbox(ovsClient, "sandbox-id")
+	ifaces, err := findInterfacesWithSandbox(ovsClient, "sandbox-id")
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{"veth-default", "veth-blue"}, names)
+	require.ElementsMatch(t, []string{"veth-default", "veth-blue"}, testInterfaceNames(ifaces), "find only the interfaces owned by sandbox-id")
 
-	names, err = findPodInterfaces(ovsClient, "sandbox-id", "eth0", types.DefaultNetworkName, types.DefaultNetworkName)
+	names, err := findPodInterfaces(ovsClient, "sandbox-id", "eth0", types.DefaultNetworkName, types.DefaultNetworkName)
 	require.NoError(t, err)
 	require.Equal(t, []string{"veth-default"}, names)
 
