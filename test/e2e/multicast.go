@@ -65,7 +65,7 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 			testMulticastUDPTraffic(fr, clientNodeInfo, serverNodeInfo, defaultPodInterface)
 		})
 		ginkgo.It("should be able to receive multicast IGMP query", func() {
-			testMulticastIGMPQuery(fr, clientNodeInfo, serverNodeInfo)
+			testMulticastIGMPQuery(fr, clientNodeInfo, serverNodeInfo, defaultPodInterface)
 		})
 	})
 })
@@ -160,7 +160,7 @@ func testMulticastUDPTraffic(fr *framework.Framework, clientNodeInfo, serverNode
 
 }
 
-func testMulticastIGMPQuery(f *framework.Framework, clientNodeInfo, serverNodeInfo nodeInfo) {
+func testMulticastIGMPQuery(f *framework.Framework, clientNodeInfo, serverNodeInfo nodeInfo, iface string) {
 	ginkgo.GinkgoHelper()
 	const (
 		mcastGroup           string = "224.1.1.1"
@@ -172,19 +172,19 @@ func testMulticastIGMPQuery(f *framework.Framework, clientNodeInfo, serverNodeIn
 	)
 	var (
 		tcpDumpCommand = []string{"bash", "-c",
-			fmt.Sprintf("apk update; apk add tcpdump ; tcpdump -i any igmp > %s", tcpdumpFileName)}
-		// Multicast group (-c 224.1.1.1), UDP (-u), TTL (-T 2), during (-t 3000) seconds, report every (-i 5) seconds
+			fmt.Sprintf("apk update; apk add tcpdump ; tcpdump -i %s igmp > %s", iface, tcpdumpFileName)}
+		// Bind multicast to the pod interface (group%iface), same as testMulticastUDPTraffic.
+		// Multicast group, UDP (-u), TTL (-T 2), during (-t 3000) seconds, report every (-i 5) seconds
 		multicastSourceCommand = []string{"bash", "-c",
-			fmt.Sprintf("iperf -c %s -u -T 2 -t 3000 -i 5", mcastGroup)}
+			fmt.Sprintf("iperf -c %s%%%s -u -T 2 -t 3000 -i 5", mcastGroup, iface)}
 	)
 
 	// FIXME(trozet): the tcpdump filter is not correct for ipv6, it should be
 	// 'icmp6 and (ip6[40] == 0x8a or ip6[40] == 0x8b or ip6[40] == 0x8c or ip6[40] == 0x8d)'
-	// additionally this function needs to be modified like testMulticastUDPTraffic to specify correct pod interfaces
 	if IsIPv6Cluster(f.ClientSet) {
-		// Multicast group (-c ff3e::4321:1234), UDP (-u), TTL (-T 2), during (-t 3000) seconds, report every (-i 5) seconds, -V (Set the domain to IPv6)
+		// Multicast group, UDP (-u), TTL (-T 2), during (-t 3000) seconds, report every (-i 5) seconds, -V (Set the domain to IPv6)
 		multicastSourceCommand = []string{"bash", "-c",
-			fmt.Sprintf("iperf -c %s -u -T 2 -t 3000 -i 5 -V", mcastV6Group)}
+			fmt.Sprintf("iperf -c %s%%%s -u -T 2 -t 3000 -i 5 -V", mcastV6Group, iface)}
 	}
 	// Create a multicast source pod
 	ginkgo.By("creating a multicast source pod in node " + clientNodeInfo.name)
