@@ -589,6 +589,27 @@ func findInterfacesWithSandbox(ovsClient client.Client, sandboxID string) ([]*vs
 	return ifaces, nil
 }
 
+// findSecondaryPodInterfaces identifies an attachment without the Pod's indexed
+// NAD key. The container interface name distinguishes repeated uses of one NAD.
+func findSecondaryPodInterfaces(ovsClient client.Client, sandboxID, podIfName, nadName string) ([]string, error) {
+	ifaces, err := ovsops.FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
+		// Skip NAD parsing for unrelated interfaces in the node-wide cache.
+		if iface.ExternalIDs["sandbox"] != sandboxID || iface.ExternalIDs["pod-if-name"] != podIfName {
+			return false
+		}
+		nad, _, err := util.GetNadFromIndexedNADKey(iface.ExternalIDs[types.NADExternalID])
+		return err == nil && nad == nadName
+	})
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(ifaces))
+	for _, iface := range ifaces {
+		names = append(names, iface.Name)
+	}
+	return names, nil
+}
+
 func findPodInterfaces(ovsClient client.Client, sandboxID, podIfName, netName, nadKey string) ([]string, error) {
 	ifaces, err := ovsops.FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
 		return iface.ExternalIDs["sandbox"] == sandboxID &&
@@ -1118,12 +1139,27 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 	if !ifInfo.IsDPUHostMode {
 		var hostIfName string
 		var lookupErr error
-		if pr.CNIConf.DeviceID != "" {
+		switch {
+		case pr.CNIConf.DeviceID != "":
 			hostIfName, lookupErr = util.GetFunctionRepresentorName(pr.CNIConf.DeviceID)
 			if lookupErr != nil {
 				lookupErr = fmt.Errorf("failed to get the representor name for DeviceID %s %s: %w", pr.CNIConf.DeviceID, podDesc, lookupErr)
 			}
-		} else {
+		case isSecondary && ifnameSuffix == "":
+			// Without the container index, the derived name selects the default
+			// veth. Use the attachment recorded in OVS, including repeated NADs.
+			ifaces, err := findSecondaryPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.nadName)
+			switch {
+			case err != nil:
+				lookupErr = fmt.Errorf("failed to find secondary attachment %s: %w", podDesc, err)
+			case len(ifaces) == 0:
+				klog.V(5).Infof("No OVS interface found for secondary attachment %s, sandbox %s interface %s", podDesc, pr.SandboxID, pr.IfName)
+			case len(ifaces) == 1:
+				hostIfName = ifaces[0]
+			default:
+				klog.Warningf("Skipping ambiguous secondary attachment %s, sandbox %s interface %s: found %d OVS interfaces", podDesc, pr.SandboxID, pr.IfName, len(ifaces))
+			}
+		default:
 			// ADD uses a full-length veth name. A shorter name could target an unrelated host link.
 			prefixLen := types.MaxInterfaceNameLength - len(ifnameSuffix)
 			if len(pr.SandboxID) >= prefixLen {
@@ -1439,6 +1475,10 @@ func (pr *PodRequest) deletePortWithCleanup(ovsClient client.Client, ifaceName, 
 			}
 		}
 		return fmt.Errorf("failed to delete pod %q OVS port %s: %w", podDesc, ifaceName, err)
+	}
+	// A repeated DEL can succeed with no OVS operations.
+	if len(portOps) > 0 && pr.Command == CNIDel && pr.netName != types.DefaultNetworkName {
+		klog.Infof("Deleted secondary OVS port %s for pod %s interface %s", ifaceName, podDesc, pr.IfName)
 	}
 
 	// Delete only the veth we checked. A different link may now have its name.

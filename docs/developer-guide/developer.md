@@ -69,6 +69,10 @@ gone. It returns other open errors after host cleanup so the runtime can
 retry. DPU-host device recovery accepts a missing path but returns an
 error immediately if the file is unmounted or opening it otherwise fails.
 
+If a secondary veth's container link is unavailable, local DEL looks up its
+OVS interface by sandbox ID, container interface name, and base NAD name.
+It skips ambiguous matches.
+
 Default DEL first removes its own port, then sweeps the sandbox for
 remaining ports. Multus calls it last even if a secondary DEL failed.
 The sweep also covers the primary UDN, which has no separate DEL.

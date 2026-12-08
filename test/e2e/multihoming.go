@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
+	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 
 	mnpapi "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/apis/k8s.cni.cncf.io/v1beta1"
 	mnpclient "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1beta1"
@@ -2731,6 +2733,102 @@ ip a add %[4]s/24 dev %[2]s
 				},
 			),
 		)
+
+		It("cleans up a secondary port when its container interface has been renamed", SpecTimeout(10*time.Minute), func(ctx SpecContext) {
+			if isUnprivilegedMode() {
+				Skip("DEL runs in the CNI shim in unprivileged mode, so its logs are not in ovnkube-node")
+			}
+			const requestTimeout = 15 * time.Second
+			// generateNAD probes IP families with an unbounded context.
+			node, err := e2enode.GetRandomReadySchedulableNode(ctx, cs)
+			Expect(err).NotTo(HaveOccurred(), "check IPv4 support for the secondary NAD")
+			netConfig := newNetworkAttachmentConfig(networkAttachmentConfigParams{
+				name: testNadName, namespace: f.Namespace.Name, topology: "layer2",
+			})
+			if len(e2enode.GetAddressesByTypeAndFamily(node, v1.NodeInternalIP, v1.IPv4Protocol)) > 0 {
+				netConfig.cidr = secondaryFlatL2NetworkCIDR
+			}
+			nad := generateNetAttachDef(netConfig.namespace, netConfig.name, generateNADSpec(netConfig))
+			_, err = nadClient.NetworkAttachmentDefinitions(f.Namespace.Name).Create(ctx, nad, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "create secondary NAD %s/%s", f.Namespace.Name, testNadName)
+
+			pod = e2epod.NewPodClient(f).CreateSync(ctx, generatePodSpec(podConfiguration{
+				name: testPodName, namespace: f.Namespace.Name, isPrivileged: true,
+				attachments: []nadapi.NetworkSelectionElement{{Name: testNadName}, {Name: testNadName}},
+			}))
+			ovnNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
+			nodePod, err := findOVNKubeNodePod(ctx, cs, ovnNamespace, pod.Spec.NodeName)
+			Expect(err).NotTo(HaveOccurred(), "find the ovnkube-node pod on %s", pod.Spec.NodeName)
+
+			// Eventually cannot interrupt a blocked exec or log request.
+			exec := func(p *v1.Pod, container string, cmd ...string) (string, string, error) {
+				reqCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+				defer cancel()
+				return e2epod.Exec(f.TContext(reqCtx), e2epod.ExecOptions{
+					Namespace: p.Namespace, PodName: p.Name, ContainerName: container,
+					Command: cmd, CaptureStdout: true, CaptureStderr: true,
+				})
+			}
+			findPort := func(ifName string) (string, error) {
+				out, stderr, err := exec(nodePod, getNodeContainerName(),
+					"ovs-vsctl", "--data=bare", "--no-headings", "--columns=name", "find", "interface",
+					"external_ids:iface-id-ver="+string(pod.UID), "external_ids:pod-if-name="+ifName)
+				if err != nil {
+					return "", fmt.Errorf("finding OVS interface for %s: %w: %s", ifName, err, stderr)
+				}
+				return strings.TrimSpace(out), nil
+			}
+			var targetPort, siblingPort string
+			Eventually(func() error {
+				var err error
+				targetPort, err = findPort("net2")
+				if err != nil {
+					return err
+				}
+				siblingPort, err = findPort("net1")
+				if err != nil {
+					return err
+				}
+				if targetPort == "" || siblingPort == "" || targetPort == siblingPort || strings.ContainsAny(targetPort+siblingPort, "\n\r") {
+					return fmt.Errorf("expected distinct OVS interfaces for net1 and net2, got %q and %q", siblingPort, targetPort)
+				}
+				return nil
+			}, time.Minute, time.Second).Should(Succeed(), "find distinct OVS ports for net1 and net2 on pod %s", pod.Name)
+
+			// Renaming keeps the veth alive, so the failed-ofport sweeper cannot
+			// remove the OVS port before DEL looks up the missing interface name.
+			logStart := time.Now().Add(-time.Second)
+			_, stderr, err := exec(pod, pod.Spec.Containers[0].Name, "ip", "link", "set", "net2", "down")
+			Expect(err).NotTo(HaveOccurred(), "bring net2 down in pod %s: %s", pod.Name, stderr)
+			_, stderr, err = exec(pod, pod.Spec.Containers[0].Name, "ip", "link", "set", "net2", "name", "net2x")
+			Expect(err).NotTo(HaveOccurred(), "rename net2 to net2x in pod %s: %s", pod.Name, stderr)
+			ofport, stderr, err := exec(nodePod, getNodeContainerName(),
+				"ovs-vsctl", "get", "interface", targetPort, "ofport")
+			Expect(err).NotTo(HaveOccurred(), "reading target ofport: %s", stderr)
+			ofportNumber, err := strconv.Atoi(strings.TrimSpace(ofport))
+			Expect(err).NotTo(HaveOccurred(), "target must have a valid ofport")
+			Expect(ofportNumber).To(BeNumerically(">", 0), "the failed-port sweeper must not select the target")
+			Expect(cs.CoreV1().Pods(f.Namespace.Name).Delete(ctx, pod.Name, metav1.DeleteOptions{})).To(Succeed(), "delete pod %s to trigger CNI DEL", pod.Name)
+			Eventually(func() (string, error) {
+				out, stderr, err := exec(nodePod, getNodeContainerName(),
+					"ovs-vsctl", "--data=bare", "--no-headings", "--columns=name", "find", "interface", "name="+targetPort)
+				if err != nil {
+					return "", fmt.Errorf("finding target OVS interface: %w: %s", err, stderr)
+				}
+				return strings.TrimSpace(out), nil
+			}, 2*time.Minute, time.Second).Should(BeEmpty(), "DEL must remove the target OVS interface")
+
+			// Default DEL and node sweepers can also remove the port. Require
+			// confirmation that net2's own DEL deleted it after the lookup failed.
+			Eventually(func() (string, error) {
+				reqCtx, cancel := context.WithTimeout(ctx, requestTimeout)
+				defer cancel()
+				return e2epod.GetPodLogsSince(reqCtx, cs, ovnNamespace, nodePod.Name, getNodeContainerName(), logStart)
+			}, time.Minute, time.Second).Should(And(
+				ContainSubstring("failed to get container interface net2 for pod %s/%s", f.Namespace.Name, pod.Name),
+				ContainSubstring("Deleted secondary OVS port %s for pod %s/%s interface net2", targetPort, f.Namespace.Name, pod.Name),
+			), "confirm net2's own DEL removed OVS port %s", targetPort)
+		})
 	})
 })
 
