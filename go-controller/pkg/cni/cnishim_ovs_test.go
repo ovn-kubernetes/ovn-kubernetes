@@ -109,7 +109,7 @@ func TestConfigureOVSRollbackOwnership(t *testing.T) {
 			t.Cleanup(func() { util.SetNetLinkOpMockInst(original) })
 			pr := &PodRequest{Command: CNIAdd, netName: types.DefaultNetworkName, nadKey: types.DefaultNetworkName,
 				SandboxID: "sandbox", CNIConf: &ovncnitypes.NetConf{DeviceID: "device"}}
-			pr.deletePort(c, "rep0", "ns", "pod")
+			require.NoError(t, pr.deletePort(c, "rep0", "ns", "pod"))
 			after, err := ovsops.GetOVSPort(c, tc.portName)
 			require.NoError(t, err)
 			require.Equal(t, before, after)
@@ -138,7 +138,7 @@ func TestConfigureOVSRollbackAfterClaim(t *testing.T) {
 	require.NoError(t, err)
 	pr := &PodRequest{Command: CNIAdd, netName: types.DefaultNetworkName, nadKey: types.DefaultNetworkName,
 		SandboxID: "sandbox", CNIConf: &ovncnitypes.NetConf{}}
-	pr.deletePort(c, "rep0", "ns", "pod")
+	require.NoError(t, pr.deletePort(c, "rep0", "ns", "pod"))
 	_, err = ovsops.GetOVSPort(c, "rep0")
 	require.ErrorIs(t, err, client.ErrNotFound)
 }
@@ -253,7 +253,7 @@ func TestShimOVSOwnershipAndCleanup(t *testing.T) {
 	require.ErrorIs(t, err, client.ErrNotFound)
 
 	delClient := newShimOVSClientForTest(t, serverClient, CNIDel)
-	names, err := findInterfacesWithSandbox(delClient, "sandbox")
+	names, err := findInterfacesWithSandbox(delClient, "sandbox", "")
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"default", "primary"}, names)
 	names, err = findPodInterfaces(delClient, "sandbox", "missing", "primary", "ns/primary")
@@ -411,17 +411,17 @@ func TestShimOVSConfigureAndCleanup(t *testing.T) {
 			util.SetNetLinkOpMockInst(netlinkOps)
 			t.Cleanup(func() { util.SetNetLinkOpMockInst(original) })
 			del := newShimOVSClientForTest(t, server, CNIDel)
-			names, err := findInterfacesWithSandbox(del, "sandbox")
+			names, err := findInterfacesWithSandbox(del, "sandbox", "")
 			require.NoError(t, err)
 			require.Len(t, names, attachments)
 			pr := &PodRequest{SandboxID: "sandbox", CNIConf: &ovncnitypes.NetConf{}}
 			if attachments == 2 {
-				pr.deletePort(del, "pod-port-1", "ns", "pod")
+				require.NoError(t, pr.deletePort(del, "pod-port-1", "ns", "pod"))
 				checkPodIngress(t, del, "pod-port-0", "10000000")
 				checkEgress("pod-port-0", 2000)
 			}
 			for attempt := 0; attempt < 2; attempt++ {
-				pr.deletePorts(del, names, "ns", "pod")
+				require.NoError(t, pr.deletePorts(del, names, "ns", "pod"))
 				require.NoError(t, clearOrphanedPodQoS(del, "sandbox"))
 			}
 			require.Empty(t, del.Cache().Table(vswitchd.InterfaceTable).Rows())
@@ -678,7 +678,7 @@ func TestDeletePortAfterSandboxReclaim(t *testing.T) {
 	}}
 	pr := &PodRequest{Command: CNIDel, SandboxID: "old", netName: types.DefaultNetworkName,
 		nadKey: types.DefaultNetworkName, CNIConf: &ovncnitypes.NetConf{}}
-	pr.deletePort(wrapped, "rep0", "ns", "pod")
+	require.NoError(t, pr.deletePort(wrapped, "rep0", "ns", "pod"))
 	_, err := ovsops.GetOVSPort(c, "rep0")
 	require.NoError(t, err, "old DEL must preserve the port reclaimed by the new sandbox")
 	claimed, err := ovsops.GetOVSInterface(c, "rep0")
@@ -710,7 +710,7 @@ func TestDeletePortPreservesOtherSandbox(t *testing.T) {
 			require.NoError(t, err)
 			pr := &PodRequest{Command: command, SandboxID: "sandbox", netName: types.DefaultNetworkName,
 				nadKey: types.DefaultNetworkName, CNIConf: &ovncnitypes.NetConf{DeviceID: "device"}}
-			pr.deletePort(c, "rep0", "ns", "pod")
+			require.NoError(t, pr.deletePort(c, "rep0", "ns", "pod"))
 			after, err := ovsops.GetOVSPort(c, "rep0")
 			require.NoError(t, err)
 			require.Equal(t, before, after)
@@ -753,10 +753,9 @@ func TestRepresentorDeleteWaitsForOwnerAndRefreshesCache(t *testing.T) {
 	require.NoError(t, err)
 	defer release()
 	pr := &PodRequest{Command: CNIDel, SandboxID: "old", CNIConf: &ovncnitypes.NetConf{DeviceID: "device"}}
-	done := make(chan struct{})
+	done := make(chan error, 1)
 	go func() {
-		pr.deletePort(&staleRepresentorOwnerClient{Client: c}, "rep0", "ns", "pod")
-		close(done)
+		done <- pr.deletePort(&staleRepresentorOwnerClient{Client: c}, "rep0", "ns", "pod")
 	}()
 	select {
 	case <-done:
@@ -772,7 +771,8 @@ func TestRepresentorDeleteWaitsForOwnerAndRefreshesCache(t *testing.T) {
 	require.NoError(t, err)
 	release()
 	select {
-	case <-done:
+	case err := <-done:
+		require.NoError(t, err)
 	case <-time.After(types.OVSDBTimeout):
 		t.Fatal("DEL did not complete after the representor lock was released")
 	}

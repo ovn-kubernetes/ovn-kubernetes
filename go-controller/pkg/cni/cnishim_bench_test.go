@@ -131,7 +131,7 @@ func BenchmarkShimOVSOperations(b *testing.B) {
 						ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
 						c, err = libovsdb.NewOVSClientWithEndpoint(server.CurrentEndpoint(), ctx.Done(), shimOVSMonitorOptions(CNIDel)...)
 						require.NoError(b, err)
-						names, err := findInterfacesWithSandbox(c, "bench-sandbox")
+						names, err := findInterfacesWithSandbox(c, "bench-sandbox", "")
 						require.NoError(b, err)
 						require.Len(b, names, attachments)
 						for _, name := range names {

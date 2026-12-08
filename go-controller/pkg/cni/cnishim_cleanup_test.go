@@ -46,7 +46,7 @@ func (s *failedPrimaryUDNInterfaceOps) ConfigureInterface(pr *PodRequest, c clie
 	require.ErrorContains(s.t, err, "failed to find interface rep0")
 	_, lookupErr := ovsops.GetOVSPort(c, "rep0")
 	require.NoError(s.t, lookupErr, "ADD must have created its port before failing")
-	pr.deletePort(c, "rep0", pr.PodNamespace, pr.PodName)
+	require.NoError(s.t, pr.deletePort(c, "rep0", pr.PodNamespace, pr.PodName))
 	_, lookupErr = ovsops.GetOVSPort(c, "rep0")
 	require.ErrorIs(s.t, lookupErr, client.ErrNotFound, "rollback must remove its primary UDN port")
 	return nil, err
