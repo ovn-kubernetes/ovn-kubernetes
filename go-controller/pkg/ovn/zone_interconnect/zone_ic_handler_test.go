@@ -667,6 +667,174 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		})
 
+		ginkgo.It("keeps a src-ip route when adding the dst-ip route for the same pod subnet", func() {
+			app.Action = func(ctx *cli.Context) error {
+				dbSetup := libovsdbtest.TestSetup{
+					NBData: initialNBDB,
+					SBData: initialSBDB,
+				}
+
+				_, err := config.InitConfig(ctx, nil, nil)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to initialize config")
+
+				var libovsdbOvnNBClient, libovsdbOvnSBClient libovsdbclient.Client
+				libovsdbOvnNBClient, libovsdbOvnSBClient, libovsdbCleanup, err = libovsdbtest.NewNBSBTestHarness(dbSetup)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create NB/SB test harness")
+
+				err = createTransitSwitchPortBindings(libovsdbOvnSBClient, types.DefaultNetworkName, &testNode1, &testNode2, &testNode3)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create transit switch port bindings")
+
+				// Egress route for node3's pod subnet. It shares the prefix of the
+				// interconnect dst-ip route that AddRemoteZoneNode is about to add.
+				srcPolicy := nbdb.LogicalRouterStaticRoutePolicySrcIP
+				dstPolicy := nbdb.LogicalRouterStaticRoutePolicyDstIP
+				egressRoute := &nbdb.LogicalRouterStaticRoute{
+					Policy:   &srcPolicy,
+					IPPrefix: "10.244.4.0/24",
+					Nexthop:  "100.64.0.99",
+				}
+				ops, err := libovsdbops.CreateOrUpdateLogicalRouterStaticRoutesWithPredicateOps(
+					libovsdbOvnNBClient, nil, types.OVNClusterRouter, egressRoute,
+					func(item *nbdb.LogicalRouterStaticRoute) bool {
+						return item.IPPrefix == egressRoute.IPPrefix && item.Policy != nil && *item.Policy == srcPolicy
+					})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build src-ip route operations")
+				_, err = libovsdbops.TransactAndCheck(libovsdbOvnNBClient, ops)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to transact src-ip route operations")
+
+				staleDstRoute := &nbdb.LogicalRouterStaticRoute{
+					Policy:   &dstPolicy,
+					IPPrefix: "10.244.4.0/24",
+					Nexthop:  "100.88.0.99",
+				}
+				ops, err = libovsdbops.CreateOrUpdateLogicalRouterStaticRoutesWithPredicateOps(
+					libovsdbOvnNBClient, nil, types.OVNClusterRouter, staleDstRoute,
+					func(item *nbdb.LogicalRouterStaticRoute) bool {
+						return item.IPPrefix == staleDstRoute.IPPrefix && libovsdbops.PolicyEqualPredicate(&dstPolicy, item.Policy)
+					})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build dst-ip route operations")
+				_, err = libovsdbops.TransactAndCheck(libovsdbOvnNBClient, ops)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to transact dst-ip route operations")
+
+				zoneICHandler := NewZoneInterconnectHandler(&util.DefaultNetInfo{}, libovsdbOvnNBClient, libovsdbOvnSBClient, nil)
+				err = zoneICHandler.createOrUpdateTransitSwitch(0)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create transit switch")
+				err = invokeICHandlerAddNodeFunction("global", zoneICHandler, &testNode1, &testNode2, &testNode3)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to add interconnect nodes")
+
+				clusterRouter, err := libovsdbops.GetLogicalRouter(libovsdbOvnNBClient, &nbdb.LogicalRouter{Name: types.OVNClusterRouter})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to get cluster router")
+				routes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(libovsdbOvnNBClient, clusterRouter,
+					func(route *nbdb.LogicalRouterStaticRoute) bool {
+						return route.IPPrefix == "10.244.4.0/24"
+					})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to list routes for the pod subnet")
+
+				var sawSrcIP, sawDstIP bool
+				dstIPCount := 0
+				for _, route := range routes {
+					if route.Policy != nil && *route.Policy == nbdb.LogicalRouterStaticRoutePolicySrcIP {
+						sawSrcIP = true
+						gomega.Expect(route.Nexthop).To(gomega.Equal("100.64.0.99"))
+						continue
+					}
+					gomega.Expect(route.Policy == nil || *route.Policy == nbdb.LogicalRouterStaticRoutePolicyDstIP).To(gomega.BeTrue())
+					gomega.Expect(route.Nexthop).To(gomega.Equal("100.88.0.4"))
+					sawDstIP = true
+					dstIPCount++
+				}
+				gomega.Expect(sawSrcIP).To(gomega.BeTrue(), "src-ip egress route for the pod subnet must be left alone")
+				gomega.Expect(sawDstIP).To(gomega.BeTrue(), "dst-ip interconnect route to the remote pod subnet must exist")
+				gomega.Expect(dstIPCount).To(gomega.Equal(1), "duplicate dst-ip routes for the prefix must be collapsed")
+				return nil
+			}
+
+			err := app.Run([]string{
+				app.Name,
+				"-cluster-subnets=" + clusterCIDR,
+				"-init-cluster-manager",
+				"-zone-join-switch-subnets=" + joinSubnetCIDR,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to run the interconnect route test")
+		})
+
+		ginkgo.It("adds the remote dst-ip route when a referenced static route row is missing from the cache", func() {
+			app.Action = func(ctx *cli.Context) error {
+				dbSetup := libovsdbtest.TestSetup{
+					NBData: initialNBDB,
+					SBData: initialSBDB,
+				}
+
+				_, err := config.InitConfig(ctx, nil, nil)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to initialize config")
+
+				var libovsdbOvnNBClient, libovsdbOvnSBClient libovsdbclient.Client
+				libovsdbOvnNBClient, libovsdbOvnSBClient, libovsdbCleanup, err = libovsdbtest.NewNBSBTestHarness(dbSetup)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create NB/SB test harness")
+
+				staleRoute := &nbdb.LogicalRouterStaticRoute{
+					IPPrefix: "10.244.9.0/24",
+					Nexthop:  "100.88.0.99",
+				}
+				ops, err := libovsdbops.CreateOrUpdateLogicalRouterStaticRoutesWithPredicateOps(
+					libovsdbOvnNBClient, nil, types.OVNClusterRouter, staleRoute,
+					func(item *nbdb.LogicalRouterStaticRoute) bool {
+						return item.IPPrefix == staleRoute.IPPrefix && item.Nexthop == staleRoute.Nexthop
+					})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build stale route operations")
+				_, err = libovsdbops.TransactAndCheck(libovsdbOvnNBClient, ops)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to transact stale route operations")
+
+				staleRoutes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(
+					libovsdbOvnNBClient, &nbdb.LogicalRouter{Name: types.OVNClusterRouter},
+					func(item *nbdb.LogicalRouterStaticRoute) bool {
+						return item.IPPrefix == staleRoute.IPPrefix
+					})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to find the stale route")
+				gomega.Expect(staleRoutes).To(gomega.HaveLen(1))
+				err = libovsdbOvnNBClient.Cache().Table(nbdb.LogicalRouterStaticRouteTable).Delete(staleRoutes[0].UUID)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to remove stale route from cache")
+
+				_, subnet, err := net.ParseCIDR("10.244.4.0/24")
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to parse pod subnet")
+				transitHost, transitIP, err := net.ParseCIDR("100.88.0.4/16")
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to parse transit IP")
+				transitIP.IP = transitHost
+				grHost, grIP, err := net.ParseCIDR("100.64.0.4/16")
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to parse gateway router IP")
+				grIP.IP = grHost
+
+				zoneICHandler := NewZoneInterconnectHandler(&util.DefaultNetInfo{}, libovsdbOvnNBClient, libovsdbOvnSBClient, nil)
+				err = zoneICHandler.addRemoteNodeStaticRoutes(&testNode3, []*net.IPNet{transitIP}, []*net.IPNet{subnet}, []*net.IPNet{grIP})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to reconcile remote node routes")
+
+				routes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(
+					libovsdbOvnNBClient, &nbdb.LogicalRouter{Name: types.OVNClusterRouter},
+					func(item *nbdb.LogicalRouterStaticRoute) bool {
+						return item.IPPrefix == "10.244.4.0/24" || item.IPPrefix == "100.64.0.4/32"
+					})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to list reconciled routes")
+				gomega.Expect(routes).To(gomega.ConsistOf(
+					gomega.HaveField("IPPrefix", "10.244.4.0/24"),
+					gomega.HaveField("IPPrefix", "100.64.0.4/32"),
+				))
+				for _, route := range routes {
+					gomega.Expect(route.Nexthop).To(gomega.Equal("100.88.0.4"))
+					gomega.Expect(route.Policy == nil || *route.Policy == nbdb.LogicalRouterStaticRoutePolicyDstIP).To(gomega.BeTrue())
+					gomega.Expect(route.ExternalIDs["ic-node"]).To(gomega.Equal(testNode3.Name))
+				}
+				return nil
+			}
+
+			err := app.Run([]string{
+				app.Name,
+				"-cluster-subnets=" + clusterCIDR,
+				"-init-cluster-manager",
+				"-zone-join-switch-subnets=" + joinSubnetCIDR,
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to run the missing-cache route test")
+		})
+
 		ginkgo.It("CleanupStaleNodes with nil should cleanup all transit switch ports for no-overlay migration", func() {
 			app.Action = func(ctx *cli.Context) error {
 				dbSetup := libovsdbtest.TestSetup{
