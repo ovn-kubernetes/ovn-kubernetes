@@ -91,10 +91,20 @@ for that DPU's serial. A serial is an identifier that others can read. Knowing i
 for enrollment.
 
 The operator delivers a short-lived signed token for the host API to the DPU workload and rotates it.
-This can be a JWT-SVID accepted by the host API server's configured JWT authenticator, or a token issued
-by an operator-managed exchange that verifies the SVID and preserves its device and workload identity.
-The API server must validate the signature, issuer, audience and lifetime, then validate the whole workload
-subject before mapping it to a username, the dedicated group and one serial. For instance, the mapping
+There are two ways to supply that token.
+
+- **Use the JWT-SVID directly.** The Kubernetes JWT authenticator requires an `iss` claim, which is
+  optional in a JWT-SVID. Set `jwt_issuer` on the SPIRE Server to the same HTTPS URL configured as
+  `issuer.url` in the host API server's `AuthenticationConfiguration`. Make the OIDC discovery document
+  and public signing keys available to the API server. The document must identify the same issuer and
+  give the URL for its keys in `jwks_uri`. SPIRE's OIDC Discovery Provider can serve both.
+- **Use a token exchange.** If SPIRE issues JWT-SVIDs without `iss`, an operator-managed exchange can
+  verify the SVID and issue a token for the host API that preserves the verified device and workload
+  identity. Configure the host API server to trust the exchange's issuer.
+
+For either path, the API server must validate the signature, issuer, audience and lifetime, then
+validate the whole workload subject before mapping it to a username, the dedicated group and one
+serial. For instance, the mapping
 above accepts the OVN workload identity in the operator's DPU trust domain. Assigning that group to every
 workload in the trust domain would give unrelated workloads DPU permissions.
 
@@ -283,3 +293,5 @@ issuance and renewal, and support for this username format are potential future 
 - [Kubernetes authentication and credential mapping](https://kubernetes.io/docs/reference/access-authn-authz/authentication/)
 - [Kubernetes certificate signing requests](https://kubernetes.io/docs/reference/access-authn-authz/certificate-signing-requests/)
 - [SPIFFE JWT-SVID specification](https://github.com/spiffe/spiffe/blob/main/standards/JWT-SVID.md)
+- [SPIRE Server configuration](https://github.com/spiffe/spire/blob/main/doc/spire_server.md)
+- [SPIRE OIDC Discovery Provider](https://github.com/spiffe/spire/blob/main/support/oidc-discovery-provider/README.md)
