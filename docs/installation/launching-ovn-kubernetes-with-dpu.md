@@ -1,3 +1,7 @@
+---
+description: Install OVN-Kubernetes with hardware offload to SmartNICs and DPUs.
+---
+
 # Launching OVN-Kubernetes in DPU-Accelerated environment in interconnect mode
 
 ## OVN K8s cluster setup

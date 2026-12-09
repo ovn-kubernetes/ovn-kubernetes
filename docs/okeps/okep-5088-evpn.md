@@ -1,3 +1,7 @@
+---
+description: Expose UDNs externally via BGP+EVPN for standardized Layer 2/3 VPN integration.
+---
+
 # OKEP-5088: EVPN Support
 
 * Issue: [#5088](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5088)

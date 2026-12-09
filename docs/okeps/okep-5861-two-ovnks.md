@@ -1,3 +1,7 @@
+---
+description: Run a DPU-mode and a full-mode ovn-kubernetes instance side by side on the same node.
+---
+
 # OKEP-5861: Multiple OVN-Kubernetes Instances on a Node
 
 * Issue: [#5825](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5825)

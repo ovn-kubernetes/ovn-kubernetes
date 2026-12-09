@@ -1,3 +1,7 @@
+---
+description: Render UDN topologies only on nodes where they are needed for better scalability.
+---
+
 # OKEP-5552: Dynamic UDN Node Allocation
 
 * Issue: [#5552](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5552)

@@ -1,3 +1,7 @@
+---
+description: Configure automatic gateway interface resolution from PCI address on DPU hosts.
+---
+
 # DPU Gateway Interface Configuration
 
 ## Overview

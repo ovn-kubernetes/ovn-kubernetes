@@ -1,0 +1,51 @@
+{#-
+  Landing template for section index pages.
+
+  Renders the page's own heading and intro, then builds the card grid from the
+  section's children in `nav:` (mkdocs.yml). A card shows a child's nav title
+  and its `description:` front matter, so listing a page in the nav is the only
+  edit needed for it to appear here and the grid cannot drift from the nav.
+
+  Select it with `template: landing.html` in an index page's front matter.
+-#}
+{% extends "base.html" %}
+
+{#-
+  Render one card. `item` is a nav entry: either a Page, or a Section that has
+  no URL of its own. For a Section we keep the section's title but recurse to
+  the page a reader should land on. With `navigation.indexes` that is the
+  section's index.md when it has one (Features > Universal Connectivity); where
+  there is none the first child page stands in (Observability > Metrics has no
+  index page, so its card points at the Metrics overview).
+
+  A page with no `description` gets a title-only card rather than a placeholder.
+  The meta-descriptions plugin fills `description` in from a page's first
+  paragraph whenever the front matter has none, so a bare card only shows up
+  where there is no such paragraph either. That is the case for the generated
+  api-reference/*-api-spec.md pages, whose markdown opens on a heading and
+  leaves the plugin nothing to pick up.
+-#}
+{% macro card(title, item) %}
+  {%- if item.is_page %}
+    <div class="landing-card">
+      <h2>{{ title }}</h2>
+      {%- if item.meta.description %}
+      <p>{{ item.meta.description | e }}</p>
+      {%- endif %}
+      <p><a href="{{ item.url | url }}" class="landing-btn">{{ title }}</a></p>
+    </div>
+  {%- elif item.children %}
+    {{- card(title, item.children | first) }}
+  {%- endif %}
+{% endmacro %}
+
+{% block content %}
+  {% include "partials/content.html" %}
+  <div class="landing-grid">
+    {%- for child in page.parent.children %}
+      {%- if child != page %}
+        {{- card(child.title, child) }}
+      {%- endif %}
+    {%- endfor %}
+  </div>
+{% endblock %}

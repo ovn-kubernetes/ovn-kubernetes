@@ -1,3 +1,7 @@
+---
+description: Add NetworkQoS support for IPAM-less localnet networks.
+---
+
 # OKEP-6815: Add NetworkQoS support for ipamless localnet networks
 
 * Issue: [#6815](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/6815)

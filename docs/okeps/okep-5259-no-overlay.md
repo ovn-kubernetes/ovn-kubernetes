@@ -1,3 +1,7 @@
+---
+description: Direct routing between nodes via BGP, eliminating Geneve encapsulation overhead.
+---
+
 # OKEP-5259: No-overlay Mode For Layer-3 Networks using BGP
 
 * Issue: [\#5259](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5259)

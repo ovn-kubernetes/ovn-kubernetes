@@ -1,3 +1,7 @@
+---
+description: Connect isolated User Defined Networks together for controlled inter-UDN communication.
+---
+
 # OKEP-5224: Connecting UserDefinedNetworks
 
 ## Problem Statement

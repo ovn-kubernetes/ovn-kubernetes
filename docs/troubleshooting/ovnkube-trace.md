@@ -1,3 +1,6 @@
+---
+description: Trace packet paths through OVN logical flows to diagnose connectivity problems.
+---
 
 # ovnkube-trace
 

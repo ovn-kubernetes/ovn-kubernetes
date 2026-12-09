@@ -1,3 +1,7 @@
+---
+description: Ongoing maintenance tasks and dependency management.
+---
+
 # Maintenance Documentation
 
 For this repo to stay healthy, we need to make sure that we are doing regular maintenance. This includes:
