@@ -141,8 +141,10 @@ Normalize the hardware value to lowercase, compare it with the stored annotation
 
 The hardware is read once per host-agent startup. Replacing a physical card requires shutting down the
 host. If discovery fails, the agent attempts to clear a stale binding and reports a startup failure.
-A recreated Node starts without the annotation even if it reuses the worker name. Starting the host
-agent for that Node republishes the binding.
+A recreated Node has a new UID and starts without the serial annotation, even if it reuses the worker
+name. If the DPU-host agent starts again, it republishes the binding. If the agent is still running
+from before the deletion and the annotation is missing, restart the DPU-host agent on that worker.
+Admission rejects protected DPU writes for that host until the agent republishes the serial.
 
 #### Authorize the object and the fields
 
