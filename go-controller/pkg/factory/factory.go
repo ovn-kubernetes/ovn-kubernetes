@@ -543,7 +543,7 @@ func NewOVNKubeControllerWatchFactory(ovnClientset *util.OVNKubeControllerClient
 	if config.OVNKubernetesFeature.EnableMultiNetwork {
 		wf.nadFactory = nadinformerfactory.NewSharedInformerFactory(ovnClientset.NetworkAttchDefClient, resyncInterval)
 		wf.nadFactory.InformerFor(&nadapi.NetworkAttachmentDefinition{}, func(c nadclient.Interface, resync time.Duration) cache.SharedIndexInformer {
-			return nadinformer.NewNetworkAttachmentDefinitionInformer(c, metav1.NamespaceAll, resync, nadIndexers())
+			return nadinformer.NewNetworkAttachmentDefinitionInformer(c, metav1.NamespaceAll, resync, NADIndexers())
 		})
 		wf.informers[NetworkAttachmentDefinitionType], err = newQueuedInformer(eventQueueSize, NetworkAttachmentDefinitionType,
 			wf.nadFactory.K8sCniCncfIo().V1().NetworkAttachmentDefinitions().Informer(), wf.stopChan, minNumEventQueues)
@@ -971,7 +971,7 @@ func NewNodeWatchFactory(ovnClientset *util.OVNNodeClientset, nodeName string) (
 	if config.OVNKubernetesFeature.EnableMultiNetwork && (config.OVNKubernetesFeature.EnableNetworkSegmentation || config.IsModeDPU() || util.IsRouteAdvertisementsEnabled()) {
 		wf.nadFactory = nadinformerfactory.NewSharedInformerFactory(ovnClientset.NetworkAttchDefClient, resyncInterval)
 		wf.nadFactory.InformerFor(&nadapi.NetworkAttachmentDefinition{}, func(c nadclient.Interface, resync time.Duration) cache.SharedIndexInformer {
-			return nadinformer.NewNetworkAttachmentDefinitionInformer(c, metav1.NamespaceAll, resync, nadIndexers())
+			return nadinformer.NewNetworkAttachmentDefinitionInformer(c, metav1.NamespaceAll, resync, NADIndexers())
 		})
 		wf.informers[NetworkAttachmentDefinitionType], err = newQueuedInformer(eventQueueSize,
 			NetworkAttachmentDefinitionType, wf.nadFactory.K8sCniCncfIo().V1().NetworkAttachmentDefinitions().Informer(),
@@ -1146,7 +1146,7 @@ func NewClusterManagerWatchFactory(ovnClientset *util.OVNClusterManagerClientset
 	if config.OVNKubernetesFeature.EnableMultiNetwork {
 		wf.nadFactory = nadinformerfactory.NewSharedInformerFactory(ovnClientset.NetworkAttchDefClient, resyncInterval)
 		wf.nadFactory.InformerFor(&nadapi.NetworkAttachmentDefinition{}, func(c nadclient.Interface, resync time.Duration) cache.SharedIndexInformer {
-			return nadinformer.NewNetworkAttachmentDefinitionInformer(c, metav1.NamespaceAll, resync, nadIndexers())
+			return nadinformer.NewNetworkAttachmentDefinitionInformer(c, metav1.NamespaceAll, resync, NADIndexers())
 		})
 		wf.informers[NetworkAttachmentDefinitionType], err = newQueuedInformer(eventQueueSize,
 			NetworkAttachmentDefinitionType,
@@ -2153,10 +2153,11 @@ func getEndpointSliceSelector() func(options *metav1.ListOptions) {
 // routeAdvertisementsNADIndex indexes NADs by their RouteAdvertisements references.
 const routeAdvertisementsNADIndex = "route-advertisements"
 
-// nadIndexers returns the indexes used by the NAD informers. The
+// NADIndexers returns the indexes used by the NAD informers. The
 // RouteAdvertisements index is only registered when route advertisements are
-// enabled, since only the network controllers consume it in that case.
-func nadIndexers() cache.Indexers {
+// enabled, since only the network controllers and the RouteAdvertisements
+// controller consume it.
+func NADIndexers() cache.Indexers {
 	indexers := cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}
 	if util.IsRouteAdvertisementsEnabled() {
 		indexers[routeAdvertisementsNADIndex] = nadRouteAdvertisementsIndex
