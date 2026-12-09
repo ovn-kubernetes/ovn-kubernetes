@@ -458,6 +458,15 @@ unlimited
 			<td>Separate log file for libovsdb client </td>
 		</tr>
 		<tr>
+			<td>global.metricsCollectionInterval</td>
+			<td>int</td>
+			<td><pre lang="json">
+null
+</pre>
+</td>
+			<td>Controls how often OVS/OVN metrics are collected. Set it in seconds (e.g., `--set global.metricsCollectionInterval=15`). For the controller, an unset or zero Helm value preserves the interval from `ovnkube.conf`; if that interval is unset or non-positive, it defaults to 30 seconds. A negative Helm value overrides the controller's file setting and falls back to 30 seconds. The standalone OVS exporter does not read `ovnkube.conf` and uses 30 seconds when the Helm value is unset or non-positive. Positive Helm values set the interval for both processes. This setting does not change the Prometheus scrape interval.</td>
+		</tr>
+		<tr>
 			<td>global.monitorAll</td>
 			<td>string</td>
 			<td><pre lang="json">
