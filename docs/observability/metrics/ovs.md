@@ -16,6 +16,8 @@ All metrics in this section are rooted at `ovs_`.
 | Name | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `build_info` | Gauge | `version` | Open vSwitch version information. The value is always `1`. |
+| `metrics_last_collection_timestamp_seconds` | Gauge | None | Unix time when OVN-Kubernetes last finished collecting the `ovs_*` metrics from Open vSwitch. Use it to see how old the exported values are and to check that collection is running, see [OVN and OVS metric collection](../metrics.md#ovn-and-ovs-metric-collection). |
+| `metrics_collection_duration_seconds` | Histogram | None | Time one collection cycle took to collect the `ovs_*` metrics. Use it to see the collection overhead and to find slow collections, see [OVN and OVS metric collection](../metrics.md#ovn-and-ovs-metric-collection). |
 
 ## OVS Vswitchd Metrics
 
