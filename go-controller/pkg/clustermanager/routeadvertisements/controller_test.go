@@ -257,14 +257,14 @@ func TestDeleteIncompleteVTEPConfigurations(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.FRRConfigurationIndexers())
 	cached, err := client.ApiV1beta1().FRRConfigurations("test").List(context.Background(), metav1.ListOptions{})
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "listing configurations for the cache")
 	for i := range cached.Items {
 		g.Expect(indexer.Add(&cached.Items[i])).To(gomega.Succeed())
 	}
 	frrLister := frrlisters.NewFRRConfigurationLister(indexer)
-	c := &Controller{pendingFRR: newPendingWrites(indexer), frrClient: client, frrLister: frrLister}
+	c := &Controller{pendingFRR: newPendingWrites(indexer), frrClient: client, frrLister: frrLister, frrIndexer: indexer}
 	updated, err := c.deleteIncompleteVTEPConfigurations(context.Background(), "ra", sets.New("invalid-node"))
 	g.Expect(updated).To(gomega.BeTrue(), "successful deletion must be recorded despite other failures")
 	// The sample still counts the object deleted in this pass until the retry.
@@ -4471,9 +4471,16 @@ func (tt *frrReconcileTest) waitForDefaultNADCache() {
 	}, 5*time.Second).Should(gomega.Equal(current), "observe the latest default network intent")
 }
 
+// useFRRCache makes the controller read FRRConfigurations from indexer, so a
+// test can present a cache that lags the API.
+func (tt *frrReconcileTest) useFRRCache(indexer cache.Indexer) {
+	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(indexer)
+	tt.c.frrIndexer = indexer
+}
+
 func (tt *frrReconcileTest) frrCacheWithout(name string) cache.Indexer {
 	tt.t.Helper()
-	stale := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	stale := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.FRRConfigurationIndexers())
 	configs, err := tt.c.frrLister.List(labels.Everything())
 	tt.g.Expect(err).NotTo(gomega.HaveOccurred(), "construct the lagging FRR cache")
 	for _, cfg := range configs {
@@ -5623,15 +5630,15 @@ func TestLateGeneratedConfigQueuesOwner(t *testing.T) {
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "publish the initial network intent")
 	tt.waitForDefaultNADCache()
 	tt.waitForFRRCache()
-	lister := tt.c.frrLister
-	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(tt.frrCacheWithout(old.Name))
+	informerCache := tt.c.frrIndexer
+	tt.useFRRCache(tt.frrCacheWithout(old.Name))
 	_, err := tt.c.frrClient.ApiV1beta1().FRRConfigurations(old.Namespace).Create(ctx, old.FRRConfiguration(), metav1.CreateOptions{})
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "create the obsolete export before its watch event arrives")
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "reconcile after deselection with the generated config still missing from the cache")
 	before := tt.generatedConfigs("ra")
 	g.Expect(slices.Collect(maps.Keys(before))).To(gomega.ConsistOf("ra/deselected/node", "ra/frrConfig/node"), "the old and current objects are both in the API")
 
-	tt.c.frrLister = lister
+	tt.useFRRCache(informerCache)
 	tt.waitForFRRCache()
 	queue := &controllerutil.FakeController{}
 	tt.c.raController = queue
@@ -5649,14 +5656,14 @@ func TestLateGeneratedConfigQueuesOwner(t *testing.T) {
 	// The same object can change twice before the first spec update reaches
 	// the cache. The rollback sees the original prefix and skips its write.
 	tt.waitForFRRCache()
-	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(tt.frrCacheWithout(""))
+	tt.useFRRCache(tt.frrCacheWithout(""))
 	tt.updateNodeSubnets("node", `{"default":"1.1.1.0/24"}`)
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "publish the replacement prefix")
 	tt.updateNodeSubnets("node", `{"default":"1.1.0.0/24"}`)
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "roll back with the original spec still cached")
 	updated := tt.generatedConfigs("ra")["ra/frrConfig/node"]
 	g.Expect(updated.Spec.BGP.Routers[0].Prefixes).To(gomega.Equal([]string{"1.1.1.0/24"}), "the pending watch event carries the replacement")
-	tt.c.frrLister = lister
+	tt.useFRRCache(informerCache)
 	tt.waitForFRRCache()
 	original := before["ra/frrConfig/node"]
 	updated.Generation = original.Generation + 1 // The fake client does not increment generation.
@@ -6606,7 +6613,7 @@ func TestRollbackAfterNADPatchFailure(t *testing.T) {
 	// Freeze the FRR cache at blue. The fake client does not assign
 	// resource versions, so supply the version returned by the red update.
 	stale := tt.frrCacheWithout("")
-	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(stale)
+	tt.useFRRCache(stale)
 	tt.c.pendingFRR = newPendingWrites(stale)
 	version := 1
 	tt.fakeClientset.FRRClient.(Fake).PrependReactor("update", "frrconfigurations", func(action ctesting.Action) (bool, runtime.Object, error) {

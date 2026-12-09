@@ -98,6 +98,7 @@ type Controller struct {
 
 	eipLister         egressiplisters.EgressIPLister
 	frrLister         frrlisters.FRRConfigurationLister
+	frrIndexer        cache.Indexer
 	nadLister         nadlisters.NetworkAttachmentDefinitionLister
 	nodeLister        corelisters.NodeLister
 	raLister          ralisters.RouteAdvertisementsLister
@@ -177,6 +178,7 @@ func NewController(
 	c := &Controller{
 		wf:              wf,
 		frrLister:       wf.FRRConfigurationsInformer().Lister(),
+		frrIndexer:      wf.FRRConfigurationsInformer().Informer().GetIndexer(),
 		nadLister:       wf.NADInformer().Lister(),
 		nodeLister:      wf.NodeCoreInformer().Lister(),
 		raLister:        wf.RouteAdvertisementsInformer().Lister(),
@@ -2032,14 +2034,20 @@ func vtepCIDRPrefixSelectors(cidrs []string) []frrtypes.PrefixSelector {
 // A reconcile only runs once the informer has delivered this RA's own writes,
 // so the cache is current with respect to them.
 func (c *Controller) listExistingFRRConfigurations(ra string) ([]*frrtypes.FRRConfiguration, error) {
-	configs, err := c.frrLister.List(labels.Set{types.OvnRouteAdvertisementsKey: ra}.AsSelector())
+	// The cache holds every RA's configurations; the index avoids scanning them.
+	objs, err := c.frrIndexer.ByIndex(types.OvnRouteAdvertisementsKey, ra)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list FRRConfigurations for RouteAdvertisements %q: %w", ra, err)
 	}
-	// The label alone does not make an object one we generated.
-	return slices.DeleteFunc(configs, func(cfg *frrtypes.FRRConfiguration) bool {
-		return cfg.Annotations[types.OvnRouteAdvertisementsKey] == ""
-	}), nil
+	configs := make([]*frrtypes.FRRConfiguration, 0, len(objs))
+	for _, obj := range objs {
+		cfg := obj.(*frrtypes.FRRConfiguration)
+		// The label alone does not make an object one we generated.
+		if cfg.Annotations[types.OvnRouteAdvertisementsKey] != "" {
+			configs = append(configs, cfg)
+		}
+	}
+	return configs, nil
 }
 
 // deleteIncompleteVTEPConfigurations removes rejected generated configurations
