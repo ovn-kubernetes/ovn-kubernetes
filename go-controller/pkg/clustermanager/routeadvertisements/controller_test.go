@@ -6078,11 +6078,60 @@ func TestController_updateRAStatusDegraded(t *testing.T) {
 	}
 }
 
+// An RA's NAD updates involve only the NADs it selects and the NADs that
+// still reference it. Other NADs, however many or malformed, are not read.
+func TestNADUpdatesReadOnlyInvolvedNADs(t *testing.T) {
+	// Route advertisements need multi-network too, or the NAD index is not built.
+	previous := config.OVNKubernetesFeature
+	t.Cleanup(func() { config.OVNKubernetesFeature = previous })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
+	g := gomega.NewWithT(t)
+	nad := func(name string, annotations map[string]string) *nadtypes.NetworkAttachmentDefinition {
+		return &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: name, Name: name, Annotations: annotations}}
+	}
+	selected := nad("selected", nil)
+	deselected := nad("deselected", map[string]string{
+		types.OvnRouteAdvertisementsKey:       `["ra"]`,
+		types.OvnRouteAdvertisementsIntentKey: `{"ra":{}}`,
+	})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.NADIndexers())
+	for _, cached := range []*nadtypes.NetworkAttachmentDefinition{
+		selected,
+		deselected,
+		nad("other", map[string]string{types.OvnRouteAdvertisementsKey: `["east"]`}),
+		nad("malformed", map[string]string{types.OvnRouteAdvertisementsKey: `not json`}),
+	} {
+		g.Expect(indexer.Add(cached)).To(gomega.Succeed())
+	}
+	c := Controller{nadLister: nadlisters.NewNetworkAttachmentDefinitionLister(indexer), nadIndexer: indexer}
+
+	updates, err := c.getNADUpdates("ra", &util.RouteAdvertisementsIntent{}, []*nadtypes.NetworkAttachmentDefinition{selected})
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "a malformed NAD the RA does not involve must not block it")
+	updated := map[string]map[string]string{}
+	for _, update := range updates {
+		updated[update.nad.Name] = update.annotations
+	}
+	g.Expect(updated).To(gomega.HaveLen(2), "update only the selected and the deselected NADs")
+	g.Expect(updated["selected"][types.OvnRouteAdvertisementsKey]).To(gomega.MatchJSON(`["ra"]`), "reference the RA on the selected NAD")
+	g.Expect(updated["deselected"][types.OvnRouteAdvertisementsKey]).To(gomega.MatchJSON(`[]`), "withdraw the RA from the NAD it no longer selects")
+	g.Expect(updated["deselected"][types.OvnRouteAdvertisementsIntentKey]).To(gomega.MatchJSON(`{}`), "withdraw the RA's intent with its reference")
+
+	missing := nad("missing", nil)
+	_, err = c.getNADUpdates("ra", &util.RouteAdvertisementsIntent{}, []*nadtypes.NetworkAttachmentDefinition{selected, missing})
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("not found")), "a selected NAD missing from the cache must be retried")
+}
+
 func TestSharedNADRetainsBothAdvertisements(t *testing.T) {
+	// Route advertisements need multi-network too, or the NAD index is not built.
+	previous := config.OVNKubernetesFeature
+	t.Cleanup(func() { config.OVNKubernetesFeature = previous })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
 	g := gomega.NewWithT(t)
 	ctx := context.Background()
 	stale := &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: "blue", Name: "blue", ResourceVersion: "1"}}
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.NADIndexers())
 	g.Expect(indexer.Add(stale)).To(gomega.Succeed())
 
 	// East's write reached the API before west's reconcile saw it in the cache.
@@ -6115,7 +6164,7 @@ func TestSharedNADRetainsBothAdvertisements(t *testing.T) {
 		return true, patched, client.Tracker().Update(action.GetResource(), patched, patched.Namespace)
 	})
 	nadLister := nadlisters.NewNetworkAttachmentDefinitionLister(indexer)
-	c := Controller{pendingNAD: newPendingWrites(indexer), nadClient: client, nadLister: nadLister}
+	c := Controller{pendingNAD: newPendingWrites(indexer), nadClient: client, nadLister: nadLister, nadIndexer: indexer}
 	updateWest := func() error {
 		updates, err := c.getNADUpdates("west", &util.RouteAdvertisementsIntent{TargetVRF: "green"}, []*nadtypes.NetworkAttachmentDefinition{stale})
 		g.Expect(err).NotTo(gomega.HaveOccurred(), "prepare west's NAD update")

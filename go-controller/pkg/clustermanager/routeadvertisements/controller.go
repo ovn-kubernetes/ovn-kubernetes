@@ -100,6 +100,7 @@ type Controller struct {
 	frrLister         frrlisters.FRRConfigurationLister
 	frrIndexer        cache.Indexer
 	nadLister         nadlisters.NetworkAttachmentDefinitionLister
+	nadIndexer        cache.Indexer
 	nodeLister        corelisters.NodeLister
 	raLister          ralisters.RouteAdvertisementsLister
 	namespaceLister   corelisters.NamespaceLister
@@ -180,6 +181,7 @@ func NewController(
 		frrLister:       wf.FRRConfigurationsInformer().Lister(),
 		frrIndexer:      wf.FRRConfigurationsInformer().Informer().GetIndexer(),
 		nadLister:       wf.NADInformer().Lister(),
+		nadIndexer:      wf.NADInformer().Informer().GetIndexer(),
 		nodeLister:      wf.NodeCoreInformer().Lister(),
 		raLister:        wf.RouteAdvertisementsInformer().Lister(),
 		namespaceLister: wf.NamespaceInformer().Lister(),
@@ -2353,14 +2355,12 @@ func (c *Controller) getNADUpdates(ra string, intent *util.RouteAdvertisementsIn
 		selected.Insert(nad.Namespace + "/" + nad.Name)
 	}
 
-	// An RA can be deleted right after its last NAD patch. The reconcile
-	// waited for that patch, so the cache cannot leave its intent behind.
-	nads, err := c.nadLister.List(labels.Everything())
+	involved, err := c.involvedNADs(ra, selected)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list NADs for RouteAdvertisements %q: %w", ra, err)
+		return nil, err
 	}
 
-	for _, nad := range nads {
+	for _, nad := range involved {
 		ras, intents, err := parseNADAdvertisements(nad.Annotations)
 		if err != nil {
 			return updates, fmt.Errorf("failed to read RouteAdvertisements references on NAD %s/%s: %w", nad.Namespace, nad.Name, err)
@@ -2411,6 +2411,45 @@ func (c *Controller) getNADUpdates(ra string, intent *util.RouteAdvertisementsIn
 		return updates, fmt.Errorf("failed to annotate NADs that were not found %v", selected.UnsortedList())
 	}
 	return updates, nil
+}
+
+// involvedNADs returns the NADs whose annotations an RA's reconcile may
+// change: the ones it selects and the ones still referencing it, from the
+// current cache. A selected NAD missing from the cache is left out, so the
+// caller reports it. An RA can be deleted right after its last NAD patch; the
+// reconcile waited for that patch, so the index cannot miss a reference it left.
+// The index covers references only. It also finds every NAD with an intent for
+// this RA because only this controller writes the two annotations, always in
+// the same patch.
+func (c *Controller) involvedNADs(ra string, selected sets.Set[string]) ([]*nadtypes.NetworkAttachmentDefinition, error) {
+	referencing, err := factory.GetNADsForRouteAdvertisement(c.nadIndexer, ra)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list NADs for RouteAdvertisements %q: %w", ra, err)
+	}
+	involved := map[string]*nadtypes.NetworkAttachmentDefinition{}
+	for _, nad := range referencing {
+		involved[nad.Namespace+"/"+nad.Name] = nad
+	}
+	for key := range selected {
+		namespace, name, err := cache.SplitMetaNamespaceKey(key)
+		if err != nil {
+			return nil, err
+		}
+		nad, err := c.nadLister.NetworkAttachmentDefinitions(namespace).Get(name)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to get NAD %s for RouteAdvertisements %q: %w", key, ra, err)
+		}
+		involved[key] = nad
+	}
+	keys := slices.Sorted(maps.Keys(involved))
+	nads := make([]*nadtypes.NetworkAttachmentDefinition, 0, len(keys))
+	for _, key := range keys {
+		nads = append(nads, involved[key])
+	}
+	return nads, nil
 }
 
 func (c *Controller) applyNADUpdates(ctx context.Context, ra string, updates []nadUpdate) (bool, error) {
