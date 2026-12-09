@@ -2993,6 +2993,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Per-node security">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#pod-network-entries-written-by-a-node" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pod network entries written by a node
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -4861,6 +4878,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Per-node security">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#pod-network-entries-written-by-a-node" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Pod network entries written by a node
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
     </ul>
@@ -4939,6 +4973,73 @@ certificate and restricts its annotation writes to its own node and pods hosted
 there. Its admission checks also limit which annotations that identity may
 modify and validate selected annotation values. See the node identity document
 for certificate provisioning, webhook deployment, and per-node restrictions.</p>
+<h3 id="pod-network-entries-written-by-a-node">Pod network entries written by a node<a class="headerlink" href="#pod-network-entries-written-by-a-node" title="Permanent link">¶</a></h3>
+<p><code>k8s.ovn.org/pod-networks</code> holds one entry per network the pod is attached to.
+An <code>ovnkube-node</code> identity has to write this annotation for pods on its node,
+but it is not the allocator of every network. Other zones and cluster manager
+act on these entries, so a compromised node must not be able to claim addresses
+or tunnel keys of pods on other nodes.</p>
+<p>The pod admission webhook therefore checks every entry that an <code>ovnkube-node</code>
+identity adds, changes, or removes, according to who allocates on that network:</p>
+<table>
+<thead>
+<tr>
+<th>Network of the entry</th>
+<th>Allocator</th>
+<th>Rule for <code>ovnkube-node</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Default network</td>
+<td>Node</td>
+<td>IPs must belong to the node's subnet</td>
+</tr>
+<tr>
+<td>Layer3 user defined network</td>
+<td>Node</td>
+<td>Not validated by the webhook</td>
+</tr>
+<tr>
+<td>Layer2 user defined network</td>
+<td>Cluster manager</td>
+<td>The entry cannot be added, changed, or removed</td>
+</tr>
+<tr>
+<td>Localnet network with subnets</td>
+<td>Cluster manager</td>
+<td>The entry cannot be added, changed, or removed</td>
+</tr>
+<tr>
+<td>Localnet network without subnets or with DHCP IPAM</td>
+<td>Node</td>
+<td>Not validated, there is no subnet to check against</td>
+</tr>
+</tbody>
+</table>
+<p>Entries that a request leaves unchanged are not checked, so a node can still
+set the default network entry of a pod whose layer2 entry was written by
+cluster manager. The default network subnet check is skipped for KubeVirt live
+migratable pods, whose IPs can cross node subnets. The layer2 and localnet
+rules still apply to them. An entry that references a
+NetworkAttachmentDefinition that does not exist is rejected.</p>
+<p>Layer3 user defined network entries are not validated at admission, so a
+compromised node can write an address outside its node subnet of that network.
+Other zones route layer3 traffic by node subnet and do not send traffic to
+such an address, but they add it to the address sets that network policies
+match, which are built from this annotation.</p>
+<p>Cluster manager and other <code>--extra-allowed-user</code> identities are exempt only
+from the user defined network rules in the table. The default network rule
+still applies to them: an address outside the subnet of the node the pod is
+scheduled on is rejected, unless the KubeVirt live migration exception applies.</p>
+<p>The webhook reads the network topology from NetworkAttachmentDefinitions. Start
+<code>ovnkube-identity</code> with <code>--enable-multi-network</code> on clusters that run
+OVN-Kubernetes with multi-network or network segmentation enabled; the Helm
+chart does this from <code>global.enableMultiNetwork</code> and
+<code>global.enableNetworkSegmentation</code>. Without the flag the entries of user
+defined networks are not validated. <code>ovnkube-identity</code> needs <code>get</code>, <code>list</code>, and
+<code>watch</code> permissions on NetworkAttachmentDefinitions.</p>
+<p>These checks do not validate the MAC address, routes, or gateways of an entry.</p>
 
 
 
