@@ -1,3 +1,7 @@
+---
+description: Component ownership areas and their maintainers.
+---
+
 # Project Areas
 
 ovn-kubernetes organises its codebase into **areas** — focused domains that are

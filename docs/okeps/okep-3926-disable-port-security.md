@@ -1,3 +1,7 @@
+---
+description: Disable MAC spoof protection on secondary networks for nested virtualization and NFV.
+---
+
 # OKEP-3926: Disable MAC Spoof Protection on Secondary Networks
 
 * Issue: [#3926](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/3926)

@@ -1,3 +1,7 @@
+---
+description: Automatically adjust OVS datapath thread CPU pinning based on load.
+---
+
 # OVS Dynamic CPU Affinity
 
 ## Introduction

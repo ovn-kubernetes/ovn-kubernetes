@@ -1,3 +1,7 @@
+---
+description: Delegate IP assignment on Localnet networks to an external DHCP server.
+---
+
 # DHCP IPAM for Localnet Networks
 
 ## Introduction

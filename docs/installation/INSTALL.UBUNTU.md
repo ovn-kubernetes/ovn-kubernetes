@@ -1,3 +1,7 @@
+---
+description: Install OVS and OVN packages on Ubuntu for OVN-Kubernetes.
+---
+
 # Installing OVS and OVN on Ubuntu
 
 ## Installing OVS and OVN from packages

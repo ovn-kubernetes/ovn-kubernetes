@@ -1,3 +1,7 @@
+---
+description: Allocate subnets to nodes on demand as pods are scheduled onto them.
+---
+
 # Dynamic UDN Node Allocation
 
 ## Introduction

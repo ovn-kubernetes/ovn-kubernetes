@@ -1,3 +1,7 @@
+---
+description: Scalable ARP/NDP broadcast handling for User-Defined Networks.
+---
+
 # OKEP-6691: Scalable ARP/NDP Broadcast Handling for UDN
 
 * Issue: [#6691](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/6691)

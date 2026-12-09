@@ -1,3 +1,7 @@
+---
+description: DSCP marking and traffic shaping policies applied at the pod level.
+---
+
 # Network QoS
 
 ## Introduction

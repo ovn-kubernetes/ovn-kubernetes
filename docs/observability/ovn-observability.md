@@ -1,3 +1,7 @@
+---
+description: Deep observability into OVN logical flows and datapath events.
+---
+
 # Observability
 
 ## Introduction

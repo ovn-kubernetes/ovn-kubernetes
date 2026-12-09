@@ -1,3 +1,7 @@
+---
+description: VRF separation in shared gateway mode using managed Uplink resources.
+---
+
 # OKEP-6019: VRF-Lite with Shared Gateway Mode using Uplinks
 
 * Issue: [#6019](https://github.com/ovn-org/ovn-kubernetes/issues/6019)

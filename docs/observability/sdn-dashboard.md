@@ -1,3 +1,7 @@
+---
+description: Pre-built Grafana dashboards for monitoring OVN-Kubernetes cluster networking.
+---
+
 # SDN Dashboards
 
 This helm chart installs the dashboards for ovn-kubernetes. The dashboards are installed for the following SDN components:

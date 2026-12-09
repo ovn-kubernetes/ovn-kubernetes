@@ -1,3 +1,7 @@
+---
+description: DSCP marking and bandwidth shaping for differentiated traffic handling.
+---
+
 # OKEP-4380: Network QoS Support
 
 * Issue: [#4380](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4380)

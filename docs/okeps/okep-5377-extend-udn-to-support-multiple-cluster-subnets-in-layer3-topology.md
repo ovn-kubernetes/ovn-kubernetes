@@ -1,3 +1,7 @@
+---
+description: Extend Layer 3 UDNs to support multiple cluster subnets per IP family.
+---
+
 # OKEP-5377: Extend Primary UDN/CUDN to Support Multiple Cluster Subnets in Layer3 Topology
 
 * Issue: [#5377](https://github.com/ovn-org/ovn-kubernetes/issues/5377)

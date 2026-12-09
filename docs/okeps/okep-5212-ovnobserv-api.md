@@ -1,3 +1,7 @@
+---
+description: Fine-grained CRD for configuring OVN sampling and network visibility.
+---
+
 # OKEP-5212: OVNObservability API
 
 * Issue: [#5212](https://github.com/ovn-org/ovn-kubernetes/issues/5212)
