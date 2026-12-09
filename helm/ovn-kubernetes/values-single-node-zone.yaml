@@ -125,6 +125,15 @@ global:
   enableSvcTemplate: true
   # -- Enables metrics related to scaling
   enableMetricsScale: ""
+  # -- (int) Controls how often OVS/OVN metrics are collected. Set it in seconds (e.g.,
+  # `--set global.metricsCollectionInterval=15`). For the controller, an unset or zero
+  # Helm value preserves the interval from `ovnkube.conf`; if that interval is unset or
+  # non-positive, it defaults to 30 seconds. A negative Helm value overrides the
+  # controller's file setting and falls back to 30 seconds. The standalone OVS exporter
+  # does not read `ovnkube.conf` and uses 30 seconds when the Helm value is unset or
+  # non-positive. Positive Helm values set the interval for both processes. This setting
+  # does not change the Prometheus scrape interval.
+  metricsCollectionInterval:
   # -- Enables monitoring OVN-Kubernetes control plane and OVN configuration duration
   enableConfigDuration: ""
   # -- Indicates if ovn-controller should enable/disable the logical flow in-memory cache when processing Southbound database logical flow changes
