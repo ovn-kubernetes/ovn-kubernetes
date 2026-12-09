@@ -660,6 +660,31 @@ func TestPatchPortWaitsForTargetBridge(t *testing.T) {
 	g.Expect(bridge.ConfigureBridgePorts()).To(gomega.Succeed())
 }
 
+func TestRefreshUDNPatchPortsWaitsForTargetBridge(t *testing.T) {
+	g := gomega.NewWithT(t)
+	c, bridge, netConfig := newPatchPortMoveHarness(t)
+	netConfig.OfPortPatch = "3"
+	bridge.netConfig["green"] = &BridgeUDNConfiguration{PatchPort: "patch-green"}
+	g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", "patch-green",
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(8)})).
+		To(gomega.Succeed(), "create another network's ready patch port")
+
+	changed, err := bridge.RefreshUDNPatchPorts()
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "a port on the old bridge is temporarily unassigned")
+	g.Expect(changed).To(gomega.BeTrue(), "discard the old bridge's cached ofport")
+	g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty(), "do not use an ofport from another bridge")
+	g.Expect(bridge.netConfig["green"].OfPortPatch).To(gomega.Equal("8"), "continue refreshing other networks")
+
+	g.Expect(ovsops.DeletePortWithInterfaces(c, "br-old", "patch-br-new")).To(gomega.Succeed(), "remove old patch")
+	g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", "patch-br-new",
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(2)})).
+		To(gomega.Succeed(), "recreate the patch on its target bridge")
+	changed, err = bridge.RefreshUDNPatchPorts()
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "refresh the moved port")
+	g.Expect(changed).To(gomega.BeTrue(), "recover the moved network")
+	g.Expect(netConfig.OfPortPatch).To(gomega.Equal("2"), "use the target bridge's ofport")
+}
+
 type replacingPatchPortClient struct {
 	libovsdbclient.Client
 	replace func()
@@ -703,4 +728,23 @@ func TestPatchPortRejectsReplacedInterface(t *testing.T) {
 	g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty())
 	g.Expect(bridge.SetNetworkOfPatchPort("blue")).To(gomega.Succeed())
 	g.Expect(netConfig.OfPortPatch).To(gomega.Equal("2"))
+}
+
+func TestRefreshUDNPatchPortsRejectsReplacedInterface(t *testing.T) {
+	g := gomega.NewWithT(t)
+	c, bridge, netConfig := newPatchPortMoveHarness(t)
+	netConfig.OfPortPatch = "3"
+	bridge.ovsClient = &replacingPatchPortClient{Client: c, replace: func() {
+		g.Expect(ovsops.DeletePortWithInterfaces(c, "br-old", "patch-br-new")).To(gomega.Succeed(), "remove old interface")
+		g.Expect(ovsops.CreateOrUpdateOVSPort(c, "br-new", "patch-br-new",
+			&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(2)})).
+			To(gomega.Succeed(), "replace the interface between lookups")
+	}}
+	changed, err := bridge.RefreshUDNPatchPorts()
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "interface replacement is transient")
+	g.Expect(changed).To(gomega.BeTrue(), "retire the replaced interface's ofport")
+	g.Expect(netConfig.OfPortPatch).To(gomega.BeEmpty(), "do not combine old interface with new port membership")
+	_, err = bridge.RefreshUDNPatchPorts()
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "retry after replacement")
+	g.Expect(netConfig.OfPortPatch).To(gomega.Equal("2"), "use the new interface's ofport")
 }
