@@ -446,17 +446,25 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 	ctx, cancel = context.WithCancel(ctx)
 	defer cancel()
 
+	// The libovsdb clients must outlive every component using them, so they are
+	// only closed once runOvnKube returns, after all components have stopped.
+	// Closing them on ctx cancellation would make any transaction issued while
+	// components are stopping wait for a reconnection that never happens until
+	// it times out (OVSDBTxnTimeout), potentially stalling shutdown for minutes.
+	ovsdbClientsStopCh := make(chan struct{})
+	defer close(ovsdbClientsStopCh)
+
 	// libovsdbOvn clients are used by both node and kubecontroller when DisableUDNARPNDPFlood is true,
 	// otherwise node does not need libovsdbOvn clients.
 	var libovsdbOvnSBClient client.Client
 	var libovsdbOvnNBClient client.Client
 	if runMode.ovnkubeController {
-		libovsdbOvnNBClient, err = libovsdb.NewNBClient(ctx.Done())
+		libovsdbOvnNBClient, err = libovsdb.NewNBClient(ovsdbClientsStopCh)
 		if err != nil {
 			return fmt.Errorf("failed to initialize libovsdb NB client: %w", err)
 		}
 
-		libovsdbOvnSBClient, err = libovsdb.NewSBClient(ctx.Done())
+		libovsdbOvnSBClient, err = libovsdb.NewSBClient(ovsdbClientsStopCh)
 		if err != nil {
 			return fmt.Errorf("failed to initialize libovsdb SB client: %w", err)
 		}
@@ -586,7 +594,7 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 
 			// OVS is not running on dpu-host nodes
 			if config.IsModeDPU() || config.IsModeFull() {
-				ovsClient, err = libovsdb.NewOVSClient(ctx.Done())
+				ovsClient, err = libovsdb.NewOVSClient(ovsdbClientsStopCh)
 				if err != nil {
 					nodeErr = fmt.Errorf("failed to initialize libovsdb vswitchd client: %w", err)
 					return
@@ -628,7 +636,7 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 	if runMode.node && (config.IsModeDPU() || config.IsModeFull()) && config.Metrics.OVNMetricsBindAddress != "" {
 
 		if ovsClient == nil {
-			ovsClient, err = libovsdb.NewOVSClient(ctx.Done())
+			ovsClient, err = libovsdb.NewOVSClient(ovsdbClientsStopCh)
 			if err != nil {
 				ovsCLIErr = fmt.Errorf("failed to initialize libovsdb vswitchd client: %w", err)
 				cancel()
