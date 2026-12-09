@@ -4,6 +4,7 @@
 package ops
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/onsi/gomega"
 
+	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -18,6 +20,73 @@ import (
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
+
+type deleteAfterPredicateListClient struct {
+	libovsdbclient.Client
+	g *gomega.WithT
+}
+
+func (c *deleteAfterPredicateListClient) WhereCache(predicate any) libovsdbclient.ConditionalAPI {
+	return &deleteAfterPredicateList{ConditionalAPI: c.Client.WhereCache(predicate), client: c}
+}
+
+type deleteAfterPredicateList struct {
+	libovsdbclient.ConditionalAPI
+	client *deleteAfterPredicateListClient
+}
+
+func (c *deleteAfterPredicateList) List(ctx context.Context, result any) error {
+	if err := c.ConditionalAPI.List(ctx, result); err != nil {
+		return err
+	}
+	bindings := *result.(*[]*nbdb.StaticMACBinding)
+	c.client.g.Expect(bindings).To(gomega.HaveLen(1), "expected one binding before injected deletion")
+	target := &nbdb.StaticMACBinding{UUID: bindings[0].UUID}
+	deleteOps, err := c.client.Client.Where(target).Delete()
+	c.client.g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build injected delete")
+	_, err = TransactAndCheck(c.client.Client, deleteOps)
+	c.client.g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to execute injected delete")
+	c.client.g.Eventually(func() error {
+		return c.client.Client.Get(context.Background(), &nbdb.StaticMACBinding{UUID: target.UUID})
+	}, 5*time.Second).Should(gomega.MatchError(libovsdbclient.ErrNotFound), "injected deletion did not reach the cache")
+	return nil
+}
+
+func TestDeleteStaticMACBindingWithPredicate(t *testing.T) {
+	for _, disappearing := range []bool{false, true} {
+		name := "multiple matches"
+		if disappearing {
+			name = "match disappears after lookup"
+		}
+		t.Run(name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "failed to prepare test configuration")
+			previous := config.Gateway.DisableUDNARPNDPFlood
+			config.Gateway.DisableUDNARPNDPFlood = true
+			t.Cleanup(func() { config.Gateway.DisableUDNARPNDPFlood = previous })
+			const port = "test-port"
+			first := &nbdb.StaticMACBinding{LogicalPort: port, IP: "10.0.0.1", MAC: "0a:00:00:00:00:01"}
+			second := &nbdb.StaticMACBinding{LogicalPort: port, IP: "10.0.0.2", MAC: "0a:00:00:00:00:02"}
+			other := &nbdb.StaticMACBinding{LogicalPort: port, IP: "10.0.0.3", MAC: "0a:00:00:00:00:03"}
+			client, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{first, second, other}}, nil)
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create NB test harness")
+			defer cleanup.Cleanup()
+			deleteClient := client
+			if disappearing {
+				deleteClient = &deleteAfterPredicateListClient{Client: client, g: g}
+			}
+			predicate := func(binding *nbdb.StaticMACBinding) bool {
+				return binding.IP == first.IP || (!disappearing && binding.IP == second.IP)
+			}
+			g.Expect(DeleteStaticMACBindingWithPredicate(deleteClient, predicate)).To(gomega.Succeed(), "failed to delete bindings by predicate")
+			if disappearing {
+				g.Eventually(client, 5*time.Second).Should(libovsdbtest.HaveDataIgnoringUUIDs(second, other), "disappearing match affected unrelated bindings")
+			} else {
+				g.Eventually(client, 5*time.Second).Should(libovsdbtest.HaveDataIgnoringUUIDs(other), "predicate deletion did not preserve the unrelated binding")
+			}
+		})
+	}
+}
 
 // TestIsMacBindingControllerOwned covers the ownership predicate: a binding is
 // owned only on a gateway router external port and only for a non-masquerade IP.

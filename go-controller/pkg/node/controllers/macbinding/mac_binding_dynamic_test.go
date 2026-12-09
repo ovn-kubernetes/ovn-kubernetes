@@ -379,7 +379,7 @@ func TestRegisterSouthBoundEventHandlers(t *testing.T) {
 				mb := &sbdb.MACBinding{LogicalPort: cdnPort, IP: "10.0.0.5"}
 				g.Expect(sbClient.Get(context.Background(), mb)).To(gomega.Succeed())
 				mb.Timestamp = 100
-				updOps, err := sbClient.Where(mb).Update(mb, &mb.Timestamp)
+				updOps, err := sbClient.Where(&sbdb.MACBinding{UUID: mb.UUID}).Update(mb, &mb.Timestamp)
 				g.Expect(err).NotTo(gomega.HaveOccurred())
 				_, err = ops.TransactAndCheck(sbClient, updOps)
 				g.Expect(err).NotTo(gomega.HaveOccurred())

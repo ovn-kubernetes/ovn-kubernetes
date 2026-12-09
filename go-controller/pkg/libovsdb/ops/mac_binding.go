@@ -124,15 +124,21 @@ type staticMACBindingPredicate func(*nbdb.StaticMACBinding) bool
 // DeleteStaticMACBindingWithPredicateOps returns ops to delete Static MAC entries matching the predicate
 func DeleteStaticMACBindingWithPredicateOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, p staticMACBindingPredicate) ([]ovsdb.Operation, error) {
 	found := []*nbdb.StaticMACBinding{}
-	opModel := operationModel{
-		ModelPredicate: p,
-		ExistingResult: &found,
-		ErrNotFound:    false,
-		BulkOp:         false,
+	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
+	defer cancel()
+	if err := nbClient.WhereCache(p).List(ctx, &found); err != nil {
+		return nil, fmt.Errorf("unable to list static MAC bindings: %w", err)
 	}
-
-	m := newModelClient(nbClient)
-	return m.DeleteOps(ops, opModel)
+	for _, binding := range found {
+		// A row that disappeared after the predicate lookup must not cause a
+		// delete of other bindings on the same port.
+		deleteOps, err := nbClient.Where(&nbdb.StaticMACBinding{UUID: binding.UUID}).Delete()
+		if err != nil {
+			return nil, fmt.Errorf("unable to delete static MAC binding %q: %w", binding.UUID, err)
+		}
+		ops = append(ops, deleteOps...)
+	}
+	return ops, nil
 }
 
 // DeleteStaticMACBindingWithPredicate deletes a Static MAC entry for a logical port from the cache
