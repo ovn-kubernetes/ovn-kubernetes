@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	osexec "os/exec"
 	"sort"
 	"strings"
 	"sync"
@@ -358,6 +359,157 @@ func TestUplinkGatewayInterfaceName(t *testing.T) {
 				t.Fatalf("expected %q, got %q", test.want, got)
 			}
 		})
+	}
+}
+
+func udnMarkChainTestElements(targetChain, otherChain string) map[string][]knftables.Element {
+	return map[string][]knftables.Element{
+		nftablesUDNMarkNodePortsMap: {
+			{Key: []string{"tcp", "30080"}, Value: []string{"jump " + targetChain}},
+			{Key: []string{"tcp", "30081"}, Value: []string{"jump " + otherChain}},
+		},
+		nftablesUDNMarkExternalIPsV4Map: {
+			{Key: []string{"192.0.2.1", "tcp", "80"}, Value: []string{"jump " + targetChain}},
+			{Key: []string{"192.0.2.2", "tcp", "80"}, Value: []string{"jump " + otherChain}},
+		},
+		nftablesUDNMarkExternalIPsV6Map: {
+			{Key: []string{"2001:db8::1", "tcp", "80"}, Value: []string{"jump " + targetChain}},
+			{Key: []string{"2001:db8::2", "tcp", "80"}, Value: []string{"jump " + otherChain}},
+		},
+	}
+}
+
+func populateUDNMarkChainTestState(nft knftables.Interface, targetChain, otherChain string) error {
+	tx := nft.NewTransaction()
+	tx.Add(&knftables.Chain{Name: targetChain})
+	tx.Add(&knftables.Chain{Name: otherChain})
+	for mapName, elements := range udnMarkChainTestElements(targetChain, otherChain) {
+		mapType := "inet_proto . inet_service : verdict"
+		if mapName == nftablesUDNMarkExternalIPsV4Map {
+			mapType = "ipv4_addr . inet_proto . inet_service : verdict"
+		} else if mapName == nftablesUDNMarkExternalIPsV6Map {
+			mapType = "ipv6_addr . inet_proto . inet_service : verdict"
+		}
+		tx.Add(&knftables.Map{Name: mapName, Type: mapType})
+		for _, element := range elements {
+			element.Map = mapName
+			tx.Add(&element)
+		}
+	}
+	return nft.Run(context.Background(), tx)
+}
+
+func verifyUDNMarkChainCleanup(nft knftables.Interface, targetChain, otherChain string) error {
+	for mapName := range udnMarkChainTestElements(targetChain, otherChain) {
+		actual, err := nft.ListElements(context.Background(), "map", mapName)
+		if err != nil {
+			return fmt.Errorf("failed to list map %s: %w", mapName, err)
+		}
+		if len(actual) != 1 || len(actual[0].Value) != 1 || actual[0].Value[0] != "jump "+otherChain {
+			return fmt.Errorf("expected map %s to retain only the entry for %s, got %#v", mapName, otherChain, actual)
+		}
+	}
+	chains, err := nft.List(context.Background(), "chain")
+	if err != nil {
+		return fmt.Errorf("failed to list chains: %w", err)
+	}
+	hasTarget, hasOther := false, false
+	for _, chain := range chains {
+		hasTarget = hasTarget || chain == targetChain
+		hasOther = hasOther || chain == otherChain
+	}
+	if hasTarget || !hasOther {
+		return fmt.Errorf("expected %s to be deleted and %s to remain; chains are %v", targetChain, otherChain, chains)
+	}
+	return nil
+}
+
+func TestDelMarkChainRemovesOnlyItsServiceMapReferences(t *testing.T) {
+	nft := nodenft.SetFakeNFTablesHelper()
+	targetChain := GetUDNMarkChain("0x1001")
+	otherChain := GetUDNMarkChain("0x1002")
+	if err := populateUDNMarkChainTestState(nft, targetChain, otherChain); err != nil {
+		t.Fatalf("failed to set up fake nftables state: %v", err)
+	}
+	if err := deleteUDNMarkChain(nft, 0x1001); err != nil {
+		t.Fatalf("failed to delete mark chain: %v", err)
+	}
+	if err := verifyUDNMarkChainCleanup(nft, targetChain, otherChain); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestDelMarkChainAgainstKernel(t *testing.T) {
+	if ovntest.NoRoot() {
+		t.Skip("test requires root or CAP_NET_ADMIN")
+	}
+	if _, err := osexec.LookPath("nft"); err != nil {
+		if errors.Is(err, osexec.ErrNotFound) {
+			t.Skipf("nft executable is unavailable: %v", err)
+		}
+		t.Fatalf("failed to look up nft executable: %v", err)
+	}
+
+	testNS, err := testutils.NewNS()
+	if err != nil {
+		if isKernelNFTablesUnavailable(err) {
+			t.Skipf("network namespace is unavailable: %v", err)
+		}
+		t.Fatalf("failed to create network namespace: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := testNS.Close(); err != nil {
+			t.Errorf("failed to close network namespace: %v", err)
+		}
+		if err := testutils.UnmountNS(testNS); err != nil {
+			t.Errorf("failed to unmount network namespace: %v", err)
+		}
+	})
+
+	err = testNS.Do(func(ns.NetNS) error {
+		nft, err := knftables.New(knftables.InetFamily, nodenft.OVNKubernetesNFTablesName)
+		if err != nil {
+			return err
+		}
+		tx := nft.NewTransaction()
+		tx.Add(&knftables.Table{})
+		if err := nft.Run(context.Background(), tx); err != nil {
+			return err
+		}
+		targetChain := GetUDNMarkChain("0x1001")
+		otherChain := GetUDNMarkChain("0x1002")
+		if err := populateUDNMarkChainTestState(nft, targetChain, otherChain); err != nil {
+			return err
+		}
+		if err := deleteUDNMarkChain(nft, 0x1001); err != nil {
+			return err
+		}
+		return verifyUDNMarkChainCleanup(nft, targetChain, otherChain)
+	})
+	if isKernelNFTablesUnavailable(err) {
+		t.Skipf("kernel nftables is unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("kernel nftables test failed: %v", err)
+	}
+}
+
+func isKernelNFTablesUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EROFS) ||
+		errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EOPNOTSUPP) {
+		return true
+	}
+	errMsg := strings.ToLower(err.Error())
+	return strings.Contains(errMsg, "operation not permitted") || strings.Contains(errMsg, "permission denied") ||
+		strings.Contains(errMsg, "read-only file system") || strings.Contains(errMsg, "operation not supported")
+}
+
+func TestIsKernelNFTablesUnavailableNil(t *testing.T) {
+	if isKernelNFTablesUnavailable(nil) {
+		t.Fatal("nil error must not indicate unavailable kernel nftables")
 	}
 }
 

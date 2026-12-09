@@ -762,6 +762,13 @@ func reconcileUDNServiceMarkRules(service *corev1.Service, netInfo util.NetInfo,
 	if !netInfo.IsPrimaryNetwork() {
 		return nil
 	}
+	udnServiceMarkLock.Lock()
+	defer udnServiceMarkLock.Unlock()
+	return reconcileUDNServiceMarkRulesLocked(service, netInfo, nodeName, netConfig)
+}
+
+// reconcileUDNServiceMarkRulesLocked requires the caller to hold udnServiceMarkLock.
+func reconcileUDNServiceMarkRulesLocked(service *corev1.Service, netInfo util.NetInfo, nodeName string, netConfig *bridgeconfig.BridgeUDNConfiguration) error {
 	var err error
 	if shouldAddUDNServiceMarkRules(netInfo, nodeName) {
 		err = nodenft.AddObjects(getUDNNFTRules(service, netConfig))
@@ -775,22 +782,25 @@ func reconcileUDNServiceMarkRules(service *corev1.Service, netInfo util.NetInfo,
 	return nil
 }
 
+func getUDNServiceMarkMapNames() []string {
+	return []string{
+		nftablesUDNMarkNodePortsMap,
+		nftablesUDNMarkExternalIPsV4Map,
+		nftablesUDNMarkExternalIPsV6Map,
+	}
+}
+
 // getUDNNFTContainerObjects returns all of the "container" objects (Sets/Maps/Chains)
 // used by getUDNNFTRules. This is used (possibly along with
 // getGatewayNFTContainerObjects) to determine the sets/maps/chains whose contents will be
 // synchronized by nodePortWatcher.SyncServices().
 func getUDNNFTContainerObjects() []knftables.Object {
-	return []knftables.Object{
-		&knftables.Map{
-			Name: nftablesUDNMarkNodePortsMap,
-		},
-		&knftables.Map{
-			Name: nftablesUDNMarkExternalIPsV4Map,
-		},
-		&knftables.Map{
-			Name: nftablesUDNMarkExternalIPsV6Map,
-		},
+	mapNames := getUDNServiceMarkMapNames()
+	objects := make([]knftables.Object, 0, len(mapNames))
+	for _, name := range mapNames {
+		objects = append(objects, &knftables.Map{Name: name})
 	}
+	return objects
 }
 
 // getLocalGatewayPodSubnetMasqueradeNFTRule creates rules for masquerading traffic from the pod subnet CIDR
