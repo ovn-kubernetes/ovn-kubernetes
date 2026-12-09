@@ -61,9 +61,17 @@ jobs:
             pull_number: context.issue.number,
             per_page: 100,
           });
+          // Treat docs site content and docs-only CI/tooling as documentation so
+          // PRs that only touch those paths skip Go lint/build/e2e jobs.
           const isDoc = path => path.startsWith('docs/') || path.endsWith('.md') ||
             path === 'mkdocs.yml' || path === '.coderabbit.yml' ||
-            path.startsWith('.github/ISSUE_TEMPLATE/');
+            path.startsWith('.github/ISSUE_TEMPLATE/') ||
+            path === '.github/workflows/docs.yml' ||
+            path === '.github/workflows/docs-versioning.yml' ||
+            path === 'hack/verify-docs-nav-sync.sh' ||
+            path === 'hack/build-docs.sh' ||
+            path === 'hack/docs-site-404.html' ||
+            path === 'hack/test-install-gh-pages-404.sh';
           // The API caps results at 3000 files. Never skip CI on an incomplete list.
           // Check both paths of a rename so moving code into docs still runs CI.
           const runCI = files.length === 0 || files.length >= 3000 ||
