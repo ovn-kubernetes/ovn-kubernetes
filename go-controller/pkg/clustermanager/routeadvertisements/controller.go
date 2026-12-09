@@ -387,7 +387,7 @@ func (c *Controller) handleReconcileError(ctx context.Context, key string, error
 		)
 	}
 
-	return c.updateRAStatus(ctx, ra, false, frrGenerationResult{err: errorstatus})
+	return c.updateRAStatus(ctx, ra, frrGenerationResult{err: errorstatus})
 }
 
 // Reconcile RouteAdvertisements. For each selected FRRConfiguration and node,
@@ -452,7 +452,7 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 	}
 
 	generated := c.generateFRRConfigurations(ctx, ra)
-	hadUpdates, err := c.reconcileRouteAdvertisements(ctx, name, ra, &generated)
+	_, err = c.reconcileRouteAdvertisements(ctx, name, ra, &generated)
 	if err != nil {
 		result = reconcileResultError
 		return fmt.Errorf("failed to reconcile RouteAdvertisements %q: %w", name, err)
@@ -466,7 +466,7 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 	default:
 		result = reconcileResultError
 	}
-	if err := c.updateRAStatus(ctx, ra, hadUpdates, generated); err != nil {
+	if err := c.updateRAStatus(ctx, ra, generated); err != nil {
 		result = reconcileResultError
 		return err
 	}
@@ -2493,7 +2493,7 @@ func parseNADAdvertisements(annotations map[string]string) ([]string, map[string
 }
 
 // updateRAStatus reports input acceptance separately from programming failures.
-func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvertisements, hadUpdates bool, result frrGenerationResult) error {
+func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvertisements, result frrGenerationResult) error {
 	if ra == nil {
 		return nil
 	}
@@ -2556,7 +2556,9 @@ func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvert
 		Message:            degradedMessage,
 		ObservedGeneration: ra.Generation,
 	})
-	updateStatus := changed || degradedChanged || hadUpdates
+	// An apply carries the merged conditions, which keep their transition
+	// times, so it is a no-op unless a condition or the summary changed.
+	updateStatus := changed || degradedChanged || ra.Status.Status != status
 	if !updateStatus {
 		// Record the metric from the existing API-confirmed condition so it is
 		// populated after controller restarts, where the informer fires synthetic
@@ -2570,8 +2572,7 @@ func (c *Controller) updateRAStatus(ctx context.Context, ra *ratypes.RouteAdvert
 		// errConfig/errPending are not retried, so make them visible in the
 		// logs and not just in the status; log only when the condition changes
 		// to avoid repeating the same warning on every reconcile of a steady
-		// error state, which can otherwise still update the status through
-		// hadUpdates
+		// error state, which can otherwise still update a stale summary
 		klog.Warningf("Reconciling RouteAdvertisements %q failed: %v", ra.Name, err)
 	}
 
