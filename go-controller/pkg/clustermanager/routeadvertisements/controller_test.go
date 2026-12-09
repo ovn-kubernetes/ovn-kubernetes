@@ -5259,7 +5259,7 @@ func TestController_updateRAStatus(t *testing.T) {
 	}
 
 	// first reconcile fails with error A
-	err = c.updateRAStatus(context.Background(), getRA(), false, frrGenerationResult{err: fmt.Errorf("%w: error A", errConfig)})
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{err: fmt.Errorf("%w: error A", errConfig)})
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "first reconcile with error A should update the status")
 	accepted := meta.FindStatusCondition(getRA().Status.Conditions, "Accepted")
 	g.Expect(accepted).NotTo(gomega.BeNil(), "the Accepted condition should be set after the first reconcile")
@@ -5280,7 +5280,7 @@ func TestController_updateRAStatus(t *testing.T) {
 
 	// second reconcile fails with error B for the same reason: the message
 	// must be refreshed
-	err = c.updateRAStatus(context.Background(), getRA(), false, frrGenerationResult{err: fmt.Errorf("%w: error B", errConfig)})
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{err: fmt.Errorf("%w: error B", errConfig)})
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "second reconcile with error B should update the status")
 	accepted = meta.FindStatusCondition(getRA().Status.Conditions, "Accepted")
 	g.Expect(accepted).NotTo(gomega.BeNil(), "the Accepted condition should still be set after error B")
@@ -5291,7 +5291,7 @@ func TestController_updateRAStatus(t *testing.T) {
 
 	// third reconcile fails with a different reason: reason and message must
 	// be refreshed
-	err = c.updateRAStatus(context.Background(), getRA(), false, frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "third reconcile with error C should update the status")
 	accepted = meta.FindStatusCondition(getRA().Status.Conditions, "Accepted")
 	g.Expect(accepted).NotTo(gomega.BeNil(), "the Accepted condition should still be set after error C")
@@ -5312,21 +5312,28 @@ func TestController_updateRAStatus(t *testing.T) {
 		return patches
 	}
 	patches := countStatusPatches()
-	err = c.updateRAStatus(context.Background(), getRA(), false, frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "a reconcile with an unchanged error should succeed")
 	g.Expect(countStatusPatches()).To(gomega.Equal(patches), "an unchanged status must not be re-applied")
 
-	// fifth reconcile fails with the same error but had FRRConfig/NAD updates:
-	// the status must be applied even though the condition is unchanged
-	err = c.updateRAStatus(context.Background(), getRA(), true, frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
-	g.Expect(err).ToNot(gomega.HaveOccurred(), "a reconcile with updates should update the status")
-	g.Expect(countStatusPatches()).To(gomega.Equal(patches+1), "hadUpdates should apply the status even when the condition is unchanged")
+	// fifth reconcile fails with the same error, but the status summary has
+	// drifted from the conditions: the status must be applied again
+	ra = getRA()
+	wantSummary := ra.Status.Status
+	ra.Status.Status = "stale"
+	_, err = fakeClientset.RouteAdvertisementsClient.K8sV1().RouteAdvertisements().UpdateStatus(context.Background(), ra, metav1.UpdateOptions{})
+	g.Expect(err).ToNot(gomega.HaveOccurred(), "making the status summary stale should succeed")
+	patches = countStatusPatches()
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
+	g.Expect(err).ToNot(gomega.HaveOccurred(), "a reconcile with a stale summary should update the status")
+	g.Expect(countStatusPatches()).To(gomega.Equal(patches+1), "a stale summary should be re-applied even when the conditions are unchanged")
+	g.Expect(getRA().Status.Status).To(gomega.Equal(wantSummary), "the summary should be restored")
 	accepted = meta.FindStatusCondition(getRA().Status.Conditions, "Accepted")
-	g.Expect(accepted.LastTransitionTime.Time).To(gomega.BeTemporally("==", rewound.Time), "a hadUpdates apply should preserve the transition time of an unchanged condition")
+	g.Expect(accepted.LastTransitionTime.Time).To(gomega.BeTemporally("==", rewound.Time), "restoring the summary should preserve the transition time of an unchanged condition")
 
 	// sixth reconcile succeeds: the condition status flips and the transition
 	// time must be bumped
-	err = c.updateRAStatus(context.Background(), getRA(), false, frrGenerationResult{})
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{})
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "a successful reconcile should update the status")
 	accepted = meta.FindStatusCondition(getRA().Status.Conditions, "Accepted")
 	g.Expect(accepted).NotTo(gomega.BeNil(), "the Accepted condition should still be set after a successful reconcile")
@@ -6051,7 +6058,7 @@ func TestController_updateRAStatusDegraded(t *testing.T) {
 			g := gomega.NewWithT(t)
 			current, err := c.raClient.K8sV1().RouteAdvertisements().Get(ctx, ra.Name, metav1.GetOptions{})
 			g.Expect(err).NotTo(gomega.HaveOccurred())
-			g.Expect(c.updateRAStatus(ctx, current, false, tc.result)).To(gomega.Succeed())
+			g.Expect(c.updateRAStatus(ctx, current, tc.result)).To(gomega.Succeed())
 			current, err = c.raClient.K8sV1().RouteAdvertisements().Get(ctx, ra.Name, metav1.GetOptions{})
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			for name, wantTrue := range map[string]bool{conditionTypeAccepted: tc.accepted, conditionTypeDegraded: tc.degraded} {
@@ -6072,7 +6079,7 @@ func TestController_updateRAStatusDegraded(t *testing.T) {
 			}
 			// An unchanged degraded result must not produce another status write.
 			before := len(clients.RouteAdvertisementsClient.(*rafake.Clientset).Actions())
-			g.Expect(c.updateRAStatus(ctx, current, false, tc.result)).To(gomega.Succeed())
+			g.Expect(c.updateRAStatus(ctx, current, tc.result)).To(gomega.Succeed())
 			g.Expect(clients.RouteAdvertisementsClient.(*rafake.Clientset).Actions()).To(gomega.HaveLen(before))
 		})
 	}
