@@ -3105,6 +3105,52 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 				)
 			})
 
+			// On failure of the shared VTEP MAC-VRF+IP-VRF EVPN connectivity test,
+			// dump EVPN/VRF routing state from both external FRR and the pod's node
+			// so the next failure shows which side is missing a route. No-op on
+			// success and for other network types.
+			// See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/7431.
+			dumpEVPNRoutesOnFailure := func() {
+				if !ginkgo.CurrentSpecReport().Failed() {
+					return
+				}
+				if testedNetworkType != cudnAdvertisedEVPNUnmanagedSharedVTEP ||
+					networkSpec.Transport != udnv1.TransportOptionEVPN || networkSpec.EVPN == nil ||
+					networkSpec.EVPN.MACVRF == nil || networkSpec.EVPN.IPVRF == nil {
+					return
+				}
+
+				macVRFVNI := networkSpec.EVPN.MACVRF.VNI
+				vrfName := fmt.Sprintf("vrf%d", networkSpec.EVPN.IPVRF.VNI)
+				externalFRR := infraapi.ExternalContainer{Name: routerContainerName}
+
+				framework.Logf("=== EVPN route diagnostics for failed spec (network %s, MAC-VRF VNI %d, %s) ===", testNetworkName, macVRFVNI, vrfName)
+
+				for _, cmd := range [][]string{
+					{"vtysh", "-c", fmt.Sprintf("show bgp l2vpn evpn route vni %d type macip", macVRFVNI)},
+					{"vtysh", "-c", "show bgp l2vpn evpn route type prefix"},
+					{"vtysh", "-c", fmt.Sprintf("show bgp vrf %s ipv4 unicast", vrfName)},
+					{"vtysh", "-c", fmt.Sprintf("show bgp vrf %s ipv6 unicast", vrfName)},
+				} {
+					out, err := infraprovider.Get().ExecExternalContainerCommand(externalFRR, cmd)
+					if err != nil {
+						framework.Logf("EVPN diag [external-frr] %v: error: %v", cmd, err)
+						continue
+					}
+					framework.Logf("EVPN diag [external-frr] %v:\n%s", cmd, out)
+				}
+
+				if testPod != nil && testPod.Spec.NodeName != "" {
+					nodeCmd := []string{"ip", "-6", "route", "show", "table", "all"}
+					out, err := infraprovider.Get().ExecK8NodeCommand(testPod.Spec.NodeName, nodeCmd)
+					if err != nil {
+						framework.Logf("EVPN diag [node %s] %v: error: %v", testPod.Spec.NodeName, nodeCmd, err)
+					} else {
+						framework.Logf("EVPN diag [node %s] %v:\n%s", testPod.Spec.NodeName, nodeCmd, out)
+					}
+				}
+			}
+
 			ginkgo.Describe("When a pod runs on the tested network", func() {
 				ginkgo.BeforeEach(func() {
 					ginkgo.By("Running a pod on the tested network namespace")
@@ -3128,6 +3174,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 						if !ipFamilySet.Has(family) {
 							e2eskipper.Skipf("IP family %v not supported", family)
 						}
+						ginkgo.DeferCleanup(dumpEVPNRoutesOnFailure)
 						expectSNAT := networkSpec.NoOverlay != nil &&
 							networkSpec.NoOverlay.OutboundSNAT == udnv1.SNATEnabled
 
