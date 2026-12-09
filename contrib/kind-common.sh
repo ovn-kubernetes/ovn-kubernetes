@@ -1317,12 +1317,19 @@ install_multus() {
     "$OCI_BIN" pull "$image"
     install_image "$image"
   fi
-  # The upstream 50Mi memory limit gets the thin plugin OOM-killed on newer
-  # (7.0+) kernels, so bump it.
-  wget -qO- "https://raw.githubusercontent.com/k8snetworkplumbingwg/multus-cni/${version}/deployments/multus-daemonset.yml" |\
-    sed -e "s|multus-cni:snapshot|multus-cni:${version}|g" \
-        -e 's|memory: "50Mi"|memory: "200Mi"|g' |\
-    run_kubectl apply -f -
+  # run_kubectl retries, and each attempt has to read the manifest again, so it
+  # needs a file instead of a pipe. The subshell scopes the cleanup trap to this
+  # function call.
+  (
+    manifest=$(mktemp)
+    trap 'rm -f "${manifest}"' EXIT
+    # The upstream 50Mi memory limit gets the thin plugin OOM-killed on newer
+    # (7.0+) kernels, so bump it.
+    wget -qO- "https://raw.githubusercontent.com/k8snetworkplumbingwg/multus-cni/${version}/deployments/multus-daemonset.yml" |\
+      sed -e "s|multus-cni:snapshot|multus-cni:${version}|g" \
+          -e 's|memory: "50Mi"|memory: "200Mi"|g' > "${manifest}"
+    run_kubectl apply -f "${manifest}"
+  )
 }
 
 install_mpolicy_crd() {
