@@ -5,9 +5,12 @@ package peerstate
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -63,10 +66,10 @@ func TestPodBindingPreservesUID(t *testing.T) {
 	local.Spec.NodeName = "local"
 	next := local.DeepCopy()
 	next.UID = "two"
-	s := &source{node: "local", getUID: func(context.Context, types.NamespacedName) (types.UID, error) { return next.UID, nil }}
 	add := watch.Event{Type: watch.Added, Object: local}
 	bind := watch.Event{Type: watch.Modified, Object: desiredPodPeer(local)}
 	for _, order := range [][]watch.Event{{add, bind}, {bind, add}} {
+		s := &source{node: "local", getUID: func(context.Context, types.NamespacedName) (types.UID, error) { return next.UID, nil }}
 		inv := &inventory{owners: map[types.NamespacedName]origin{}, retired: map[streamKey]types.UID{}}
 		inv.event(context.Background(), s, watch.Event{Type: watch.Added, Object: desiredPodPeer(pending)}, true)
 		for _, e := range order {
@@ -84,6 +87,76 @@ func TestPodBindingPreservesUID(t *testing.T) {
 		}
 		if _, send = inv.event(context.Background(), s, watch.Event{Type: watch.Deleted, Object: local}, false); send {
 			t.Fatal("deleted new UID")
+		}
+	}
+}
+
+func TestLatePendingPeerAfterLocalDelete(t *testing.T) {
+	for _, mode := range []string{"peer", "core"} {
+		t.Run(mode, func(t *testing.T) {
+			s := &source{node: "local", getUID: func(context.Context, types.NamespacedName) (types.UID, error) {
+				t.Fatal("recent deletion required a live GET")
+				return "", nil
+			}}
+			newInventory := func() *inventory {
+				return &inventory{owners: map[types.NamespacedName]origin{}, retired: map[streamKey]types.UID{}}
+			}
+			inv := newInventory()
+			if mode == "core" {
+				inv = &inventory{}
+			}
+			local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "launcher", Namespace: "games", UID: "old"}, Spec: corev1.PodSpec{NodeName: s.node}}
+			deliver := func(typ watch.EventType, obj runtime.Object, peer bool, want watch.EventType) {
+				t.Helper()
+				got, send := inv.event(t.Context(), s, watch.Event{Type: typ, Object: obj}, peer)
+				if send != (want != "") || send && got.Type != want {
+					t.Fatalf("%s %T: send=%t, event=%s, want %q", typ, obj, send, got.Type, want)
+				}
+			}
+			deliver(watch.Added, local, false, watch.Added)
+			deliver(watch.Deleted, local, false, watch.Deleted)
+			inv = newInventory()
+			pending := local.DeepCopy()
+			pending.Spec.NodeName = ""
+			deliver(watch.Added, desiredPodPeer(pending), true, "")
+			deliver(watch.Modified, desiredPodPeer(pending), true, "")
+			deliver(watch.Modified, desiredPodPeer(local), true, "")
+			deliver(watch.Deleted, desiredPodPeer(local), true, "")
+			pending.UID = "replacement"
+			deliver(watch.Added, desiredPodPeer(pending), true, watch.Added)
+		})
+	}
+}
+
+func TestEvictedLocalPodDeletion(t *testing.T) {
+	first := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "deleted", Namespace: "games", UID: "old", CreationTimestamp: metav1.NewTime(time.Unix(50, 0))}}
+	gets := 0
+	s := &source{node: "local", getUID: func(_ context.Context, k types.NamespacedName) (types.UID, error) {
+		gets++
+		if k.Name == "waiting" {
+			return "live", nil
+		}
+		return "", apierrors.NewNotFound(corev1.Resource("pods"), k.Name)
+	}}
+	s.deletes.remember(first)
+	for i := range recentLocalPodDeletes {
+		p := first.DeepCopy()
+		p.UID = types.UID(fmt.Sprint(i))
+		s.deletes.remember(p)
+	}
+	inv := &inventory{owners: map[types.NamespacedName]origin{}, retired: map[streamKey]types.UID{}}
+	for _, tc := range []struct {
+		name    string
+		uid     types.UID
+		created int64
+		send    bool
+		gets    int
+	}{{"deleted", "old", 50, false, 1}, {"waiting", "live", 50, true, 2}, {"fresh", "new", 51, true, 2}} {
+		p := first.DeepCopy()
+		p.Name, p.UID, p.CreationTimestamp = tc.name, tc.uid, metav1.NewTime(time.Unix(tc.created, 0))
+		e, send := inv.event(t.Context(), s, watch.Event{Type: watch.Added, Object: desiredPodPeer(p)}, true)
+		if send != tc.send || (send && e.Type != watch.Added) || gets != tc.gets {
+			t.Fatalf("%s: send=%t, event=%s, total GETs=%d", tc.name, send, e.Type, gets)
 		}
 	}
 }

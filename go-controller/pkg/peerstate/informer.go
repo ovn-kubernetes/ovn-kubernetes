@@ -6,6 +6,7 @@ package peerstate
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -22,6 +23,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	watchtools "k8s.io/client-go/tools/watch"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/lru"
 
 	api "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1"
 	peerclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1/apis/clientset/versioned"
@@ -50,6 +52,7 @@ type source struct {
 	prototype      runtime.Object
 	active         func(context.Context) bool
 	getUID         func(context.Context, types.NamespacedName) (types.UID, error)
+	deletes        localPodDeletes
 	// A single reflector calls List and Watch in sequence. Watch takes the
 	// snapshot and its two independent resume points from the preceding List.
 	pending    *inventory
@@ -331,7 +334,7 @@ func (s *source) watch(ctx context.Context, opts metav1.ListOptions) (watch.Inte
 			if !ok {
 				return
 			}
-			if peerMode && e.Type != watch.Error {
+			if e.Type != watch.Error {
 				e, ok = inv.event(ctx, s, e, fromPeer)
 				if !ok {
 					continue
@@ -352,10 +355,52 @@ func (s *source) watch(ctx context.Context, opts metav1.ListOptions) (watch.Inte
 	return out, nil
 }
 
+const recentLocalPodDeletes = 1024
+
+// A local Pod can disappear before the peer watch delivers its pending state.
+// Short-lived Pods might never get a peer. Bound the UID history and remember
+// the newest creation time evicted so an older pending peer can be verified.
+type localPodDeletes struct {
+	mu             sync.Mutex
+	recent         *lru.Cache
+	evictedThrough *metav1.Time
+}
+
+func (h *localPodDeletes) remember(p *corev1.Pod) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.recent == nil {
+		h.recent = lru.NewWithEvictionFunc(recentLocalPodDeletes, func(_ lru.Key, value interface{}) {
+			created := value.(metav1.Time)
+			if h.evictedThrough == nil || created.After(h.evictedThrough.Time) {
+				h.evictedThrough = &created
+			}
+		})
+	}
+	h.recent.Add(p.UID, p.CreationTimestamp)
+}
+
+func (h *localPodDeletes) lookup(p *corev1.Pod) (deleted, verify bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.recent == nil {
+		return false, false
+	}
+	_, deleted = h.recent.Get(p.UID)
+	return deleted, !deleted && h.evictedThrough != nil && !p.CreationTimestamp.After(h.evictedThrough.Time)
+}
+
 // A pending launcher can bind locally while the peer stream still describes it
 // as remote. Prefer the full Pod for that UID. A same-name recreation on the
 // other source needs a live UID check before displacing the current owner.
 func (inv *inventory) event(ctx context.Context, s *source, e watch.Event, peer bool) (watch.Event, bool) {
+	if pod, ok := e.Object.(*corev1.Pod); ok && e.Type == watch.Deleted && pod.Spec.NodeName == s.node {
+		s.deletes.remember(pod)
+	}
+	// Keep local deletion history across handoffs, including while the full core watch is active.
+	if inv.owners == nil {
+		return e, true
+	}
 	var o object
 	if peer {
 		var err error
@@ -396,19 +441,28 @@ func (inv *inventory) event(ctx context.Context, s *source, e watch.Event, peer 
 		}
 		delete(inv.owners, k)
 	} else {
-		if exists && old.peer != peer {
-			if old.uid == next.uid && peer {
+		collision := exists && old.peer != peer && old.uid != next.uid
+		if exists && !old.peer && peer && old.uid == next.uid {
+			return watch.Event{}, false
+		}
+		var verifyPending bool
+		if pod, ok := o.(*corev1.Pod); ok && peer && pod.Spec.NodeName == "" && (!exists || old.uid != next.uid) {
+			deleted, verify := s.deletes.lookup(pod)
+			if deleted {
 				return watch.Event{}, false
 			}
-			if old.uid != next.uid {
-				uid, err := s.getUID(ctx, k)
-				if err != nil && !apierrors.IsNotFound(err) {
-					return expired(err.Error()), true
-				}
-				if uid != next.uid {
-					inv.retired[stream] = next.uid
-					return watch.Event{}, false
-				}
+			verifyPending = verify
+		}
+		if collision || verifyPending {
+			uid, err := s.getUID(ctx, k)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return expired(err.Error()), true
+			}
+			if uid != next.uid {
+				inv.retired[stream] = next.uid
+				return watch.Event{}, false
+			}
+			if collision {
 				inv.retired[streamKey{k, old.peer}] = old.uid
 			}
 		}
