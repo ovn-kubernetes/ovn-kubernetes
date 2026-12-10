@@ -486,6 +486,8 @@ spec:
           value: {{ default "" .Values.global.disableUDNARPNDPFlood | quote }}
         - name: OVN_ROUTE_ADVERTISEMENTS_ENABLE
           value: {{ hasKey .Values.global "enableRouteAdvertisements" | ternary .Values.global.enableRouteAdvertisements false | quote }}
+        - name: OVN_ENABLE_IC_PEERS
+          value: {{ default false .Values.global.enableICPeers | quote }}
         - name: OVN_UPLINK_ENABLE
           value: {{ hasKey .Values.global "enableUplink" | ternary .Values.global.enableUplink false | quote }}
         - name: OVN_EVPN_ENABLE

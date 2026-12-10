@@ -38,6 +38,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics"
 	ovnnode "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/routemanager"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/peerstate"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	utilerrors "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/errors"
 )
@@ -478,7 +479,15 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 	// there might be dependencies across components when starting so run them
 	// in separate threads
 	wg := &sync.WaitGroup{}
-	var managerErr, controllerErr, nodeErr, ovsCLIErr error
+	var managerErr, controllerErr, nodeErr, ovsCLIErr, peerErr error
+	if runMode.clusterManager && config.OVNKubernetesFeature.EnableICPeers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer cancel()
+			peerErr = peerstate.Publish(ctx, watchFactory.NodeInformer(), watchFactory.PodInformer(), ovnClientset.ICPeerClient, ovnClientset.KubeClient, config.Kubernetes.OVNConfigNamespace)
+		}()
+	}
 
 	if runMode.clusterManager {
 		wg.Add(1)
@@ -674,7 +683,7 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 	wg.Wait()
 	klog.Infof("Stopped ovnkube")
 
-	err = utilerrors.Join(managerErr, controllerErr, nodeErr, ovsCLIErr)
+	err = utilerrors.Join(peerErr, managerErr, controllerErr, nodeErr, ovsCLIErr)
 	if err != nil {
 		return fmt.Errorf("failed to run ovnkube: %w", err)
 	}

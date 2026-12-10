@@ -101,6 +101,7 @@ nav:
   - Overview:
     - index.md
     - Architecture: design/architecture.md
+    - IC Peer Informer Proof of Concept: design/ic-peer-informers.md
     - Network Topology: design/topology.md
     - Gateway Modes: design/gateway-modes.md
     - Traffic Flows: design/traffic-flows.md
@@ -152,6 +153,7 @@ nav:
       - EgressFirewall: api-reference/egress-firewall-api-spec.md
       - AdminPolicyBasedExternalRoutes: api-reference/admin-epbr-api-spec.md
       - UserDefinedNetwork: api-reference/userdefinednetwork-api-spec.md
+      - IC Node and Pod Peers: api-reference/ic-peer-api-spec.md
       - Uplink and UplinkState: api-reference/uplink-api-spec.md
       - RouteAdvertisements: api-reference/routeadvertisements-api-spec.md
       - ClusterNetworkConnect: api-reference/clusternetworkconnect-api-spec.md

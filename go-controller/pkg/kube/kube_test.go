@@ -8,17 +8,36 @@ import (
 	"encoding/json"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
+	peerapi "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
 
 var _ = Describe("Kube", func() {
+
+	It("preserves omitted annotations when patching a projected Pod", func() {
+		live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "vm", Namespace: "games", UID: "original", ResourceVersion: "12", Annotations: map[string]string{"unrelated": "keep"}}}
+		k := Kube{KClient: fake.NewSimpleClientset(live)}
+		remote := live.DeepCopy()
+		remote.ResourceVersion = peerapi.ProjectedPodRevisionPrefix + "20"
+		remote.Annotations = nil
+		changed := remote.DeepCopy()
+		changed.Annotations = map[string]string{"k8s.ovn.org/pod-networks": "network"}
+		Expect(k.PatchPodStatusAnnotations(context.Background(), remote, changed)).To(Succeed())
+		got, err := k.KClient.CoreV1().Pods("games").Get(context.Background(), "vm", metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got.Annotations).To(Equal(map[string]string{"unrelated": "keep", "k8s.ovn.org/pod-networks": "network"}))
+		remote.UID = "stale"
+		Expect(apierrors.IsConflict(k.PatchPodStatusAnnotations(context.Background(), remote, changed))).To(BeTrue())
+	})
 
 	Describe("Taint node operations", func() {
 		var kube Kube

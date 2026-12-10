@@ -54,6 +54,7 @@ import (
 	egressipclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressip/v1/apis/clientset/versioned"
 	egressqosclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressqos/v1/apis/clientset/versioned"
 	egressserviceclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1/apis/clientset/versioned"
+	peerclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1/apis/clientset/versioned"
 	networkqosclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/networkqos/v1alpha1/apis/clientset/versioned"
 	routeadvertisementsclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1/apis/clientset/versioned"
 	uplinkclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/clientset/versioned"
@@ -63,6 +64,7 @@ import (
 
 // OVNClientset is a wrapper around all clientsets used by OVN-Kubernetes
 type OVNClientset struct {
+	ICPeerClient              peerclient.Interface
 	KubeClient                kubernetes.Interface
 	ANPClient                 anpclientset.Interface
 	EgressIPClient            egressipclientset.Interface
@@ -86,6 +88,7 @@ type OVNClientset struct {
 
 // OVNKubeControllerClientset
 type OVNKubeControllerClientset struct {
+	ICPeerClient              peerclient.Interface
 	KubeClient                kubernetes.Interface
 	ANPClient                 anpclientset.Interface
 	EgressIPClient            egressipclientset.Interface
@@ -107,6 +110,7 @@ type OVNKubeControllerClientset struct {
 }
 
 type OVNNodeClientset struct {
+	ICPeerClient              peerclient.Interface
 	KubeClient                kubernetes.Interface
 	EgressServiceClient       egressserviceclientset.Interface
 	EgressIPClient            egressipclientset.Interface
@@ -152,6 +156,7 @@ var (
 
 func (cs *OVNClientset) GetOVNKubeControllerClientset() *OVNKubeControllerClientset {
 	return &OVNKubeControllerClientset{
+		ICPeerClient:              cs.ICPeerClient,
 		KubeClient:                cs.KubeClient,
 		ANPClient:                 cs.ANPClient,
 		EgressIPClient:            cs.EgressIPClient,
@@ -198,6 +203,7 @@ func (cs *OVNClientset) GetClusterManagerClientset() *OVNClusterManagerClientset
 
 func (cs *OVNClientset) GetNodeClientset() *OVNNodeClientset {
 	return &OVNNodeClientset{
+		ICPeerClient:              cs.ICPeerClient,
 		KubeClient:                cs.KubeClient,
 		EgressServiceClient:       cs.EgressServiceClient,
 		EgressIPClient:            cs.EgressIPClient,
@@ -510,7 +516,15 @@ func NewOVNClientset(conf *config.KubernetesConfig) (*OVNClientset, error) {
 		return nil, err
 	}
 
+	var peers peerclient.Interface
+	if config.OVNKubernetesFeature.EnableICPeers {
+		peers, err = peerclient.NewForConfig(kconfig)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &OVNClientset{
+		ICPeerClient:              peers,
 		KubeClient:                kclientset,
 		ANPClient:                 anpClientset,
 		EgressIPClient:            egressIPClientset,

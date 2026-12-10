@@ -125,6 +125,15 @@ kind: ClusterRole
 metadata:
     name: ovnkube-node
 rules:
+{{- if .Values.global.enableICPeers }}
+    - apiGroups: ["k8s.ovn.org"]
+      resources: ["icnodepeers", "icpodpeers"]
+      verbs: ["list", "watch"]
+    - apiGroups: ["coordination.k8s.io"]
+      resources: ["leases"]
+      resourceNames: ["ovnkube-ic-peer-publisher"]
+      verbs: ["get"]
+{{- end }}
     - apiGroups: [""]
       resources:
           - namespaces
