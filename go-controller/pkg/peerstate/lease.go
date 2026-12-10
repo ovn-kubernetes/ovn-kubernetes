@@ -5,6 +5,7 @@ package peerstate
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -39,16 +40,25 @@ func publisherActive(k kubernetes.Interface, namespace string) func(context.Cont
 	}
 }
 
+type publisherHealth struct {
+	seeded chan struct{}
+	failed atomic.Bool
+}
+
 // Publish reconciles both peer kinds on the elected cluster manager. Renew the
 // protocol Lease after both initial queues have been reconciled. A stopped or
 // downgraded publisher leaves an expiring Lease and workers resume core watches.
 func Publish(ctx context.Context, nodes, pods cache.SharedIndexInformer, c peerclient.Interface, k kubernetes.Interface, namespace string) error {
+	return runPublishers(ctx, nodes, pods, c, k, namespace, 20*time.Second)
+}
+
+func runPublishers(ctx context.Context, nodes, pods cache.SharedIndexInformer, c peerclient.Interface, k kubernetes.Interface, namespace string, interval time.Duration) error {
 	g, ctx := errgroup.WithContext(ctx)
-	nodeReady, podReady := make(chan struct{}), make(chan struct{})
-	g.Go(func() error { return publishNodes(ctx, nodes, c, nodeReady) })
-	g.Go(func() error { return publishPods(ctx, pods, c, podReady) })
+	nodesHealth, podsHealth := &publisherHealth{seeded: make(chan struct{})}, &publisherHealth{seeded: make(chan struct{})}
+	g.Go(func() error { return publishNodes(ctx, nodes, c, nodesHealth) })
+	g.Go(func() error { return publishPods(ctx, pods, c, podsHealth) })
 	g.Go(func() error {
-		for _, ch := range []chan struct{}{nodeReady, podReady} {
+		for _, ch := range []chan struct{}{nodesHealth.seeded, podsHealth.seeded} {
 			select {
 			case <-ctx.Done():
 				return nil
@@ -57,6 +67,11 @@ func Publish(ctx context.Context, nodes, pods cache.SharedIndexInformer, c peerc
 		}
 		leases := k.CoordinationV1().Leases(namespace)
 		wait.UntilWithContext(ctx, func(ctx context.Context) {
+			// A writer still retrying a key cannot promise a complete inventory.
+			// Let the Lease expire until both writers have caught up again.
+			if nodesHealth.failed.Load() || podsHealth.failed.Load() {
+				return
+			}
 			now := metav1.NowMicro()
 			spec := coordinationv1.LeaseSpec{HolderIdentity: ptr.To(protocol), LeaseDurationSeconds: ptr.To(int32(leaseDuration / time.Second)), RenewTime: &now}
 			l, err := leases.Get(ctx, leaseName, metav1.GetOptions{})
@@ -70,7 +85,7 @@ func Publish(ctx context.Context, nodes, pods cache.SharedIndexInformer, c peerc
 			if err != nil && ctx.Err() == nil {
 				klog.Errorf("Renewing IC peer publisher lease: %v", err)
 			}
-		}, 20*time.Second)
+		}, interval)
 		return nil
 	})
 	return g.Wait()

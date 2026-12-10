@@ -27,27 +27,43 @@ type ICPodPeer struct {
 
 type ICPodPeerSpec struct {
 	// Empty until the Pod binds to a Node.
-	NodeName         string            `json:"nodeName"`
-	Created          metav1.Time       `json:"created"`
-	Deleting         *metav1.Time      `json:"deleting,omitempty"`
-	Labels           map[string]string `json:"labels,omitempty"`
-	Annotations      map[string]string `json:"annotations,omitempty"`
-	HostNetwork      bool              `json:"hostNetwork,omitempty"`
-	RuntimeClassName *string           `json:"runtimeClassName,omitempty"`
+	// +kubebuilder:validation:MaxLength=253
+	NodeName string      `json:"nodeName"`
+	Created  metav1.Time `json:"created"`
+	// +optional
+	Deleting *metav1.Time `json:"deleting,omitempty"`
+	// +optional
+	Labels map[string]string `json:"labels,omitempty"`
+	// +optional
+	Annotations map[string]string `json:"annotations,omitempty"`
+	// +optional
+	HostNetwork *bool `json:"hostNetwork,omitempty"`
+	// +optional
+	RuntimeClassName *string `json:"runtimeClassName,omitempty"`
 	// +listType=atomic
-	Ports []NamedPort     `json:"ports,omitempty"`
-	Phase corev1.PodPhase `json:"phase,omitempty"`
-	PodIP string          `json:"podIP,omitempty"`
+	// +optional
+	Ports []NamedPort `json:"ports,omitempty"`
+	// +optional
+	// +kubebuilder:validation:Enum=Pending;Running;Succeeded;Failed;Unknown
+	Phase *corev1.PodPhase `json:"phase,omitempty"`
+	// +optional
+	PodIP *string `json:"podIP,omitempty"`
 	// +listType=atomic
+	// +optional
+	// +kubebuilder:validation:MaxItems=2
 	PodIPs []string `json:"podIPs,omitempty"`
-	HostIP string   `json:"hostIP,omitempty"`
+	// +optional
+	HostIP *string `json:"hostIP,omitempty"`
 	// +listType=atomic
+	// +optional
 	Conditions []PeerPodCondition `json:"conditions,omitempty"`
 }
 
 // NamedPort is a Pod port selectable by network policy.
 type NamedPort struct {
-	Name     string          `json:"name"`
+	// +kubebuilder:validation:MaxLength=15
+	Name string `json:"name"`
+	// +kubebuilder:validation:Enum=TCP;UDP;SCTP
 	Protocol corev1.Protocol `json:"protocol"`
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
@@ -55,9 +71,11 @@ type NamedPort struct {
 }
 
 type PeerPodCondition struct {
-	Type               corev1.PodConditionType `json:"type"`
-	Status             corev1.ConditionStatus  `json:"status"`
-	LastTransitionTime metav1.Time             `json:"lastTransitionTime,omitempty"`
+	Type corev1.PodConditionType `json:"type"`
+	// +kubebuilder:validation:Enum=True;False;Unknown
+	Status corev1.ConditionStatus `json:"status"`
+	// +optional
+	LastTransitionTime metav1.Time `json:"lastTransitionTime,omitempty"`
 }
 
 // +kubebuilder:object:root=true

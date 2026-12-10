@@ -5,7 +5,9 @@ package crdintegration
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
@@ -59,8 +62,18 @@ func TestICPeerWorkerFirst(t *testing.T) {
 	nodeReader := peerstate.NewNodeInformer(k, c, "local", ns, 0)
 	podReader := peerstate.NewPodInformer(k, c, "local", ns, 0)
 	var deletes atomic.Int32
-	for _, reader := range []cache.SharedIndexInformer{nodeReader, podReader} {
-		_, err := reader.AddEventHandler(cache.ResourceEventHandlerFuncs{DeleteFunc: func(interface{}) { deletes.Add(1) }})
+	var observed [2]atomic.Value
+	const barrier = "example.org/handler-stage"
+	for i, reader := range []cache.SharedIndexInformer{nodeReader, podReader} {
+		_, err := reader.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			DeleteFunc: func(interface{}) { deletes.Add(1) },
+			UpdateFunc: func(_, obj interface{}) {
+				o := obj.(metav1.Object)
+				if o.GetName() == "local" {
+					observed[i].Store(o.GetAnnotations()[barrier])
+				}
+			},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -96,6 +109,23 @@ func TestICPeerWorkerFirst(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", stage, err)
 		}
+		// These local updates follow the handoff on each handler's queue.
+		// Once both callbacks see them, any earlier deletes have been counted.
+		patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": map[string]string{barrier: stage}}})
+		if err != nil {
+			t.Fatalf("encoding %s handler barrier: %v", stage, err)
+		}
+		if _, err := k.CoreV1().Nodes().Patch(ctx, "local", types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			t.Fatalf("patching Node barrier for %s: %v", stage, err)
+		}
+		if _, err := k.CoreV1().Pods(ns).Patch(ctx, "local", types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			t.Fatalf("patching Pod barrier for %s: %v", stage, err)
+		}
+		if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(context.Context) (bool, error) {
+			return observed[0].Load() == stage && observed[1].Load() == stage, nil
+		}); err != nil {
+			t.Fatalf("waiting for %s handler barriers: %v", stage, err)
+		}
 		if n := deletes.Load(); n != 0 {
 			t.Fatalf("%s: %d spurious deletes during handoff", stage, n)
 		}
@@ -106,13 +136,34 @@ func TestICPeerWorkerFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	nc := c.K8sV1alpha1().ICNodePeers()
-	_, err = nc.Create(ctx, &api.ICNodePeer{ObjectMeta: metav1.ObjectMeta{Name: "invalid"}, Spec: &api.ICNodePeerSpec{Ready: "invalid", Created: metav1.Now()}}, metav1.CreateOptions{})
+	_, err = nc.Create(ctx, &api.ICNodePeer{ObjectMeta: metav1.ObjectMeta{Name: "invalid"}, Spec: &api.ICNodePeerSpec{Ready: ptr.To(corev1.ConditionStatus("invalid")), Created: metav1.Now()}}, metav1.CreateOptions{})
 	if !apierrors.IsInvalid(err) {
 		t.Fatalf("expected invalid ready status, got %v", err)
 	}
-	_, err = c.K8sV1alpha1().ICPodPeers(ns).Create(ctx, &api.ICPodPeer{ObjectMeta: metav1.ObjectMeta{Name: "invalid"}, Spec: api.ICPodPeerSpec{Created: metav1.Now(), Ports: []api.NamedPort{{Name: "invalid", Port: 70000}}}}, metav1.CreateOptions{})
-	if !apierrors.IsInvalid(err) {
-		t.Fatalf("expected invalid named port, got %v", err)
+	for _, tc := range []struct {
+		name  string
+		spec  api.ICPodPeerSpec
+		valid bool
+	}{
+		{"empty phase and dual stack", api.ICPodPeerSpec{PodIPs: []string{"10.0.0.1", "fd00::1"}}, true},
+		{"explicit hostNetwork false", api.ICPodPeerSpec{HostNetwork: ptr.To(false)}, true},
+		{"explicit empty IP", api.ICPodPeerSpec{PodIP: ptr.To("")}, true},
+		{"oversized node name", api.ICPodPeerSpec{NodeName: strings.Repeat("x", 254)}, false},
+		{"oversized port name", api.ICPodPeerSpec{Ports: []api.NamedPort{{Name: strings.Repeat("x", 16), Protocol: "TCP", Port: 80}}}, false},
+		{"invalid phase", api.ICPodPeerSpec{Phase: ptr.To(corev1.PodPhase("invalid"))}, false},
+		{"invalid condition", api.ICPodPeerSpec{Conditions: []api.PeerPodCondition{{Type: corev1.PodReady, Status: "invalid"}}}, false},
+		{"invalid port", api.ICPodPeerSpec{Ports: []api.NamedPort{{Name: "web", Protocol: "TCP", Port: 70000}}}, false},
+		{"invalid protocol", api.ICPodPeerSpec{Ports: []api.NamedPort{{Name: "web", Protocol: "TC", Port: 80}}}, false},
+		{"more than two Pod IPs", api.ICPodPeerSpec{PodIPs: []string{"10.0.0.1", "fd00::1", "10.0.0.2"}}, false},
+	} {
+		tc.spec.Created = metav1.Now()
+		admitted, err := c.K8sV1alpha1().ICPodPeers(ns).Create(ctx, &api.ICPodPeer{ObjectMeta: metav1.ObjectMeta{Name: "probe"}, Spec: tc.spec}, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+		if tc.valid && err != nil || !tc.valid && !apierrors.IsInvalid(err) {
+			t.Fatalf("admission for %s: %v", tc.name, err)
+		}
+		if tc.valid && (!ptr.Equal(admitted.Spec.HostNetwork, tc.spec.HostNetwork) || !ptr.Equal(admitted.Spec.PodIP, tc.spec.PodIP)) {
+			t.Fatalf("%s: admission changed optional field presence", tc.name)
+		}
 	}
 
 	// A fresh Lease can outlive a rebuilt or partially restored CRD. A newly

@@ -53,6 +53,10 @@ spec:
                       format: date-time
                       type: string
                     status:
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
                       type: string
                     type:
                       description: PodConditionType is a valid value for PodCondition.Type
@@ -79,16 +83,24 @@ spec:
                 type: object
               nodeName:
                 description: Empty until the Pod binds to a Node.
+                maxLength: 253
                 type: string
               phase:
                 description: PodPhase is a label for the condition of a pod at the
                   current time.
+                enum:
+                - Pending
+                - Running
+                - Succeeded
+                - Failed
+                - Unknown
                 type: string
               podIP:
                 type: string
               podIPs:
                 items:
                   type: string
+                maxItems: 2
                 type: array
                 x-kubernetes-list-type: atomic
               ports:
@@ -96,6 +108,7 @@ spec:
                   description: NamedPort is a Pod port selectable by network policy.
                   properties:
                     name:
+                      maxLength: 15
                       type: string
                     port:
                       format: int32
@@ -105,6 +118,10 @@ spec:
                     protocol:
                       description: Protocol defines network protocols supported for
                         things like container ports.
+                      enum:
+                      - TCP
+                      - UDP
+                      - SCTP
                       type: string
                   required:
                   - name

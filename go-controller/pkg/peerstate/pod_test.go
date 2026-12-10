@@ -31,24 +31,24 @@ func TestPodPeerReconciliation(t *testing.T) {
 	sync := func() {
 		t.Helper()
 		if err := syncPodPeer(ctx, key, pods, peers, client); err != nil {
-			t.Fatal(err)
+			t.Fatalf("reconcile %s: %v", key, err)
 		}
 	}
 	if err := pods.Add(pod); err != nil {
-		t.Fatal(err)
+		t.Fatalf("store core Pod %s: %v", key, err)
 	}
 	pod.Spec.NodeName = "worker-a"
 	sync()
 	old, err := client.Get(ctx, pod.Name, metav1.GetOptions{})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("get initial peer %s: %v", key, err)
 	}
 	if err = peers.Add(old); err != nil {
-		t.Fatal(err)
+		t.Fatalf("store peer %s: %v", key, err)
 	}
 	got, err := asPod(old)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("decode initial peer %s: %v", key, err)
 	}
 	if got.UID != pod.UID || got.Spec.NodeName != "worker-a" || got.Status.PodIP != pod.Status.PodIP || got.Spec.Containers[0].Ports[0].Name != "https" || got.Annotations["kubevirt.io/unrelated"] != "" {
 		t.Fatalf("incomplete projection: %#v", got)
@@ -67,11 +67,11 @@ func TestPodPeerReconciliation(t *testing.T) {
 	sync()
 	next, err := client.Get(ctx, pod.Name, metav1.GetOptions{})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("get updated peer %s: %v", key, err)
 	}
 	got, err = asPod(next)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("decode updated peer %s: %v", key, err)
 	}
 	if got.Labels["pool"] != "b" || got.Annotations[virt.MigrationTargetReadyTimestamp] != "ready" || got.Status.Phase != corev1.PodSucceeded || !equality.Semantic.DeepEqual(desiredPodPeer(got).Spec, next.Spec) {
 		t.Fatal("lost remote update")

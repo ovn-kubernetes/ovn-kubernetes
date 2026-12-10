@@ -35,7 +35,10 @@ var _ = Describe("Kube", func() {
 		got, err := k.KClient.CoreV1().Pods("games").Get(context.Background(), "vm", metav1.GetOptions{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(got.Annotations).To(Equal(map[string]string{"unrelated": "keep", "k8s.ovn.org/pod-networks": "network"}))
+		remote = changed.DeepCopy()
 		remote.UID = "stale"
+		changed = remote.DeepCopy()
+		changed.Annotations["k8s.ovn.org/pod-networks"] = "next"
 		Expect(apierrors.IsConflict(k.PatchPodStatusAnnotations(context.Background(), remote, changed))).To(BeTrue())
 	})
 

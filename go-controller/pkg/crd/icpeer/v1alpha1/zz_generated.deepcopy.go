@@ -9,6 +9,7 @@
 package v1alpha1
 
 import (
+	v1 "k8s.io/api/core/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -97,6 +98,11 @@ func (in *ICNodePeerSpec) DeepCopyInto(out *ICNodePeerSpec) {
 		in, out := &in.Addresses, &out.Addresses
 		*out = make([]NodeAddress, len(*in))
 		copy(*out, *in)
+	}
+	if in.Ready != nil {
+		in, out := &in.Ready, &out.Ready
+		*out = new(v1.ConditionStatus)
+		**out = **in
 	}
 	in.Created.DeepCopyInto(&out.Created)
 	if in.Deleting != nil {
@@ -198,6 +204,11 @@ func (in *ICPodPeerSpec) DeepCopyInto(out *ICPodPeerSpec) {
 			(*out)[key] = val
 		}
 	}
+	if in.HostNetwork != nil {
+		in, out := &in.HostNetwork, &out.HostNetwork
+		*out = new(bool)
+		**out = **in
+	}
 	if in.RuntimeClassName != nil {
 		in, out := &in.RuntimeClassName, &out.RuntimeClassName
 		*out = new(string)
@@ -208,10 +219,25 @@ func (in *ICPodPeerSpec) DeepCopyInto(out *ICPodPeerSpec) {
 		*out = make([]NamedPort, len(*in))
 		copy(*out, *in)
 	}
+	if in.Phase != nil {
+		in, out := &in.Phase, &out.Phase
+		*out = new(v1.PodPhase)
+		**out = **in
+	}
+	if in.PodIP != nil {
+		in, out := &in.PodIP, &out.PodIP
+		*out = new(string)
+		**out = **in
+	}
 	if in.PodIPs != nil {
 		in, out := &in.PodIPs, &out.PodIPs
 		*out = make([]string, len(*in))
 		copy(*out, *in)
+	}
+	if in.HostIP != nil {
+		in, out := &in.HostIP, &out.HostIP
+		*out = new(string)
+		**out = **in
 	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions

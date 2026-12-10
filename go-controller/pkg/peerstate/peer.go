@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	peerapi "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1"
 )
@@ -32,7 +33,7 @@ func Project(n *corev1.Node) *peerapi.ICNodePeerSpec {
 	}
 	for _, c := range n.Status.Conditions {
 		if c.Type == corev1.NodeReady {
-			s.Ready = c.Status
+			s.Ready = ptr.To(c.Status)
 			break
 		}
 	}
@@ -73,8 +74,8 @@ func asNode(u *peerapi.ICNodePeer) (*corev1.Node, error) {
 	if n.UID == "" {
 		return nil, fmt.Errorf("missing Node owner for %s", n.Name)
 	}
-	if s.Ready != "" {
-		n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: s.Ready}}
+	if s.Ready != nil {
+		n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: *s.Ready}}
 	}
 	return n, nil
 }

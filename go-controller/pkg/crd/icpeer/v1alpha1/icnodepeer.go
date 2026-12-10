@@ -25,15 +25,20 @@ type ICNodePeer struct {
 }
 
 type ICNodePeerSpec struct {
+	// +optional
 	Labels map[string]string `json:"labels,omitempty"`
 	// Annotations retain their Node wire format, including network-keyed JSON values.
+	// +optional
 	Annotations map[string]string `json:"annotations,omitempty"`
 	// +listType=atomic
+	// +optional
 	Addresses []NodeAddress `json:"addresses,omitempty"`
 	// +kubebuilder:validation:Enum=True;False;Unknown
-	Ready corev1.ConditionStatus `json:"ready,omitempty"`
+	// +optional
+	Ready *corev1.ConditionStatus `json:"ready,omitempty"`
 	// Created and Deleting are timestamps of the source Node.
-	Created  metav1.Time  `json:"created"`
+	Created metav1.Time `json:"created"`
+	// +optional
 	Deleting *metav1.Time `json:"deleting,omitempty"`
 }
 

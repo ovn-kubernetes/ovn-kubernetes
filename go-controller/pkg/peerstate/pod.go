@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 
 	api "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1"
 	clientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1/apis/clientset/versioned"
@@ -22,17 +23,27 @@ import (
 	informers "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1/apis/informers/externalversions/icpeer/v1alpha1"
 )
 
+// Core Pod scalars use their zero value for missing data. Omit them from the
+// published peer so existing projections keep the same wire representation.
+func optionalPodField[T comparable](value T) *T {
+	var zero T
+	if value == zero {
+		return nil
+	}
+	return &value
+}
+
 func desiredPodPeer(p *corev1.Pod) *api.ICPodPeer {
 	s := api.ICPodPeerSpec{
 		NodeName:         p.Spec.NodeName,
 		Created:          p.CreationTimestamp,
 		Deleting:         p.DeletionTimestamp,
 		Labels:           p.Labels,
-		HostNetwork:      p.Spec.HostNetwork,
+		HostNetwork:      optionalPodField(p.Spec.HostNetwork),
 		RuntimeClassName: p.Spec.RuntimeClassName,
-		Phase:            p.Status.Phase,
-		HostIP:           p.Status.HostIP,
-		PodIP:            p.Status.PodIP,
+		Phase:            optionalPodField(p.Status.Phase),
+		HostIP:           optionalPodField(p.Status.HostIP),
+		PodIP:            optionalPodField(p.Status.PodIP),
 	}
 	for _, ip := range p.Status.PodIPs {
 		s.PodIPs = append(s.PodIPs, ip.IP)
@@ -78,8 +89,8 @@ func asPod(peer *api.ICPodPeer) (*corev1.Pod, error) {
 			Labels:          s.Labels, Annotations: s.Annotations,
 			CreationTimestamp: s.Created, DeletionTimestamp: s.Deleting,
 		},
-		Spec:   corev1.PodSpec{NodeName: s.NodeName, HostNetwork: s.HostNetwork, RuntimeClassName: s.RuntimeClassName},
-		Status: corev1.PodStatus{Phase: s.Phase, HostIP: s.HostIP, PodIP: s.PodIP},
+		Spec:   corev1.PodSpec{NodeName: s.NodeName, HostNetwork: ptr.Deref(s.HostNetwork, false), RuntimeClassName: s.RuntimeClassName},
+		Status: corev1.PodStatus{Phase: ptr.Deref(s.Phase, ""), HostIP: ptr.Deref(s.HostIP, ""), PodIP: ptr.Deref(s.PodIP, "")},
 	}
 	for _, ip := range s.PodIPs {
 		p.Status.PodIPs = append(p.Status.PodIPs, corev1.PodIP{IP: ip})
@@ -107,9 +118,9 @@ func asPod(peer *api.ICPodPeer) (*corev1.Pod, error) {
 	return p, nil
 }
 
-func publishPods(ctx context.Context, pods cache.SharedIndexInformer, client clientset.Interface, ready chan struct{}) error {
+func publishPods(ctx context.Context, pods cache.SharedIndexInformer, client clientset.Interface, health *publisherHealth) error {
 	peers := informers.NewICPodPeerInformer(client, metav1.NamespaceAll, 0, cache.Indexers{})
-	return runPublisher(ctx, pods, peers, ready, func(key string) error {
+	return runPublisher(ctx, pods, peers, health, func(ctx context.Context, key string) error {
 		ns, _, err := cache.SplitMetaNamespaceKey(key)
 		if err != nil {
 			return err

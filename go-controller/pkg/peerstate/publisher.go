@@ -5,6 +5,7 @@ package peerstate
 
 import (
 	"context"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -23,15 +24,15 @@ import (
 
 // publishNodes runs on the cluster-manager leader. Peer changes also enqueue their
 // owner so a deleted or edited projection is repaired without a Node update.
-func publishNodes(ctx context.Context, nodes cache.SharedIndexInformer, client peerclient.Interface, ready chan struct{}) error {
+func publishNodes(ctx context.Context, nodes cache.SharedIndexInformer, client peerclient.Interface, health *publisherHealth) error {
 	peers := peerinformers.NewICNodePeerInformer(client, 0, cache.Indexers{})
 	resource := client.K8sV1alpha1().ICNodePeers()
-	return runPublisher(ctx, nodes, peers, ready, func(key string) error {
+	return runPublisher(ctx, nodes, peers, health, func(ctx context.Context, key string) error {
 		return syncPeer(ctx, key, nodes.GetStore(), peers.GetStore(), resource)
 	})
 }
 
-func runPublisher(ctx context.Context, source, peers cache.SharedIndexInformer, ready chan struct{}, reconcile func(string) error) error {
+func runPublisher(ctx context.Context, source, peers cache.SharedIndexInformer, health *publisherHealth, reconcile func(context.Context, string) error) error {
 	q := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
 	defer q.ShutDown()
 	enqueue := func(obj interface{}) {
@@ -63,8 +64,9 @@ func runPublisher(ctx context.Context, source, peers cache.SharedIndexInformer, 
 		q.Add(key)
 	}
 	if len(initial) == 0 {
-		close(ready)
+		close(health.seeded)
 	}
+	failed := sets.New[string]()
 	stop := context.AfterFunc(ctx, q.ShutDown)
 	defer stop()
 	for {
@@ -72,16 +74,22 @@ func runPublisher(ctx context.Context, source, peers cache.SharedIndexInformer, 
 		if done || ctx.Err() != nil {
 			return nil
 		}
-		err := reconcile(key)
+		writeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := reconcile(writeCtx, key)
+		cancel()
 		if err != nil && ctx.Err() == nil {
 			klog.Errorf("Publishing peer %s: %v", key, err)
+			failed.Insert(key)
+			health.failed.Store(true)
 			q.AddRateLimited(key)
 		} else {
+			failed.Delete(key)
+			health.failed.Store(len(failed) != 0)
 			q.Forget(key)
 			if initial.Has(key) {
 				initial.Delete(key)
 				if len(initial) == 0 {
-					close(ready)
+					close(health.seeded)
 				}
 			}
 		}

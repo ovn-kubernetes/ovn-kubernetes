@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -46,6 +47,9 @@ type object interface {
 	metav1.Object
 }
 
+const peerListTimeout = 30 * time.Second
+const uidLookupTimeout = 3 * time.Second
+
 type source struct {
 	core, peers    *cache.ListWatch
 	node, selector string
@@ -53,6 +57,8 @@ type source struct {
 	active         func(context.Context) bool
 	getUID         func(context.Context, types.NamespacedName) (types.UID, error)
 	deletes        localPodDeletes
+	// A denied peer watch forces one full core watch before the next cutover attempt.
+	watchDenied atomic.Bool
 	// A single reflector calls List and Watch in sequence. Watch takes the
 	// snapshot and its two independent resume points from the preceding List.
 	pending    *inventory
@@ -187,9 +193,13 @@ func (s *source) list(ctx context.Context, _ metav1.ListOptions) (runtime.Object
 		return nil, err
 	}
 	inv := &inventory{coreRV: rv}
-	if s.active(ctx) {
+	if s.watchDenied.Swap(false) {
+		s.retryAfter = min(5*time.Minute, max(30*time.Second, 2*s.retryAfter))
+	} else if s.active(ctx) {
+		probeCtx, cancel := context.WithTimeout(ctx, peerListTimeout)
+		defer cancel()
 		remote := map[types.NamespacedName]object{}
-		peerRV, err := pages(ctx, s.peers, func(v runtime.Object) error {
+		peerRV, err := pages(probeCtx, s.peers, func(v runtime.Object) error {
 			o, err := decode(v)
 			if err != nil {
 				return err
@@ -199,8 +209,7 @@ func (s *source) list(ctx context.Context, _ metav1.ListOptions) (runtime.Object
 			}
 			return nil
 		})
-		if err == nil && s.covered(core, remote) {
-			s.retryAfter = 0
+		if err == nil && s.covered(core, remote) && probeCtx.Err() == nil && s.active(probeCtx) {
 			inv.retired = make(map[streamKey]types.UID)
 			inv.peerRV = peerRV
 			inv.owners = make(map[types.NamespacedName]origin, len(core))
@@ -281,31 +290,59 @@ func (s *source) watch(ctx context.Context, opts metav1.ListOptions) (watch.Inte
 	}
 	s.pending = nil
 	peerMode := inv.peerRV != ""
-	core, err := resume(ctx, inv.coreRV, func(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	// Report the selected mode only once the API server has opened every
+	// required stream. RetryWatcher itself returns before opening a connection.
+	streamsNeeded := int32(1)
+	if peerMode {
+		streamsNeeded++
+	}
+	var opened atomic.Int32
+	trackOpen := func(open cache.WatchFuncWithContext) cache.WatchFuncWithContext {
+		report := sync.OnceFunc(func() {
+			if opened.Add(1) == streamsNeeded {
+				klog.Infof("Watching %T on %s with remote peers enabled=%t", s.prototype, s.node, peerMode)
+			}
+		})
+		return func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+			stream, err := open(ctx, opts)
+			if err == nil && stream != nil {
+				report()
+			}
+			return stream, err
+		}
+	}
+	core, err := resume(ctx, inv.coreRV, trackOpen(func(ctx context.Context, o metav1.ListOptions) (watch.Interface, error) {
 		if peerMode {
 			o.FieldSelector = s.selector
 		}
 		return s.core.WatchWithContext(ctx, o)
-	})
+	}))
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	var remote <-chan watch.Event
 	var peers watch.Interface
 	if peerMode {
-		peers, err = resume(ctx, inv.peerRV, s.peers.WatchWithContext)
+		peers, err = resume(ctx, inv.peerRV, trackOpen(s.peers.WatchWithContext))
 		if err != nil {
 			core.Stop()
+			cancel()
 			return nil, err
 		}
 		remote = peers.ResultChan()
 	}
 	ch := make(chan watch.Event)
 	out := watch.NewProxyWatcher(ch)
-	klog.Infof("Watching %T on %s with remote peers enabled=%t", s.prototype, s.node, peerMode)
-	pollPeriod := wait.Jitter(max(30*time.Second, s.retryAfter), .4)
+	pollPeriod := 30 * time.Second
+	if !peerMode {
+		pollPeriod = max(pollPeriod, s.retryAfter)
+	}
+	pollPeriod = wait.Jitter(pollPeriod, .4)
 	go func() {
 		defer close(ch)
+		defer cancel()
 		defer core.Stop()
 		if peers != nil {
 			defer peers.Stop()
@@ -334,6 +371,13 @@ func (s *source) watch(ctx context.Context, opts metav1.ListOptions) (watch.Inte
 			if !ok {
 				return
 			}
+			if fromPeer && e.Type == watch.Error {
+				err := apierrors.FromObject(e.Object)
+				if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+					s.watchDenied.Store(true)
+					e = expired(err.Error())
+				}
+			}
 			if e.Type != watch.Error {
 				e, ok = inv.event(ctx, s, e, fromPeer)
 				if !ok {
@@ -352,7 +396,17 @@ func (s *source) watch(ctx context.Context, opts metav1.ListOptions) (watch.Inte
 			}
 		}
 	}()
-	return out, nil
+	return &cancelWatch{Interface: out, cancel: cancel}, nil
+}
+
+type cancelWatch struct {
+	watch.Interface
+	cancel context.CancelFunc
+}
+
+func (w *cancelWatch) Stop() {
+	w.cancel()
+	w.Interface.Stop()
 }
 
 const recentLocalPodDeletes = 1024
@@ -454,7 +508,9 @@ func (inv *inventory) event(ctx context.Context, s *source, e watch.Event, peer 
 			verifyPending = verify
 		}
 		if collision || verifyPending {
-			uid, err := s.getUID(ctx, k)
+			lookupCtx, cancel := context.WithTimeout(ctx, uidLookupTimeout)
+			uid, err := s.getUID(lookupCtx, k)
+			cancel()
 			if err != nil && !apierrors.IsNotFound(err) {
 				return expired(err.Error()), true
 			}

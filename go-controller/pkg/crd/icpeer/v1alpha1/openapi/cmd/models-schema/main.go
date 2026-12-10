@@ -60,6 +60,8 @@ func output() error {
 	if err != nil {
 		return fmt.Errorf("error serializing api definitions: %w", err)
 	}
-	os.Stdout.Write(data) // nolint:errcheck
+	if _, err := os.Stdout.Write(data); err != nil {
+		return fmt.Errorf("writing API definitions: %w", err)
+	}
 	return nil
 }

@@ -67,12 +67,12 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `labels` _object (keys:string, values:string)_ |  |  |  |
-| `annotations` _object (keys:string, values:string)_ | Annotations retain their Node wire format, including network-keyed JSON values. |  |  |
-| `addresses` _[NodeAddress](#nodeaddress) array_ |  |  |  |
-| `ready` _[ConditionStatus](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#conditionstatus-v1-core)_ |  |  | Enum: [True False Unknown] <br /> |
+| `labels` _object (keys:string, values:string)_ |  |  | Optional: \{\} <br /> |
+| `annotations` _object (keys:string, values:string)_ | Annotations retain their Node wire format, including network-keyed JSON values. |  | Optional: \{\} <br /> |
+| `addresses` _[NodeAddress](#nodeaddress) array_ |  |  | Optional: \{\} <br /> |
+| `ready` _[ConditionStatus](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#conditionstatus-v1-core)_ |  |  | Enum: [True False Unknown] <br />Optional: \{\} <br /> |
 | `created` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ | Created and Deleting are timestamps of the source Node. |  |  |
-| `deleting` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ |  |  |  |
+| `deleting` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ |  |  | Optional: \{\} <br /> |
 
 
 #### ICPodPeer
@@ -125,19 +125,19 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `nodeName` _string_ | Empty until the Pod binds to a Node. |  |  |
+| `nodeName` _string_ | Empty until the Pod binds to a Node. |  | MaxLength: 253 <br /> |
 | `created` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ |  |  |  |
-| `deleting` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ |  |  |  |
-| `labels` _object (keys:string, values:string)_ |  |  |  |
-| `annotations` _object (keys:string, values:string)_ |  |  |  |
-| `hostNetwork` _boolean_ |  |  |  |
-| `runtimeClassName` _string_ |  |  |  |
-| `ports` _[NamedPort](#namedport) array_ |  |  |  |
-| `phase` _[PodPhase](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podphase-v1-core)_ |  |  |  |
-| `podIP` _string_ |  |  |  |
-| `podIPs` _string array_ |  |  |  |
-| `hostIP` _string_ |  |  |  |
-| `conditions` _[PeerPodCondition](#peerpodcondition) array_ |  |  |  |
+| `deleting` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ |  |  | Optional: \{\} <br /> |
+| `labels` _object (keys:string, values:string)_ |  |  | Optional: \{\} <br /> |
+| `annotations` _object (keys:string, values:string)_ |  |  | Optional: \{\} <br /> |
+| `hostNetwork` _boolean_ |  |  | Optional: \{\} <br /> |
+| `runtimeClassName` _string_ |  |  | Optional: \{\} <br /> |
+| `ports` _[NamedPort](#namedport) array_ |  |  | Optional: \{\} <br /> |
+| `phase` _[PodPhase](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podphase-v1-core)_ |  |  | Enum: [Pending Running Succeeded Failed Unknown] <br />Optional: \{\} <br /> |
+| `podIP` _string_ |  |  | Optional: \{\} <br /> |
+| `podIPs` _string array_ |  |  | MaxItems: 2 <br />Optional: \{\} <br /> |
+| `hostIP` _string_ |  |  | Optional: \{\} <br /> |
+| `conditions` _[PeerPodCondition](#peerpodcondition) array_ |  |  | Optional: \{\} <br /> |
 
 
 #### NamedPort
@@ -153,8 +153,8 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `name` _string_ |  |  |  |
-| `protocol` _[Protocol](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#protocol-v1-core)_ |  |  |  |
+| `name` _string_ |  |  | MaxLength: 15 <br /> |
+| `protocol` _[Protocol](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#protocol-v1-core)_ |  |  | Enum: [TCP UDP SCTP] <br /> |
 | `port` _integer_ |  |  | Maximum: 65535 <br />Minimum: 1 <br /> |
 
 
@@ -189,5 +189,5 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `type` _[PodConditionType](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podconditiontype-v1-core)_ |  |  |  |
-| `status` _[ConditionStatus](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#conditionstatus-v1-core)_ |  |  |  |
-| `lastTransitionTime` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ |  |  |  |
+| `status` _[ConditionStatus](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#conditionstatus-v1-core)_ |  |  | Enum: [True False Unknown] <br /> |
+| `lastTransitionTime` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#time-v1-meta)_ |  |  | Optional: \{\} <br /> |

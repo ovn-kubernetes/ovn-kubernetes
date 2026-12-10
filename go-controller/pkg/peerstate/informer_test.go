@@ -49,7 +49,7 @@ func TestHandoffRequiresCompleteProjection(t *testing.T) {
 				}}}
 			list, err := s.list(context.Background(), metav1.ListOptions{})
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("listing handoff inventory: %v", err)
 			}
 			items := list.(*corev1.NodeList).Items
 			if len(items) != 1 || items[0].UID != "current" || items[0].Labels["pool"] != "blue" {
@@ -200,4 +200,132 @@ func TestRelistAfterRejectingScheduledPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(replacement.UID)
+}
+
+func TestPeerListCanFallBack(t *testing.T) {
+	for _, failure := range []string{"deadline", "expired lease"} {
+		t.Run(failure, func(t *testing.T) {
+			active := true
+			s := &source{node: "local", prototype: &corev1.NodeList{}, active: func(context.Context) bool { return active }}
+			s.core = &cache.ListWatch{ListWithContextFunc: func(context.Context, metav1.ListOptions) (runtime.Object, error) {
+				return &corev1.NodeList{ListMeta: metav1.ListMeta{ResourceVersion: "1"}}, nil
+			}}
+			s.peers = &cache.ListWatch{ListWithContextFunc: func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > peerListTimeout {
+					t.Fatal("missing peer pagination deadline")
+				}
+				if opts.Continue == "" {
+					return &api.ICNodePeerList{ListMeta: metav1.ListMeta{Continue: "next"}}, nil
+				}
+				if failure == "deadline" {
+					return nil, context.DeadlineExceeded
+				}
+				active = false
+				return &api.ICNodePeerList{ListMeta: metav1.ListMeta{ResourceVersion: "2"}}, nil
+			}}
+			if _, err := s.list(t.Context(), metav1.ListOptions{}); err != nil || s.pending.coreRV != "1" || s.pending.peerRV != "" || s.retryAfter == 0 {
+				t.Fatalf("failed to retain core snapshot after %s: inventory=%+v, error=%v", failure, s.pending, err)
+			}
+		})
+	}
+}
+
+func TestDeniedPeerWatchRestoresCore(t *testing.T) {
+	var peerLists int
+	coreOpts := make(chan metav1.ListOptions, 2)
+	s := &source{node: "local", selector: "metadata.name=local", prototype: &corev1.NodeList{}, active: func(context.Context) bool { return true }}
+	s.core = &cache.ListWatch{ListWithContextFunc: func(context.Context, metav1.ListOptions) (runtime.Object, error) {
+		return &corev1.NodeList{ListMeta: metav1.ListMeta{ResourceVersion: "1"}}, nil
+	}, WatchFuncWithContext: func(_ context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+		coreOpts <- opts
+		return watch.NewRaceFreeFake(), nil
+	}}
+	s.peers = &cache.ListWatch{ListWithContextFunc: func(context.Context, metav1.ListOptions) (runtime.Object, error) {
+		peerLists++
+		return &api.ICNodePeerList{ListMeta: metav1.ListMeta{ResourceVersion: "2"}}, nil
+	}, WatchFuncWithContext: func(context.Context, metav1.ListOptions) (watch.Interface, error) {
+		return nil, apierrors.NewForbidden(corev1.Resource("icnodepeers"), "", nil)
+	}}
+	open := func() watch.Interface {
+		t.Helper()
+		list, err := s.list(t.Context(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatalf("listing Nodes: %v", err)
+		}
+		w, err := s.watch(t.Context(), metav1.ListOptions{ResourceVersion: list.(*corev1.NodeList).ResourceVersion})
+		if err != nil {
+			t.Fatalf("opening Node watch: %v", err)
+		}
+		return w
+	}
+	opts := func() metav1.ListOptions {
+		t.Helper()
+		select {
+		case o := <-coreOpts:
+			return o
+		case <-time.After(3 * time.Second):
+			t.Fatal("core watch did not open")
+			return metav1.ListOptions{}
+		}
+	}
+	w := open()
+	defer w.Stop()
+	if opts().FieldSelector != s.selector {
+		t.Fatal("initial core watch did not select the local Node")
+	}
+	select {
+	case e := <-w.ResultChan():
+		if e.Type != watch.Error || !apierrors.IsResourceExpired(apierrors.FromObject(e.Object)) {
+			t.Fatalf("expected a relist on denial, got %v", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer watch denial did not trigger a relist")
+	}
+	w.Stop()
+	w = open()
+	defer w.Stop()
+	if opts().FieldSelector != "" || s.retryAfter == 0 || peerLists != 1 {
+		t.Fatal("peer denial did not restore a full core watch with backoff")
+	}
+}
+
+func TestStopInterruptsCollisionLookup(t *testing.T) {
+	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "games", Name: "launcher", UID: "local"}, Spec: corev1.PodSpec{NodeName: "here"}}
+	remote := local.DeepCopy()
+	remote.UID, remote.Spec.NodeName = "replacement", "there"
+	peer := desiredPodPeer(remote)
+	peer.ResourceVersion = "3"
+	started := make(chan context.Context, 1)
+	fakeWatch := watch.NewRaceFreeFake()
+	s := &source{node: "here", pending: &inventory{coreRV: "1", peerRV: "2", owners: map[types.NamespacedName]origin{key(local): {uid: local.UID}}, retired: map[streamKey]types.UID{}},
+		core: &cache.ListWatch{WatchFuncWithContext: func(context.Context, metav1.ListOptions) (watch.Interface, error) {
+			return watch.NewRaceFreeFake(), nil
+		}},
+		peers: &cache.ListWatch{WatchFuncWithContext: func(context.Context, metav1.ListOptions) (watch.Interface, error) { return fakeWatch, nil }},
+		getUID: func(ctx context.Context, _ types.NamespacedName) (types.UID, error) {
+			started <- ctx
+			<-ctx.Done()
+			return "", ctx.Err()
+		},
+	}
+	w, err := s.watch(t.Context(), metav1.ListOptions{ResourceVersion: "1/2"})
+	if err != nil {
+		t.Fatalf("opening Pod watch: %v", err)
+	}
+	defer w.Stop()
+	fakeWatch.Add(peer)
+	select {
+	case lookup := <-started:
+		if deadline, ok := lookup.Deadline(); !ok || time.Until(deadline) > uidLookupTimeout {
+			t.Fatal("live UID lookup has no deadline")
+		}
+		w.Stop()
+		select {
+		case <-lookup.Done():
+		case <-time.After(time.Second):
+			t.Fatal("watch stop did not cancel live UID lookup")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("collision did not start UID lookup")
+	}
 }
