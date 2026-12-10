@@ -1,0 +1,92 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.19.0
+  name: icnodepeers.k8s.ovn.org
+spec:
+  group: k8s.ovn.org
+  names:
+    kind: ICNodePeer
+    listKind: ICNodePeerList
+    plural: icnodepeers
+    singular: icnodepeer
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.ready
+      name: Ready
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: ICNodePeer carries the Node fields consumed by remote interconnect
+          zones.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              addresses:
+                items:
+                  description: NodeAddress retains the address type used for host
+                    network policy and routing.
+                  properties:
+                    address:
+                      type: string
+                    type:
+                      type: string
+                  required:
+                  - address
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+              annotations:
+                additionalProperties:
+                  type: string
+                description: Annotations retain their Node wire format, including
+                  network-keyed JSON values.
+                type: object
+              created:
+                description: Created and Deleting are timestamps of the source Node.
+                format: date-time
+                type: string
+              deleting:
+                format: date-time
+                type: string
+              labels:
+                additionalProperties:
+                  type: string
+                type: object
+              ready:
+                enum:
+                - "True"
+                - "False"
+                - Unknown
+                type: string
+            required:
+            - created
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources: {}
