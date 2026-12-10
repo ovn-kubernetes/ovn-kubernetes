@@ -248,7 +248,7 @@ jobs:
           export ENABLE_UPLINK=true
           export ENABLE_NO_OVERLAY=true
           export DYNAMIC_UDN_ALLOCATION=true
-          make -C test control-plane WHAT="Uplink"
+          make -C test control-plane SUITE=uplink
 
       # Feature:DPU specs delete and re-register a host node, so they run last,
       # on the same clusters and with the same environment as the Uplink specs.
@@ -273,7 +273,7 @@ jobs:
           export ENABLE_UPLINK=true
           export ENABLE_NO_OVERLAY=true
           export DYNAMIC_UDN_ALLOCATION=true
-          make -C test control-plane WHAT="DPU"
+          make -C test control-plane SUITE=dpu
 
       - name: Export kind logs on failure
         if: failure()

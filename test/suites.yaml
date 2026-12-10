@@ -1,0 +1,299 @@
+# The test suites the e2e lanes run. A profile in test/profiles names the suites
+# its lane runs, or a split that runs them as several jobs. See
+# test/profiles/README.md.
+
+# Specs with these labels run only in a suite that includes the label. With
+# "unless", specs that also have that other label run everywhere.
+opt-in:
+- label: Disruptive
+- label: Slow
+- label: Feature:ExternalGateway
+- label: Feature:DHCPIPAM
+- label: Feature:NetworkConnect
+# Specs that cover both network segmentation and route advertisements run on
+# every lane that enables both features.
+- label: Feature:NetworkSegmentation
+  unless: Feature:RouteAdvertisements
+- label: Feature:NodeIPMACMigration
+- label: Feature:VirtualMachineSupport
+
+# A suite runs the test/e2e specs that match "labels", a Ginkgo label filter, or
+# all that are not opt-in without it. A suite with "commands" runs those from
+# the repository root instead.
+#   focus:   only the specs whose name matches one of these regular expressions.
+#            Each has to match a spec on one of the lanes.
+#   include: opt-in labels whose specs the suite runs
+#   procs:   Ginkgo worker processes, 1 by default
+#   timeout: minutes until the suite times out and reports. Keep it at 120 or less:
+#            split a lane that needs more, since every PR waits for the longest.
+#   tools:   commands it needs besides helm, kind and kubectl
+#   parts:   named pieces that a split can run in different jobs. The parts a
+#            split uses must together run each spec of the suite once.
+suites:
+  control-plane:
+    timeout: 120
+    parts:
+      # Two halves by source file, about even on the control-plane and BGP
+      # lanes. a: general connectivity, services and Multi Homing. b: egress IP,
+      # ACL logging, NetworkQoS, uplink and route advertisements.
+      a:
+        focus-file: &half-a '/(e2e|service|egress_services|multicast|egressqos|pod|static_pods|multihoming|ipam_claim)\.go$'
+      b:
+        skip-file: *half-a
+      # The BGP configured networks Describe, whole or by network type, and
+      # the rest.
+      bgp-networks:
+        focus: "BGP: For BGP configured networks"
+      bgp-networks-overlay:
+        focus: "BGP: For BGP configured networks"
+        skip: &no-overlay-networks "BGP: For BGP configured networks When the tested network is of type [A-Za-z0-9-]+( [A-Za-z0-9-]+)* no-overlay "
+      bgp-networks-no-overlay:
+        focus: *no-overlay-networks
+      without-bgp-networks:
+        skip: "BGP: For BGP configured networks"
+
+  network-segmentation:
+    labels: Feature:NetworkSegmentation
+    include: [Feature:NetworkSegmentation]
+    timeout: 120
+    parts:
+      # The Describe in network_segmentation.go, EgressIP on user defined
+      # networks, and the other Network Segmentation suites.
+      core:
+        labels: "!Feature:EgressIP"
+        focus-file: &network-segmentation 'network_segmentation\.go$'
+      egressip:
+        labels: Feature:EgressIP
+      rest:
+        labels: "!Feature:EgressIP"
+        skip-file: *network-segmentation
+
+  cluster-network-connect:
+    labels: Feature:NetworkConnect
+    include: [Feature:NetworkConnect]
+    timeout: 45
+
+  # The EVPN specs are parallel safe: they use unique resource names and random
+  # subnets. Specs marked Serial run after the others, on one worker.
+  evpn:
+    labels: Feature:EVPN
+    procs: 3
+    timeout: 120
+    parts:
+      random-vtep:
+        focus: random VTEP
+      rest:
+        skip: random VTEP
+
+  # The DHCP IPAM specs need the dhcp CNI plugin and NetworkQoS, which only the
+  # KubeVirt lanes provide.
+  kubevirt:
+    labels: Feature:VirtualMachineSupport || Feature:DHCPIPAM
+    include: [Feature:VirtualMachineSupport, Feature:DHCPIPAM]
+    timeout: 120
+    parts:
+      live-migration:
+        focus: should keep ip after live migration
+      rest:
+        skip: should keep ip after live migration
+
+  multi-homing:
+    labels: Feature:MultiHoming
+    timeout: 120
+
+  external-gateway:
+    labels: Feature:ExternalGateway
+    include: [Feature:ExternalGateway]
+    timeout: 120
+
+  node-ip-mac-migration:
+    labels: Feature:NodeIPMACMigration
+    include: [Feature:NodeIPMACMigration]
+    timeout: 120
+
+  # For lanes that enable observability and do not run the control-plane suite,
+  # which has these specs too.
+  observability:
+    labels: Feature:Observability
+    timeout: 30
+
+  # The default network without an overlay. The specs for user defined networks
+  # also have the route advertisements label, and run with the BGP lanes.
+  no-overlay:
+    labels: Feature:NoOverlay && !Feature:RouteAdvertisements
+    timeout: 30
+
+  serial:
+    labels: Serial
+    timeout: 60
+
+  # Specs that can leave a node, or its external connectivity, broken. Run this
+  # suite last.
+  disruptive:
+    labels: Disruptive
+    include: [Disruptive]
+    timeout: 30
+
+  # The upgrade lanes run these two after each stage of an upgrade. A label would
+  # change the names of specs that OpenShift runs, so they select by name.
+  #
+  # Primary UDN east/west, isolation, overlapping CIDRs, services, node
+  # annotations and the UDN/CUDN controllers: the state that crosses the
+  # cluster-manager/node boundary. Table names are used instead of the
+  # "a user defined primary network" context because that string also
+  # matches the pod2Egress and services contexts. Isolation runs for one
+  # creation method only (CUDN), since the method does not change the
+  # node-side behaviour, and overlapping CIDRs runs only its L2 entry: the
+  # L3 entry probes 20x20 pod pairs with 2s connect timeouts and takes 4 to
+  # 8 minutes for the same isolation check.
+  upgrade-network-segmentation:
+    labels: Feature:NetworkSegmentation
+    include: [Feature:NetworkSegmentation]
+    focus:
+    - 'can perform east/west traffic between nodes'
+    - 'created using ClusterUserDefinedNetwork is isolated from the default network'
+    - 'isolates overlapping CIDRs with L2 primary UDN'
+    - 'Network Segmentation: services'
+    - 'Network Segmentation: Node Annotations'
+    - 'UserDefinedNetwork CRD Controller'
+    - 'ClusterUserDefinedNetwork CRD Controller'
+    timeout: 60
+
+  # Default-network features whose protocol spans cluster-manager and node:
+  # EgressIP assignment vs. node programming, egress firewall ACLs, and ingress
+  # and NodePort service paths.
+  # Narrowed to named tests to keep each stage around 40 minutes.
+  upgrade-control-plane:
+    focus:
+    - 'Should validate the egress IP functionality against remote hosts'
+    - 'Should re-assign egress IPs when node readiness / reachability goes down/up'
+    - 'Should validate the egress firewall policy functionality for allowed IP'
+    - 'Should validate the egress firewall policy functionality for allowed CIDR and port'
+    - 'Validating ingress traffic'
+    - 'queries to the nodePort service shall work'
+    - 'Creates a host-network service'
+    - 'session-affinity'
+    - 'Maintains service connectivity during rolling update'
+    - 'e2e network policy hairpinning validation'
+    - 'Network Policy: ICMP bypass'
+    timeout: 60
+
+  # After the conversion of a cluster from IPv4 to dual-stack.
+  dualstack-conversion:
+    focus: [DualStack]
+    timeout: 20
+
+  # Uplink and DPU run in the DPU simulator workflow, kind-dpu-offload.yml.
+  uplink:
+    labels: Feature:Uplink
+    include: [Feature:NetworkSegmentation]
+    timeout: 120
+  dpu:
+    labels: Feature:DPU
+    include: [Feature:NetworkSegmentation]
+    timeout: 120
+
+  upstream-conformance:
+    commands: [make -C test shard-conformance]
+    tools: [e2e.test, ginkgo]
+    timeout: 120
+
+  upstream-network:
+    commands: [make -C test shard-network]
+    tools: [e2e.test, ginkgo]
+    timeout: 120
+
+  # The profile describes the cluster before the conversion. The converted one is
+  # dual-stack, so lift the dual-stack-only skips here.
+  upstream-dualstack-conversion:
+    commands: ['PLATFORM_IPV6_SUPPORT=true make -C test shard-test WHAT="Networking Granular Checks|DualStack"']
+    tools: [e2e.test, ginkgo]
+    timeout: 30
+
+  network-policy-conformance:
+    commands: [make -C test conformance]
+    timeout: 25
+
+  tools:
+    commands:
+    - make -C go-controller build
+    - make -C test tools
+    timeout: 120
+
+  traffic-flow:
+    commands:
+    - make -C test traffic-flow-tests WHAT=setup TRAFFIC_FLOW_TESTS=1-24
+    - make -C test traffic-flow-tests WHAT=run TRAFFIC_FLOW_TESTS=1-24
+    timeout: 120
+
+# How a lane that takes too long for one job runs as several, each on its own
+# cluster. A job lists suites, or parts of them as <suite>/<part>.
+splits:
+  control-plane:
+  - name: a
+    suites: [control-plane/a]
+  - name: b
+    suites: [control-plane/b, network-policy-conformance]
+
+  bgp:
+  - name: a
+    suites: [control-plane/a]
+  - name: b
+    suites: [control-plane/b]
+
+  bgp-networks:
+  - name: networks
+    suites: [control-plane/bgp-networks]
+  - name: rest
+    suites: [control-plane/without-bgp-networks]
+
+  bgp-networks-by-type:
+  - name: networks
+    suites: [control-plane/bgp-networks-overlay]
+  - name: networks-no-overlay
+    suites: [control-plane/bgp-networks-no-overlay]
+  - name: rest
+    suites: [control-plane/without-bgp-networks]
+
+  evpn:
+  - name: random-vtep
+    suites: [evpn/random-vtep]
+  - name: rest
+    suites: [evpn/rest]
+
+  kubevirt:
+  - name: live-migration
+    suites: [kubevirt/live-migration]
+  - name: rest
+    suites: [kubevirt/rest]
+
+  # Each job upgrades its own cluster, so that the upgrades do not take longer
+  # than the other lanes.
+  upgrade:
+  - name: conformance
+    suites: [upstream-conformance]
+  - name: network-segmentation
+    suites: [upgrade-network-segmentation]
+  - name: control-plane
+    suites: [upgrade-control-plane]
+
+  network-segmentation:
+  - name: core
+    suites: [network-segmentation/core]
+  - name: egressip
+    suites: [network-segmentation/egressip]
+  - name: rest
+    suites: [network-segmentation/rest]
+  - name: cnc
+    suites: [cluster-network-connect]
+
+  # The same, with the observability specs in the shortest job.
+  network-segmentation-observability:
+  - name: core
+    suites: [network-segmentation/core]
+  - name: egressip
+    suites: [network-segmentation/egressip]
+  - name: rest
+    suites: [network-segmentation/rest]
+  - name: cnc
+    suites: [cluster-network-connect, observability]

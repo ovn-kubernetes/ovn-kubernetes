@@ -1,0 +1,11 @@
+cluster:
+  gateway-mode: shared
+  ip-family: ipv6
+  disable-snat-multiple-gws: true
+  empty-lb-events: true
+  metallb: true
+  multicast: true
+  network-qos: true
+  second-bridge: true
+  unprivileged: true
+suites: [control-plane]

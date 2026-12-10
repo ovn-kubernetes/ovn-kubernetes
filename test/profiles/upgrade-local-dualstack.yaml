@@ -1,0 +1,17 @@
+# Upgrade from the base branch to the PR. UDN features carry the most cross-version
+# state (network IDs, tunnel keys, masquerade IPs, cluster-manager written pod
+# annotations), so the cluster has them enabled.
+ci-job: upgrade
+cluster:
+  gateway-mode: local
+  ip-family: dualstack
+  metallb: true
+  multi-network: true
+  multi-pod-subnet: false
+  # Network Segmentation includes UDN multicast tests that are not gated on the
+  # feature flag.
+  multicast: true
+  network-connect: true
+  network-segmentation: true
+  uplink: true
+split: upgrade

@@ -29,6 +29,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	deploymentconfigapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig/api"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/requires"
 )
 
 // ============================================================================
@@ -3153,11 +3154,7 @@ var _ = Describe("ClusterNetworkConnect OVN-Kubernetes Controller", feature.Netw
 			terminatingPodFinalizer = "k8s.ovn.org/e2e-terminating-pod"
 		)
 
-		It("should connect cross-node UDN pods and retain terminating node state", func(ctx SpecContext) {
-			if !isDynamicUDNEnabled() {
-				Skip("test requires DYNAMIC_UDN_ALLOCATION=true")
-			}
-
+		It("should connect cross-node UDN pods and retain terminating node state", requires.DynamicUDNAllocation, func(ctx SpecContext) {
 			testID := rand.String(5)
 			cncName := generateCNCName()
 			l3UDNName := "blue-udn"

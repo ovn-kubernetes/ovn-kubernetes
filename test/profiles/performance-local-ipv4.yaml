@@ -1,0 +1,14 @@
+# The cluster of the workloads without dynamic UDN allocation in
+# .github/workflows/performance-test.yml. The workflow adds the nodes and settings
+# for Prometheus.
+ci-job: performance
+cluster:
+  gateway-mode: local
+  ip-family: ipv4
+  workers: 20
+  disable-snat-multiple-gws: true
+  empty-lb-events: true
+  multi-network: true
+  multicast: true
+  network-qos: true
+  network-segmentation: true

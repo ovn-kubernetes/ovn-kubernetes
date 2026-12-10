@@ -1,0 +1,4 @@
+cluster:
+  gateway-mode: shared
+  ip-family: ipv6
+suites: [upstream-conformance]

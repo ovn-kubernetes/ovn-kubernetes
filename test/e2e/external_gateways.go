@@ -19,6 +19,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/requires"
 
 	"github.com/google/go-cmp/cmp"
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -532,7 +533,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 				ginkgo.Entry("IPV6 tcp", &addressesv6, "tcp", gwTCPPort, podTCPPort))
 		})
 
-		var _ = ginkgo.Describe("e2e multiple external gateway stale conntrack entry deletion validation", func() {
+		var _ = ginkgo.Describe("e2e multiple external gateway stale conntrack entry deletion validation", requires.NoSNATWithMultipleGateways, func() {
 			const (
 				svcname              string = "novxlan-externalgw-ecmp"
 				gwContainer1Template string = "gw-test-container1-%d"

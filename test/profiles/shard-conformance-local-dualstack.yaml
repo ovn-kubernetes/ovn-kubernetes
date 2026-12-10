@@ -1,0 +1,4 @@
+cluster:
+  gateway-mode: local
+  ip-family: dualstack
+suites: [upstream-conformance, network-policy-conformance]
