@@ -430,7 +430,7 @@ jobs:
 
     - name: Upload performance test data
       if: >-
-        contains(fromJSON('[
+        always() && contains(fromJSON('[
           "kubelet-density-cni",
           "udn-density-l2-pods",
           "dynamic_udn-density-l2-pods",
