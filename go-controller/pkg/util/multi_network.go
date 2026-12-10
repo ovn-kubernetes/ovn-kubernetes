@@ -1284,6 +1284,9 @@ func newLayer2NetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error) 
 	if err != nil {
 		return nil, fmt.Errorf("invalid network subnets for %s netconf %s: %v", netconf.Topology, netconf.Name, err)
 	}
+	if err := validateLayer2Subnets(subnets, netconf.Role == types.NetworkRolePrimary); err != nil {
+		return nil, fmt.Errorf("invalid network subnets for %s netconf %s: %v", netconf.Topology, netconf.Name, err)
+	}
 
 	excludes, err := parseSubnetList(netconf.ExcludeSubnets)
 	if err != nil {
@@ -1363,6 +1366,9 @@ func newLocalnetNetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s netconf %s: %v", netconf.Topology, netconf.Name, err)
 	}
+	if err := validateLayer2Subnets(subnets, false); err != nil {
+		return nil, fmt.Errorf("invalid %s netconf %s: %v", netconf.Topology, netconf.Name, err)
+	}
 
 	excludes, err := parseSubnetList(netconf.ExcludeSubnets)
 	if err != nil {
@@ -1415,6 +1421,23 @@ func parseNetworkSubnets(subnets, topology string) ([]config.CIDRNetworkEntry, e
 	default:
 		return nil, fmt.Errorf("unsupported topology: %s", topology)
 	}
+}
+
+// validateLayer2Subnets checks that the gateway and management addresses of a
+// layer2 or localnet network can be derived from each of its subnets. Both
+// addresses must be inside the subnet of a primary network. Other networks
+// only need the subnet address to be followed by another address.
+func validateLayer2Subnets(subnets []config.CIDRNetworkEntry, primary bool) error {
+	for _, subnet := range subnets {
+		ones, bits := subnet.CIDR.Mask.Size()
+		if primary && bits-ones < 2 {
+			return fmt.Errorf("subnet %s has no room for the gateway and management addresses", subnet.CIDR)
+		}
+		if IsLastIPOfFamily(subnet.CIDR.IP) {
+			return fmt.Errorf("subnet %s starts at the last address of its IP family", subnet.CIDR)
+		}
+	}
+	return nil
 }
 
 // parseSubnetList parses a list of subnets, returns nil if subnets is an empty string
@@ -2463,6 +2486,9 @@ func getFirstAvailableIP(subnets []*net.IPNet, excludeIPs sets.Set[string]) net.
 		for currentIP := subnet.IP; subnet.Contains(currentIP); currentIP = iputils.NextIP(currentIP) {
 			if !excludeIPs.Has(currentIP.String()) {
 				return currentIP
+			}
+			if IsLastIPOfFamily(currentIP) {
+				break
 			}
 		}
 	}
