@@ -995,7 +995,7 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 			ginkgo.By("Creating an external container to send the traffic from")
 			primaryProviderNetwork, err := infraprovider.Get().PrimaryNetwork()
 			framework.ExpectNoError(err, "failed to get primary network")
-			externalContainerPort := infraprovider.Get().GetExternalContainerPort()
+			externalContainerPort := infraprovider.Get().GetExternalContainerPort(f, providerCtx)
 			externalContainer := infraapi.ExternalContainer{Name: clientContainerName, Image: images.AgnHost(), Network: primaryProviderNetwork,
 				CmdArgs: getAgnHostHTTPPortBindCMDArgs(externalContainerPort), ExtPort: externalContainerPort}
 			externalContainer, err = providerCtx.CreateExternalContainer(externalContainer)
@@ -1199,7 +1199,7 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 					e2eskipper.Skipf("Test requires nodes that support attaching provider networks; network %s could not attach to node %s: %v", secondaryProviderNetwork.Name(), node.Name, err)
 				}
 			}
-			serverExternalContainerPort := infraprovider.Get().GetExternalContainerPort()
+			serverExternalContainerPort := infraprovider.Get().GetExternalContainerPort(f, providerCtx)
 			serverExternalContainerSpec := infraapi.ExternalContainer{
 				Name:    targetSecondaryContainerName,
 				Image:   images.AgnHost(),
@@ -1233,19 +1233,12 @@ spec:
         matchLabels:
             kubernetes.io/metadata.name: ` + f.Namespace.Name + `
 `
-			if err := os.WriteFile("egressip.yaml", []byte(egressIPConfig), 0644); err != nil {
-				framework.Failf("Unable to write CRD config to disk: %v", err)
-			}
-			ginkgo.DeferCleanup(func() error {
-				e2ekubectl.RunKubectlOrDie("default", "delete", "-f", "egressip.yaml", "--ignore-not-found=true")
-				if err := os.Remove("egressip.yaml"); err != nil {
-					return fmt.Errorf("unable to remove the CRD config from disk: %v", err)
-				}
-				return nil
+			ginkgo.DeferCleanup(func() {
+				e2ekubectl.RunKubectlOrDieInput("default", egressIPConfig, "delete", "-f", "-", "--ignore-not-found=true")
 			})
 
 			framework.Logf("Create the EgressIP configuration")
-			e2ekubectl.RunKubectlOrDie("default", "create", "-f", "egressip.yaml")
+			e2ekubectl.RunKubectlOrDieInput("default", egressIPConfig, "create", "-f", "-")
 
 			ginkgo.By("Check that the status is of length one and that it is assigned to " + egressNode)
 			err = wait.PollImmediate(retryInterval, retryTimeout, func() (bool, error) {
@@ -1521,8 +1514,9 @@ spec:
 			framework.ExpectNoError(err)
 
 			ginkgo.By("Creating an external client")
+			externalContainerPort := infraprovider.Get().GetExternalContainerPort(f, providerCtx)
 			externalContainer := infraapi.ExternalContainer{Name: clientContainerName, Image: images.AgnHost(), Network: primaryProviderNetwork,
-				CmdArgs: []string{"pause"}, ExtPort: infraprovider.Get().GetExternalContainerPort()}
+				CmdArgs: []string{"pause"}, ExtPort: externalContainerPort}
 			externalContainer, err = providerCtx.CreateExternalContainer(externalContainer)
 			framework.ExpectNoError(err, "failed to create external container", externalContainer)
 
@@ -1585,7 +1579,25 @@ spec:
 					containerCmd = fmt.Sprintf("echo 'echo %s' | nc -w2 -u -p %s %s %d", payload, sourcePort, serverNodeIP, udpPort)
 				}
 				framework.Logf("Running %v", containerCmd)
-				stdout, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"/bin/sh", "-c", containerCmd})
+				var stdout string
+				if sourcePort == "" {
+					// EndpointSlice readiness does not guarantee that OVN has programmed the NodePort.
+					// Wait only for the baseline response; the fragmented probe remains single-shot.
+					var probeErr error
+					err = wait.PollImmediate(2*time.Second, 30*time.Second, func() (bool, error) {
+						stdout, probeErr = infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"/bin/sh", "-c", containerCmd})
+						if probeErr != nil {
+							framework.Logf("Baseline NodePort probe failed, retrying: %v", probeErr)
+							return false, nil
+						}
+						return stdout == payload, nil
+					})
+					if err != nil {
+						err = fmt.Errorf("waiting for baseline NodePort response: %w (final stdout: %q, final probe error: %v)", err, stdout, probeErr)
+					}
+				} else {
+					stdout, err = infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"/bin/sh", "-c", containerCmd})
+				}
 				framework.ExpectNoError(err, "sending echo request failed: %v", err)
 
 				ginkgo.By("Checking that the service received the request and replied")
@@ -3385,19 +3397,12 @@ spec:
         matchLabels:
             kubernetes.io/metadata.name: ` + namespaceName + `
 `
-		if err := os.WriteFile("egressip.yaml", []byte(egressIPConfig), 0644); err != nil {
-			framework.Failf("Unable to write CRD config to disk: %v", err)
-		}
-		ginkgo.DeferCleanup(func() error {
-			e2ekubectl.RunKubectlOrDie("default", "delete", "-f", "egressip.yaml", "--ignore-not-found=true")
-			if err := os.Remove("egressip.yaml"); err != nil {
-				return fmt.Errorf("unable to remove the CRD config from disk: %v", err)
-			}
-			return nil
+		ginkgo.DeferCleanup(func() {
+			e2ekubectl.RunKubectlOrDieInput("default", egressIPConfig, "delete", "-f", "-", "--ignore-not-found=true")
 		})
 
 		framework.Logf("Create the EgressIP configuration")
-		e2ekubectl.RunKubectlOrDie("default", "create", "-f", "egressip.yaml")
+		e2ekubectl.RunKubectlOrDieInput("default", egressIPConfig, "create", "-f", "-")
 
 		ginkgo.By("4. Check that the status is of length one and that it is assigned to " + nonBackendNodeName)
 		err = wait.PollImmediate(retryInterval, retryTimeout, func() (bool, error) {
