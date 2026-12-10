@@ -7,9 +7,14 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	nadtypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
+	frrfake "github.com/metallb/frr-k8s/pkg/client/clientset/versioned/fake"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
@@ -26,9 +31,9 @@ import (
 //
 //	go test -run '^$' -bench 'BenchmarkRA' -benchmem ./pkg/clustermanager/routeadvertisements/
 
-// newBenchmarkController returns a controller over a watch factory whose
-// caches the caller fills through the informer indexers.
-func newBenchmarkController(b *testing.B) (*Controller, *factory.WatchFactory) {
+// setBenchmarkConfig enables route advertisements for the benchmark and
+// restores the global configuration afterwards.
+func setBenchmarkConfig(b *testing.B) {
 	b.Helper()
 	oldDefault, oldFeatures, oldGateway := config.Default, config.OVNKubernetesFeature, config.Gateway
 	b.Cleanup(func() {
@@ -40,7 +45,13 @@ func newBenchmarkController(b *testing.B) (*Controller, *factory.WatchFactory) {
 	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
 	config.OVNKubernetesFeature.EnableDynamicUDNAllocation = false
 	config.Gateway.Mode = config.GatewayModeLocal
+}
 
+// newBenchmarkController returns a controller over a watch factory whose
+// caches the caller fills through the informer indexers.
+func newBenchmarkController(b *testing.B) (*Controller, *factory.WatchFactory) {
+	b.Helper()
+	setBenchmarkConfig(b)
 	clients := util.GetOVNClientset().GetClusterManagerClientset()
 	wf, err := factory.NewClusterManagerWatchFactory(clients)
 	if err != nil {
@@ -173,6 +184,77 @@ func BenchmarkRAGetNADUpdates(b *testing.B) {
 				}
 				if len(updates) != 1 {
 					b.Fatalf("got %d NAD updates, want 1", len(updates))
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkRAReconcileNoop measures reconciling an RA whose configurations
+// are already in place, the cost each RA pays when an event reconciles every
+// RA but changes nothing for it. Run with KUBE_FEATURE_WatchListClient=false,
+// as the fake clients do not support watch lists.
+func BenchmarkRAReconcileNoop(b *testing.B) {
+	for _, nodeCount := range []int{12, 100, 500} {
+		b.Run(fmt.Sprintf("nodes=%d", nodeCount), func(b *testing.B) {
+			setBenchmarkConfig(b)
+			nad := (&testNAD{Name: config.Default.ClusterDefaultNetworkNAD.Name, Namespace: config.Default.ClusterDefaultNetworkNAD.Namespace, Network: types.DefaultNetworkName}).NAD()
+			objects := []runtime.Object{
+				nad,
+				(&testFRRConfig{
+					Name:      "source",
+					Namespace: "frr",
+					Routers:   []*testRouter{{ASN: 64512, Neighbors: []*testNeighbor{{ASN: 64513, Address: "192.0.2.1"}}}},
+				}).FRRConfiguration(),
+			}
+			for i := 0; i < nodeCount; i++ {
+				objects = append(objects, (&testNode{
+					Name:                     fmt.Sprintf("node-%04d", i),
+					PrimaryAddressAnnotation: fmt.Sprintf(`{"ipv4":"172.16.%d.%d/24"}`, i/250, i%250+1),
+					SubnetsAnnotation:        fmt.Sprintf(`{"default":"10.%d.%d.0/24"}`, i/256, i%256),
+				}).Node())
+			}
+			clients := util.GetOVNClientset(objects...).GetClusterManagerClientset()
+			addGenerateNameReactor[*frrfake.Clientset](clients.FRRClient)
+			ra := (&testRA{Name: "benchmark", AdvertisePods: true, SelectsDefault: true}).RouteAdvertisements()
+			if _, err := clients.RouteAdvertisementsClient.K8sV1().RouteAdvertisements().Create(context.Background(), ra, metav1.CreateOptions{}); err != nil {
+				b.Fatal(err)
+			}
+			wf, err := factory.NewClusterManagerWatchFactory(clients)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(wf.Shutdown)
+			c := NewController(&networkmanager.FakeNetworkManager{}, wf, clients)
+			if err := wf.Start(); err != nil {
+				b.Fatal(err)
+			}
+			ctx := context.Background()
+			// Converge: publish the configurations and the status, and wait
+			// until the cache shows them, as the controller itself would.
+			for i := 0; i < 2; i++ {
+				if err := c.reconcile(ctx, "benchmark"); err != nil {
+					b.Fatal(err)
+				}
+				deadline := time.Now().Add(30 * time.Second)
+				for c.pendingFRR.waiting("benchmark") || c.pendingNAD.waiting("benchmark") {
+					if time.Now().After(deadline) {
+						b.Fatal("the cache did not observe the RA's writes")
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			existing, err := c.listExistingFRRConfigurations("benchmark")
+			if err != nil || len(existing) != nodeCount {
+				ra, _ := clients.RouteAdvertisementsClient.K8sV1().RouteAdvertisements().Get(ctx, "benchmark", metav1.GetOptions{})
+				b.Fatalf("found %d generated configurations, want %d: %v, status %+v", len(existing), nodeCount, err, ra.Status)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := c.reconcile(ctx, "benchmark"); err != nil {
+					b.Fatal(err)
 				}
 			}
 		})
