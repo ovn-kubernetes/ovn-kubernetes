@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -97,24 +98,22 @@ func GetConfigDurationRecorder() *ConfigDurationRecorder {
 	return cdr
 }
 
-// removeOVNMeasurements remove any OVN measurements less than or equal argument hvCfg
+// removeOVNMeasurements removes the OVN measurements whose nbCfg is less than
+// or equal to hvCfg. A measurement left without OVN measurements is dropped
+// from the map.
 func removeOVNMeasurements(measurements map[string]measurement, hvCfg int) {
 	for kindNamespaceName, m := range measurements {
-		var indexToDelete []int
-		for i, ovnM := range m.ovnMeasurements {
-			if ovnM.nbCfg <= hvCfg {
-				indexToDelete = append(indexToDelete, i)
-			}
-		}
-		if len(indexToDelete) == 0 {
+		kept := slices.DeleteFunc(m.ovnMeasurements, func(ovnM ovnMeasurement) bool {
+			return ovnM.nbCfg <= hvCfg
+		})
+		if len(kept) == len(m.ovnMeasurements) {
 			continue
 		}
-		if len(indexToDelete) == len(m.ovnMeasurements) {
+		if len(kept) == 0 {
 			delete(measurements, kindNamespaceName)
+			continue
 		}
-		for _, iDel := range indexToDelete {
-			m.ovnMeasurements = removeOVNMeasurement(m.ovnMeasurements, iDel)
-		}
+		m.ovnMeasurements = kept
 		measurements[kindNamespaceName] = m
 	}
 }
@@ -528,10 +527,6 @@ func getNodeCount(wf *factory.WatchFactory) (int, error) {
 	return len(nodes), nil
 }
 
-func removeOVNMeasurement(oM []ovnMeasurement, i int) []ovnMeasurement {
-	oM[i] = oM[len(oM)-1]
-	return oM[:len(oM)-1]
-}
 func hashToNumber(s string) uint64 {
 	h := fnv.New64()
 	h.Write([]byte(s))
@@ -559,9 +554,9 @@ func allOVNMeasurementsComplete(ovnMeasurements []ovnMeasurement) bool {
 }
 
 // merge direct copy from k8 pkg/proxy/metrics/metrics.go
-func merge(slices ...[]float64) []float64 {
+func merge(buckets ...[]float64) []float64 {
 	result := make([]float64, 1)
-	for _, s := range slices {
+	for _, s := range buckets {
 		result = append(result, s...)
 	}
 	return result
