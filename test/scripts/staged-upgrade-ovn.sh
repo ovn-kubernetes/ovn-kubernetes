@@ -218,6 +218,9 @@ helm_upgrade() {
   load_image "$OVN_IMAGE" "$nodes"
 
   local extra=()
+  if [[ -n "${KIND_ENABLE_OPTIMIZED_WATCHES:-}" ]]; then
+    extra+=(--set "global.enableOptimizedWatches=${KIND_ENABLE_OPTIMIZED_WATCHES}")
+  fi
   if [[ "$PIN_OVS_NODE" == true ]]; then
     # The chart has one image tag for every DaemonSet, so ovs-node would roll
     # together with ovnkube-node. Restarting OVS under a running ovnkube-node

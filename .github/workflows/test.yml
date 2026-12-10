@@ -16,6 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  KIND_ENABLE_OPTIMIZED_WATCHES: "true"
   K8S_VERSION: v1.37.0
   KIND_CLUSTER_NAME: ovn
   KIND_INSTALL_INGRESS: true
@@ -558,10 +559,16 @@ jobs:
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/control-plane-skew" \
           WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass"
 
+    - name: Install peer CRDs after the worker-first checks
+      run: kubectl --kubeconfig "${HOME}/${KIND_CLUSTER_NAME}.conf" apply -f helm/ovn-kubernetes/crds/k8s.ovn.org_icnodepeers.yaml -f helm/ovn-kubernetes/crds/k8s.ovn.org_icpodpeers.yaml
+
     - name: ovn upgrade stage 2 (control-plane-last)
       run: |
         export OVN_IMAGE="ovn-daemonset-fedora:pr"
         UPGRADE_STAGE=control-plane-last make -C test staged-upgrade-ovn
+
+    - name: Verify workers switched to remote peers
+      run: ./test/scripts/check-peer-watches.sh true
 
     - name: Run E2E shard-conformance after control-plane-last
       run: |
@@ -583,6 +590,14 @@ jobs:
         JOB_NAME="${JOB_NAME}-control-plane-last-cp" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/control-plane-skew" \
           WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass"
+
+    - name: Verify cross-zone forwarding and policy after publisher rollback
+      run: |
+        kubectl --kubeconfig "${HOME}/${KIND_CLUSTER_NAME}.conf" -n ovn-kubernetes set env deploy/ovnkube-control-plane -c ovnkube-cluster-manager OVN_ENABLE_OPTIMIZED_WATCHES=false
+        ./test/scripts/check-peer-watches.sh false
+        JOB_NAME="${JOB_NAME}-core-rollback" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/core-rollback" \
+          WHAT="Network Segmentation can perform east/west traffic between nodes|e2e network policy hairpinning validation"
 
     - name: Upload E2E JUnit reports
       if: always()
