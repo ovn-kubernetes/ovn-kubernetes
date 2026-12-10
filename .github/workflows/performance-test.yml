@@ -116,10 +116,22 @@ jobs:
       OVN_UNPRIVILEGED_MODE: "${{ matrix.cni-mode == 'unprivileged' }}"
       MULTI_POD_SUBNET: true
       # Performance test specific settings
+      # Becomes --metrics-enable-scale on ovnkube via kind-common.sh ->
+      # kind-helm.sh -> helm global.enableMetricsScale -> ovnkube.sh. Without it
+      # the workqueue, ovsdb, RouteAdvertisements and route-import metric
+      # families are never registered.
+      # --metrics-enable-pprof is already unconditional in the image.
+      OVN_METRICS_SCALE_ENABLE: "true"
       KIND_NUM_INFRA: "2"
       KIND_INSTALL_PROMETHEUS: "true"
       KIND_PROMETHEUS_INFRA_ONLY: "true"
-      METRICS_IP: "127.0.0.1"
+      # 0.0.0.0 rather than 127.0.0.1 so the metrics endpoints are reachable
+      # both from inside the pod, which is how the pprof measurement collects,
+      # and on the pod IP, which is how Prometheus scrapes them via the
+      # scrape configs in contrib/prometheus-ovnk-scrape.yaml. Binding to
+      # loopback only makes every ovnkube_*, ovn_* and ovs_* query return
+      # nothing.
+      METRICS_IP: "0.0.0.0"
       GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
     steps:
     - uses: actions/checkout@v6
