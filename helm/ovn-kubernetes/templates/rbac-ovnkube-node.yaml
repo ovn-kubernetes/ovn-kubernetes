@@ -125,7 +125,7 @@ kind: ClusterRole
 metadata:
     name: ovnkube-node
 rules:
-{{- if .Values.global.enableICPeers }}
+{{- if .Values.global.enableOptimizedWatches }}
     - apiGroups: ["k8s.ovn.org"]
       resources: ["icnodepeers", "icpodpeers"]
       verbs: ["list", "watch"]

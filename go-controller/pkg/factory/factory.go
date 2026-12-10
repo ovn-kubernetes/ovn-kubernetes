@@ -1161,7 +1161,7 @@ func NewClusterManagerWatchFactory(ovnClientset *util.OVNClusterManagerClientset
 		}
 	}
 
-	if config.OVNKubernetesFeature.EnableMultiNetwork || config.OVNKubernetesFeature.EnableICPeers {
+	if config.OVNKubernetesFeature.EnableMultiNetwork || config.OVNKubernetesFeature.EnableOptimizedWatches {
 		wf.informers[PodType], err = newQueuedInformer(eventQueueSize,
 			PodType, wf.iFactory.Core().V1().Pods().Informer(),
 			wf.stopChan, defaultNumEventQueues)

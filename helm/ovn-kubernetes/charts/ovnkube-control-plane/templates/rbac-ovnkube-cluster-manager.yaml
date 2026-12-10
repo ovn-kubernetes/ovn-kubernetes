@@ -39,7 +39,7 @@ kind: ClusterRole
 metadata:
     name: ovnkube-cluster-manager
 rules:
-{{- if .Values.global.enableICPeers }}
+{{- if .Values.global.enableOptimizedWatches }}
     - apiGroups: ["k8s.ovn.org"]
       resources: ["icnodepeers", "icpodpeers"]
       verbs: ["list", "watch", "create", "update", "delete"]
@@ -364,7 +364,7 @@ spec:
   validationActions: [Deny]
 {{- end }}
 
-{{- if .Values.global.enableICPeers }}
+{{- if .Values.global.enableOptimizedWatches }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

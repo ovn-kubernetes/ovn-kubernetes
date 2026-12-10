@@ -480,7 +480,7 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 	// in separate threads
 	wg := &sync.WaitGroup{}
 	var managerErr, controllerErr, nodeErr, ovsCLIErr, peerErr error
-	if runMode.clusterManager && config.OVNKubernetesFeature.EnableICPeers {
+	if runMode.clusterManager && config.OVNKubernetesFeature.EnableOptimizedWatches {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

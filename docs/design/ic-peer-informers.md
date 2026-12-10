@@ -6,7 +6,7 @@ This opt-in experiment publishes one cluster-scoped `ICNodePeer` per Node and on
 
 ## Trying it
 
-Set `global.enableICPeers=true` in the single-node-zone Helm values. The default is false. The corresponding binary flag is `--enable-ic-peers` on the cluster manager and workers. Include the two peer CRDs in the deployment's normal CRD installation or upgrade process. Helm installs manifests under `crds/` on a fresh install; an existing release needs those new manifests applied as part of its CRD update. The CRDs, cluster manager, workers and RBAC may arrive in any order. No preflight inventory check or second worker rollout is required.
+Set `global.enableOptimizedWatches=true` in the single-node-zone Helm values. The default is false. The corresponding binary flag is `--enable-optimized-watches` on the cluster manager and workers. The flag controls how workers watch remote Nodes and Pods. A future implementation could use native Kubernetes field views behind the same flag. Include the two peer CRDs in the deployment's normal CRD installation or upgrade process. Helm installs manifests under `crds/` on a fresh install; an existing release needs those new manifests applied as part of its CRD update. The CRDs, cluster manager, workers and RBAC may arrive in any order. No preflight inventory check or second worker rollout is required.
 
 ## Starting and switching watches
 

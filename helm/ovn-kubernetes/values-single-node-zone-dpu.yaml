@@ -77,8 +77,8 @@ global:
   enableRouteAdvertisements: false
   # -- Configure to enable the uplink feature with ovn-kubernetes
   enableUplink: false
-  # Publish compact Node and Pod views and use them after inventory verification.
-  enableICPeers: false
+  # Reduce watch traffic for remote Nodes and Pods when compact views are available.
+  enableOptimizedWatches: false
   # -- Optional Linux routing table ID start used by ovnkube-node for generated VRF/route tables.
   # -- Minimum: 1000. If unset, ovnkube-node uses its built-in default.
   # routingTableIDStart: 1002

@@ -574,7 +574,7 @@ type OVNKubernetesFeatureConfig struct {
 	EnableEgressService             bool `gcfg:"enable-egress-service"`
 	EgressIPNodeHealthCheckPort     int  `gcfg:"egressip-node-healthcheck-port"`
 	EnableMultiNetwork              bool `gcfg:"enable-multi-network"`
-	EnableICPeers                   bool `gcfg:"enable-ic-peers"`
+	EnableOptimizedWatches          bool `gcfg:"enable-optimized-watches"`
 	EnableNetworkSegmentation       bool `gcfg:"enable-network-segmentation"`
 	EnableNetworkConnect            bool `gcfg:"enable-network-connect"`
 	EnableUplink                    bool `gcfg:"enable-uplink"`
@@ -1350,9 +1350,9 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Value:       OVNKubernetesFeature.EnableMultiNetworkPolicy,
 	},
 	&cli.BoolFlag{
-		Name: "enable-ic-peers", EnvVars: []string{"OVN_ENABLE_IC_PEERS"},
-		Usage:       "Publish compact remote Node and Pod state and switch worker watches when the publisher is ready.",
-		Destination: &cliConfig.OVNKubernetesFeature.EnableICPeers,
+		Name: "enable-optimized-watches", EnvVars: []string{"OVN_ENABLE_OPTIMIZED_WATCHES"},
+		Usage:       "Reduce API server watch traffic by receiving only the remote Node and Pod data OVN-Kubernetes needs when available.",
+		Destination: &cliConfig.OVNKubernetesFeature.EnableOptimizedWatches,
 	},
 	&cli.BoolFlag{
 		Name:        "enable-network-segmentation",

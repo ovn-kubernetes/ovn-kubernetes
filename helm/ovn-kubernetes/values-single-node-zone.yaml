@@ -85,8 +85,8 @@ global:
   enableNetworkConnect: false
   # -- Configure to enable the uplink feature with ovn-kubernetes
   enableUplink: false
-  # Publish compact Node and Pod views and use them after inventory verification.
-  enableICPeers: false
+  # Reduce watch traffic for remote Nodes and Pods when compact views are available.
+  enableOptimizedWatches: false
   # -- Configure to use route advertisements feature with ovn-kubernetes
   enableRouteAdvertisements: false
   # -- Configure to use EVPN feature with ovn-kubernetes

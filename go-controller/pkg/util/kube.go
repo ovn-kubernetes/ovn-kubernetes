@@ -517,7 +517,7 @@ func NewOVNClientset(conf *config.KubernetesConfig) (*OVNClientset, error) {
 	}
 
 	var peers peerclient.Interface
-	if config.OVNKubernetesFeature.EnableICPeers {
+	if config.OVNKubernetesFeature.EnableOptimizedWatches {
 		peers, err = peerclient.NewForConfig(kconfig)
 		if err != nil {
 			return nil, err
