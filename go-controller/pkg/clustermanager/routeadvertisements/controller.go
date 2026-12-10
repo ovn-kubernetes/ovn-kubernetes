@@ -235,7 +235,7 @@ func NewController(
 		Threadiness:    1,
 		Informer:       wf.NodeCoreInformer().Informer(),
 		Lister:         wf.NodeCoreInformer().Lister().List,
-		ObjNeedsUpdate: nodeNeedsUpdate,
+		ObjNeedsUpdate: c.nodeNeedsUpdate,
 	}
 	c.nodeController = controllerutil.NewController("clustermanager routeadvertisements node controller", nodeConfig)
 
@@ -2856,19 +2856,6 @@ func (c *Controller) nadNeedsUpdate(oldObj, newObj *nadtypes.NetworkAttachmentDe
 		oldObj.Annotations[types.OvnRouteAdvertisementsKey] != newObj.Annotations[types.OvnRouteAdvertisementsKey] ||
 		oldObj.Annotations[types.OvnRouteAdvertisementsIntentKey] != newObj.Annotations[types.OvnRouteAdvertisementsIntentKey] ||
 		oldObj.Annotations[types.OvnNetworkNameAnnotation] != newObj.Annotations[types.OvnNetworkNameAnnotation]
-}
-
-// nodeNeedsUpdate tracks inputs to advertisement generation, including the
-// InternalIPs used to filter managed self-peers.
-func nodeNeedsUpdate(oldObj, newObj *corev1.Node) bool {
-	return oldObj == nil || newObj == nil ||
-		!reflect.DeepEqual(oldObj.Labels, newObj.Labels) ||
-		!reflect.DeepEqual(oldObj.Status.Addresses, newObj.Status.Addresses) ||
-		util.NodeSubnetAnnotationChanged(oldObj, newObj) ||
-		util.NodePrimaryDPUHostAddrAnnotationChanged(oldObj, newObj) ||
-		util.NodeL3GatewayAnnotationChanged(oldObj, newObj) ||
-		util.NodeChassisIDAnnotationChanged(oldObj, newObj) ||
-		util.NodeVTEPsAnnotationChanged(oldObj, newObj)
 }
 
 func uplinkStateNeedsUpdate(oldObj, newObj *uplinkv1alpha1.UplinkState) bool {

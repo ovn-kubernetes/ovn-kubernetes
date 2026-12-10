@@ -4865,6 +4865,8 @@ func TestUpdates(t *testing.T) {
 		newObject         any
 		initialReconciles []string
 		expectedReconcile []string
+		// Node changes are scoped to the RAs they affect only without EVPN.
+		evpnDisabled bool
 	}{
 		{
 			name:              "reconciles all RAs when an FRRConfig gets created",
@@ -5031,6 +5033,20 @@ func TestUpdates(t *testing.T) {
 			expectedReconcile: []string{"ra1", "ra2", "ra3"},
 		},
 		{
+			name:              "without EVPN, reconciles only the RAs whose selection a Node label change affects",
+			oldObject:         &testNode{Name: "eip"},
+			newObject:         &testNode{Name: "eip", Labels: map[string]string{"select": "2"}},
+			expectedReconcile: []string{"ra2"},
+			evpnDisabled:      true,
+		},
+		{
+			name:              "without EVPN, reconciles only the RAs selecting a Node whose subnets change",
+			oldObject:         &testNode{Name: "eip"},
+			newObject:         &testNode{Name: "eip", SubnetsAnnotation: "subnets"},
+			expectedReconcile: []string{"ra1"},
+			evpnDisabled:      true,
+		},
+		{
 			name:              "reconciles all RAs on updated Node subnet annotation",
 			oldObject:         &testNode{Name: "eip"},
 			newObject:         &testNode{Name: "eip", SubnetsAnnotation: "subnets"},
@@ -5097,6 +5113,7 @@ func TestUpdates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			config.OVNKubernetesFeature.EnableEVPN = !tt.evpnDisabled
 			g := gomega.NewWithT(t)
 			gMaxLength := format.MaxLength
 			format.MaxLength = 0
