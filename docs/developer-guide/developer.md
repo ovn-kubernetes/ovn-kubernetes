@@ -63,6 +63,22 @@ OVS directly because another client's monitor may still show the old sandbox.
 Release the lock before waiting for OVN flow installation. Ordinary veth
 attachments do not use these locks.
 
+Local CNI DEL continues host cleanup when the container namespace cannot be
+opened. A missing path or an unmounted namespace file is treated as already
+gone; other open errors are returned after host cleanup so DEL can be retried.
+DPU-host device recovery still requires the namespace. If a secondary veth's
+container link is unavailable, DEL finds its OVS interface using the sandbox,
+container interface name, and base NAD name; ambiguous matches are left alone.
+When the original Pod is gone or replaced, the same identity recovers the
+original secondary VF netdev name without relying on the replacement Pod's
+attachment order.
+
+VF cleanup reads the Interface directly under the representor lock. The OVS
+monitor may still be missing its Port or Bridge, or the Port may refer to an
+older Interface UUID. DEL returns an error in those cases so a retry can use
+the updated topology. A port not attached to `br-int` is left untouched
+without retry because it may legitimately belong to another bridge.
+
 Periodic failed-ofport cleanup only removes same-named, single-interface pod
 ports on `br-int` with sandbox, pod UID, and logical interface ownership metadata.
 Bonds, administrator-owned ports, and ports on other bridges remain for their

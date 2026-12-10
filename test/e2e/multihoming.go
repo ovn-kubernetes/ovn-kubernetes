@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
+	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 
 	mnpapi "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/apis/k8s.cni.cncf.io/v1beta1"
 	mnpclient "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1beta1"
@@ -2731,6 +2733,106 @@ ip a add %[4]s/24 dev %[2]s
 				},
 			),
 		)
+
+		It("cleans up a secondary port when its container interface has been renamed", func() {
+			if isUnprivilegedMode() {
+				Skip("DEL runs in the CNI shim in unprivileged mode, so its logs are not in ovnkube-node")
+			}
+			ctx := context.Background()
+			netConfig := newNetworkAttachmentConfig(networkAttachmentConfigParams{
+				name: testNadName, namespace: f.Namespace.Name, topology: "layer2", cidr: secondaryFlatL2NetworkCIDR,
+			})
+			_, err := nadClient.NetworkAttachmentDefinitions(f.Namespace.Name).Create(ctx, generateNAD(netConfig, cs), metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+
+			pod = kickstartPod(cs, podConfiguration{
+				name: testPodName, namespace: f.Namespace.Name, isPrivileged: true,
+				attachments: []nadapi.NetworkSelectionElement{{Name: testNadName}, {Name: testNadName}},
+			})
+			ovnNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
+			nodePod, err := findOVNKubeNodePod(ctx, cs, ovnNamespace, pod.Spec.NodeName)
+			Expect(err).NotTo(HaveOccurred())
+			var restartCount int32
+			var foundContainer bool
+			for _, status := range nodePod.Status.ContainerStatuses {
+				if status.Name == getNodeContainerName() {
+					restartCount, foundContainer = status.RestartCount, true
+				}
+			}
+			Expect(foundContainer).To(BeTrue(), "node container status must be available")
+
+			findPort := func(ifName string) (string, error) {
+				out, stderr, err := ExecCommandInContainerWithFullOutput(f, ovnNamespace, nodePod.Name, getNodeContainerName(),
+					"ovs-vsctl", "--data=bare", "--no-headings", "--columns=name", "find", "interface",
+					"external_ids:iface-id-ver="+string(pod.UID), "external_ids:pod-if-name="+ifName)
+				if err != nil {
+					return "", fmt.Errorf("finding OVS interface for %s: %w: %s", ifName, err, stderr)
+				}
+				return strings.TrimSpace(out), nil
+			}
+			var targetPort, siblingPort string
+			Eventually(func() error {
+				var err error
+				targetPort, err = findPort("net2")
+				if err != nil {
+					return err
+				}
+				siblingPort, err = findPort("net1")
+				if err != nil {
+					return err
+				}
+				if targetPort == "" || siblingPort == "" || targetPort == siblingPort || strings.ContainsAny(targetPort+siblingPort, "\n\r") {
+					return fmt.Errorf("expected distinct OVS interfaces for net1 and net2, got %q and %q", siblingPort, targetPort)
+				}
+				return nil
+			}, time.Minute, time.Second).Should(Succeed())
+
+			// Renaming keeps the veth alive, so the failed-ofport sweeper cannot
+			// remove the OVS port before DEL looks up the missing interface name.
+			logStart := time.Now().Add(-time.Second)
+			_, err = e2ekubectl.RunKubectl(f.Namespace.Name, "exec", pod.Name, "--", "ip", "link", "set", "net2", "down")
+			Expect(err).NotTo(HaveOccurred())
+			_, err = e2ekubectl.RunKubectl(f.Namespace.Name, "exec", pod.Name, "--", "ip", "link", "set", "net2", "name", "net2x")
+			Expect(err).NotTo(HaveOccurred())
+			ofport, stderr, err := ExecCommandInContainerWithFullOutput(f, ovnNamespace, nodePod.Name, getNodeContainerName(),
+				"ovs-vsctl", "get", "interface", targetPort, "ofport")
+			Expect(err).NotTo(HaveOccurred(), "reading target ofport: %s", stderr)
+			ofportNumber, err := strconv.Atoi(strings.TrimSpace(ofport))
+			Expect(err).NotTo(HaveOccurred(), "target must have a valid ofport")
+			Expect(ofportNumber).To(BeNumerically(">", 0), "the failed-port sweeper must not select the target")
+			Expect(cs.CoreV1().Pods(f.Namespace.Name).Delete(ctx, pod.Name, metav1.DeleteOptions{})).To(Succeed())
+			Eventually(func() (string, error) {
+				out, stderr, err := ExecCommandInContainerWithFullOutput(f, ovnNamespace, nodePod.Name, getNodeContainerName(),
+					"ovs-vsctl", "--data=bare", "--no-headings", "--columns=name", "find", "interface", "name="+targetPort)
+				if err != nil {
+					return "", fmt.Errorf("finding target OVS interface: %w: %s", err, stderr)
+				}
+				return strings.TrimSpace(out), nil
+			}, 2*time.Minute, time.Second).Should(BeEmpty(), "DEL must remove the target OVS interface")
+
+			// A stale-pod sweep could also remove the port after pod deletion.
+			// Require the DEL error log and reject both sweepers' removal logs.
+			var logs string
+			Eventually(func() (string, error) {
+				return e2epod.GetPodLogsSince(ctx, cs, ovnNamespace, nodePod.Name, getNodeContainerName(), logStart)
+			}, time.Minute, time.Second).Should(WithTransform(func(s string) bool {
+				logs = s
+				return strings.Contains(s, fmt.Sprintf("failed to get container interface net2 for pod %s/%s", f.Namespace.Name, pod.Name))
+			}, BeTrue()), "the renamed interface must trigger the missing-link DEL path")
+			Expect(logs).NotTo(ContainSubstring("Found stale OVS Interface " + targetPort + " "))
+			Expect(logs).NotTo(ContainSubstring("Found failed pod port " + targetPort + ","))
+			currentNodePod, err := cs.CoreV1().Pods(ovnNamespace).Get(ctx, nodePod.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(currentNodePod.UID).To(Equal(nodePod.UID), "node logs must cover the entire test")
+			foundContainer = false
+			for _, status := range currentNodePod.Status.ContainerStatuses {
+				if status.Name == getNodeContainerName() {
+					foundContainer = true
+					Expect(status.RestartCount).To(Equal(restartCount), "node container must not restart while collecting logs")
+				}
+			}
+			Expect(foundContainer).To(BeTrue(), "node container status must remain available")
+		})
 	})
 })
 
