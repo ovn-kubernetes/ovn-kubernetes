@@ -15,9 +15,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 
 	api "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1"
+	peerfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1/apis/clientset/versioned/fake"
 )
 
 func TestHandoffRequiresCompleteProjection(t *testing.T) {
@@ -159,4 +161,43 @@ func TestEvictedLocalPodDeletion(t *testing.T) {
 			t.Fatalf("%s: send=%t, event=%s, total GETs=%d", tc.name, send, e.Type, gets)
 		}
 	}
+}
+
+func TestRelistAfterRejectingScheduledPeer(t *testing.T) {
+	ctx := t.Context()
+	local := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "launcher", Namespace: "games", UID: "current"}, Spec: corev1.PodSpec{NodeName: "local"}}
+	old := local.DeepCopy()
+	old.UID, old.Spec.NodeName = "old", "remote"
+	pods := fake.NewSimpleClientset(local).CoreV1().Pods(local.Namespace)
+	peers := peerfake.NewSimpleClientset(desiredPodPeer(old)).K8sV1alpha1().ICPodPeers(local.Namespace)
+	s := &source{node: "local", prototype: &corev1.PodList{}, core: listWatch(pods), peers: listWatch(peers), active: func(context.Context) bool { return true }}
+	check := func(want types.UID) {
+		t.Helper()
+		list, err := s.list(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		items := list.(*corev1.PodList).Items
+		if want == "" {
+			if len(items) != 0 {
+				t.Fatalf("stale peer returned by relist: %s", items[0].UID)
+			}
+		} else if len(items) != 1 || items[0].UID != want {
+			t.Fatalf("expected UID %q, got %v", want, items)
+		}
+	}
+	check(local.UID)
+	if err := pods.Delete(ctx, local.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+	replacement := old.DeepCopy()
+	replacement.UID = "replacement"
+	if _, err := pods.Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peers.Update(ctx, desiredPodPeer(replacement), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check(replacement.UID)
 }
