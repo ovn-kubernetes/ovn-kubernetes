@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1564,6 +1565,99 @@ func deleteCUDNsAndWait(ctx context.Context, client udnclientset.Interface, sele
 	})
 }
 
+// isolationRunCIDRs returns the subnets the networks of a run were given,
+// whatever their topology. They are what the run advertises, so they are also
+// what has to be gone from BGP before the allocation behind them is handed out
+// again.
+func isolationRunCIDRs(cudns ...*udnv1.ClusterUserDefinedNetwork) []string {
+	var cidrs []string
+	for _, cudn := range cudns {
+		if cudn == nil {
+			continue
+		}
+		if layer3 := cudn.Spec.Network.Layer3; layer3 != nil {
+			for _, subnet := range layer3.Subnets {
+				cidrs = append(cidrs, string(subnet.CIDR))
+			}
+		}
+		if layer2 := cudn.Spec.Network.Layer2; layer2 != nil {
+			for _, cidr := range layer2.Subnets {
+				cidrs = append(cidrs, string(cidr))
+			}
+		}
+	}
+	return cidrs
+}
+
+// waitForCIDRsWithdrawnFromMesh waits until no observer is left with a path for
+// any of the given subnets, or for anything inside them, in the BGP table
+// expectMeshPodRoutes reads.
+//
+// Deleting the networks does not cover this. The CUDN finalizer waits for the
+// network controller to stop, not for BGP to withdraw, and under managed
+// routing there is no RouteAdvertisements of this run whose disappearance could
+// stand in for that wait: the managed controller owns a single shared object
+// that other CUDNs keep using. Hand the subnets back while a prefix is still
+// advertised and the next run to be given them finds a stale path from this
+// run's origin node, which expectMeshPodRoutes accepts as its own origin having
+// been learned, and which real traffic follows to a node that no longer hosts
+// the pods.
+//
+// "longer-prefixes" covers both topologies: layer3 advertises a per node prefix
+// out of each subnet, layer2 advertises the subnet itself, and FRR reports the
+// exact match along with the more specific ones. Only this run's prefixes can
+// match, since the allocator hands each run disjoint subnets and this one is
+// still holding its own.
+func waitForCIDRsWithdrawnFromMesh(ctx context.Context, f *framework.Framework, observers []corev1.Node, cidrs []string) error {
+	if len(observers) == 0 || len(cidrs) == 0 {
+		return nil
+	}
+	var pending error
+	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, 2*time.Minute, true, func(context.Context) (bool, error) {
+		pending = nil
+		for _, observer := range observers {
+			for _, cidr := range cidrs {
+				family := "ipv4"
+				if utilnet.IsIPv6CIDRString(cidr) {
+					family = "ipv6"
+				}
+				out, err := execVtyshOnFRRK8s(f, observer.Name,
+					fmt.Sprintf("show bgp %s unicast %s longer-prefixes json", family, cidr))
+				if err != nil {
+					pending = fmt.Errorf("querying FRR on node %s for %s: %w", observer.Name, cidr, err)
+					return false, nil
+				}
+				// An empty table answers with an empty "routes" object on the
+				// FRR of an OpenShift cluster, but not every version prints
+				// anything at all, and an empty answer means the same thing.
+				if strings.TrimSpace(out) == "" {
+					continue
+				}
+				var table struct {
+					Routes map[string]json.RawMessage `json:"routes"`
+				}
+				if err := json.Unmarshal([]byte(out), &table); err != nil {
+					pending = fmt.Errorf("decoding FRR output on node %s for %s: %w, output: %s",
+						observer.Name, cidr, err, out)
+					return false, nil
+				}
+				if len(table.Routes) > 0 {
+					left := make([]string, 0, len(table.Routes))
+					for prefix := range table.Routes {
+						left = append(left, prefix)
+					}
+					slices.Sort(left)
+					pending = fmt.Errorf("node %s still has %s advertised to it: %s",
+						observer.Name, cidr, strings.Join(left, ", "))
+					return false, nil
+				}
+			}
+		}
+		return true, nil
+	})
+	return errors.Join(err, pending)
+}
+
 // allocateIsolationLayer3Subnets allocates the subnets of a layer3 network of
 // the BGP isolation setup. On multi subnet deployments it takes a second
 // allocation and narrows the first, so that the first subnet is too small for
@@ -2114,6 +2208,11 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 					releaseHostPort = nil
 				}
 
+				// Read off the templates rather than off cudnA and cudnB: the
+				// subnets have to outlive the networks, since what they were
+				// advertised as is checked once the networks are gone.
+				runCIDRs := isolationRunCIDRs(cudnATemplate, cudnBTemplate)
+
 				networksGone := true
 				udnClient, err := udnclientset.NewForConfig(f.ClientConfig())
 				if collect(err, "failed to build the UDN client") {
@@ -2137,10 +2236,22 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 					ra = nil
 				}
 
-				if networksGone && raGone {
+				// Objects being gone is not the same as the prefixes behind them
+				// being gone, so the last gate is the BGP tables themselves.
+				reusable := networksGone && raGone
+				if reusable {
+					var observers []corev1.Node
+					if nodes != nil {
+						observers = nodes.Items
+					}
+					reusable = collect(waitForCIDRsWithdrawnFromMesh(ctx, f, observers, runCIDRs),
+						"failed to wait for the subnets of this run to be withdrawn from BGP")
+				}
+
+				if reusable {
 					collect(allocCleanUp.run(), "failed to release the subnets of this run")
 				} else {
-					framework.Logf("Keeping the subnets of this run allocated: the networks using them, or the RouteAdvertisements advertising them, are still around")
+					framework.Logf("Keeping the subnets of this run allocated: the networks using them, the RouteAdvertisements advertising them, or their prefixes in BGP, are still around")
 				}
 
 				// Delete the namespaces manually since they were created outside
