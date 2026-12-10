@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	knet "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilnet "k8s.io/utils/net"
 
@@ -27,6 +28,7 @@ import (
 
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	observabilityconfig "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/observabilityconfig/v1alpha1"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
@@ -755,7 +757,7 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 		}
 		testNode := newNode(nodeName, "192.168.126.202/24")
 		testNode.Annotations["k8s.ovn.org/node-subnets"] = fmt.Sprintf("{\"default\":\"%s\"}", node1Subnet)
-		fakeOvn.startWithDBSetup(dbSetup,
+		objects := []runtime.Object{
 			&corev1.NamespaceList{
 				Items: namespaces,
 			},
@@ -770,7 +772,24 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 			&knet.NetworkPolicyList{
 				Items: networkPolicies,
 			},
-		)
+		}
+		if config.OVNKubernetesFeature.EnableObservability {
+			// Sampling is opt-in: without an ObservabilityConfig no ACL gets a
+			// Sample reference. Seed one enabling NetworkPolicy sampling.
+			objects = append(objects, &observabilityconfig.ObservabilityConfigList{
+				Items: []observabilityconfig.ObservabilityConfig{{
+					ObjectMeta: metav1.ObjectMeta{Name: "default"},
+					Spec: observabilityconfig.ObservabilitySpec{
+						CollectorID: 1,
+						Features: []observabilityconfig.FeatureConfig{{
+							Feature:     observabilityconfig.NetworkPolicy,
+							Probability: 100,
+						}},
+					},
+				}},
+			})
+		}
+		fakeOvn.startWithDBSetup(dbSetup, objects...)
 		for _, testPod := range pods {
 			testPod.populateLogicalSwitchCache(fakeOvn)
 		}
@@ -778,8 +797,17 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 			// The observability manager is what makes the controller attach Sample
 			// references to the ACLs it creates, see BaseNetworkController.GetSamplingConfig.
 			// It has to be set before the network policy handler runs.
-			fakeOvn.controller.observManager = observability.NewManager(fakeOvn.nbClient)
+			fakeOvn.controller.observManager = observability.NewManager(fakeOvn.nbClient, types.DefaultNetworkControllerName)
 			gomega.Expect(fakeOvn.controller.observManager.Init()).To(gomega.Succeed())
+			// The reconciler applies the seeded ObservabilityConfig, and re-applies
+			// the sampling config whenever it or the ACLs change.
+			fakeOvn.controller.observManager.StartWatching(fakeOvn.watcher.ObservabilityConfigInformer(), fakeOvn.watcher, nodeName, fakeOvn.stopChan)
+			// The seeded config applies asynchronously; wait for it so ACLs are sampled
+			// when written rather than by a later verification pass. Any namespace
+			// resolves: the config is cluster-wide.
+			gomega.Eventually(func() *libovsdbops.SamplingConfig {
+				return fakeOvn.controller.observManager.SamplingConfigForContext("", libovsdbops.NetworkPolicySample)
+			}, 5*time.Second).ShouldNot(gomega.BeNil())
 		}
 		var err error
 		if namespaces != nil {
