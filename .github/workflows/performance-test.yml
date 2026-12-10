@@ -335,6 +335,7 @@ jobs:
         sudo mv kube-burner /usr/local/bin/
 
     - name: "Run kube-burner ${{ matrix.perf-test }} workload"
+      id: kube-burner
       timeout-minutes: 120
       run: |
         kind get kubeconfig > kconfig
@@ -360,10 +361,18 @@ jobs:
           kube-burner init --config workloads/${workload}.yml -e metric-endpoint.yml --user-metadata perf-meta.yml
         fi
 
+    # A separate step so that a workload that fails or times out still leaves
+    # its metrics, profiles and log for the uploads below.
+    - name: Collect performance test data
+      if: always() && steps.kube-burner.outcome != 'skipped'
+      run: |
+        cd contrib/perf
         mkdir -p /tmp/${{ matrix.perf-test }}/pprof-data
         mkdir -p /tmp/${{ matrix.perf-test }}/perf
-        cp -r pprof-data/* /tmp/${{ matrix.perf-test }}/pprof-data
         cp -r * /tmp/${{ matrix.perf-test }}/perf
+        if [ -d pprof-data ]; then
+          cp -r pprof-data/. /tmp/${{ matrix.perf-test }}/pprof-data
+        fi
 
     - name: Generate performance report
       if: >-
@@ -430,7 +439,7 @@ jobs:
 
     - name: Upload performance test data
       if: >-
-        contains(fromJSON('[
+        always() && contains(fromJSON('[
           "kubelet-density-cni",
           "udn-density-l2-pods",
           "dynamic_udn-density-l2-pods",
