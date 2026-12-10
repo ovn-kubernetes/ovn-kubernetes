@@ -5,11 +5,8 @@ package util
 
 import (
 	mnpapi "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/apis/k8s.cni.cncf.io/v1beta1"
-	mnpfake "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/client/clientset/versioned/fake"
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
-	nadfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
 	frrapi "github.com/metallb/frr-k8s/api/v1beta1"
-	frrfake "github.com/metallb/frr-k8s/pkg/client/clientset/versioned/fake"
 	ocpcloudnetworkapi "github.com/openshift/api/cloudnetwork/v1"
 	ocpnetworkapiv1alpha1 "github.com/openshift/api/network/v1alpha1"
 	cloudservicefake "github.com/openshift/client-go/cloudnetwork/clientset/versioned/fake"
@@ -22,7 +19,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	anpapi "sigs.k8s.io/network-policy-api/apis/v1alpha1"
-	anpfake "sigs.k8s.io/network-policy-api/pkg/client/clientset/versioned/fake"
 
 	adminpolicybasedrouteapi "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/adminpolicybasedroute/v1"
 	adminpolicybasedroutefake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/adminpolicybasedroute/v1/apis/clientset/versioned/fake"
@@ -46,6 +42,10 @@ import (
 	udnfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/clientset/versioned/fake"
 	vtepv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1"
 	vtepfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1/apis/clientset/versioned/fake"
+	frrfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/frr-k8s/v1beta1/apis/clientset/versioned/fake"
+	mnpfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/multi-networkpolicy/v1beta1/apis/clientset/versioned/fake"
+	nadfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/clientset/versioned/fake"
+	anpfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-policy-api/v1alpha1/apis/clientset/versioned/fake"
 )
 
 func GetOVNClientset(objects ...runtime.Object) *OVNClientset {

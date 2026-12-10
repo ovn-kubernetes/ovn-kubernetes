@@ -6,7 +6,7 @@
 package mocks
 
 import (
-	k8s_cni_cncf_iov1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/listers/k8s.cni.cncf.io/v1"
+	k8s_cni_cncf_iov1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-attachment-definition-client/v1/apis/listers/k8s.cni.cncf.io/v1"
 	mock "github.com/stretchr/testify/mock"
 	cache "k8s.io/client-go/tools/cache"
 )

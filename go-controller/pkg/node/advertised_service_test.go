@@ -12,7 +12,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"sigs.k8s.io/knftables"
 
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
@@ -87,16 +86,6 @@ func TestAdvertisedServiceRoutingTransitions(t *testing.T) {
 // TestExistingServiceRefreshesAdvertisementMarks exercises the retry add path
 // after an advertisement change without changing Service or EndpointSlice fields.
 func TestExistingServiceRefreshesAdvertisementMarks(t *testing.T) {
-	// Third-party fake clients cannot serve WatchList bookmarks.
-	previousWatchList := utilfeature.DefaultFeatureGate.Enabled("WatchListClient")
-	if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{"WatchListClient": false}); err != nil {
-		t.Fatalf("failed to disable WatchListClient feature gate: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := utilfeature.DefaultMutableFeatureGate.SetFromMap(map[string]bool{"WatchListClient": previousWatchList}); err != nil {
-			t.Errorf("failed to restore WatchListClient feature gate: %v", err)
-		}
-	})
 	g := gomega.NewWithT(t)
 	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "reset test configuration")
 	t.Cleanup(func() { g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "reset test configuration") })
