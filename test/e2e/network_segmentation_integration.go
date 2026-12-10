@@ -45,7 +45,9 @@ var _ = Describe("Network Segmentation: integration", feature.NetworkSegmentatio
 		Expect(err).NotTo(HaveOccurred())
 	})
 
-	It("should recover ovnkube pods after restart with primary and secondary UDN resources", func(ctx SpecContext) {
+	// This spec restarts every ovnkube pod which is disruptive.
+	// Give it Serial label so it runs alone.
+	It("should recover ovnkube pods after restart with primary and secondary UDN resources", Serial, func(ctx SpecContext) {
 		const (
 			primaryUDNName     = "primary-udn"
 			secondaryUDNName   = "secondary-udn"

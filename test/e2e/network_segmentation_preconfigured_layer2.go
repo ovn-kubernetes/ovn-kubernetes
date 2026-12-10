@@ -87,7 +87,7 @@ var _ = Describe("Network Segmentation: Preconfigured Layer2 UDN", feature.Netwo
 				for _, gw := range podAnno.Gateways {
 					podGatewayIPs = append(podGatewayIPs, gw.String())
 				}
-				expectedGatewayIPs := filterIPs(f.ClientSet, config.expectedGatewayIPs...)
+				expectedGatewayIPs := filterIPs(f.ClientSet, rewriteCIDRStrings(f.ClientSet, config.expectedGatewayIPs)...)
 				Expect(podGatewayIPs).To(ContainElements(expectedGatewayIPs), "Gateway IPs should be found in pod routes")
 			}
 
@@ -296,7 +296,7 @@ var _ = Describe("Network Segmentation: Preconfigured Layer2 UDN", feature.Netwo
 
 		DescribeTable("should fail when creating second pod with duplicate static IP",
 			func(ctx SpecContext, config duplicateIPTestConfig) {
-				podIPs := filterCIDRs(f.ClientSet, config.podIP)
+				podIPs := filterCIDRs(f.ClientSet, rewriteSharedUDNSubnets(f.ClientSet, config.podIP))
 
 				if len(podIPs) == 0 {
 					Skip("IP family not supported in this environment")

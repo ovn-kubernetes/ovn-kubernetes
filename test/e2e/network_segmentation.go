@@ -2336,7 +2336,8 @@ spec:
 		}, 5*time.Second, time.Second).Should(Succeed())
 	})
 
-	Context("pod2Egress on a user defined primary network", func() {
+	// The helper container name is fixed, so the test cannot be run in parallel.
+	Context("pod2Egress on a user defined primary network", Serial, func() {
 		const (
 			externalContainerName = "ovn-k-egress-test-helper"
 		)
@@ -2619,6 +2620,8 @@ spec:
 	Context("Sync", func() {
 		DescribeTable(
 			"perform east/west traffic between nodes following OVN Kube node pod restart",
+			// Restarting ovnkube-node is visible to every other spec.
+			Serial,
 			func(ctx SpecContext,
 				netConfig networkAttachmentConfigParams,
 				clientPodConfig podConfiguration,
@@ -2719,7 +2722,11 @@ spec:
 		)
 	})
 
-	It("should set NO_FLOOD on CUDN patch ports, direct node-IP ARP to default GR (p12 flow), and fan out external GARP to all GRs (p11 flow)", func(ctx SpecContext) {
+	// This spec sends ARP and neighbor advertisements that the bridge copies to
+	// every UDN gateway router, then checks the cluster-wide MAC_Binding table.
+	// A network created by another spec adds its own row to the MAC_Binding table,
+	// so this spec must run alone. Give it Serial label.
+	It("should set NO_FLOOD on CUDN patch ports, direct node-IP ARP to default GR (p12 flow), and fan out external GARP to all GRs (p11 flow)", Serial, func(ctx SpecContext) {
 		if deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.UDNARPNDPFloodDisabled) {
 			Skip("requires to run without --disable-udn-arp-ndp-flood (DISABLE_UDN_ARP_NDP_FLOOD=false)")
 		}

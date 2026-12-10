@@ -16,6 +16,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 
@@ -39,7 +40,7 @@ var _ = Describe("Network Segmentation: Default network multus annotation", feat
 		if !isPreConfiguredUdnAddressesEnabled() {
 			Skip("ENABLE_PRE_CONF_UDN_ADDR not configured")
 		}
-		tc.ips = filterCIDRs(f.ClientSet, tc.ips...)
+		tc.ips = filterCIDRs(f.ClientSet, rewriteCIDRStrings(f.ClientSet, tc.ips)...)
 		namespace, err := f.CreateNamespace(context.TODO(), f.BaseName, map[string]string{
 			"e2e-framework":           f.BaseName,
 			RequiredUDNNamespaceLabel: "",
@@ -61,7 +62,7 @@ var _ = Describe("Network Segmentation: Default network multus annotation", feat
 				Topology: udnv1.NetworkTopologyLayer2,
 				Layer2: &udnv1.Layer2Config{
 					Role:    udnv1.NetworkRolePrimary,
-					Subnets: filterDualStackCIDRs(f.ClientSet, []udnv1.CIDR{"103.0.0.0/16", "2014:100:200::0/60"}),
+					Subnets: filterDualStackCIDRs(f.ClientSet, rewriteUDNCIDRs(f.ClientSet, "103.0.0.0/16", "2014:100:200::0/60")),
 					IPAM:    &udnv1.IPAMConfig{Mode: udnv1.IPAMEnabled, Lifecycle: tc.lifecycle},
 				},
 			},
@@ -166,11 +167,8 @@ var _ = Describe("Network Segmentation: Default network multus annotation", feat
 				Spec: udnv1.UserDefinedNetworkSpec{
 					Topology: udnv1.NetworkTopologyLayer2,
 					Layer2: &udnv1.Layer2Config{
-						Role: udnv1.NetworkRolePrimary,
-						Subnets: filterDualStackCIDRs(f.ClientSet, []udnv1.CIDR{
-							"103.0.0.0/16",
-							"2014:100:200::0/60",
-						}),
+						Role:    udnv1.NetworkRolePrimary,
+						Subnets: filterDualStackCIDRs(f.ClientSet, rewriteUDNCIDRs(f.ClientSet, "103.0.0.0/16", "2014:100:200::0/60")),
 					},
 				},
 			}
@@ -185,7 +183,7 @@ var _ = Describe("Network Segmentation: Default network multus annotation", feat
 			nse := []nadapi.NetworkSelectionElement{{
 				Name:       "default",
 				Namespace:  "ovn-kubernetes",
-				IPRequest:  filterCIDRs(f.ClientSet, "103.0.0.3/16", "2014:100:200::3/60"),
+				IPRequest:  filterCIDRs(f.ClientSet, rewriteCIDRStrings(f.ClientSet, []string{"103.0.0.3/16", "2014:100:200::3/60"})...),
 				MacRequest: "02:A1:B2:C3:D4:E5",
 			}}
 			marshalledNSE, err := json.Marshal(nse)
@@ -229,3 +227,14 @@ var _ = Describe("Network Segmentation: Default network multus annotation", feat
 		})
 	})
 })
+
+// rewriteUDNCIDRs maps the shared primary UDN addresses onto this spec's block
+// and keeps the CRD element type filterDualStackCIDRs expects.
+func rewriteUDNCIDRs(cs clientset.Interface, cidrs ...string) udnv1.DualStackCIDRs {
+	rewritten := rewriteCIDRStrings(cs, cidrs)
+	out := make(udnv1.DualStackCIDRs, len(rewritten))
+	for i, cidr := range rewritten {
+		out[i] = udnv1.CIDR(cidr)
+	}
+	return out
+}
