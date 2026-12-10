@@ -1741,6 +1741,45 @@ spec:
 		}))
 	})
 
+	It("when a primary Layer2 subnet has no room for the gateway and management addresses, UserDefinedNetwork status should report not-ready", func() {
+		const (
+			udnName     = "small-subnet-net"
+			smallV4CIDR = "10.20.30.0/31"
+			smallV6CIDR = "2014:100:200::/127"
+		)
+		// Subnets are checked in order, the first one the cluster supports is reported.
+		rejectedCIDR := smallV4CIDR
+		if !isIPv4Supported(cs) {
+			rejectedCIDR = smallV6CIDR
+		}
+
+		By("create primary Layer2 UserDefinedNetwork with subnets that hold a single usable address")
+		udnManifest := generateUserDefinedNetworkManifest(&networkAttachmentConfigParams{
+			name:     udnName,
+			topology: "layer2",
+			role:     "primary",
+			cidr:     joinStrings(smallV4CIDR, smallV6CIDR),
+		}, cs)
+		cleanup, err := createManifest(f.Namespace.Name, udnManifest)
+		DeferCleanup(cleanup)
+		Expect(err).NotTo(HaveOccurred(), "should create UserDefinedNetwork %q", udnName)
+
+		By("check status NetworkCreated reports the rejected subnet")
+		Eventually(func(g Gomega) []metav1.Condition {
+			conditionsJSON, err := e2ekubectl.RunKubectl(f.Namespace.Name, "get", "userdefinednetwork", udnName, "-o", "jsonpath={.status.conditions}")
+			g.Expect(err).NotTo(HaveOccurred(), "should get the conditions of UserDefinedNetwork %q", udnName)
+			var actualConditions []metav1.Condition
+			g.Expect(json.Unmarshal([]byte(conditionsJSON), &actualConditions)).To(Succeed(),
+				"should parse the conditions of UserDefinedNetwork %q", udnName)
+			return actualConditions
+		}, 5*time.Second, 1*time.Second).Should(ConsistOf(And(
+			HaveField("Type", "NetworkCreated"),
+			HaveField("Status", metav1.ConditionFalse),
+			HaveField("Reason", "SyncError"),
+			HaveField("Message", ContainSubstring("subnet %s has no room for the gateway and management addresses", rejectedCIDR)),
+		)), "UserDefinedNetwork %q should report NetworkCreated=false", udnName)
+	})
+
 	DescribeTable("should manage annotations present when a network is created", func(ctx SpecContext, clusterScoped bool) {
 		name := randomNetworkMetaName()
 		networkSpec := map[string]any{
