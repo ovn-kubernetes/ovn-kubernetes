@@ -100,6 +100,9 @@ const (
 	nftablesUDNMarkExternalIPsV6Map = "udn-mark-external-ips-v6"
 )
 
+// udnServiceMarkLock serializes updates to the UDN service maps with mark-chain deletion.
+var udnServiceMarkLock sync.Mutex
+
 // configureUDNServicesNFTables configures the nftables chains, rules, and verdict maps
 // that are used to set packet marks on externally exposed UDN services
 func configureUDNServicesNFTables() error {
@@ -815,6 +818,11 @@ func addServiceRules(service *corev1.Service, netInfo util.NetInfo, localEndpoin
 	var err error
 	var errors []error
 	var activeNetwork *bridgeconfig.BridgeUDNConfiguration
+	udnMarkLockHeld := npw != nil && !npw.dpuMode && netInfo.IsPrimaryNetwork()
+	if udnMarkLockHeld {
+		udnServiceMarkLock.Lock()
+		defer udnServiceMarkLock.Unlock()
+	}
 	if npw != nil {
 		if err = npw.updateServiceFlowCache(service, netInfo, true, svcHasLocalHostNetEndPnt, localEndpoints); err != nil {
 			errors = append(errors, err)
@@ -830,7 +838,11 @@ func addServiceRules(service *corev1.Service, netInfo util.NetInfo, localEndpoin
 		// add nftables rules only in full mode
 		nftObjs := getGatewayNFTRules(service, localEndpoints, svcHasLocalHostNetEndPnt)
 		if activeNetwork != nil {
-			if err := reconcileUDNServiceMarkRules(service, netInfo, npw.nodeIPManager.nodeName, activeNetwork); err != nil {
+			reconcileRules := reconcileUDNServiceMarkRules
+			if udnMarkLockHeld {
+				reconcileRules = reconcileUDNServiceMarkRulesLocked
+			}
+			if err := reconcileRules(service, netInfo, npw.nodeIPManager.nodeName, activeNetwork); err != nil {
 				errors = append(errors, err)
 			}
 		}
@@ -892,9 +904,16 @@ func delServiceRules(service *corev1.Service, localEndpoints util.PortToLBEndpoi
 			nftObjs = append(nftObjs, getUDNNFTRules(service, nil)...)
 		}
 		if len(nftObjs) > 0 {
-			if err := nodenft.DeleteObjects(nftObjs); err != nil {
+			if util.IsNetworkSegmentationSupportEnabled() {
+				udnServiceMarkLock.Lock()
+			}
+			deleteErr := nodenft.DeleteObjects(nftObjs)
+			if util.IsNetworkSegmentationSupportEnabled() {
+				udnServiceMarkLock.Unlock()
+			}
+			if deleteErr != nil {
 				err = fmt.Errorf("failed to delete nftables rules for service %s/%s: %w",
-					service.Namespace, service.Name, err)
+					service.Namespace, service.Name, deleteErr)
 				errors = append(errors, err)
 			}
 		}
@@ -980,11 +999,15 @@ func (npw *nodePortWatcher) AddService(service *corev1.Service) error {
 		// Retry adds also represent network advertisement changes. Refresh the
 		// service marks even when the service and endpoints are unchanged.
 		if !npw.dpuMode && netInfo.IsPrimaryNetwork() {
-			netConfig := npw.ofm.getActiveNetwork(netInfo)
-			if netConfig == nil {
-				return fmt.Errorf("missing bridge configuration for network %s", netInfo.GetNetworkName())
-			}
-			if err := reconcileUDNServiceMarkRules(service, netInfo, npw.nodeIPManager.nodeName, netConfig); err != nil {
+			if err := func() error {
+				udnServiceMarkLock.Lock()
+				defer udnServiceMarkLock.Unlock()
+				netConfig := npw.ofm.getActiveNetwork(netInfo)
+				if netConfig == nil {
+					return fmt.Errorf("missing bridge configuration for network %s", netInfo.GetNetworkName())
+				}
+				return reconcileUDNServiceMarkRulesLocked(service, netInfo, npw.nodeIPManager.nodeName, netConfig)
+			}(); err != nil {
 				return err
 			}
 		}
@@ -1263,6 +1286,10 @@ func (npw *nodePortWatcher) SyncServices(services []interface{}) error {
 	var err error
 	var errors []error
 	var keepNFTObjects, nftContainers []knftables.Object
+	if !npw.dpuMode && util.IsNetworkSegmentationSupportEnabled() {
+		udnServiceMarkLock.Lock()
+		defer udnServiceMarkLock.Unlock()
+	}
 	for _, serviceInterface := range services {
 		name := ktypes.NamespacedName{Namespace: serviceInterface.(*corev1.Service).Namespace, Name: serviceInterface.(*corev1.Service).Name}
 
