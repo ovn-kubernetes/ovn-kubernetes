@@ -67,7 +67,6 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 		instance       *ConfigDurationRecorder
 		wf             *factory.WatchFactory
 		nbClient       client.Client
-		cleanup        *libovsdbtest.Context
 		stop           chan struct{}
 		testNamespaceA = "testnamespacea"
 		testPodNameA   = "testpoda"
@@ -92,18 +91,16 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 		var err error
 		wf, err = factory.NewOVNKubeControllerWatchFactory(fakeClient.GetOVNKubeControllerClientset(), "test-node")
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		ginkgo.DeferCleanup(wf.Shutdown)
 		err = wf.Start()
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		stop = make(chan struct{})
+		ginkgo.DeferCleanup(func() { close(stop) })
+		var cleanup *libovsdbtest.Context
 		_, nbClient, cleanup = setupOvn(libovsdbtest.TestSetup{
 			NBData: []libovsdbtest.TestData{&nbdb.NBGlobal{UUID: "cd-op-uuid"}}})
-	})
-
-	ginkgo.AfterEach(func() {
-		cleanup.Cleanup()
-		close(stop)
-		wf.Stop()
+		ginkgo.DeferCleanup(cleanup.Cleanup)
 	})
 
 	ginkgo.Context("Runtime", func() {
@@ -145,7 +142,7 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 			endTimestamp := instance.End("pod", testNamespaceA, testPodNameA)
 			endOVNTimestamp := startOVNTimestamp.Add(10 * time.Second)
 			setHvCfg(nbClient, 1, endOVNTimestamp)
-			delta := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + startTimestamp.Sub(endTimestamp).Seconds()
+			delta := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + endTimestamp.Sub(startTimestamp).Seconds()
 			var histoValue float64
 			gomega.Eventually(func() bool {
 				select {
@@ -176,7 +173,7 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 			endTimestamp := instance.End("pod", testNamespaceA, testPodNameA)
 			endOVNTimestamp := startOVNTimestamp.Add(10 * time.Second)
 			setHvCfg(nbClient, 1, endOVNTimestamp)
-			deltaFirstObj := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + startTimestamp.Sub(endTimestamp).Seconds()
+			deltaFirstObj := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + endTimestamp.Sub(startTimestamp).Seconds()
 			// recording 2 with different obj
 			startTimestamp, ok = instance.Start("networkpolicy", testNamespaceB, testPodNameB)
 			gomega.Expect(ok).To(gomega.BeTrue())
@@ -188,9 +185,11 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			txOkCallback()
 			endTimestamp = instance.End("networkpolicy", testNamespaceB, testPodNameB)
-			endOVNTimestamp = startOVNTimestamp.Add(10 * time.Second)
+			// The recorder ignores an hv_cfg update that carries the timestamp of the
+			// previous one, and both recordings can start within the same millisecond.
+			endOVNTimestamp = startOVNTimestamp.Add(11 * time.Second)
 			setHvCfg(nbClient, 2, endOVNTimestamp)
-			deltaSecondObj := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + startTimestamp.Sub(endTimestamp).Seconds()
+			deltaSecondObj := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + endTimestamp.Sub(startTimestamp).Seconds()
 			var histoValue float64
 			gomega.Eventually(func() bool {
 				if len(histoMock.GetCh()) != 2 {
