@@ -199,3 +199,37 @@ func TestParseOfport(t *testing.T) {
 		})
 	}
 }
+
+func TestParsePort(t *testing.T) {
+	valid := map[string]string{
+		"1":     "1",
+		"80":    "80",
+		"0080":  "80",
+		"65535": "65535",
+	}
+	for in, want := range valid {
+		t.Run(in, func(t *testing.T) {
+			got, err := parsePort(in)
+			if err != nil {
+				t.Fatalf("parsePort(%q) returned an unexpected error: %v", in, err)
+			}
+			if got != want {
+				t.Errorf("parsePort(%q) = %q, want %q", in, got, want)
+			}
+		})
+	}
+
+	invalid := malformedCases("80")
+	invalid["zero"] = "0"
+	invalid["negative"] = "-1"
+	invalid["above 16 bits"] = "65536"
+	invalid["service name"] = "http"
+	invalid["trace expression"] = "80 || tcp.dst==443"
+	for name, in := range invalid {
+		t.Run(name, func(t *testing.T) {
+			if got, err := parsePort(in); err == nil {
+				t.Errorf("parsePort(%q) = %q, want an error", in, got)
+			}
+		})
+	}
+}

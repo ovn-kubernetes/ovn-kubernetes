@@ -189,6 +189,15 @@ func parseOfport(ofport string) (string, error) {
 	return strconv.FormatInt(port, 10), nil
 }
 
+// parsePort returns the canonical form of a TCP or UDP port number.
+func parsePort(port string) (string, error) {
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || number == 0 {
+		return "", fmt.Errorf("%q is not a port number between 1 and %d", port, math.MaxUint16)
+	}
+	return strconv.FormatUint(number, 10), nil
+}
+
 // shellSafeArgRegexp matches the arguments that a shell reads as they are.
 var shellSafeArgRegexp = regexp.MustCompile(`^[A-Za-z0-9_./:=@%+,-]+$`)
 
@@ -1195,7 +1204,7 @@ func main() {
 	dstPodName := flag.String("dst", "", "dest: destination pod name")
 	dstSvcName := flag.String("service", "", "service: destination service name")
 	dstIP := flag.String("dst-ip", "", "destination IP address (meant for tests to external targets)")
-	dstPort := flag.String("dst-port", "80", "dst-port: destination port")
+	dstPort := flag.String("dst-port", "80", "dst-port: destination port, from 1 to 65535")
 	tcp := flag.Bool("tcp", false, "use tcp transport protocol")
 	udp := flag.Bool("udp", false, "use udp transport protocol")
 	addressFamily := flag.String("addr-family", ip4, "Address family (ip4 or ip6) to be used for tracing")
@@ -1289,6 +1298,9 @@ func main() {
 	}
 	if targetOptions != 1 {
 		klog.Exitf("Usage: exactly one of -dst, -service or -dst-ip must be set")
+	}
+	if *dstPort, err = parsePort(*dstPort); err != nil {
+		klog.Exitf("Usage: cannot parse port provided in -dst-port: %v", err)
 	}
 
 	// Show some information about the nodes in this cluster - only if log level 5 or higher.

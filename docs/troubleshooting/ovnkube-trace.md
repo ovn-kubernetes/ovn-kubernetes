@@ -18,7 +18,7 @@ Usage of /tmp/go-build1564673416/b001/exe/ovnkube-trace:
   -dst-namespace string
     	k8s namespace of dest pod (default "default")
   -dst-port string
-    	dst-port: destination port (default "80")
+    	dst-port: destination port, from 1 to 65535 (default "80")
   -dump-udn-vrf-table-ids
     	Dump the VRF table ID per node for all the user defined networks
   -kubeconfig string
