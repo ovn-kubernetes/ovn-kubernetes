@@ -359,8 +359,10 @@ func (cr *ConfigDurationRecorder) AddOVN(nbClient libovsdbclient.Client, kind, n
 		cr.measurementsMu.Lock()
 		m, ok = cr.measurements[kindNamespaceName]
 		if !ok {
-			klog.Errorf("Config duration recorder: expected a measurement entry. Call Start before AddOVN"+
-				" for %s", kindNamespaceName)
+			// The measurement existed when AddOVN was called. It expired or its OVN
+			// measurements were dropped while the transaction was in flight.
+			klog.V(5).Infof("Config duration recorder: measurement for %s is gone, not adding OVN measurement",
+				kindNamespaceName)
 			cr.measurementsMu.Unlock()
 			return
 		}
