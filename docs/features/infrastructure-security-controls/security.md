@@ -60,6 +60,39 @@ value, which is enabled by default. See
 [Manually created NetworkAttachmentDefinitions](../user-defined-networks/user-defined-networks.md#manually-created-networkattachmentdefinitions)
 for the rules and limitations.
 
+## Controller-owned node annotations
+
+An admission policy unconditionally protects these controller-owned node
+annotations, permitting only `ovnkube-cluster-manager` to add, change, or
+remove them:
+
+- `k8s.ovn.org/node-subnets`: pod subnet allocations.
+- `k8s.ovn.org/node-id`: node IDs used to derive network resources.
+- `k8s.ovn.org/node-transit-switch-port-ifaddr`: transit switch port addresses
+  that other zones use to reach the node.
+- `k8s.ovn.org/network-ids`: per-network IDs, from which the ID of a network is
+  recovered when its NetworkAttachmentDefinition carries none.
+- `k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids`: per-network
+  router port tunnel IDs.
+
+When hybrid overlay is enabled, the policy also protects
+`k8s.ovn.org/hybrid-overlay-node-subnet`, allowing the cluster manager plus
+configured `global.hybridOverlaySubnetWriters`. Other controller-owned
+annotations are outside this policy's scope.
+
+This protection covers node creation and updates through both `nodes` and
+`nodes/status`, and does not depend on the optional NodeIdentity service.
+The webhook's `--extra-allowed-user` setting does not grant permission to
+change these annotations. Custom deployments must include the admission policy
+and its binding. Existing annotation values are not revalidated when unchanged;
+allocation validation and recovery are handled separately by controllers.
+
+Recreating a Node from saved YAML containing protected OVN annotations may be
+rejected by admission. Before creating the Node, omit controller-owned OVN
+annotations, including those listed above, and let the controllers regenerate
+them. When NodeIdentity is enabled, its webhook also restricts other OVN node
+annotations; normally omit those from the saved YAML as well.
+
 ## Per-node security
 
 [Node identity](node-identity.md) gives each `ovnkube-node` a distinct client
