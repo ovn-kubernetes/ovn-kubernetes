@@ -90,3 +90,12 @@ seconds. Watch bytes sum the API server's encoded event sizes for Nodes, Pods,
 ICNodePeers, and ICPodPeers across all clients. These bytes exclude TLS and
 TCP overhead. Separate counters measure the response bytes actually read by
 the simulated workers. Job boundaries are interpolated between counter samples.
+
+
+For a single launch wave, use `OVN-Watch-Fanout: burst:600`. The benchmark
+prepares the same 750 L2 namespaces, networks, services, and policies before the
+timed job. That job requests two replicas of both the client and the server in
+each namespace, with churn disabled. CI verifies 3,000 distinct Pod creations
+and 3,000 Ready Pods in one inventory. The summary includes the creation span,
+one- and ten-second API-server CPU peaks from the process CPU counter on the
+kind host, total watch bytes, and peak watch throughput over a sampled interval.

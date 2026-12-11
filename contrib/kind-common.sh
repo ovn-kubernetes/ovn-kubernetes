@@ -2324,6 +2324,7 @@ create_kind_cluster() {
   net_cidr="${KIND_CIDR}" \
   svc_cidr=${SVC_CIDR} \
   dns_domain=${KIND_DNS_DOMAIN} \
+  kind_max_pods=${KIND_MAX_PODS:-} \
   ovn_num_worker=${KIND_NUM_WORKER} \
   kind_num_infra=${KIND_NUM_INFRA} \
   cluster_log_level=${KIND_CLUSTER_LOGLEVEL:-4} \

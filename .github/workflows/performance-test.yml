@@ -66,6 +66,8 @@ jobs:
       # unique name to store artifacts.
       PERF_ARTIFACT_KEY: "${{ matrix.artifact || matrix.perf-test }}"
       KIND_ENABLE_OPTIMIZED_WATCHES: "${{ matrix.peer-mode || 'true' }}"
+      WATCH_PROFILE: "${{ matrix.watch-profile }}"
+      KIND_MAX_PODS: "${{ matrix.watch-profile == 'burst' && '220' || '' }}"
       WATCH_TARGET: "${{ matrix.workers-total }}"
       OVN_MULTICAST_ENABLE:  "${{ matrix.target == 'control-plane' || matrix.target == 'control-plane-helm' || matrix.target == 'network-segmentation' || matrix.target == 'bgp' || matrix.target == 'bgp-loose-isolation' }}"
       OVN_EMPTY_LB_EVENTS: "${{ matrix.target == 'control-plane' || matrix.target == 'control-plane-helm' || matrix.target == 'bgp' || matrix.target == 'bgp-loose-isolation' }}"
@@ -357,6 +359,12 @@ jobs:
           kubectl -n ovn-kubernetes create token fanout-reader --duration=2h > "$token"
           kubectl -n ovn-kubernetes get pods -l app=ovnkube-node -o json |
             jq -cS '[.items[] | [.metadata.uid, (.status.containerStatuses[] | select(.name=="ovnkube-controller").restartCount)]] | sort' > /tmp/fanout-worker-start.json
+          if [[ "$WATCH_PROFILE" == burst ]]; then
+            pid=$(docker top "$KIND_CLUSTER_NAME-control-plane" -eo pid,comm | awk '$2 == "kube-apiserver" {print $1}')
+            python3 watch-fanout/sample_cpu.py "$pid" > fanout-cpu.jsonl &
+            sampler=$!
+            trap 'kill "$sampler" 2>/dev/null || true; rm -f "$token"' EXIT
+          fi
           /tmp/watch-fanout -real "$real" -target "$WATCH_TARGET" -peers="$KIND_ENABLE_OPTIMIZED_WATCHES" \
             -worker-token-file "$token" -out fanout.jsonl -- "${command[@]}"
         else
@@ -376,6 +384,12 @@ jobs:
           jq -cS '[.items[] | [.metadata.uid, (.status.containerStatuses[] | select(.name=="ovnkube-controller").restartCount)]] | sort' |
           diff /tmp/fanout-worker-start.json -
         cd contrib/perf
+        if [[ "$WATCH_PROFILE" == burst ]]; then
+          kubectl get pods -A -l 'app in (client,nginx)' -o json |
+            jq '[.items[] | select(.metadata.namespace | test("^udn-density-l2-pods-netpol-[0-9]+$"))] |
+              {total: length, ready: ([.[] | select(.metadata.deletionTimestamp == null and
+               .status.phase == "Running" and any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length)}' > fanout-inventory.json
+        fi
         python3 watch-fanout/summarize.py . | tee fanout-summary.json
 
     - name: Upload watch counters

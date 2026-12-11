@@ -11,6 +11,8 @@ def workloads(requested):
     standard = json.loads(path.read_text())
     if not requested:
         return standard
+    burst = requested.startswith("burst:")
+    requested = requested.removeprefix("burst:")
     counts = [int(value) for value in requested.split(",")]
     if not 1 <= len(counts) <= 4 or len(set(counts)) != len(counts):
         raise ValueError("Specify one to four distinct worker totals")
@@ -24,7 +26,8 @@ def workloads(requested):
                 **template,
                 "workers-total": count,
                 "peer-mode": mode,
-                "artifact": f"fanout-{count}-peers-{mode}",
+                "artifact": f"fanout-{'burst-' if burst else ''}{count}-peers-{mode}",
+                **({"watch-profile": "burst"} if burst else {}),
             })
     return rows
 
