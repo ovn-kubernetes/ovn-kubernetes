@@ -32,6 +32,23 @@ forget to update the `OVN_SCHEMA_VERSION` in our `Makefile` which is used to dow
 If that version seems to be outdated, probably best to update that as well and re-generate the schema
 bindings.
 
+## Looking up individual MAC bindings
+
+When `config.Gateway.DisableUDNARPNDPFlood` is true, the NB `Static_MAC_Binding`
+and SB `MAC_Binding` tables carry a nonunique `logical_port` client index
+alongside the schema's unique `(logical_port, ip)` index. A port-only
+`Where(model).List()` uses that client index deliberately to
+list every binding on a port, but `Where(model)` also falls back to it when a
+complete `(logical_port, ip)` key matches nothing, selecting unrelated bindings
+on the port.
+
+Resolve a single binding with `Get()`, which consults only the UUID and schema
+indexes, then build the update or delete from a model holding just the resolved
+UUID; `getStaticMacBindingUUID` in `pkg/libovsdb/ops/mac_binding.go` shows the
+lookup. If the row disappears in between, a UUID-only write matches nothing and
+does not recreate it, leaving other bindings on the port untouched; callers that
+need the binding restored rely on a later reconciliation.
+
 ## Working with the local OVS database
 
 Node, CNI, and hybrid-overlay code use the typed `pkg/vswitchd` models and

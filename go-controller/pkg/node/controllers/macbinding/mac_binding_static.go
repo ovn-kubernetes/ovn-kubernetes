@@ -146,7 +146,7 @@ func (c *MACBindingController) reapStaticMacBindings(port string, owned map[stri
 			continue
 		}
 		if ops.IsMacBindingControllerOwned(smb.LogicalPort, smb.IP) {
-			stale = append(stale, smb)
+			stale = append(stale, &nbdb.StaticMACBinding{UUID: smb.UUID})
 		}
 	}
 	if len(stale) == 0 {
@@ -208,7 +208,9 @@ func (c *MACBindingController) setStaticMacBindings(macBindings map[string]strin
 				if smb.MAC != mac {
 					update.MAC = mac
 				}
-				op, err = c.nbClient.Where(smb).Update(update)
+				// The row may disappear after Get; a full-row lookup could then
+				// fall back to other bindings on the same port.
+				op, err = c.nbClient.Where(&nbdb.StaticMACBinding{UUID: smb.UUID}).Update(update)
 			}
 			if err != nil {
 				return fmt.Errorf("failed to build static MAC binding op for %s on %s: %w", ip, port, err)

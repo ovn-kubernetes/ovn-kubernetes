@@ -200,7 +200,8 @@ func (c *MACBindingController) setDynamicMacBindings(macBindings map[string]macT
 					continue
 				}
 				updateCount++
-				op, err = c.sbClient.Where(mb).Update(mbUpdate)
+				// Aged-out rows must not fall back to other bindings on the port.
+				op, err = c.sbClient.Where(&sbdb.MACBinding{UUID: mb.UUID}).Update(mbUpdate)
 			}
 			if err != nil {
 				return err
