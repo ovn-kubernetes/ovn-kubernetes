@@ -395,6 +395,176 @@ ips=$(ip -o addr show dev $iface| grep global |awk '{print $4}' | cut -d/ -f1 | 
 			),
 		)
 
+		// This test validates services on a primary ClusterUserDefinedNetwork
+		// (CUDN) that spans two namespaces (selected by namespace name). It
+		// verifies:
+		//   - A ClusterIP service is reachable from clients in BOTH namespaces of
+		//     the CUDN (cross-namespace reachability within the CUDN).
+		//   - A client on the default network cannot reach the CUDN service.
+		//   - InternalTrafficPolicy=Local: the ClusterIP is reachable only from a
+		//     client co-located with the endpoint, even across namespaces.
+		//   - ExternalTrafficPolicy=Local: the NodePort is reachable only on the
+		//     node that hosts the endpoint.
+		DescribeTable(
+			"should be reachable across namespaces on a primary CUDN, isolated from the default network, and honor traffic policies",
+			func(netConfigParams networkAttachmentConfigParams) {
+				ctx := context.TODO()
+				serverNamespace := f.Namespace.Name
+
+				By("Creating a second namespace to be selected by the CUDN")
+				clientNamespaceObj, err := f.CreateNamespace(ctx, f.BaseName+"-cudn-client", map[string]string{
+					"e2e-framework":           f.BaseName,
+					RequiredUDNNamespaceLabel: "",
+				})
+				Expect(err).NotTo(HaveOccurred())
+				f.AddNamespacesToDelete(clientNamespaceObj)
+				clientNamespace := clientNamespaceObj.Name
+
+				By("Selecting 3 schedulable nodes")
+				nodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, cs, 3)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(len(nodes.Items)).To(BeNumerically(">", 2))
+				endpointNode := &nodes.Items[0]
+				otherNode := &nodes.Items[1]
+				thirdNode := &nodes.Items[2]
+
+				By("Creating a primary CUDN spanning both namespaces")
+				cudnName := randomNetworkMetaName()
+				cudnManifest := generateClusterUserDefinedNetworkManifest(&networkAttachmentConfigParams{
+					name:      cudnName,
+					namespace: serverNamespace + ", " + clientNamespace,
+					topology:  netConfigParams.topology,
+					cidr:      netConfigParams.cidr,
+					role:      "primary",
+				}, cs)
+				cleanupManifest, err := createManifest("", cudnManifest)
+				Expect(err).NotTo(HaveOccurred())
+				DeferCleanup(func() {
+					cleanupManifest()
+					// Delete the pods using the CUDN first so the controller can
+					// release its finalizer, otherwise the CUDN deletion blocks
+					// until the timeout while the NADs are still in use.
+					for _, namespace := range []string{serverNamespace, clientNamespace} {
+						Expect(cs.CoreV1().Pods(namespace).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})).To(Succeed())
+					}
+					_, err := e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", cudnName, "--wait", "--timeout=120s")
+					Expect(err).NotTo(HaveOccurred())
+				})
+				Eventually(clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, cudnName), 60*time.Second, time.Second).Should(Succeed())
+
+				jig := e2eservice.NewTestJig(cs, serverNamespace, "cudn-svc")
+
+				By("Creating a NodePort CUDN service in the server namespace")
+				policy := v1.IPFamilyPolicyPreferDualStack
+				udnService, err := jig.CreateUDPService(ctx, func(s *v1.Service) {
+					s.Spec.Ports = []v1.ServicePort{
+						{
+							Name:       "udp",
+							Protocol:   v1.ProtocolUDP,
+							Port:       servicePort,
+							TargetPort: intstr.FromInt(serviceTargetPort),
+						},
+					}
+					s.Spec.Type = v1.ServiceTypeNodePort
+					s.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyCluster
+					s.Spec.IPFamilyPolicy = &policy
+				})
+				framework.ExpectNoError(err)
+
+				By("Creating the backend pod on the endpoint node in the server namespace")
+				udnServerPod := e2epod.NewAgnhostPod(
+					serverNamespace, "backend-pod", nil, nil,
+					[]v1.ContainerPort{
+						{ContainerPort: (serviceTargetPort), Protocol: "UDP"}},
+					"-c",
+					fmt.Sprintf(`
+set -xe
+iface=ovn-udn1
+ips=$(ip -o addr show dev $iface| grep global |awk '{print $4}' | cut -d/ -f1 | paste -sd, -)
+./agnhost netexec --udp-port=%d --udp-listen-addresses=$ips
+`, serviceTargetPort))
+				udnServerPod.Spec.Containers[0].Command = []string{"/bin/bash"}
+				udnServerPod.Labels = jig.Labels
+				udnServerPod.Spec.NodeName = endpointNode.Name
+				udnServerPod = e2epod.PodClientNS(f, serverNamespace).CreateSync(ctx, udnServerPod)
+
+				By("Creating a client in the server namespace on a different node")
+				clientServerNs := e2epod.NewAgnhostPod(serverNamespace, "client-server-ns", nil, nil, nil)
+				clientServerNs.Spec.NodeName = otherNode.Name
+				clientServerNs = e2epod.PodClientNS(f, serverNamespace).CreateSync(ctx, clientServerNs)
+
+				By("Creating a client in the other namespace on the endpoint node")
+				clientOtherNs := e2epod.NewAgnhostPod(clientNamespace, "client-other-ns", nil, nil, nil)
+				clientOtherNs.Spec.NodeName = endpointNode.Name
+				clientOtherNs = e2epod.PodClientNS(f, clientNamespace).CreateSync(ctx, clientOtherNs)
+
+				By("Verifying the ClusterIP is reachable from clients in both namespaces of the CUDN")
+				checkConnectionToClusterIPs(f, clientServerNs, udnService, udnServerPod.Name)
+				checkConnectionToClusterIPs(f, clientOtherNs, udnService, udnServerPod.Name)
+
+				By("Verifying a client on the default network cannot reach the CUDN service")
+				defaultNetNamespace := &v1.Namespace{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: serverNamespace + "-default",
+					},
+				}
+				f.AddNamespacesToDelete(defaultNetNamespace)
+				_, err = cs.CoreV1().Namespaces().Create(ctx, defaultNetNamespace, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+				defaultClient, err := createPod(f, "default-net-client", otherNode.Name, defaultNetNamespace.Name, []string{"sleep", "2000000"}, nil)
+				Expect(err).NotTo(HaveOccurred())
+				checkNoConnectionToClusterIPs(f, defaultClient, udnService)
+
+				By("Switching the service to InternalTrafficPolicy=Local")
+				itpLocal := v1.ServiceInternalTrafficPolicyLocal
+				udnService, err = jig.UpdateService(ctx, func(s *v1.Service) {
+					s.Spec.InternalTrafficPolicy = &itpLocal
+				})
+				framework.ExpectNoError(err)
+
+				By("Verifying the ClusterIP is reachable only from the client co-located with the endpoint")
+				checkConnectionToClusterIPs(f, clientOtherNs, udnService, udnServerPod.Name)
+				checkNoConnectionToClusterIPs(f, clientServerNs, udnService)
+
+				By("Verifying the NodePort is reachable on endpoint and non-endpoint nodes with ExternalTrafficPolicy=Cluster")
+				checkConnectionToNodePort(f, clientServerNs, udnService, endpointNode, "endpoint node", udnServerPod.Name)
+				checkConnectionToNodePort(f, clientServerNs, udnService, otherNode, "non-endpoint node", udnServerPod.Name)
+
+				By("Switching the service to ExternalTrafficPolicy=Local")
+				udnService, err = jig.UpdateService(ctx, func(s *v1.Service) {
+					s.Spec.ExternalTrafficPolicy = v1.ServiceExternalTrafficPolicyLocal
+				})
+				framework.ExpectNoError(err)
+
+				By("Verifying the NodePort is delivered on the endpoint node but dropped on non-endpoint nodes for external traffic")
+				// Intra-cluster traffic is not subject to ExternalTrafficPolicy, so a
+				// pod can still reach the NodePort on the endpoint node.
+				checkConnectionToNodePort(f, clientServerNs, udnService, endpointNode, "endpoint node", udnServerPod.Name)
+				// ExternalTrafficPolicy=Local only affects traffic entering from
+				// outside the cluster: it is delivered on the node that hosts the
+				// endpoint and dropped on nodes without a local endpoint. Verify this
+				// from an external container.
+				externalContainer := infraapi.ExternalContainer{Name: "frr"}
+				checkConnectionToNodePortFromExternalContainer(externalContainer, udnService, endpointNode, "endpoint node", udnServerPod.Name)
+				checkNoConnectionToNodePortFromExternalContainer(externalContainer, udnService, otherNode, "non-endpoint node")
+				checkNoConnectionToNodePortFromExternalContainer(externalContainer, udnService, thirdNode, "non-endpoint node")
+			},
+			Entry(
+				"L3 primary CUDN",
+				networkAttachmentConfigParams{
+					topology: "layer3",
+					cidr:     primaryLayer3MultiCIDRs(),
+				},
+			),
+			Entry(
+				"L2 primary CUDN",
+				networkAttachmentConfigParams{
+					topology: "layer2",
+					cidr:     joinStrings(userDefinedNetworkIPv4Subnet, userDefinedNetworkIPv6Subnet),
+				},
+			),
+		)
+
 	})
 
 })
@@ -604,6 +774,34 @@ func checkConnectionToNodePortFromExternalContainer(externalContainer infraapi.E
 			WithTimeout(5*time.Second).
 			WithPolling(200*time.Millisecond).
 			Should(Equal(expectedOutput), "Failed to verify that %s", msg)
+	}
+}
+
+func checkNoConnectionToNodePortFromExternalContainer(externalContainer infraapi.ExternalContainer, service *v1.Service, node *v1.Node, nodeRoleMsg string) {
+	GinkgoHelper()
+	nodePort := service.Spec.Ports[0].NodePort
+	nodeIPs, err := ParseNodeHostIPDropNetMask(node)
+	Expect(err).NotTo(HaveOccurred())
+
+	for nodeIP := range nodeIPs {
+		msg := fmt.Sprintf("Client at external container %s should not connect to NodePort service %s/%s on %s:%d (node %s, %s)",
+			externalContainer.GetName(), service.Namespace, service.Name, nodeIP, nodePort, node.Name, nodeRoleMsg)
+		By(msg)
+		probe := func() string {
+			// A dropped UDP probe yields empty stdout (a non-zero nc exit also
+			// returns empty output); a successful one returns the backend
+			// hostname, which must never happen on a non-endpoint node.
+			stdout, _ := infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{
+				"/bin/bash", "-c", fmt.Sprintf("echo hostname | nc -u -w 1 %s %d", nodeIP, nodePort),
+			})
+			return stdout
+		}
+		// Wait for the ExternalTrafficPolicy=Local drop to take effect, then
+		// confirm it holds.
+		Eventually(probe).WithTimeout(10*time.Second).WithPolling(500*time.Millisecond).
+			Should(BeEmpty(), "Failed to verify that %s", msg)
+		Consistently(probe).WithTimeout(2*time.Second).WithPolling(500*time.Millisecond).
+			Should(BeEmpty(), "Failed to verify that %s", msg)
 	}
 }
 
