@@ -257,14 +257,14 @@ func TestDeleteIncompleteVTEPConfigurations(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.FRRConfigurationIndexers())
 	cached, err := client.ApiV1beta1().FRRConfigurations("test").List(context.Background(), metav1.ListOptions{})
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "listing configurations for the cache")
 	for i := range cached.Items {
 		g.Expect(indexer.Add(&cached.Items[i])).To(gomega.Succeed())
 	}
 	frrLister := frrlisters.NewFRRConfigurationLister(indexer)
-	c := &Controller{pendingFRR: newPendingWrites(indexer), frrClient: client, frrLister: frrLister}
+	c := &Controller{pendingFRR: newPendingWrites(indexer), frrClient: client, frrLister: frrLister, frrIndexer: indexer}
 	updated, err := c.deleteIncompleteVTEPConfigurations(context.Background(), "ra", sets.New("invalid-node"))
 	g.Expect(updated).To(gomega.BeTrue(), "successful deletion must be recorded despite other failures")
 	// The sample still counts the object deleted in this pass until the retry.
@@ -4471,9 +4471,16 @@ func (tt *frrReconcileTest) waitForDefaultNADCache() {
 	}, 5*time.Second).Should(gomega.Equal(current), "observe the latest default network intent")
 }
 
+// useFRRCache makes the controller read FRRConfigurations from indexer, so a
+// test can present a cache that lags the API.
+func (tt *frrReconcileTest) useFRRCache(indexer cache.Indexer) {
+	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(indexer)
+	tt.c.frrIndexer = indexer
+}
+
 func (tt *frrReconcileTest) frrCacheWithout(name string) cache.Indexer {
 	tt.t.Helper()
-	stale := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	stale := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.FRRConfigurationIndexers())
 	configs, err := tt.c.frrLister.List(labels.Everything())
 	tt.g.Expect(err).NotTo(gomega.HaveOccurred(), "construct the lagging FRR cache")
 	for _, cfg := range configs {
@@ -4858,6 +4865,8 @@ func TestUpdates(t *testing.T) {
 		newObject         any
 		initialReconciles []string
 		expectedReconcile []string
+		// Node changes are scoped to the RAs they affect only without EVPN.
+		evpnDisabled bool
 	}{
 		{
 			name:              "reconciles all RAs when an FRRConfig gets created",
@@ -5024,6 +5033,20 @@ func TestUpdates(t *testing.T) {
 			expectedReconcile: []string{"ra1", "ra2", "ra3"},
 		},
 		{
+			name:              "without EVPN, reconciles only the RAs whose selection a Node label change affects",
+			oldObject:         &testNode{Name: "eip"},
+			newObject:         &testNode{Name: "eip", Labels: map[string]string{"select": "2"}},
+			expectedReconcile: []string{"ra2"},
+			evpnDisabled:      true,
+		},
+		{
+			name:              "without EVPN, reconciles only the RAs selecting a Node whose subnets change",
+			oldObject:         &testNode{Name: "eip"},
+			newObject:         &testNode{Name: "eip", SubnetsAnnotation: "subnets"},
+			expectedReconcile: []string{"ra1"},
+			evpnDisabled:      true,
+		},
+		{
 			name:              "reconciles all RAs on updated Node subnet annotation",
 			oldObject:         &testNode{Name: "eip"},
 			newObject:         &testNode{Name: "eip", SubnetsAnnotation: "subnets"},
@@ -5090,6 +5113,7 @@ func TestUpdates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			config.OVNKubernetesFeature.EnableEVPN = !tt.evpnDisabled
 			g := gomega.NewWithT(t)
 			gMaxLength := format.MaxLength
 			format.MaxLength = 0
@@ -5252,7 +5276,7 @@ func TestController_updateRAStatus(t *testing.T) {
 	}
 
 	// first reconcile fails with error A
-	err = c.updateRAStatus(context.Background(), getRA(), false, frrGenerationResult{err: fmt.Errorf("%w: error A", errConfig)})
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{err: fmt.Errorf("%w: error A", errConfig)})
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "first reconcile with error A should update the status")
 	accepted := meta.FindStatusCondition(getRA().Status.Conditions, "Accepted")
 	g.Expect(accepted).NotTo(gomega.BeNil(), "the Accepted condition should be set after the first reconcile")
@@ -5273,7 +5297,7 @@ func TestController_updateRAStatus(t *testing.T) {
 
 	// second reconcile fails with error B for the same reason: the message
 	// must be refreshed
-	err = c.updateRAStatus(context.Background(), getRA(), false, frrGenerationResult{err: fmt.Errorf("%w: error B", errConfig)})
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{err: fmt.Errorf("%w: error B", errConfig)})
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "second reconcile with error B should update the status")
 	accepted = meta.FindStatusCondition(getRA().Status.Conditions, "Accepted")
 	g.Expect(accepted).NotTo(gomega.BeNil(), "the Accepted condition should still be set after error B")
@@ -5284,7 +5308,7 @@ func TestController_updateRAStatus(t *testing.T) {
 
 	// third reconcile fails with a different reason: reason and message must
 	// be refreshed
-	err = c.updateRAStatus(context.Background(), getRA(), false, frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "third reconcile with error C should update the status")
 	accepted = meta.FindStatusCondition(getRA().Status.Conditions, "Accepted")
 	g.Expect(accepted).NotTo(gomega.BeNil(), "the Accepted condition should still be set after error C")
@@ -5305,21 +5329,28 @@ func TestController_updateRAStatus(t *testing.T) {
 		return patches
 	}
 	patches := countStatusPatches()
-	err = c.updateRAStatus(context.Background(), getRA(), false, frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "a reconcile with an unchanged error should succeed")
 	g.Expect(countStatusPatches()).To(gomega.Equal(patches), "an unchanged status must not be re-applied")
 
-	// fifth reconcile fails with the same error but had FRRConfig/NAD updates:
-	// the status must be applied even though the condition is unchanged
-	err = c.updateRAStatus(context.Background(), getRA(), true, frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
-	g.Expect(err).ToNot(gomega.HaveOccurred(), "a reconcile with updates should update the status")
-	g.Expect(countStatusPatches()).To(gomega.Equal(patches+1), "hadUpdates should apply the status even when the condition is unchanged")
+	// fifth reconcile fails with the same error, but the status summary has
+	// drifted from the conditions: the status must be applied again
+	ra = getRA()
+	wantSummary := ra.Status.Status
+	ra.Status.Status = "stale"
+	_, err = fakeClientset.RouteAdvertisementsClient.K8sV1().RouteAdvertisements().UpdateStatus(context.Background(), ra, metav1.UpdateOptions{})
+	g.Expect(err).ToNot(gomega.HaveOccurred(), "making the status summary stale should succeed")
+	patches = countStatusPatches()
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{err: fmt.Errorf("%w: error C", errPending)})
+	g.Expect(err).ToNot(gomega.HaveOccurred(), "a reconcile with a stale summary should update the status")
+	g.Expect(countStatusPatches()).To(gomega.Equal(patches+1), "a stale summary should be re-applied even when the conditions are unchanged")
+	g.Expect(getRA().Status.Status).To(gomega.Equal(wantSummary), "the summary should be restored")
 	accepted = meta.FindStatusCondition(getRA().Status.Conditions, "Accepted")
-	g.Expect(accepted.LastTransitionTime.Time).To(gomega.BeTemporally("==", rewound.Time), "a hadUpdates apply should preserve the transition time of an unchanged condition")
+	g.Expect(accepted.LastTransitionTime.Time).To(gomega.BeTemporally("==", rewound.Time), "restoring the summary should preserve the transition time of an unchanged condition")
 
 	// sixth reconcile succeeds: the condition status flips and the transition
 	// time must be bumped
-	err = c.updateRAStatus(context.Background(), getRA(), false, frrGenerationResult{})
+	err = c.updateRAStatus(context.Background(), getRA(), frrGenerationResult{})
 	g.Expect(err).ToNot(gomega.HaveOccurred(), "a successful reconcile should update the status")
 	accepted = meta.FindStatusCondition(getRA().Status.Conditions, "Accepted")
 	g.Expect(accepted).NotTo(gomega.BeNil(), "the Accepted condition should still be set after a successful reconcile")
@@ -5623,15 +5654,15 @@ func TestLateGeneratedConfigQueuesOwner(t *testing.T) {
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "publish the initial network intent")
 	tt.waitForDefaultNADCache()
 	tt.waitForFRRCache()
-	lister := tt.c.frrLister
-	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(tt.frrCacheWithout(old.Name))
+	informerCache := tt.c.frrIndexer
+	tt.useFRRCache(tt.frrCacheWithout(old.Name))
 	_, err := tt.c.frrClient.ApiV1beta1().FRRConfigurations(old.Namespace).Create(ctx, old.FRRConfiguration(), metav1.CreateOptions{})
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "create the obsolete export before its watch event arrives")
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "reconcile after deselection with the generated config still missing from the cache")
 	before := tt.generatedConfigs("ra")
 	g.Expect(slices.Collect(maps.Keys(before))).To(gomega.ConsistOf("ra/deselected/node", "ra/frrConfig/node"), "the old and current objects are both in the API")
 
-	tt.c.frrLister = lister
+	tt.useFRRCache(informerCache)
 	tt.waitForFRRCache()
 	queue := &controllerutil.FakeController{}
 	tt.c.raController = queue
@@ -5649,14 +5680,14 @@ func TestLateGeneratedConfigQueuesOwner(t *testing.T) {
 	// The same object can change twice before the first spec update reaches
 	// the cache. The rollback sees the original prefix and skips its write.
 	tt.waitForFRRCache()
-	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(tt.frrCacheWithout(""))
+	tt.useFRRCache(tt.frrCacheWithout(""))
 	tt.updateNodeSubnets("node", `{"default":"1.1.1.0/24"}`)
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "publish the replacement prefix")
 	tt.updateNodeSubnets("node", `{"default":"1.1.0.0/24"}`)
 	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "roll back with the original spec still cached")
 	updated := tt.generatedConfigs("ra")["ra/frrConfig/node"]
 	g.Expect(updated.Spec.BGP.Routers[0].Prefixes).To(gomega.Equal([]string{"1.1.1.0/24"}), "the pending watch event carries the replacement")
-	tt.c.frrLister = lister
+	tt.useFRRCache(informerCache)
 	tt.waitForFRRCache()
 	original := before["ra/frrConfig/node"]
 	updated.Generation = original.Generation + 1 // The fake client does not increment generation.
@@ -6044,7 +6075,7 @@ func TestController_updateRAStatusDegraded(t *testing.T) {
 			g := gomega.NewWithT(t)
 			current, err := c.raClient.K8sV1().RouteAdvertisements().Get(ctx, ra.Name, metav1.GetOptions{})
 			g.Expect(err).NotTo(gomega.HaveOccurred())
-			g.Expect(c.updateRAStatus(ctx, current, false, tc.result)).To(gomega.Succeed())
+			g.Expect(c.updateRAStatus(ctx, current, tc.result)).To(gomega.Succeed())
 			current, err = c.raClient.K8sV1().RouteAdvertisements().Get(ctx, ra.Name, metav1.GetOptions{})
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			for name, wantTrue := range map[string]bool{conditionTypeAccepted: tc.accepted, conditionTypeDegraded: tc.degraded} {
@@ -6065,17 +6096,66 @@ func TestController_updateRAStatusDegraded(t *testing.T) {
 			}
 			// An unchanged degraded result must not produce another status write.
 			before := len(clients.RouteAdvertisementsClient.(*rafake.Clientset).Actions())
-			g.Expect(c.updateRAStatus(ctx, current, false, tc.result)).To(gomega.Succeed())
+			g.Expect(c.updateRAStatus(ctx, current, tc.result)).To(gomega.Succeed())
 			g.Expect(clients.RouteAdvertisementsClient.(*rafake.Clientset).Actions()).To(gomega.HaveLen(before))
 		})
 	}
 }
 
+// An RA's NAD updates involve only the NADs it selects and the NADs that
+// still reference it. Other NADs, however many or malformed, are not read.
+func TestNADUpdatesReadOnlyInvolvedNADs(t *testing.T) {
+	// Route advertisements need multi-network too, or the NAD index is not built.
+	previous := config.OVNKubernetesFeature
+	t.Cleanup(func() { config.OVNKubernetesFeature = previous })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
+	g := gomega.NewWithT(t)
+	nad := func(name string, annotations map[string]string) *nadtypes.NetworkAttachmentDefinition {
+		return &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: name, Name: name, Annotations: annotations}}
+	}
+	selected := nad("selected", nil)
+	deselected := nad("deselected", map[string]string{
+		types.OvnRouteAdvertisementsKey:       `["ra"]`,
+		types.OvnRouteAdvertisementsIntentKey: `{"ra":{}}`,
+	})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.NADIndexers())
+	for _, cached := range []*nadtypes.NetworkAttachmentDefinition{
+		selected,
+		deselected,
+		nad("other", map[string]string{types.OvnRouteAdvertisementsKey: `["east"]`}),
+		nad("malformed", map[string]string{types.OvnRouteAdvertisementsKey: `not json`}),
+	} {
+		g.Expect(indexer.Add(cached)).To(gomega.Succeed())
+	}
+	c := Controller{nadLister: nadlisters.NewNetworkAttachmentDefinitionLister(indexer), nadIndexer: indexer}
+
+	updates, err := c.getNADUpdates("ra", &util.RouteAdvertisementsIntent{}, []*nadtypes.NetworkAttachmentDefinition{selected})
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "a malformed NAD the RA does not involve must not block it")
+	updated := map[string]map[string]string{}
+	for _, update := range updates {
+		updated[update.nad.Name] = update.annotations
+	}
+	g.Expect(updated).To(gomega.HaveLen(2), "update only the selected and the deselected NADs")
+	g.Expect(updated["selected"][types.OvnRouteAdvertisementsKey]).To(gomega.MatchJSON(`["ra"]`), "reference the RA on the selected NAD")
+	g.Expect(updated["deselected"][types.OvnRouteAdvertisementsKey]).To(gomega.MatchJSON(`[]`), "withdraw the RA from the NAD it no longer selects")
+	g.Expect(updated["deselected"][types.OvnRouteAdvertisementsIntentKey]).To(gomega.MatchJSON(`{}`), "withdraw the RA's intent with its reference")
+
+	missing := nad("missing", nil)
+	_, err = c.getNADUpdates("ra", &util.RouteAdvertisementsIntent{}, []*nadtypes.NetworkAttachmentDefinition{selected, missing})
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("not found")), "a selected NAD missing from the cache must be retried")
+}
+
 func TestSharedNADRetainsBothAdvertisements(t *testing.T) {
+	// Route advertisements need multi-network too, or the NAD index is not built.
+	previous := config.OVNKubernetesFeature
+	t.Cleanup(func() { config.OVNKubernetesFeature = previous })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
 	g := gomega.NewWithT(t)
 	ctx := context.Background()
 	stale := &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: "blue", Name: "blue", ResourceVersion: "1"}}
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, factory.NADIndexers())
 	g.Expect(indexer.Add(stale)).To(gomega.Succeed())
 
 	// East's write reached the API before west's reconcile saw it in the cache.
@@ -6108,7 +6188,7 @@ func TestSharedNADRetainsBothAdvertisements(t *testing.T) {
 		return true, patched, client.Tracker().Update(action.GetResource(), patched, patched.Namespace)
 	})
 	nadLister := nadlisters.NewNetworkAttachmentDefinitionLister(indexer)
-	c := Controller{pendingNAD: newPendingWrites(indexer), nadClient: client, nadLister: nadLister}
+	c := Controller{pendingNAD: newPendingWrites(indexer), nadClient: client, nadLister: nadLister, nadIndexer: indexer}
 	updateWest := func() error {
 		updates, err := c.getNADUpdates("west", &util.RouteAdvertisementsIntent{TargetVRF: "green"}, []*nadtypes.NetworkAttachmentDefinition{stale})
 		g.Expect(err).NotTo(gomega.HaveOccurred(), "prepare west's NAD update")
@@ -6606,7 +6686,7 @@ func TestRollbackAfterNADPatchFailure(t *testing.T) {
 	// Freeze the FRR cache at blue. The fake client does not assign
 	// resource versions, so supply the version returned by the red update.
 	stale := tt.frrCacheWithout("")
-	tt.c.frrLister = frrlisters.NewFRRConfigurationLister(stale)
+	tt.useFRRCache(stale)
 	tt.c.pendingFRR = newPendingWrites(stale)
 	version := 1
 	tt.fakeClientset.FRRClient.(Fake).PrependReactor("update", "frrconfigurations", func(action ctesting.Action) (bool, runtime.Object, error) {

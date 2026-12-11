@@ -149,6 +149,38 @@ func TestOVNKubeControllerNodeChassisIndex(t *testing.T) {
 	expectNodes("chassis-b")
 }
 
+// The cluster manager watches every node's configurations and looks up one
+// RA's configurations among them on every reconcile.
+func TestRouteAdvertisementsClusterManagerIndex(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(Succeed(), "prepare watch factory test configuration")
+	t.Cleanup(func() { g.Expect(config.PrepareTestConfig()).To(Succeed(), "restore test configuration") })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableRouteAdvertisements = true
+	clients := util.GetOVNClientset()
+	for _, cfg := range []struct{ name, ra string }{{"blue-a", "blue"}, {"blue-b", "blue"}, {"red-a", "red"}, {"template", ""}} {
+		labels := map[string]string{}
+		if cfg.ra != "" {
+			labels[ovntypes.OvnRouteAdvertisementsKey] = cfg.ra
+		}
+		_, err := clients.FRRClient.ApiV1beta1().FRRConfigurations("frr").Create(context.Background(),
+			&frrapi.FRRConfiguration{ObjectMeta: metav1.ObjectMeta{Name: cfg.name, Namespace: "frr", Labels: labels}},
+			metav1.CreateOptions{})
+		g.Expect(err).NotTo(HaveOccurred(), "create FRR configuration %s", cfg.name)
+	}
+	wf, err := NewClusterManagerWatchFactory(clients.GetClusterManagerClientset())
+	g.Expect(err).NotTo(HaveOccurred(), "create cluster manager watch factory")
+	defer wf.Shutdown()
+	g.Expect(wf.Start()).To(Succeed(), "start watch factory and synchronize its caches")
+	indexed, err := wf.FRRConfigurationsInformer().Informer().GetIndexer().ByIndex(ovntypes.OvnRouteAdvertisementsKey, "blue")
+	g.Expect(err).NotTo(HaveOccurred(), "look up configurations by RA")
+	names := []string{}
+	for _, obj := range indexed {
+		names = append(names, obj.(*frrapi.FRRConfiguration).Name)
+	}
+	g.Expect(names).To(ConsistOf("blue-a", "blue-b"), "the RA index must hold exactly the RA's configurations")
+}
+
 func TestFactory(t *testing.T) {
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Watch Factory Suite")
