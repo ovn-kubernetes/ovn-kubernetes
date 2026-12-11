@@ -11,9 +11,11 @@ import (
 	"sync"
 	"time"
 
+	mnplister "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/client/listers/k8s.cni.cncf.io/v1beta1"
 	"github.com/prometheus/client_golang/prometheus"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	kapimtypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/workqueue"
@@ -458,6 +460,33 @@ func updateOVNKubeFeatureNBDBObjectMetrics(ovnNBClient libovsdbclient.Client, co
 		addressSetCount = libovsdbutil.GetAddressSetCount(ovnNBClient, libovsdbops.AddressSetBaselineAdminNetworkPolicy, controllerName)
 		metricBANPDBObjects.WithLabelValues(nbdb.AddressSetTable).Set(float64(addressSetCount))
 	}
+}
+
+// RegisterMultiNetworkPolicyCount registers ovnkube_controller_multi_network_policies, the number
+// of MultiNetworkPolicy objects in the shared informer cache. Call once after LE is won, and only
+// when multi-network policies are enabled.
+func RegisterMultiNetworkPolicyCount(lister mnplister.MultiNetworkPolicyLister) {
+	prometheus.MustRegister(newMultiNetworkPolicyCountMetric(lister))
+}
+
+// newMultiNetworkPolicyCountMetric counts the policies on each scrape instead of tracking
+// add and delete events. Every layer2, layer3 and localnet network controller watches
+// MultiNetworkPolicy, and each one only handles the policies for its own network, so per-event
+// counting would count a policy once per network it applies to, or not at all if it applies to
+// none. Counting the cache gives each policy once, whether or not it applies to any network.
+func newMultiNetworkPolicyCountMetric(lister mnplister.MultiNetworkPolicyLister) prometheus.GaugeFunc {
+	return prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Namespace: types.MetricOvnkubeNamespace,
+		Subsystem: types.MetricOvnkubeSubsystemController,
+		Name:      "multi_network_policies",
+		Help:      "The total number of multi-network policies in the cluster",
+	}, func() float64 {
+		policies, err := lister.List(labels.Everything())
+		if err != nil {
+			klog.Errorf("Failed to list MultiNetworkPolicies for metrics: %v", err)
+		}
+		return float64(len(policies))
+	})
 }
 
 // RunTimestamp adds a goroutine that registers and updates timestamp metrics.

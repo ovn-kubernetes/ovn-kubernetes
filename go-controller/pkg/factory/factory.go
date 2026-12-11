@@ -1876,6 +1876,12 @@ func (wf *WatchFactory) GetMultiNetworkPolicy(namespace, name string) (*mnpapi.M
 	return multinetworkPolicyLister.MultiNetworkPolicies(namespace).Get(name)
 }
 
+// MultiNetworkPolicyLister returns the lister of the shared MultiNetworkPolicy informer.
+// The informer exists only when multi-network policies are enabled.
+func (wf *WatchFactory) MultiNetworkPolicyLister() mnplister.MultiNetworkPolicyLister {
+	return wf.informers[MultiNetworkPolicyType].lister.(mnplister.MultiNetworkPolicyLister)
+}
+
 func (wf *WatchFactory) GetEgressFirewall(namespace, name string) (*egressfirewallapi.EgressFirewall, error) {
 	egressFirewallLister := wf.informers[EgressFirewallType].lister.(egressfirewalllister.EgressFirewallLister)
 	return egressFirewallLister.EgressFirewalls(namespace).Get(name)
