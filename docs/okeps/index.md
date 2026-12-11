@@ -60,6 +60,10 @@ Ethernet VPN integration for scalable multi-tenant networking.
 
 Health monitoring for DPU-offloaded networking components.
 
+**[Per-DPU Identity](okep-7482-per-dpu-identity.md)**
+
+How the host cluster authorizes a DPU workload to update networking data for its attached worker.
+
 **[Extend UDN to Support Multiple Cluster Subnets](okep-5377-extend-udn-to-support-multiple-cluster-subnets-in-layer3-topology.md)**
 
 Multiple cluster subnets in Layer3 topology for primary UDN/CUDN.
