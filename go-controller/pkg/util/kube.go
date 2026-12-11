@@ -598,16 +598,6 @@ func ServiceTypeHasClusterIP(service *corev1.Service) bool {
 	return service.Spec.Type == corev1.ServiceTypeClusterIP || service.Spec.Type == corev1.ServiceTypeNodePort || service.Spec.Type == corev1.ServiceTypeLoadBalancer
 }
 
-func LoadBalancerServiceHasNodePortAllocation(service *corev1.Service) bool {
-	return service.Spec.AllocateLoadBalancerNodePorts == nil || *service.Spec.AllocateLoadBalancerNodePorts
-}
-
-// ServiceTypeHasNodePort checks if the service has an associated NodePort or not
-func ServiceTypeHasNodePort(service *corev1.Service) bool {
-	return service.Spec.Type == corev1.ServiceTypeNodePort ||
-		(service.Spec.Type == corev1.ServiceTypeLoadBalancer && LoadBalancerServiceHasNodePortAllocation(service))
-}
-
 // ServicePortHasNodePort tells whether the service exposes the port as a
 // NodePort: the nodePort is set and the service is of type NodePort or
 // LoadBalancer. A LoadBalancer service with allocateLoadBalancerNodePorts set

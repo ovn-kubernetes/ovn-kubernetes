@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/utils/ptr"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/mapper"
@@ -2145,6 +2146,27 @@ add element inet ovn-kubernetes remote-node-ips-v6 { 2002:db8:1::4 }
 					{ip: "10.128.0.1", port: 30000, protocol: syscall.IPPROTO_UDP},
 				},
 			}),
+			Entry("LoadBalancer service with AllocateLoadBalancerNodePorts=false and a NodePort", func() reconcileConntrackTestCase {
+				svc := makeServiceWithNodePort([]servicePortConfig{{name: "", port: testServicePort1, targetPort: testEndpointPort1, protocol: udpProtocol}},
+					[]int32{30000}, corev1.ServiceTypeLoadBalancer)
+				svc.Spec.AllocateLoadBalancerNodePorts = ptr.To(false)
+				svc.Status = corev1.ServiceStatus{
+					LoadBalancer: corev1.LoadBalancerStatus{
+						Ingress: []corev1.LoadBalancerIngress{{IP: "5.5.5.5"}},
+					},
+				}
+				return reconcileConntrackTestCase{
+					desc:                   "should delete conntrack entries for both service port and NodePort",
+					service:                svc,
+					oldEndpointSlice:       makeEndpointSlice([]endpointPortConfig{{name: nil, port: testEndpointPort1, protocol: udpProtocol}}, []string{"10.128.0.1"}),
+					newEndpointSlice:       makeEndpointSlice([]endpointPortConfig{{name: nil, port: testEndpointPort1, protocol: udpProtocol}}, []string{"10.128.0.2"}),
+					expectedConntrackCalls: 2,
+					expectedFilters: []expectedConntrackFilter{
+						{ip: "10.128.0.1", port: uint16(testServicePort1), protocol: syscall.IPPROTO_UDP},
+						{ip: "10.128.0.1", port: 30000, protocol: syscall.IPPROTO_UDP},
+					},
+				}
+			}()),
 			Entry("LoadBalancer service with AllocateLoadBalancerNodePorts=false", func() reconcileConntrackTestCase {
 				allocateNodePorts := false
 				return reconcileConntrackTestCase{
