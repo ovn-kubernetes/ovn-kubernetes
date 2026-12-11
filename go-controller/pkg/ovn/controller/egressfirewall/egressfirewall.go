@@ -415,8 +415,10 @@ func (oc *EFController) sync(key string) (updateErr error) {
 		activeNetwork, netErr := oc.networkManager.GetActiveNetworkForNamespace(namespace)
 		switch {
 		case netErr != nil && !util.IsInvalidPrimaryNetworkError(netErr):
-			// Failed to resolve active network; surface this in EF status.
-			updateErr = netErr
+			// A failed lookup does not tell which network the namespace uses,
+			// so the ACLs already programmed stay in place. The error is
+			// surfaced in EF status and the sync is retried.
+			return netErr
 		case activeNetwork == nil:
 			// No active network means no EF state to program. This includes a
 			// primary UDN temporarily unavailable while its NAD is added or
@@ -444,7 +446,7 @@ func (oc *EFController) sync(key string) (updateErr error) {
 	if existingEntry != nil && existingEntry.hasNodeSelector {
 		// Node selector rules depend on node state; always recalculate.
 	} else if entriesEqual(existingEntry, newEntry) {
-		return updateErr
+		return nil
 	}
 
 	// Delete existing state if there is no desired state.
@@ -474,7 +476,7 @@ func (oc *EFController) sync(key string) (updateErr error) {
 			klog.V(4).Infof("Unable to decrement egress firewall rule count, cache miss for key: %s", key)
 		}
 		metrics.DecrementEgressFirewallCount()
-		return updateErr
+		return nil
 	}
 
 	// Apply desired state.
