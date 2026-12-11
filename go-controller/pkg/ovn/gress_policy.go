@@ -14,6 +14,7 @@ import (
 	knet "k8s.io/api/networking/v1"
 	utilnet "k8s.io/utils/net"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
@@ -60,6 +61,10 @@ type gressPolicy struct {
 	// supported IP mode
 	ipv4Mode bool
 	ipv6Mode bool
+
+	// localPodsByAddress selects the policy's pods by IP address instead of
+	// by logical port in the allow ACLs, see localPodsMatch.
+	localPodsByAddress bool
 }
 
 func newGressPolicy(policyType knet.PolicyType, idx int, namespace, name, controllerName string, isNetPolStateless bool, netInfo util.NetInfo) *gressPolicy {
@@ -77,6 +82,10 @@ func newGressPolicy(policyType knet.PolicyType, idx int, namespace, name, contro
 		isNetPolStateless: isNetPolStateless,
 		ipv4Mode:          ipv4Mode,
 		ipv6Mode:          ipv6Mode,
+		// Pods on a network without IPAM have no addresses on their logical
+		// switch port, so they can only be selected by port.
+		localPodsByAddress: config.OVNKubernetesFeature.EnableNetPolPortGroupAddressSets &&
+			util.DoesNetworkRequireIPAM(netInfo),
 	}
 }
 
@@ -215,6 +224,51 @@ func (gp *gressPolicy) isEmpty() bool {
 	return !gp.hasPeerSelector && len(gp.ipBlocks) == 0
 }
 
+// localPodsMatch returns the match that restricts an allow ACL to the pods
+// selected by the policy, which are the ports of the given port group.
+//
+// By default the ports are matched directly. ovn-controller then regenerates
+// every logical flow that references a port group each time a port is added
+// to or removed from it. A pod selected by 1000 policies makes ovn-controller
+// regenerate the flows of all 1000 policies for every such pod that starts or
+// stops on the node, and pod networking setup waits for it.
+//
+// With localPodsByAddress, the pods are matched through the address sets OVN
+// maintains for each port group from the addresses of its ports. ovn-controller
+// applies an address added to an address set incrementally. It still falls
+// back to regenerating the logical flows when an address is removed and
+// several policies select the same pod, so this speeds up pods starting, not
+// pods stopping.
+//
+// The selection is equivalent as long as port security is enabled: a packet
+// can only leave a pod with one of the pod addresses as source, and is only
+// delivered to a pod when destined to one of its addresses. The default deny
+// ACLs keep matching on the port, so non-IP traffic and traffic for other
+// addresses is still dropped for the selected pods.
+func (gp *gressPolicy) localPodsMatch(portGroupName string) string {
+	if !gp.localPodsByAddress {
+		if gp.policyType == knet.PolicyTypeIngress {
+			return fmt.Sprintf("outport == @%s", portGroupName)
+		}
+		return fmt.Sprintf("inport == @%s", portGroupName)
+	}
+	direction := "src"
+	if gp.policyType == knet.PolicyTypeIngress {
+		direction = "dst"
+	}
+	v4AddressSet, v6AddressSet := libovsdbutil.GetPortGroupAddressSetNames(portGroupName)
+	v4Match := fmt.Sprintf("ip4.%s == $%s", direction, v4AddressSet)
+	v6Match := fmt.Sprintf("ip6.%s == $%s", direction, v6AddressSet)
+	switch {
+	case gp.ipv4Mode && gp.ipv6Mode:
+		return fmt.Sprintf("(%s || %s)", v4Match, v6Match)
+	case gp.ipv6Mode:
+		return v6Match
+	default:
+		return v4Match
+	}
+}
+
 // buildLocalPodACLs builds the ACLs that implement the gress policy's rules to the
 // given Port Group (which should contain all pod logical switch ports selected
 // by the parent NetworkPolicy)
@@ -222,12 +276,7 @@ func (gp *gressPolicy) isEmpty() bool {
 // since creation, or are safe for concurrent use like peerVXAddressSets
 func (gp *gressPolicy) buildLocalPodACLs(portGroupName string, aclLogging *libovsdbutil.ACLLoggingLevels) (createdACLs []*nbdb.ACL,
 	skippedACLs []*nbdb.ACL) {
-	var lportMatch string
-	if gp.policyType == knet.PolicyTypeIngress {
-		lportMatch = fmt.Sprintf("outport == @%s", portGroupName)
-	} else {
-		lportMatch = fmt.Sprintf("inport == @%s", portGroupName)
-	}
+	lportMatch := gp.localPodsMatch(portGroupName)
 	action := nbdb.ACLActionAllowRelated
 	if gp.isNetPolStateless {
 		action = nbdb.ACLActionAllowStateless

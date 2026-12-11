@@ -267,6 +267,21 @@ func getDefaultDenyDataMultiplePolicies(networkPolicies []*knet.NetworkPolicy) [
 	return getDefaultDenyDataHelper(policyTypeIngress, policyTypeEgress, newNetpolDataParams(networkPolicies[0]))
 }
 
+// getLocalPodsMatch returns the expected match selecting the pods of a policy
+// in its allow ACLs, for an IPv4 network with IPAM.
+func getLocalPodsMatch(policyType knet.PolicyType, pgName string) string {
+	if config.OVNKubernetesFeature.EnableNetPolPortGroupAddressSets {
+		if policyType == knet.PolicyTypeEgress {
+			return fmt.Sprintf("ip4.src == $%s_ip4", pgName)
+		}
+		return fmt.Sprintf("ip4.dst == $%s_ip4", pgName)
+	}
+	if policyType == knet.PolicyTypeEgress {
+		return fmt.Sprintf("inport == @%s", pgName)
+	}
+	return fmt.Sprintf("outport == @%s", pgName)
+}
+
 // getGressACLsAndAddrSets can only handle tcpPeerPorts for policies built with getPortNetworkPolicy, i.e. peer should only
 // have `Ports` filled, but no `To`/`From`.
 func getGressACLsAndAddrSets(gressIdx int, peers []knet.NetworkPolicyPeer, policyType knet.PolicyType,
@@ -276,9 +291,9 @@ func getGressACLsAndAddrSets(gressIdx int, peers []knet.NetworkPolicyPeer, polic
 	pgName := fakeController.getNetworkPolicyPGName(namespace, params.networkPolicy.Name)
 	controllerName := getNetworkControllerName(params.netInfo.GetNetworkName())
 	shouldBeLogged := params.allowLogSeverity != ""
+	localPodsMatch := getLocalPodsMatch(policyType, pgName)
 	var options map[string]string
 	var direction string
-	var portDir string
 	var ipDir string
 	acls := []*nbdb.ACL{}
 	addressSets := []*nbdb.AddressSet{}
@@ -287,11 +302,9 @@ func getGressACLsAndAddrSets(gressIdx int, peers []knet.NetworkPolicyPeer, polic
 			"apply-after-lb": "true",
 		}
 		direction = nbdb.ACLDirectionFromLport
-		portDir = "inport"
 		ipDir = "dst"
 	} else {
 		direction = nbdb.ACLDirectionToLport
-		portDir = "outport"
 		ipDir = "src"
 	}
 	hashedASNames := []string{}
@@ -324,7 +337,7 @@ func getGressACLsAndAddrSets(gressIdx int, peers []knet.NetworkPolicyPeer, polic
 	}
 	if len(hashedASNames) > 0 {
 		gressAsMatch := asMatch(hashedASNames)
-		match := fmt.Sprintf("ip4.%s == {%s} && %s == @%s", ipDir, gressAsMatch, portDir, pgName)
+		match := fmt.Sprintf("ip4.%s == {%s} && %s", ipDir, gressAsMatch, localPodsMatch)
 		action := allowAction(params.statelessNetPol)
 		dbIDs := gp.getNetpolACLDbIDs(emptyIdx, libovsdbutil.UnspecifiedL4Protocol)
 		acl := libovsdbops.BuildACL(
@@ -358,7 +371,7 @@ func getGressACLsAndAddrSets(gressIdx int, peers []knet.NetworkPolicyPeer, polic
 		} else {
 			match = fmt.Sprintf("(%s)", strings.Join(ipBlockMatches, " || "))
 		}
-		match = fmt.Sprintf("%s && %s == @%s", match, portDir, pgName)
+		match = fmt.Sprintf("%s && %s", match, localPodsMatch)
 		action := allowAction(params.statelessNetPol)
 		dbIDs := gp.getNetpolACLDbIDs(ipBlockCombinedIdx, libovsdbutil.UnspecifiedL4Protocol)
 		acl := libovsdbops.BuildACL(
@@ -384,7 +397,7 @@ func getGressACLsAndAddrSets(gressIdx int, peers []knet.NetworkPolicyPeer, polic
 			libovsdbutil.GetACLName(dbIDs),
 			direction,
 			types.DefaultAllowPriority,
-			fmt.Sprintf("ip4 && tcp && tcp.dst==%d && %s == @%s", v, portDir, pgName),
+			fmt.Sprintf("ip4 && tcp && tcp.dst==%d && %s", v, localPodsMatch),
 			action,
 			types.OvnACLLoggingMeter,
 			params.allowLogSeverity,
@@ -922,6 +935,34 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 				expectedData := getNamespaceWithSinglePolicyExpectedData(
 					newNetpolDataParams(networkPolicy),
 					initialDB.NBData)
+				gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(expectedData...))
+
+				return nil
+			}
+			gomega.Expect(app.Run([]string{app.Name})).To(gomega.Succeed())
+		})
+
+		ginkgo.It("reconciles a networkPolicy selecting its pods by port to select them by address", func() {
+			app.Action = func(*cli.Context) error {
+				namespace1 := *ovntest.NewNamespace(namespaceName1)
+				namespace2 := *ovntest.NewNamespace(namespaceName2)
+				networkPolicy := ovntest.NewMatchLabelsNetworkPolicy(netPolicyName1, namespace1.Name,
+					namespace2.Name, "", true, true)
+
+				// ACLs left by a controller running without the option
+				initialData := getNamespaceWithSinglePolicyExpectedData(
+					newNetpolDataParams(networkPolicy),
+					initialDB.NBData)
+
+				config.OVNKubernetesFeature.EnableNetPolPortGroupAddressSets = true
+				startOvn(libovsdbtest.TestSetup{NBData: initialData}, []corev1.Namespace{namespace1, namespace2},
+					[]knet.NetworkPolicy{*networkPolicy}, nil, nil)
+
+				expectedData := getNamespaceWithSinglePolicyExpectedData(
+					newNetpolDataParams(networkPolicy),
+					initialDB.NBData)
+				// only the allow ACLs change, the default deny ACLs keep selecting the pods by port
+				gomega.Expect(expectedData).NotTo(gomega.Equal(initialData))
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(expectedData...))
 
 				return nil
