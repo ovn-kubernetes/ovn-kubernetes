@@ -35,7 +35,9 @@ var _ = Describe("cni_dpu tests", func() {
 	BeforeEach(func() {
 		fakeKubeInterface = kubeMocks.Interface{}
 		fakeSriovnetOps = utilMocks.SriovnetOps{}
+		prevSriovnetOps := util.GetSriovnetOps()
 		util.SetSriovnetOpsInst(&fakeSriovnetOps)
+		DeferCleanup(func() { util.SetSriovnetOpsInst(prevSriovnetOps) })
 		pr = PodRequest{
 			Command:      CNIAdd,
 			PodNamespace: "foo-ns",
