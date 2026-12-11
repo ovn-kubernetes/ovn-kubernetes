@@ -832,3 +832,48 @@ func expectNoFlow(t *testing.T, flows []string, unexpectedSubstring string) {
 		}
 	}
 }
+
+// TestHostNetworkNormalActionFlowsUseHostPort checks that the host-to-localnet
+// flows match the bridge's host port: LOCAL on a plain gateway bridge, or the
+// representor of the host interface on a node with an accelerated gateway.
+func TestHostNetworkNormalActionFlowsUseHostPort(t *testing.T) {
+	if err := config.PrepareTestConfig(); err != nil {
+		t.Fatalf("failed to prepare test config: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = config.PrepareTestConfig()
+	})
+	const srcMAC = "0a:58:0a:00:00:01"
+	netConfig := &BridgeUDNConfiguration{OfPortPatch: "patch-breth0", MasqCTMark: "0x1"}
+	_, v4Subnet, _ := net.ParseCIDR("10.0.0.0/24")
+	_, v6Subnet, _ := net.ParseCIDR("fd00::/64")
+	hostSubnets := []*net.IPNet{v4Subnet, v6Subnet}
+
+	for _, gatewayMode := range []config.GatewayMode{config.GatewayModeShared, config.GatewayModeLocal} {
+		for _, hostPort := range []string{nodetypes.OvsLocalPort, "5"} {
+			for _, isV6 := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s gateway, host port %s, IPv6 %t", gatewayMode, hostPort, isV6), func(t *testing.T) {
+					config.Gateway.Mode = gatewayMode
+					// one host subnet flow, plus the neighbor solicitation and advertisement flows for IPv6
+					expected := 1
+					if isV6 {
+						expected = 3
+					}
+					var hostFlows int
+					for _, flow := range hostNetworkNormalActionFlows(netConfig, srcMAC, hostPort, hostSubnets, isV6) {
+						if !strings.Contains(flow, "set_field:"+nodetypes.CtMarkHost+"->ct_mark") {
+							continue
+						}
+						hostFlows++
+						if !strings.Contains(flow, "in_port="+hostPort+",") {
+							t.Errorf("host flow does not match in_port=%s: %s", hostPort, flow)
+						}
+					}
+					if hostFlows != expected {
+						t.Errorf("expected %d host flows, got %d", expected, hostFlows)
+					}
+				})
+			}
+		}
+	}
+}
