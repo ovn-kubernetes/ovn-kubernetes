@@ -144,6 +144,13 @@ including on return to the subnet owner. A subsequent ARP resolution on the
 owning node may restore its LRP MAC; the next migration refreshes the mapping
 again. The guest's IPv6 gateway configuration is unchanged.
 
+The destination also sends gratuitous ARPs for the VM's IPv4 peers on its
+original subnet. The guest learns the proxy MAC for peers on other nodes and
+the direct MAC for peers on its current node. After OVN-Kubernetes removes the
+old logical switch port and ensures remote routing, the source node advertises
+the VM's IP with the proxy MAC. When the VM returns to its subnet owner, its
+local peers relearn its direct MAC.
+
 ```bash
 [fedora@fedora ~]ip route
 default via 10.244.2.1 dev eth0 proto dhcp src 10.244.2.26 metric 100
