@@ -158,9 +158,11 @@ The conntrack state looks like this:
  [UPDATE] tcp      6 120 TIME_WAIT src=172.18.0.1 dst=172.18.0.3 sport=36366 dport=31746 src=169.254.169.3 dst=172.18.0.1 sport=31746 dport=36366 [ASSURED]
 ```
 
-##### AllocateLoadBalancerNodePorts=False
+##### LoadBalancer ports without a NodePort
 
-If AllocateLoadBalancerNodePorts=False then we cannot follow the same path as above since there won't be any node ports to DNAT to. Thus, for this special case which is only applicable to services of type LoadBalancer, we directly DNAT to the endpoints. Steps 1 & 2 are same as above i.e packet arrives into the host via openflows on `breth0`.
+What counts for the path of a port is its `nodePort`, not AllocateLoadBalancerNodePorts: setting AllocateLoadBalancerNodePorts=False on an existing service does not remove the node ports that were already allocated, and a `nodePort` that the user sets is honored regardless of it. A port that has a `nodePort` follows the path above.
+
+A port of a LoadBalancer service has no `nodePort` when the service has AllocateLoadBalancerNodePorts=False and the user did not set one. Such a port cannot follow the same path as above since there is no node port to DNAT to. Thus, for this special case which is only applicable to services of type LoadBalancer, we directly DNAT to the endpoints. Steps 1 & 2 are same as above i.e packet arrives into the host via openflows on `breth0`.
 
 3. In the host, we introduce IPtable rules in the PREROUTING chain that DNATs this packet matched on externalIP or load balancer ingress VIP directly to the pod backend using random probability mode algorithm
 
