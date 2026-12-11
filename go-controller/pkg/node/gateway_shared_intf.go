@@ -303,7 +303,7 @@ func (npw *nodePortWatcher) updateServiceFlowCache(service *corev1.Service, netI
 	// cookie is only used for debugging purpose. so it is not fatal error if cookie is failed to be generated.
 	for _, svcPort := range service.Spec.Ports {
 		protocol := strings.ToLower(string(svcPort.Protocol))
-		if svcPort.NodePort > 0 {
+		if util.ServicePortHasNodePort(service, &svcPort) {
 			flowProtocols := []string{}
 			if config.IPv4Mode {
 				flowProtocols = append(flowProtocols, protocol)

@@ -7,11 +7,15 @@
 package node
 
 import (
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/knftables"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -268,4 +272,108 @@ var _ = Describe("Gateway NFTables", func() {
 			})
 		})
 	})
+})
+
+var _ = Describe("Gateway NFTables rules of a LoadBalancer service", func() {
+	const (
+		loadBalancerIP = "5.5.5.5"
+		nodePort       = int32(31000)
+	)
+	withNodePort := corev1.ServicePort{Name: "with-node-port", Protocol: corev1.ProtocolTCP, Port: 80,
+		TargetPort: intstr.FromInt32(8080), NodePort: nodePort}
+	withoutNodePort := corev1.ServicePort{Name: "without-node-port", Protocol: corev1.ProtocolTCP, Port: 81,
+		TargetPort: intstr.FromInt32(8081)}
+	localEndpoints := util.PortToLBEndpoints{
+		"TCP/with-node-port":    {{Port: 8080, V4IPs: []string{"10.244.0.3"}}},
+		"TCP/without-node-port": {{Port: 8081, V4IPs: []string{"10.244.0.3"}}},
+	}
+
+	newLBService := func(etpLocal bool, ports ...corev1.ServicePort) *corev1.Service {
+		return newService("service1", "namespace1", "10.129.0.2", ports, corev1.ServiceTypeLoadBalancer, nil,
+			corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
+				Ingress: []corev1.LoadBalancerIngress{{IP: loadBalancerIP}}}},
+			etpLocal, false)
+	}
+	// mapKeys returns the keys of the elements that the rules add to the map.
+	mapKeys := func(rules []knftables.Object, mapName string) [][]string {
+		var keys [][]string
+		for _, rule := range rules {
+			if element, ok := rule.(*knftables.Element); ok && element.Map == mapName {
+				keys = append(keys, element.Key)
+			}
+		}
+		return keys
+	}
+	// chainComments returns the comments of the rules added to the chain.
+	chainComments := func(rules []knftables.Object, chain string) []string {
+		var comments []string
+		for _, rule := range rules {
+			if chainRule, ok := rule.(*knftables.Rule); ok && chainRule.Chain == chain {
+				comments = append(comments, *chainRule.Comment)
+			}
+		}
+		return comments
+	}
+
+	BeforeEach(func() {
+		Expect(config.PrepareTestConfig()).To(Succeed(), "failed to reset the configuration")
+		config.IPv4Mode = true
+	})
+
+	DescribeTable("should not depend on the node port allocation when the NodePort is set",
+		func(mode config.GatewayMode, etpLocal bool) {
+			config.Gateway.Mode = mode
+			allocating := newLBService(etpLocal, withNodePort)
+			notAllocating := newLBService(etpLocal, withNodePort)
+			notAllocating.Spec.AllocateLoadBalancerNodePorts = ptr.To(false)
+
+			rules := getGatewayNFTRules(notAllocating, localEndpoints, false)
+			Expect(mapKeys(rules, nftablesNodePortsV4)).To(Equal([][]string{{"tcp", "31000"}}),
+				"the NodePort should be DNATed without node port allocation")
+			Expect(chainComments(rules, nftablesETPNoNodePortChain)).To(BeEmpty(),
+				"a port with a NodePort should not be DNATed to its endpoints directly")
+			Expect(rules).To(Equal(getGatewayNFTRules(allocating, localEndpoints, false)),
+				"the rules should be the same with and without node port allocation")
+
+			udnRules := getUDNNFTRules(notAllocating, nil)
+			Expect(mapKeys(udnRules, nftablesUDNMarkNodePortsMap)).To(Equal([][]string{{"tcp", "31000"}}),
+				"the NodePort should be marked without node port allocation")
+			Expect(udnRules).To(Equal(getUDNNFTRules(allocating, nil)),
+				"the UDN rules should be the same with and without node port allocation")
+		},
+		Entry("in shared gateway mode", config.GatewayModeShared, false),
+		Entry("in shared gateway mode with ETP=Local", config.GatewayModeShared, true),
+		Entry("in local gateway mode", config.GatewayModeLocal, false),
+		Entry("in local gateway mode with ETP=Local", config.GatewayModeLocal, true),
+	)
+
+	DescribeTable("should use the NodePort rules only for the ports that have a NodePort",
+		func(clusterIP, ingressIP string, endpoints util.PortToLBEndpoints, nodePortsMap, etpExternalIPsMap string) {
+			config.Gateway.Mode = config.GatewayModeLocal
+			service := newService("service1", "namespace1", clusterIP,
+				[]corev1.ServicePort{withNodePort, withoutNodePort}, corev1.ServiceTypeLoadBalancer, nil,
+				corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
+					Ingress: []corev1.LoadBalancerIngress{{IP: ingressIP}}}},
+				true, false)
+			service.Spec.AllocateLoadBalancerNodePorts = ptr.To(false)
+
+			rules := getGatewayNFTRules(service, endpoints, false)
+			Expect(mapKeys(rules, nodePortsMap)).To(Equal([][]string{{"tcp", "31000"}}),
+				"only the port with a NodePort should have a NodePort DNAT")
+			Expect(mapKeys(rules, etpExternalIPsMap)).To(Equal([][]string{{ingressIP, "tcp", "80"}}),
+				"only the port with a NodePort should reach its local endpoints through the NodePort")
+			Expect(chainComments(rules, nftablesETPNoNodePortChain)).To(ConsistOf("namespace1/service1:without-node-port"),
+				"only the port without a NodePort should be DNATed to its endpoints directly")
+
+			Expect(mapKeys(getUDNNFTRules(service, nil), nftablesUDNMarkNodePortsMap)).To(Equal([][]string{{"tcp", "31000"}}),
+				"only the port with a NodePort should have a NodePort mark")
+		},
+		Entry("with IPv4", "10.129.0.2", loadBalancerIP, localEndpoints, nftablesNodePortsV4, nftablesETPExternalIPsV4),
+		Entry("with IPv6", "fd00:10:96::2", "2001:db8::5",
+			util.PortToLBEndpoints{
+				"TCP/with-node-port":    {{Port: 8080, V6IPs: []string{"fd00:10:244::3"}}},
+				"TCP/without-node-port": {{Port: 8081, V6IPs: []string{"fd00:10:244::3"}}},
+			},
+			nftablesNodePortsV6, nftablesETPExternalIPsV6),
+	)
 })
