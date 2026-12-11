@@ -157,4 +157,59 @@ var _ = Describe("cni_dpu tests", func() {
 			Expect(err.Error()).To(ContainSubstring("failed to set annotation"))
 		})
 	})
+
+	Context("removeDPUConnDetailsForSandbox", func() {
+		const mixedSandboxes = `{"default":{"sandboxId":"old-sandbox"},"foo-ns/primary":{"sandboxId":"old-sandbox"},"foo-ns/secondary":{"sandboxId":"new-sandbox"}}`
+		DescribeTable("removes only connection details owned by the request",
+			func(netName, nadKey, annotation, expected string) {
+				pr.netName, pr.nadKey, pr.SandboxID = netName, nadKey, "old-sandbox"
+				pod.Annotations["unrelated"] = "keep"
+				if annotation != "" {
+					pod.Annotations[util.DPUConnectionDetailsAnnot] = annotation
+				}
+				updated, rollback, err := pr.removeDPUConnDetailsForSandbox(pod)
+				Expect(err).NotTo(HaveOccurred(), "remove the old sandbox's connection details")
+				Expect(rollback).To(BeNil(), "annotation cleanup allocates no resources")
+				if annotation == expected {
+					Expect(updated).To(BeNil(), "unchanged details must not trigger a patch")
+				} else {
+					Expect(updated).To(BeIdenticalTo(pod), "return the pod with updated annotations")
+				}
+				if expected == "" {
+					Expect(pod.Annotations).NotTo(HaveKey(util.DPUConnectionDetailsAnnot), "remove the annotation when no details remain")
+				} else {
+					remaining, err := util.UnmarshalPodDPUConnDetailsAllNetworks(pod.Annotations)
+					Expect(err).NotTo(HaveOccurred(), "decode the remaining connection details")
+					want, err := util.UnmarshalPodDPUConnDetailsAllNetworks(map[string]string{util.DPUConnectionDetailsAnnot: expected})
+					Expect(err).NotTo(HaveOccurred(), "decode the expected connection details")
+					Expect(remaining).To(Equal(want), "preserve other sandboxes and out-of-scope NADs")
+				}
+				Expect(pod.Annotations["unrelated"]).To(Equal("keep"), "preserve unrelated annotations")
+			},
+			Entry("default DEL includes the primary UDN but preserves a newer sandbox",
+				ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName, mixedSandboxes,
+				`{"foo-ns/secondary":{"sandboxId":"new-sandbox"}}`),
+			Entry("secondary DEL leaves other NADs alone even in the same sandbox",
+				"secondary", "foo-ns/primary", mixedSandboxes,
+				`{"default":{"sandboxId":"old-sandbox"},"foo-ns/secondary":{"sandboxId":"new-sandbox"}}`),
+			Entry("a different sandbox is a no-op", "secondary", "foo-ns/secondary", mixedSandboxes, mixedSandboxes),
+			Entry("missing details are a no-op", ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName, "", ""),
+			Entry("default DEL removes the last entry", ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName,
+				`{"default":{"sandboxId":"old-sandbox"}}`, ""),
+			Entry("secondary DEL removes the last entry", "secondary", "foo-ns/secondary",
+				`{"foo-ns/secondary":{"sandboxId":"old-sandbox"}}`, ""),
+			Entry("default DEL accepts legacy-format details", ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName,
+				`{"sandboxId":"old-sandbox","vfNetdevName":"old-vf"}`, ""),
+		)
+
+		It("returns malformed annotation errors without changing the pod", func() {
+			pod.Annotations[util.DPUConnectionDetailsAnnot] = "not-json"
+			snapshot := pod.DeepCopy()
+			updated, rollback, err := pr.removeDPUConnDetailsForSandbox(pod)
+			Expect(err).To(HaveOccurred(), "reject malformed connection details")
+			Expect(updated).To(BeNil(), "do not patch an unreadable annotation")
+			Expect(rollback).To(BeNil(), "annotation cleanup allocates no resources")
+			Expect(pod).To(Equal(snapshot), "leave the malformed annotation intact")
+		})
+	})
 })
