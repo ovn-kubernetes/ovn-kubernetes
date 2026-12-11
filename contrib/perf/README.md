@@ -67,3 +67,24 @@ List some of the recent PRs that have had the performance workload :
 Pick from the list and run the end to end script.
 
 `$ bash test-full-workflow.sh 25505803912`
+
+### Measuring worker watch fan-out
+
+Set the performance workflow's `watch_fanout` input, or add a commit trailer
+such as `OVN-Watch-Fanout: 25,100,300,600` to a PR head commit. Each count runs
+the dynamic L2 network-policy workload twice on fresh clusters using the same
+image, with optimized watches disabled and enabled. The workload creates 1,500
+Pods and replaces 1,500 through namespace churn. Each count includes the real
+ovnkube-node Pods. Extra workers are watch clients with unique node names and
+no scheduled Pods. They establish their own TLS connections, read the same
+encoded watch streams as remote workers, and poll the publisher Lease in peer
+mode. This isolates established Node and Pod watch traffic. The simulated
+workers do not add kubelets, VM traffic, or unrelated OVN controllers.
+
+The `fanout-*-counters-*` artifacts contain ten-second snapshots and a summary
+over kube-burner's job and churn timestamps. CPU-seconds come from the API
+server's process counter. Mean cores equal CPU-seconds divided by elapsed
+seconds. Watch bytes sum the API server's encoded event sizes for Nodes, Pods,
+ICNodePeers, and ICPodPeers across all clients. These bytes exclude TLS and
+TCP overhead. Separate counters measure the response bytes actually read by
+the simulated workers. Job boundaries are interpolated between counter samples.

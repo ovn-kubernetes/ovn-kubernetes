@@ -12,6 +12,11 @@ on:
   schedule:
     - cron: '0 6 * * *'  # Daily at 6 AM UTC
   workflow_dispatch:
+    inputs:
+      watch_fanout:
+        description: Optional comma-separated worker totals for the dynamic L2 policy benchmark
+        type: string
+        required: false
 
 concurrency:
   group: perf-test-${{ github.event.pull_request.number || github.run_id }}
@@ -51,36 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Valid options are:
-        # target: ["shard-conformance", "control-plane", "multi-homing", "node-ip-mac-migration", "serial"]
-        #         shard-conformance: hybrid-overlay = multicast-enable = emptylb-enable = false
-        #         control-plane: hybrid-overlay = multicast-enable = emptylb-enable = true
-        # perf-test: ["all","kubelet-density-cni", "udn-density-l2-pods", "cudn-density-l2-pods-netpol", "udn-density-l2-pods-netpol", "udn-density-l3-pods-netpol"]
-        #            the perf-tests for udns can also be prefixed with "dynamic_" to test dynamic UDNs.
-        # gateway-mode: ["local", "shared"]
-        # ipfamily: ["ipv4", "ipv6", "dualstack"]
-        # disable-snat-multiple-gws: ["noSnatGW", "snatGW"]
-        # second-bridge: ["2br", "1br"]
-        # cni-mode: ["privileged", "unprivileged"]
-        # num-workers : "<integer value>"
-        # forwarding : ["", "disable-forwarding"]
-        # dns-name-resolver : ["", "enable-dns-name-resolver"]
-        # network-segmentation : ["", "enable-network-segmentation"]
-        # traffic-flow-tests : "<tests range. i.e. 1-24>"
-        include:
-          # Generic test
-          - {"target": "control-plane", perf-test: "kubelet-density-cni","iterations": 800, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          # Dynamic UDN test
-          - {"target": "control-plane", perf-test: "dynamic_udn-density-l2-pods","iterations": 750, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          - {"target": "control-plane", perf-test: "dynamic_cudn-density-l2-pods-netpol","iterations": 750, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          - {"target": "control-plane", perf-test: "dynamic_udn-density-l2-pods-netpol","iterations": 750, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          - {"target": "control-plane", perf-test: "dynamic_udn-density-l3-pods-netpol", "iterations": 750, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          # Non-dynamic udn test
-          - {"target": "control-plane", perf-test: "udn-density-l2-pods","iterations": 250, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          - {"target": "control-plane", perf-test: "cudn-density-l2-pods-netpol","iterations": 250, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          - {"target": "control-plane", perf-test: "udn-density-l2-pods-netpol","iterations": 250, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
-          # Using a different number of iterations just for l3 due to l3 being harder on the control-plane aspects (annotations, etc)
-          - {"target": "control-plane", perf-test: "udn-density-l3-pods-netpol","iterations": 150,"churn": "false", "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
+        include: ${{ fromJSON(needs.build-pr.outputs.workloads) }}
     env:
       ES_SERVER: "${{ secrets.PERF_DATASTORE }}"
       JOB_NAME: "${{ matrix.target }}-${{ matrix.gateway-mode }}-${{ matrix.ipfamily }}-${{ matrix.disable-snat-multiple-gws }}-${{ matrix.second-bridge }}-${{ matrix.cni-mode }}"
@@ -88,7 +64,9 @@ jobs:
       ITERATIONS: "${{ matrix.iterations }}"
       CNI_MODE: "${{ matrix.cni-mode }}"
       # unique name to store artifacts.
-      PERF_ARTIFACT_KEY: "${{ matrix.perf-test }}"
+      PERF_ARTIFACT_KEY: "${{ matrix.artifact || matrix.perf-test }}"
+      KIND_ENABLE_OPTIMIZED_WATCHES: "${{ matrix.peer-mode || 'true' }}"
+      WATCH_TARGET: "${{ matrix.workers-total }}"
       OVN_MULTICAST_ENABLE:  "${{ matrix.target == 'control-plane' || matrix.target == 'control-plane-helm' || matrix.target == 'network-segmentation' || matrix.target == 'bgp' || matrix.target == 'bgp-loose-isolation' }}"
       OVN_EMPTY_LB_EVENTS: "${{ matrix.target == 'control-plane' || matrix.target == 'control-plane-helm' || matrix.target == 'bgp' || matrix.target == 'bgp-loose-isolation' }}"
       OVN_DISABLE_SNAT_MULTIPLE_GWS: "${{ matrix.disable-snat-multiple-gws == 'noSnatGW' }}"
@@ -324,7 +302,22 @@ jobs:
         sudo mv kube-burner /usr/local/bin/
 
     - name: Verify worker watch sources before measuring
-      run: ./test/scripts/check-peer-watches.sh true
+      run: |
+        if [[ "$KIND_ENABLE_OPTIMIZED_WATCHES" == true ]]; then
+          ./test/scripts/check-peer-watches.sh true
+        else
+          export KUBECONFIG="$PWD/kconfig"
+          kubectl -n ovn-kubernetes get pods -l app=ovnkube-node -o json | jq -e '
+            [.items[].spec.containers[] | select(.name=="ovnkube-controller") |
+              .env[] | select(.name=="OVN_ENABLE_OPTIMIZED_WATCHES") | .value] |
+            length > 0 and all(. == "false")'
+          test -z "$(kubectl -n ovn-kubernetes get lease ovnkube-ic-peer-publisher --ignore-not-found -o name)"
+        fi
+
+    - name: Build synthetic worker watches
+      if: matrix.workers-total
+      working-directory: go-controller
+      run: go build -mod=vendor -o /tmp/watch-fanout ../contrib/perf/watch-fanout/main.go
 
     - name: "Run kube-burner ${{ matrix.perf-test }} workload"
       timeout-minutes: 120
@@ -346,16 +339,50 @@ jobs:
         workload=${{ matrix.perf-test }}
         workload=${workload#*_}
 
-        if [[ -z "${ES_SERVER}" ]]; then
-          kube-burner init --config workloads/${workload}.yml -e metric-endpoint-local.yml --user-metadata perf-meta.yml
+        endpoint=metric-endpoint.yml
+        if [[ -z "${ES_SERVER}" || -n "$WATCH_TARGET" ]]; then
+          endpoint=metric-endpoint-local.yml
+        fi
+        command=(kube-burner init --config "workloads/${workload}.yml" -e "$endpoint" --user-metadata perf-meta.yml)
+        if [[ -n "$WATCH_TARGET" ]]; then
+          real=$(kubectl -n ovn-kubernetes get ds ovnkube-node -o json |
+            jq -er '.status | select(.desiredNumberScheduled == .numberReady and .numberReady > 0) | .numberReady')
+          kubectl -n ovn-kubernetes create serviceaccount fanout-reader
+          kubectl create clusterrole fanout-reader --verb=watch --resource=pods,nodes,icnodepeers.k8s.ovn.org,icpodpeers.k8s.ovn.org
+          kubectl create clusterrolebinding fanout-reader --clusterrole=fanout-reader --serviceaccount=ovn-kubernetes:fanout-reader
+          kubectl -n ovn-kubernetes create role fanout-lease --verb=get --resource=leases.coordination.k8s.io --resource-name=ovnkube-ic-peer-publisher
+          kubectl -n ovn-kubernetes create rolebinding fanout-lease --role=fanout-lease --serviceaccount=ovn-kubernetes:fanout-reader
+          token=$(mktemp)
+          trap 'rm -f "$token"' EXIT
+          kubectl -n ovn-kubernetes create token fanout-reader --duration=2h > "$token"
+          /tmp/watch-fanout -real "$real" -target "$WATCH_TARGET" -peers="$KIND_ENABLE_OPTIMIZED_WATCHES" \
+            -worker-token-file "$token" -out fanout.jsonl -- "${command[@]}"
         else
-          kube-burner init --config workloads/${workload}.yml -e metric-endpoint.yml --user-metadata perf-meta.yml
+          "${command[@]}"
         fi
 
         mkdir -p /tmp/${{ matrix.perf-test }}/pprof-data
         mkdir -p /tmp/${{ matrix.perf-test }}/perf
         cp -r pprof-data/* /tmp/${{ matrix.perf-test }}/pprof-data
         cp -r * /tmp/${{ matrix.perf-test }}/perf
+
+    - name: Verify and summarize watch fan-out
+      if: matrix.workers-total
+      run: |
+        if [[ "$KIND_ENABLE_OPTIMIZED_WATCHES" == true ]]; then
+          ./test/scripts/check-peer-watches.sh true
+        fi
+        cd contrib/perf
+        python3 watch-fanout/summarize.py . | tee fanout-summary.json
+
+    - name: Upload watch counters
+      if: always() && matrix.workers-total
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ env.PERF_ARTIFACT_KEY }}-counters-${{ github.run_attempt }}
+        path: |
+          contrib/perf/fanout*.json*
+          contrib/perf/metrics/jobSummary.json
 
     - name: Generate performance report
       if: >-
@@ -454,6 +481,8 @@ jobs:
   build-pr:
     needs: go-cache
     name: Build-PR
+    outputs:
+      workloads: ${{ steps.matrix.outputs.workloads }}
     runs-on: ubuntu-24.04
     steps:
     - name: Restore PR image cache
@@ -477,7 +506,6 @@ jobs:
         fi
 
     - name: Check out code into the Go module directory
-      if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
       uses: actions/checkout@v6
       with:
         ref: ${{ github.sha }}
@@ -486,6 +514,20 @@ jobs:
       if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
       uses: ./.github/actions/setup-go
       id: go
+
+    - name: Select performance workloads
+      id: matrix
+      env:
+        REQUESTED: ${{ inputs.watch_fanout }}
+        PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [[ -n "$PR_HEAD" ]]; then
+          REQUESTED=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$PR_HEAD" --jq .message |
+            git interpret-trailers --parse | sed -n 's/^OVN-Watch-Fanout: //p')
+        fi
+        rows=$(python3 contrib/perf/watch-fanout/matrix.py "$REQUESTED")
+        echo "workloads=$rows" >> "$GITHUB_OUTPUT"
 
     - name: Build
       if: steps.is_pr_image_build_needed.outputs.PR_IMAGE_RESTORED != 'true' && success()
