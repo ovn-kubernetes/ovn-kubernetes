@@ -73,6 +73,78 @@ var _ = ginkgo.Describe("Pod network annotation admission", func() {
 	)
 })
 
+// Keep these temporary Node objects out of the parallel suites.
+var _ = ginkgo.Describe("Node chassis ID admission", ginkgo.Serial, func() {
+	f := wrappedTestFramework("node-chassis-admission")
+	ginkgo.It("accepts an unused chassis ID and rejects empty or duplicate first assignments", func(ctx ginkgo.SpecContext) {
+		_, err := f.ClientSet.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(ctx, "ovn-kubernetes-admission-webhook-node", metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			ginkgo.Skip("requires the OVN Node admission webhook")
+		}
+		framework.ExpectNoError(err, "read OVN Node admission webhook configuration")
+
+		nodes := f.ClientSet.CoreV1().Nodes()
+		newFixture := func() (*corev1.Node, kubernetes.Interface) {
+			node, err := nodes.Create(ctx, &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "chassis-admission-"},
+				Spec:       corev1.NodeSpec{Unschedulable: true},
+			}, metav1.CreateOptions{})
+			framework.ExpectNoError(err, "create temporary Node")
+			ginkgo.DeferCleanup(func(ctx ginkgo.SpecContext) {
+				err := nodes.Delete(ctx, node.Name, metav1.DeleteOptions{
+					Preconditions: &metav1.Preconditions{UID: &node.UID},
+				})
+				if !apierrors.IsNotFound(err) {
+					framework.ExpectNoError(err, "delete temporary Node %s", node.Name)
+				}
+			}, ginkgo.NodeTimeout(time.Minute))
+
+			config := rest.CopyConfig(f.ClientConfig())
+			config.Impersonate = rest.ImpersonationConfig{
+				UserName: "system:ovn-node:" + node.Name,
+				Groups:   []string{"system:ovn-nodes", "system:authenticated"},
+			}
+			client, err := kubernetes.NewForConfig(config)
+			framework.ExpectNoError(err, "create OVN identity client for temporary Node %s", node.Name)
+			return node, client
+		}
+		owner, ownerClient := newFixture()
+		candidate, candidateClient := newFixture()
+		patchChassisID := func(ctx context.Context, client kubernetes.Interface, nodeName, chassisID string, options metav1.PatchOptions) (*corev1.Node, error) {
+			patch := []byte(fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, util.OvnNodeChassisID, chassisID))
+			return client.CoreV1().Nodes().Patch(ctx, nodeName, ktypes.MergePatchType, patch, options, "status")
+		}
+
+		// Use the fixture UID as its chassis ID. Only this unique assignment
+		// is persisted, so the webhook can observe it in its Node informer.
+		ownerID := string(owner.UID)
+		_, err = patchChassisID(ctx, ownerClient, owner.Name, ownerID, metav1.PatchOptions{})
+		framework.ExpectNoError(err, "assign the temporary owner Node its chassis ID")
+
+		dryRun := metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}}
+		_, err = patchChassisID(ctx, candidateClient, candidate.Name, "", dryRun)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(util.OvnNodeChassisID+" cannot be empty")),
+			"the status webhook must reject an empty chassis ID")
+
+		unusedID := string(candidate.UID)
+		admitted, err := patchChassisID(ctx, candidateClient, candidate.Name, unusedID, dryRun)
+		framework.ExpectNoError(err, "admit an unused chassis ID in dry-run")
+		gomega.Expect(admitted.Annotations).To(gomega.HaveKeyWithValue(util.OvnNodeChassisID, unusedID))
+
+		// The webhook sees the owner's assignment after its informer catches up.
+		gomega.Eventually(ctx, func(ctx context.Context) error {
+			_, err := patchChassisID(ctx, candidateClient, candidate.Name, ownerID, dryRun)
+			return err
+		}).WithTimeout(time.Minute).WithPolling(time.Second).Should(gomega.MatchError(gomega.ContainSubstring(
+			fmt.Sprintf("chassis ID %q is already advertised by node %q", ownerID, owner.Name))),
+			"the status webhook must reject an ID already assigned to another Node")
+
+		current, err := nodes.Get(ctx, candidate.Name, metav1.GetOptions{})
+		framework.ExpectNoError(err, "read temporary Node after dry-run requests")
+		gomega.Expect(current.Annotations).NotTo(gomega.HaveKey(util.OvnNodeChassisID))
+	}, ginkgo.SpecTimeout(2*time.Minute))
+})
+
 var _ = ginkgo.Describe("NAD network name admission", feature.NetworkSegmentation, func() {
 	const nadName = "name-test"
 	f := wrappedTestFramework("nad-name-admission")

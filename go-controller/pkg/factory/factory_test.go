@@ -53,6 +53,44 @@ import (
 	. "github.com/onsi/gomega"
 )
 
+func TestOVNKubeControllerNodeChassisIndex(t *testing.T) {
+	g := NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(Succeed(), "prepare watch factory test configuration")
+	t.Cleanup(func() { g.Expect(config.PrepareTestConfig()).To(Succeed(), "restore test configuration") })
+
+	wf, err := NewOVNKubeControllerWatchFactory(util.GetOVNClientset().GetOVNKubeControllerClientset(), "node-a")
+	g.Expect(err).NotTo(HaveOccurred(), "create controller watch factory")
+	t.Cleanup(wf.Shutdown)
+	indexer := wf.NodeInformer().GetIndexer()
+
+	first := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "node-a", Annotations: map[string]string{util.OvnNodeChassisID: "chassis-a"},
+	}}
+	second := first.DeepCopy()
+	second.Name = "node-b"
+	pending := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "waiting-for-chassis"}}
+	for _, node := range []*corev1.Node{first, second, pending} {
+		g.Expect(indexer.Add(node)).To(Succeed(), "add Node %s to the store", node.Name)
+	}
+
+	expectNodes := func(chassisID string, want ...*corev1.Node) {
+		nodes, err := wf.GetNodesByChassisID(chassisID)
+		g.Expect(err).NotTo(HaveOccurred(), "look up Nodes by chassis ID %q", chassisID)
+		g.Expect(nodes).To(ConsistOf(want), "chassis ID %q must resolve to the matching Nodes", chassisID)
+	}
+	expectNodes("")
+	expectNodes("chassis-a", first, second)
+
+	updated := second.DeepCopy()
+	updated.Annotations[util.OvnNodeChassisID] = "chassis-b"
+	g.Expect(indexer.Update(updated)).To(Succeed(), "move Node %s to chassis-b", updated.Name)
+	expectNodes("chassis-a", first)
+	expectNodes("chassis-b", updated)
+
+	g.Expect(indexer.Delete(updated)).To(Succeed(), "remove Node %s from the store", updated.Name)
+	expectNodes("chassis-b")
+}
+
 func TestFactory(t *testing.T) {
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Watch Factory Suite")
