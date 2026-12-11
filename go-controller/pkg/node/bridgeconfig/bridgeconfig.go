@@ -40,15 +40,19 @@ var bridgeMappingsMutex sync.Mutex
 // BridgeUDNConfiguration holds the patchport and ctMark
 // information for a given network
 type BridgeUDNConfiguration struct {
-	PatchPort     string
-	OfPortPatch   string
-	MasqCTMark    string
-	PktMark       string
-	V4MasqIPs     *udn.MasqueradeIPs
-	V6MasqIPs     *udn.MasqueradeIPs
-	Subnets       []config.CIDRNetworkEntry
-	NodeSubnets   []*net.IPNet
-	Advertised    atomic.Bool
+	PatchPort   string
+	OfPortPatch string
+	MasqCTMark  string
+	PktMark     string
+	V4MasqIPs   *udn.MasqueradeIPs
+	V6MasqIPs   *udn.MasqueradeIPs
+	Subnets     []config.CIDRNetworkEntry
+	NodeSubnets []*net.IPNet
+	Advertised  atomic.Bool
+	// BGPGateway is true when this node is not RA-selected but the network
+	// has pod advertisements on other nodes. The node may receive inbound
+	// BGP traffic and needs ingress flows, but SNAT is not affected.
+	BGPGateway    atomic.Bool
 	ManagementIPs []*net.IPNet
 	// Transport mode for this network ("no-overlay", "evpn", or "" for default network)
 	Transport string
@@ -73,6 +77,7 @@ func (netConfig *BridgeUDNConfiguration) ShallowCopy() *BridgeUDNConfiguration {
 		UplinkName:   netConfig.UplinkName,
 	}
 	copy.Advertised.Store(netConfig.Advertised.Load())
+	copy.BGPGateway.Store(netConfig.BGPGateway.Load())
 	return copy
 }
 
@@ -567,9 +572,11 @@ func (b *BridgeConfiguration) AddNetworkConfig(nInfo util.NetInfo, nodeSubnets, 
 			UplinkName:    nInfo.Uplink(),
 		}
 		netConfig.Advertised.Store(util.IsPodNetworkAdvertisedAtNode(nInfo, b.nodeName))
+		netConfig.BGPGateway.Store(nInfo.IsBGPGateway())
 		if len(b.netConfig) == 0 {
 			b.sourceNetConfigName = netName
 		}
+
 		b.netConfig[netName] = netConfig
 	} else {
 		klog.Warningf("Trying to update bridge config for network %s which already"+

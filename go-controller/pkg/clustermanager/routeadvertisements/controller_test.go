@@ -1622,12 +1622,14 @@ func TestController_reconcile(t *testing.T) {
 			expectAcceptedMessageContains: "invalid clusterUserDefinedNetworkSelector.networkSelector",
 		},
 		{
-			name:                          "rejects a node selector for pod network advertisements",
+			// nodeSelector selects source nodes whose pods are advertised via
+			// BGP gateway nodes. With no matching nodes, the RA is pending.
+			name:                          "pending when nodeSelector matches no nodes for pod network advertisements",
 			ra:                            &testRA{Name: "ra", SelectsDefault: true, AdvertisePods: true, NodeSelector: map[string]string{"selected": "true"}},
 			reconcile:                     "ra",
 			expectAcceptedStatus:          metav1.ConditionFalse,
 			expectDegradedStatus:          metav1.ConditionTrue,
-			expectAcceptedMessageContains: `node selector has to select all nodes if pod network is advertised`,
+			expectAcceptedMessageContains: "no nodes selected",
 		},
 		{
 			name: "degrades when the new EgressIP owner has no peering template",
