@@ -213,7 +213,12 @@ func (oc *DefaultNetworkController) ensureLocalZonePod(ctx context.Context, pod 
 // It returns nil on success and error on failure; failure indicates the pod set up should be retried later.
 func (oc *DefaultNetworkController) ensureRemoteZonePod(_ context.Context, pod *corev1.Pod) error {
 	if kubevirt.IsPodLiveMigratable(pod) {
-		return kubevirt.EnsureRemoteZonePodAddressesToNodeRoute(oc.watchFactory, oc.nbClient, pod)
+		if err := kubevirt.EnsureRemoteZonePodAddressesToNodeRoute(oc.watchFactory, oc.nbClient, pod); err != nil {
+			return err
+		}
+		if config.IPv4Mode {
+			return kubevirt.RefreshIPv4NeighborsOnSubnetOwner(oc.watchFactory, oc.lsManager, pod)
+		}
 	}
 	return nil
 }
@@ -263,6 +268,12 @@ func (oc *DefaultNetworkController) removeLocalZonePod(_ context.Context, pod *c
 	if err := oc.deleteLogicalPort(pod, portInfo); err != nil {
 		return fmt.Errorf("deleteLogicalPort failed for pod %s: %w",
 			getPodNamespacedName(pod), err)
+	}
+
+	if config.IPv4Mode && kubevirt.IsPodLiveMigratable(pod) {
+		if err := kubevirt.RefreshIPv4NeighborsAfterSourceRemoval(oc.watchFactory, oc.nbClient, pod); err != nil {
+			return err
+		}
 	}
 
 	return nil
