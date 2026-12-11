@@ -146,7 +146,7 @@ func DeleteQoSesWithPredicateOps(nbClient libovsdbclient.Client, ops []ovsdb.Ope
 func DeleteQoSesWithPredicate(nbClient libovsdbclient.Client, p QoSPredicate) error {
 	ops, err := DeleteQoSesWithPredicateOps(nbClient, nil, p)
 	if err != nil {
-		return nil
+		return err
 	}
 	_, err = TransactAndCheck(nbClient, ops)
 	return err
