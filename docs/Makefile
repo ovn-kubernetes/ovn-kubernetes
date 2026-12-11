@@ -45,6 +45,7 @@ generate-api-reference: crd-ref-docs
 		[adminpolicybasedroute]=admin-epbr-api-spec.md \
 		[clusternetworkconnect]=clusternetworkconnect-api-spec.md \
 		[egressfirewall]=egress-firewall-api-spec.md \
+		[icpeer]=ic-peer-api-spec.md \
 		[egressip]=egress-ip-api-spec.md \
 		[egressqos]=egress-qos-api-spec.md \
 		[egressservice]=egress-service-api-spec.md \

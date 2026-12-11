@@ -407,6 +407,8 @@ spec:
           value: {{ default "" .Values.global.disableUDNARPNDPFlood | quote }}
         - name: OVN_ROUTE_ADVERTISEMENTS_ENABLE
           value: {{ hasKey .Values.global "enableRouteAdvertisements" | ternary .Values.global.enableRouteAdvertisements false | quote }}
+        - name: OVN_ENABLE_OPTIMIZED_WATCHES
+          value: {{ default false .Values.global.enableOptimizedWatches | quote }}
         - name: OVN_UPLINK_ENABLE
           value: {{ hasKey .Values.global "enableUplink" | ternary .Values.global.enableUplink false | quote }}
         - name: OVN_NETWORK_CONNECT_ENABLE

@@ -677,6 +677,7 @@ helm upgrade --install ovn-kubernetes . -f "${value_file}" ${extra_values_args} 
           --set-string global.v6MasqueradeSubnet="${MASQUERADE_SUBNET_IPV6}" \
           --set-string global.v4TransitSubnet="${TRANSIT_SUBNET_IPV4}" \
           --set-string global.v6TransitSubnet="${TRANSIT_SUBNET_IPV6}" \
+          --set global.enableOptimizedWatches="${KIND_ENABLE_OPTIMIZED_WATCHES:-false}" \
           --set global.enableAdminNetworkPolicy=true \
           --set global.enableMultiExternalGateway=true \
           --set global.enableMulticast=$(if [ "${OVN_MULTICAST_ENABLE}" == "true" ]; then echo "true"; else echo "false"; fi) \

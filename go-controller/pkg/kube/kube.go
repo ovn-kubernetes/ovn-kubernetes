@@ -17,6 +17,7 @@ import (
 	ocpcloudnetworkclientset "github.com/openshift/client-go/cloudnetwork/clientset/versioned"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -34,6 +35,7 @@ import (
 	egressipclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressip/v1/apis/clientset/versioned"
 	egressqosclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressqos/v1/apis/clientset/versioned"
 	egressserviceclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1/apis/clientset/versioned"
+	peerapi "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1"
 	networkqosclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/networkqos/v1alpha1/apis/clientset/versioned"
 )
 
@@ -172,6 +174,26 @@ func (k *Kube) PatchPodStatusAnnotations(ctx context.Context, oldPod, newPod *co
 	}
 	if len(changedKeys) == 0 {
 		return nil
+	}
+
+	if strings.HasPrefix(oldPod.ResourceVersion, peerapi.ProjectedPodRevisionPrefix) {
+		// The live Pod can have annotations omitted from its remote peer.
+		// Build the patch against that map, preserving unrelated keys.
+		live, err := k.KClient.CoreV1().Pods(oldPod.Namespace).Get(ctx, oldPod.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if live.UID != oldPod.UID {
+			return apierrors.NewConflict(corev1.Resource("pods"), oldPod.Name, fmt.Errorf("pod was replaced"))
+		}
+		for key := range changedKeys {
+			before, had := oldPod.Annotations[key]
+			now, has := live.Annotations[key]
+			if had != has || before != now {
+				return apierrors.NewConflict(corev1.Resource("pods"), oldPod.Name, fmt.Errorf("annotation %s changed", key))
+			}
+		}
+		oldPod = live
 	}
 
 	keys := make([]string, 0, len(changedKeys))

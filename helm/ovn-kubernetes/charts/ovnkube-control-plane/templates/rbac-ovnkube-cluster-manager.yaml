@@ -39,6 +39,11 @@ kind: ClusterRole
 metadata:
     name: ovnkube-cluster-manager
 rules:
+{{- if .Values.global.enableOptimizedWatches }}
+    - apiGroups: ["k8s.ovn.org"]
+      resources: ["icnodepeers", "icpodpeers"]
+      verbs: ["list", "watch", "create", "update", "delete"]
+{{- end }}
     - apiGroups: [""]
       resources:
           - namespaces
@@ -357,4 +362,35 @@ metadata:
 spec:
   policyName: cnc-annotation-validation
   validationActions: [Deny]
+{{- end }}
+
+{{- if .Values.global.enableOptimizedWatches }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ovnkube-ic-peer-publisher
+  namespace: ovn-kubernetes
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["ovnkube-ic-peer-publisher"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ovnkube-ic-peer-publisher
+  namespace: ovn-kubernetes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ovnkube-ic-peer-publisher
+subjects:
+  - kind: ServiceAccount
+    name: ovnkube-cluster-manager
+    namespace: ovn-kubernetes
 {{- end }}

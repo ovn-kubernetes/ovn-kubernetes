@@ -39,7 +39,7 @@ fi
 # Helper function to get API version for a given CRD
 get_crd_version() {
   case "$1" in
-    uplink)
+    uplink|icpeer)
       echo "v1alpha1"
       ;;
     networkqos)
@@ -193,3 +193,5 @@ echo "Copying uplink CRD"
 cp _output/crds/k8s.ovn.org_uplinks.yaml ../helm/ovn-kubernetes/crds/k8s.ovn.org_uplinks.yaml
 echo "Copying uplinkstate CRD"
 cp _output/crds/k8s.ovn.org_uplinkstates.yaml ../helm/ovn-kubernetes/crds/k8s.ovn.org_uplinkstates.yaml
+
+cp _output/crds/k8s.ovn.org_ic{node,pod}peers.yaml ../helm/ovn-kubernetes/crds/

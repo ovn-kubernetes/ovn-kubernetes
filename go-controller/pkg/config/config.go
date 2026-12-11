@@ -574,6 +574,7 @@ type OVNKubernetesFeatureConfig struct {
 	EnableEgressService             bool `gcfg:"enable-egress-service"`
 	EgressIPNodeHealthCheckPort     int  `gcfg:"egressip-node-healthcheck-port"`
 	EnableMultiNetwork              bool `gcfg:"enable-multi-network"`
+	EnableOptimizedWatches          bool `gcfg:"enable-optimized-watches"`
 	EnableNetworkSegmentation       bool `gcfg:"enable-network-segmentation"`
 	EnableNetworkConnect            bool `gcfg:"enable-network-connect"`
 	EnableUplink                    bool `gcfg:"enable-uplink"`
@@ -1347,6 +1348,11 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Usage:       "Use MultiNetworkPolicy CRD feature with ovn-kubernetes.",
 		Destination: &cliConfig.OVNKubernetesFeature.EnableMultiNetworkPolicy,
 		Value:       OVNKubernetesFeature.EnableMultiNetworkPolicy,
+	},
+	&cli.BoolFlag{
+		Name: "enable-optimized-watches", EnvVars: []string{"OVN_ENABLE_OPTIMIZED_WATCHES"},
+		Usage:       "Reduce API server watch traffic by receiving only the remote Node and Pod data OVN-Kubernetes needs when available.",
+		Destination: &cliConfig.OVNKubernetesFeature.EnableOptimizedWatches,
 	},
 	&cli.BoolFlag{
 		Name:        "enable-network-segmentation",
