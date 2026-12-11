@@ -3904,6 +3904,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#stale-local-chassis-ownership-after-a-node-rename" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Stale local chassis ownership after a Node rename
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#check-the-watchers-log-file" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5041,6 +5052,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#stale-local-chassis-ownership-after-a-node-rename" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Stale local chassis ownership after a Node rename
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#check-the-watchers-log-file" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5171,6 +5193,16 @@ encapsulation type, you should open up TCP port 7471.</p>
 <p>On the node running ovn-northd, look at /var/log/openvswitch/ovn-northd.log
 for any errors with the OVN database and northd setup.</p>
 <h2 id="runtime-issues">Runtime issues<a class="headerlink" href="#runtime-issues" title="Permanent link">¶</a></h2>
+<h3 id="stale-local-chassis-ownership-after-a-node-rename">Stale local chassis ownership after a Node rename<a class="headerlink" href="#stale-local-chassis-ownership-after-a-node-rename" title="Permanent link">¶</a></h3>
+<p>In Interconnect mode, a host can rejoin under a new Kubernetes Node name while
+keeping its OVS system ID and local Southbound database (SBDB). If the local
+chassis row still records the old Node name, the controller updates the owner
+after verifying the local OVS system ID and confirming through the Kubernetes
+API that the old Node no longer exists.</p>
+<p>If the controller reports that the chassis belongs to another Node, check
+whether the old Node is still registered and whether the affected host kept
+the same OVS system ID and local SBDB. If the Kubernetes API cannot confirm
+that the old Node is gone, the controller leaves the recorded owner in place.</p>
 <h3 id="check-the-watchers-log-file">Check the watcher's log file.<a class="headerlink" href="#check-the-watchers-log-file" title="Permanent link">¶</a></h3>
 <p>On the master, check whether ovnkube is running by:</p>
 <div class="highlight"><pre><span></span><code>ps -ef | grep ovnkube
