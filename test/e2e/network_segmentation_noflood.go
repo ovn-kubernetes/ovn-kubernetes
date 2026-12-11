@@ -159,6 +159,23 @@ func listStaticMACBindings(ovnkPod *v1.Pod) ([]macBindingRow, error) {
 		"ovn-nbctl --format=csv --no-headings --data=bare --columns=logical_port,ip,mac,override_dynamic_mac list Static_MAC_Binding", 4)
 }
 
+// listLogicalRouterPortNames returns the names of every NBDB
+// Logical_Router_Port of the zone that ovnkPod belongs to.
+func listLogicalRouterPortNames(ovnkPod *v1.Pod) (map[string]struct{}, error) {
+	cmd := "ovn-nbctl --format=csv --no-headings --data=bare --columns=name list Logical_Router_Port"
+	out, err := e2epodoutput.RunHostCmdWithRetries(ovnkPod.Namespace, ovnkPod.Name, cmd, framework.Poll, 10*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("%q failed: %w", cmd, err)
+	}
+	names := map[string]struct{}{}
+	for _, line := range strings.Split(out, "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			names[name] = struct{}{}
+		}
+	}
+	return names, nil
+}
+
 // purgeDynamicMACBindings destroys every MAC_Binding row holding one of ips.
 // Dynamic rows only ever disappear through aging, and the infra provider recycles
 // external container IPs, so a run started within mac_binding_age_threshold of the
@@ -467,14 +484,26 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				return macBindingPortsForIP(rows, ip)
 			}
 
-			// expectMirroredEverywhere asserts that exactly ports hold ip, all with
-			// the same mac.
+			// expectMirroredEverywhere asserts that every one of ports holds ip with
+			// the given mac. Other ports may hold it too: primary UDNs of earlier
+			// suites, while their namespaces are still terminating, are legitimate
+			// followers. Specs that need a port not to be mirrored onto must assert
+			// it with expectNoDynamicMACBindings.
 			expectMirroredEverywhere := func(g Gomega, ip, mac string, ports []string) {
 				got := macBindingPorts(ip)
-				g.Expect(got).To(HaveLen(len(ports)), "MAC_Bindings for %s: got %v, want exactly %v", ip, got, ports)
-				g.Expect(macBindingPortNames(got)).To(ConsistOf(ports), "MAC_Bindings for %s must be on exactly %v, got %v", ip, ports, got)
-				for port, gotMAC := range got {
-					g.Expect(gotMAC).To(Equal(mac), "MAC_Binding for %s on %s must carry MAC %s", ip, port, mac)
+				for _, port := range ports {
+					g.Expect(got).To(HaveKeyWithValue(port, mac), "MAC_Binding for %s on %s must carry MAC %s", ip, port, mac)
+				}
+			}
+
+			// expectNoDynamicMACBindings asserts that no logical port whose name
+			// contains portName holds a dynamic MAC binding.
+			expectNoDynamicMACBindings := func(g Gomega, portName string) {
+				rows, err := listDynamicMACBindings(ovnkPod)
+				g.Expect(err).NotTo(HaveOccurred(), "failed to list MAC_Bindings on %s", ovnkPod.Name)
+				for _, row := range rows {
+					g.Expect(row.logicalPort).NotTo(ContainSubstring(portName),
+						"MAC_Binding for %s must not be on %s", row.ip, row.logicalPort)
 				}
 			}
 
@@ -721,6 +750,21 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 						expectMirroredEverywhere(g, ip, extBMAC, expectedPorts)
 					}, 90*time.Second, 2*time.Second).Should(Succeed())
 				}
+
+				// The UDN-triggered path is proven; from here on the CDN pod pings
+				// external container B too. OVN only refreshes a binding from the
+				// traffic its own router receives, and the CDN gateway router never
+				// sees the UDN's data traffic. For IPv4, B's ARP requests for the
+				// node IP keep the source copy alive; for IPv6, B sources its
+				// neighbour solicitations from its link-local address, which never
+				// refreshes the global one. The source copy then ages out while the
+				// pinging UDN keeps its own, as OKEP-6691 allows, and every later
+				// spec expecting B's bindings on all gateway routers - the late
+				// CUDN backfill, the restart - would be timing dependent. The age-out
+				// spec stops this ping together with the others.
+				for _, ip := range extBIPs {
+					startBackgroundPing(cdnNamespace, cdnPodName, ip, noFloodPingPidFileForIP(ip))
+				}
 			})
 
 			It("binds node IPs statically on the UDNs instead of mirroring them", func() {
@@ -833,6 +877,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 					for _, ip := range extBIPs {
 						expectMirroredEverywhere(g, ip, extBMAC, expectedPorts)
 					}
+					expectNoDynamicMACBindings(g, secPrefix)
 					static, err := listStaticMACBindings(ovnkPod)
 					g.Expect(err).NotTo(HaveOccurred())
 					for _, row := range static {
@@ -921,6 +966,7 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 					}
 				}
 				Eventually(func(g Gomega) {
+					expectNoDynamicMACBindings(g, latePort)
 					static, err := listStaticMACBindings(ovnkPod)
 					g.Expect(err).NotTo(HaveOccurred())
 					for _, row := range static {
@@ -952,11 +998,19 @@ var _ = Describe("Network Segmentation: MAC binding mirroring with ARP/NDP flood
 				}
 
 				By("asserting repairStaticMacBindings left no orphans behind")
+				// An orphan is a static binding on a gateway router external port
+				// whose logical router port no longer exists. Bindings on the live
+				// gateway routers of other suites' networks are not orphans.
 				Eventually(func(g Gomega) {
 					static, err := listStaticMACBindings(ovnkPod)
-					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(err).NotTo(HaveOccurred(), "failed to list static MAC bindings on %s", ovnkPod.Name)
+					routerPorts, err := listLogicalRouterPortNames(ovnkPod)
+					g.Expect(err).NotTo(HaveOccurred(), "failed to list Logical_Router_Port names on %s", ovnkPod.Name)
 					for _, row := range static {
-						g.Expect(expectedPorts).To(ContainElement(row.logicalPort),
+						if !strings.HasPrefix(row.logicalPort, ovntypes.GWRouterToExtSwitchPrefix) {
+							continue
+						}
+						g.Expect(routerPorts).To(HaveKey(row.logicalPort),
 							"static binding for %s survives on %s, which is not a live gateway router port", row.ip, row.logicalPort)
 					}
 				}, noFloodReconvergeTimeout, 5*time.Second).Should(Succeed())
