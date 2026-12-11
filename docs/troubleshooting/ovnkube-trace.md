@@ -46,6 +46,11 @@ Currently implemented loglevels are:
 * `2` (more verbose output showing results of trace commands) 
 * and `5` (debug output)
 
+ovnkube-trace reads some values of the trace back from the nodes: the MAC address and the OpenFlow port of the management port, the router port MAC addresses, and the OpenFlow port of the pod's OVS interface. If one of them is malformed, ovnkube-trace stops before it runs a trace, with an error that names the value and the node, such as:
+~~~
+invalid ofport of OVS interface "8a5c0e2b1d3f4a6" on node ovn-worker2: "7 || 8" is not an OpenFlow port number or -1
+~~~
+
 #### Example
 
 In an environment between 2 pods in namespace `default`, where the pods are named `fedora-deployment-7d49fddf69-chmvh` and `fedora-deployment-7d49fddf69-t4hqw`, the goal would be to trace UDP traffic on port 53 between both pods. Each node in the cluster is running in a different interconnect zone.

@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"regexp"
@@ -150,6 +151,42 @@ func (si *SvcInfo) FullyQualifiedPodName() string {
 // FullyQualifiedPodName returns the full name of the pod, <namespace>_<pod>.
 func (pi *PodInfo) FullyQualifiedPodName() string {
 	return fmt.Sprintf("%s_%s", pi.PodNamespace, pi.PodName)
+}
+
+// parseMAC returns the canonical form of a 48-bit MAC address.
+func parseMAC(mac string) (string, error) {
+	hwAddr, err := net.ParseMAC(mac)
+	if err != nil || len(hwAddr) != 6 {
+		return "", fmt.Errorf("%q is not a 48-bit MAC address", mac)
+	}
+	return hwAddr.String(), nil
+}
+
+// parseInterfaceMAC parses the output of `ovs-vsctl get Interface <name>
+// mac_in_use`, the address as a quoted string on a line of its own.
+func parseInterfaceMAC(output string) (string, error) {
+	return parseMAC(strings.Trim(strings.TrimSuffix(output, "\n"), "\""))
+}
+
+// parsePortBindingMAC parses the output of `ovn-sbctl --bare --no-heading
+// --column=mac list Port_Binding <name>`, the address followed by the
+// networks of the port: 0a:58:0a:f4:02:01 10.244.2.1/24 fd00:10:244:3::1/64.
+func parsePortBindingMAC(output string) (string, error) {
+	fields := strings.Fields(output)
+	if len(fields) == 0 {
+		return "", fmt.Errorf("no MAC address in %q", output)
+	}
+	return parseMAC(fields[0])
+}
+
+// parseOfport returns the canonical form of an OVS ofport: a 16-bit OpenFlow
+// port number, or -1 for an interface that OVS could not add to the datapath.
+func parseOfport(ofport string) (string, error) {
+	port, err := strconv.ParseInt(ofport, 10, 32)
+	if err != nil || port < -1 || port > math.MaxUint16 {
+		return "", fmt.Errorf("%q is not an OpenFlow port number or -1", ofport)
+	}
+	return strconv.FormatInt(port, 10), nil
 }
 
 // shellSafeArgRegexp matches the arguments that a shell reads as they are.
@@ -359,6 +396,10 @@ func getPodOvsInterfaceNameAndOfport(coreclient *corev1client.CoreV1Client, rest
 			interfaceInfo,
 		)
 	}
+	interfaceInfo.Ofport, err = parseOfport(interfaceInfo.Ofport)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ofport of OVS interface %q on node %s: %w", interfaceInfo.Name, podInfo.NodeName, err)
+	}
 	return &interfaceInfo, nil
 }
 
@@ -523,8 +564,10 @@ func getPodInfo(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, 
 		if err != nil {
 			return nil, fmt.Errorf("execInPod() failed. err: %s, stderr: %s, stdout: %s, podInfo: %v", err, localError, localOutput, podInfo)
 		}
-		localOutput = strings.ReplaceAll(localOutput, "\n", "")
-		podInfo.MAC = strings.ReplaceAll(localOutput, "\"", "")
+		podInfo.MAC, err = parseInterfaceMAC(localOutput)
+		if err != nil {
+			return nil, fmt.Errorf("invalid mac_in_use of interface %s on node %s: %w", podInfo.OvnK8sMp0PortName, podInfo.NodeName, err)
+		}
 	} else {
 		podInfo.MAC, err = getPodMAC(pod)
 		if err != nil {
@@ -553,7 +596,10 @@ func getPodInfo(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, 
 	if err != nil {
 		return nil, fmt.Errorf("execInPod() failed. err: %s, stderr: %s, stdout: %s, podInfo: %v", err, localError, localOutput, podInfo)
 	}
-	podInfo.OvnK8sMp0OfportNum = strings.Replace(localOutput, "\n", "", -1)
+	podInfo.OvnK8sMp0OfportNum, err = parseOfport(strings.TrimSuffix(localOutput, "\n"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid ofport of interface %s on node %s: %w", podInfo.OvnK8sMp0PortName, podInfo.NodeName, err)
+	}
 
 	// Set information specific to host networked pods or non-host networked pods.
 	if podInfo.HostNetwork {
@@ -586,14 +632,11 @@ func getRouterPortMacAddress(coreclient *corev1client.CoreV1Client, restconfig *
 	if err != nil {
 		return "", fmt.Errorf("execInPod() failed. err: %s, stderr: %s, stdout: %s, podInfo: %v", err, ipError, ipOutput, podInfo)
 	}
-	// The ipOutput is with the following format: 0a:58:a8:fe:00:03 100.88.0.3/16 or
-	// 0a:58:0a:f4:02:01 10.244.2.1/24 fd00:10:244:3::1/64 for dual stack cluster.
-	// Parse the mac address from it.
-	macIP := strings.Split(strings.Replace(ipOutput, "\n", "", -1), " ")
-	if len(macIP) < 1 {
-		return "", fmt.Errorf("invalid mac ip output %s", ipOutput)
+	mac, err := parsePortBindingMAC(ipOutput)
+	if err != nil {
+		return "", fmt.Errorf("invalid mac of Port_Binding %s%s on node %s: %w", portPrefix, podInfo.NodeName, podInfo.NodeName, err)
 	}
-	return macIP[0], nil
+	return mac, nil
 }
 
 // getNodeExternalBridgeName gets the name of the external bridge of this node, e.g. breth0 or br-ex.
@@ -900,16 +943,16 @@ func runOfprotoTraceToPod(coreclient *corev1client.CoreV1Client, restconfig *res
 	protocolSelector, nwSrc, nwDst := getOfprotoIPFamilyArgs(protocol, net.ParseIP(dstPodInfo.IP))
 	cmd := []string{"ovs-appctl", "ofproto/trace", "br-int",
 		fmt.Sprintf(`in_port=%[1]s, %[2]s, dl_src=%[3]s, dl_dst=%[4]s, %[5]s=%[6]s, %[7]s=%[8]s, nw_ttl=64, %[9]s_dst=%[10]s, %[9]s_src=12345`,
-			srcPodInfo.VethName, // 1
-			protocolSelector,    // 2
-			srcPodInfo.MAC,      // 3
-			srcPodInfo.RtosMAC,  // 4
-			nwSrc,               // 5
-			srcPodInfo.IP,       // 6
-			nwDst,               // 7
-			dstPodInfo.IP,       // 8
-			protocol,            // 9
-			dstPort,             // 10
+			srcPodInfo.OfportNum, // 1
+			protocolSelector,     // 2
+			srcPodInfo.MAC,       // 3
+			srcPodInfo.RtosMAC,   // 4
+			nwSrc,                // 5
+			srcPodInfo.IP,        // 6
+			nwDst,                // 7
+			dstPodInfo.IP,        // 8
+			protocol,             // 9
+			dstPort,              // 10
 		),
 	}
 	klog.V(4).Infof("ovs-appctl ofproto/trace command from %s is %s", direction, commandString(cmd))
@@ -948,16 +991,16 @@ func runOfprotoTraceToIP(coreclient *corev1client.CoreV1Client, restconfig *rest
 	protocolSelector, nwSrc, nwDst := getOfprotoIPFamilyArgs(protocol, dstIP)
 	cmd := []string{"ovs-appctl", "ofproto/trace", "br-int",
 		fmt.Sprintf(`in_port=%[1]s, %[2]s, dl_src=%[3]s, dl_dst=%[4]s, %[5]s=%[6]s, %[7]s=%[8]s, nw_ttl=64, %[9]s_dst=%[10]s, %[9]s_src=12345`,
-			srcPodInfo.VethName, // 1
-			protocolSelector,    // 2
-			srcPodInfo.MAC,      // 3
-			srcPodInfo.RtosMAC,  // 4
-			nwSrc,               // 5
-			srcPodInfo.IP,       // 6
-			nwDst,               // 7
-			dstIP.String(),      // 8
-			protocol,            // 9
-			dstPort,             // 10
+			srcPodInfo.OfportNum, // 1
+			protocolSelector,     // 2
+			srcPodInfo.MAC,       // 3
+			srcPodInfo.RtosMAC,   // 4
+			nwSrc,                // 5
+			srcPodInfo.IP,        // 6
+			nwDst,                // 7
+			dstIP.String(),       // 8
+			protocol,             // 9
+			dstPort,              // 10
 		),
 	}
 	direction := "pod to IP"
