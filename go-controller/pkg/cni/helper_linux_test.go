@@ -15,7 +15,6 @@ import (
 	cnitypes "github.com/containernetworking/cni/pkg/types"
 	current "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/containernetworking/plugins/pkg/ns"
-	"github.com/k8snetworkplumbingwg/sriovnet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -552,8 +551,6 @@ func TestSetupSriovInterface(t *testing.T) {
 		util.SetSriovnetOpsInst(origSriovnetOps)
 	})
 
-	res, err := sriovnet.GetUplinkRepresentor("0000:01:00.0")
-	t.Log(res, err)
 	/* Need the below to test the Do() function that requires root and needs to be figured out
 	testOSNameSpace, err := ns.GetCurrentNS()
 	if err != nil {
