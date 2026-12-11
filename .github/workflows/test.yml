@@ -910,6 +910,10 @@ jobs:
             WHAT="Kubevirt Virtual Machines|Localnet DHCP IPAM"
         elif [[ "${{ matrix.target }}" == network-segmentation* ]]; then
           run_junit_suite control-plane --report-label network-segmentation WHAT="Network Segmentation"
+          if [ "${DYNAMIC_UDN_ALLOCATION}" == "true" ]; then
+            # Restarting all ovnkube pods must not overlap other specs.
+            PARALLEL=false run_junit_suite control-plane --report-label dynamic-udn-restart WHAT="Network Segmentation dynamic UDN connectivity across ovnkube restarts"
+          fi
           run_junit_suite control-plane --report-label cluster-network-connect WHAT="ClusterNetworkConnect"
           # the observability specs are not matched by the focus regexes above,
           # so run them explicitly on the lane that enables sampling
