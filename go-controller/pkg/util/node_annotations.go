@@ -379,6 +379,11 @@ func ParseNodeL3GatewayAnnotation(node *corev1.Node) (*L3GatewayConfig, error) {
 	if !ok {
 		return nil, fmt.Errorf("%s annotation for %s network not found", OvnNodeL3GatewayConfig, ovnDefaultNetworkGateway)
 	}
+	// A JSON null entry, as in {"default": null}, decodes to a nil pointer.
+	if cfg == nil {
+		return nil, fmt.Errorf("%s annotation for %s network is null for node %q",
+			OvnNodeL3GatewayConfig, ovnDefaultNetworkGateway, node.Name)
+	}
 
 	if cfg.Mode != config.GatewayModeDisabled {
 		cfg.ChassisID, ok = node.Annotations[OvnNodeChassisID]
@@ -498,6 +503,17 @@ func ParseNodeManagementPortAnnotation(node *corev1.Node) (NetworkDeviceDetailsM
 				PfId:   legacyCfg.PfId,
 				FuncId: legacyCfg.FuncId,
 			},
+		}
+	}
+	// A JSON null carries no device: for the whole value it decodes to a nil
+	// map, for one network, as in {"blue": null}, to a nil pointer. Both read
+	// as nothing published, so the other networks keep their devices.
+	if cfgs == nil {
+		cfgs = NetworkDeviceDetailsMap{}
+	}
+	for network, cfg := range cfgs {
+		if cfg == nil {
+			delete(cfgs, network)
 		}
 	}
 
