@@ -5,6 +5,7 @@ package node
 
 import (
 	"fmt"
+	"net"
 	"sync"
 
 	"github.com/urfave/cli/v2"
@@ -100,6 +101,54 @@ func newLocalPort(desc string, ip string, port int32, protocol corev1.Protocol) 
 		portError = fmt.Errorf("wrong protocol %s", protocol)
 	}
 	return localPort, portError
+}
+
+// newSocketPortManager returns a port manager that opens real sockets and
+// considers 127.0.0.1 an address of the node. The sockets that a spec leaves
+// open are closed when the spec ends.
+func newSocketPortManager() *localPortManager {
+	lpm := &localPortManager{
+		recorder:     record.NewFakeRecorder(10),
+		localAddrSet: map[string]net.IPNet{"127.0.0.1": {}},
+		portsMap:     make(map[utilnet.LocalPort]utilnet.Closeable),
+		portOpener:   &utilnet.ListenPortOpener,
+	}
+	DeferCleanup(func() {
+		lpm.activeSocketsLock.Lock()
+		defer lpm.activeSocketsLock.Unlock()
+		for localPort, socket := range lpm.portsMap {
+			Expect(socket.Close()).To(Succeed(), "failed to close the socket of %s", localPort.String())
+		}
+	})
+	return lpm
+}
+
+// newLoadBalancerService returns a LoadBalancer service with the given node
+// port allocation, ExternalIPs and ports.
+func newLoadBalancerService(allocatesNodePorts bool, externalIPs []string, ports ...corev1.ServicePort) *corev1.Service {
+	service := newService("service1", "namespace1", "10.129.0.2", ports, corev1.ServiceTypeLoadBalancer,
+		externalIPs, corev1.ServiceStatus{}, false, false)
+	service.Spec.AllocateLoadBalancerNodePorts = &allocatesNodePorts
+	return service
+}
+
+// freeTCPPort returns a TCP port that was free on all addresses when it was
+// probed. Another process can still take it afterwards.
+func freeTCPPort() int32 {
+	listener, err := net.Listen("tcp", ":0")
+	Expect(err).NotTo(HaveOccurred(), "failed to find a free TCP port")
+	Expect(listener.Close()).To(Succeed(), "failed to release the free TCP port")
+	return int32(listener.Addr().(*net.TCPAddr).Port)
+}
+
+// isTCPPortFree tells whether the TCP port can be bound on all addresses.
+func isTCPPortFree(port int32) bool {
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return false
+	}
+	Expect(listener.Close()).To(Succeed(), "failed to close the probe listener")
+	return true
 }
 
 var _ = Describe("Node Operations", func() {
@@ -351,7 +400,7 @@ var _ = Describe("Node Operations", func() {
 		})
 	})
 
-	Context("on delete service", func() {
+	Context("on update service", func() {
 
 		It("should not do anything ports for ClusterIP updates", func() {
 			app.Action = func(*cli.Context) error {
@@ -403,6 +452,117 @@ var _ = Describe("Node Operations", func() {
 			}
 			err := app.Run([]string{app.Name})
 			Expect(err).NotTo(HaveOccurred())
+		})
+
+		DescribeTable("should keep the NodePort claim of a LoadBalancer service when its node port allocation changes",
+			func(oldAllocates bool) {
+				fakePort := &fakePortManager{tPortsMap: make(map[utilnet.LocalPort]bool)}
+				pcw := &portClaimWatcher{port: fakePort}
+
+				// The NodePort stays in the ports of both services: only the
+				// node port allocation differs.
+				port := corev1.ServicePort{NodePort: 31000, Port: 80, Protocol: corev1.ProtocolTCP}
+				oldService := newLoadBalancerService(oldAllocates, nil, port)
+				newService := newLoadBalancerService(!oldAllocates, nil, port)
+
+				err := pcw.AddService(oldService)
+				Expect(err).NotTo(HaveOccurred(), "failed to add the service")
+				Expect(fakePort.tPortOpenCount).To(Equal(1), "the NodePort should be claimed on add")
+
+				err = pcw.UpdateService(oldService, newService)
+				Expect(err).NotTo(HaveOccurred(), "failed to update the service")
+				Expect(fakePort.tPortOpenCount).To(Equal(1), "the update should not open any port")
+				Expect(fakePort.tPortCloseCount).To(Equal(0), "the update should not close any port")
+				Expect(fakePort.tPortsMap).To(HaveLen(1), "the NodePort claim should be kept")
+
+				err = pcw.DeleteService(newService)
+				Expect(err).NotTo(HaveOccurred(), "failed to delete the service")
+				Expect(fakePort.tPortCloseCount).To(Equal(1), "the NodePort should be released on delete")
+				Expect(fakePort.tPortsMap).To(BeEmpty(), "no claim should be left")
+			},
+			Entry("when allocation is disabled", true),
+			Entry("when allocation is enabled", false),
+		)
+
+		It("should only claim the ports of a LoadBalancer service that have a NodePort", func() {
+			fakePort := &fakePortManager{
+				tPortOpen:  []int32{31000},
+				tPortClose: []int32{31000},
+				tPortsMap:  make(map[utilnet.LocalPort]bool),
+			}
+			pcw := &portClaimWatcher{port: fakePort}
+
+			// Without node port allocation only the first port was given a
+			// NodePort.
+			withoutNodePort := corev1.ServicePort{Name: "without-node-port", Port: 81, Protocol: corev1.ProtocolTCP}
+			oldService := newLoadBalancerService(false, nil,
+				corev1.ServicePort{Name: "with-node-port", NodePort: 31000, Port: 80, Protocol: corev1.ProtocolTCP},
+				withoutNodePort)
+			newService := newLoadBalancerService(false, nil,
+				corev1.ServicePort{Name: "with-node-port", Port: 80, Protocol: corev1.ProtocolTCP},
+				withoutNodePort)
+
+			err := pcw.AddService(oldService)
+			Expect(err).NotTo(HaveOccurred(), "failed to add the service")
+			Expect(fakePort.tPortOpenCount).To(Equal(1), "only the NodePort should be claimed")
+
+			err = pcw.UpdateService(oldService, newService)
+			Expect(err).NotTo(HaveOccurred(), "failed to clear the NodePort")
+			Expect(fakePort.tPortOpenCount).To(Equal(1), "the update should not open any port")
+			Expect(fakePort.tPortCloseCount).To(Equal(1), "the cleared NodePort should be released")
+			Expect(fakePort.tPortsMap).To(BeEmpty(), "no claim should be left")
+		})
+
+		It("should only claim the nodePort of an ExternalName service when it becomes a NodePort service", func() {
+			fakePort := &fakePortManager{
+				tPortOpen: []int32{31000},
+				tPortsMap: make(map[utilnet.LocalPort]bool),
+			}
+			pcw := &portClaimWatcher{port: fakePort}
+
+			// The API accepts a nodePort on an ExternalName service and
+			// keeps it when the type changes.
+			newServiceOfType := func(serviceType corev1.ServiceType) *corev1.Service {
+				return newService("service1", "namespace1", "",
+					[]corev1.ServicePort{{NodePort: 31000, Port: 80, Protocol: corev1.ProtocolTCP}},
+					serviceType, nil, corev1.ServiceStatus{}, false, false)
+			}
+			externalName := newServiceOfType(corev1.ServiceTypeExternalName)
+			nodePort := newServiceOfType(corev1.ServiceTypeNodePort)
+
+			err := pcw.AddService(externalName)
+			Expect(err).NotTo(HaveOccurred(), "failed to add the ExternalName service")
+			Expect(fakePort.tPortOpenCount).To(Equal(0), "an ExternalName service should not claim its nodePort")
+
+			err = pcw.UpdateService(externalName, nodePort)
+			Expect(err).NotTo(HaveOccurred(), "failed to change the service type")
+			Expect(fakePort.tPortOpenCount).To(Equal(1), "the NodePort should be claimed after the type change")
+			Expect(fakePort.tPortCloseCount).To(Equal(0), "the type change should not close any port")
+		})
+
+		It("should hold the NodePort socket of a LoadBalancer service until the NodePort is cleared", func() {
+			pcw := &portClaimWatcher{port: newSocketPortManager()}
+			nodePort := freeTCPPort()
+
+			withNodePort := corev1.ServicePort{NodePort: nodePort, Port: 80, Protocol: corev1.ProtocolTCP}
+			allocating := newLoadBalancerService(true, nil, withNodePort)
+			notAllocating := newLoadBalancerService(false, nil, withNodePort)
+			cleared := newLoadBalancerService(false, nil, corev1.ServicePort{Port: 80, Protocol: corev1.ProtocolTCP})
+
+			Expect(pcw.AddService(allocating)).To(Succeed(), "failed to add the service")
+			Expect(isTCPPortFree(nodePort)).To(BeFalse(), "the NodePort should be held after the add")
+
+			Expect(pcw.UpdateService(allocating, notAllocating)).To(Succeed(), "failed to disable the allocation")
+			Expect(isTCPPortFree(nodePort)).To(BeFalse(), "the NodePort should be held when allocation is disabled")
+
+			Expect(pcw.UpdateService(notAllocating, cleared)).To(Succeed(), "failed to clear the NodePort")
+			Expect(isTCPPortFree(nodePort)).To(BeTrue(), "the NodePort should be released when it is cleared")
+
+			Expect(pcw.AddService(notAllocating)).To(Succeed(), "failed to add the service without allocation")
+			Expect(isTCPPortFree(nodePort)).To(BeFalse(), "the NodePort should be held without allocation")
+
+			Expect(pcw.DeleteService(notAllocating)).To(Succeed(), "failed to delete the service")
+			Expect(isTCPPortFree(nodePort)).To(BeTrue(), "the NodePort should be released after the delete")
 		})
 
 		It("should only remove ports when ExternalIP -> no ExternalIP", func() {
@@ -647,6 +807,166 @@ var _ = Describe("Node Operations", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 	})
+	Context("on a service with a NodePort and an ExternalIP on the same port", func() {
+		It("should claim the port once", func() {
+			// Port 30080 is an ExternalIP port and its own NodePort, port
+			// 30082 is an ExternalIP port and the NodePort of another port:
+			// both are claimed as NodePorts only. Port 9000 is claimed on
+			// the ExternalIPs of both IP families.
+			fakePort := &fakePortManager{
+				tPortOpen:  []int32{30080, 30081, 30082, 9000, 9000},
+				tIPOpen:    []string{"", "", "", "8.8.8.8", "fd00::1"},
+				tPortClose: []int32{30080, 30081, 30082, 9000, 9000},
+				tIPClose:   []string{"", "", "", "8.8.8.8", "fd00::1"},
+				tPortsMap:  make(map[utilnet.LocalPort]bool),
+			}
+			pcw := &portClaimWatcher{port: fakePort}
+
+			service := newService("service1", "namespace1", "10.129.0.2",
+				[]corev1.ServicePort{
+					{
+						NodePort: 30080,
+						Port:     30080,
+						Protocol: corev1.ProtocolTCP,
+					},
+					{
+						NodePort: 30081,
+						Port:     30082,
+						Protocol: corev1.ProtocolTCP,
+					},
+					{
+						NodePort: 30082,
+						Port:     9000,
+						Protocol: corev1.ProtocolTCP,
+					},
+				},
+				corev1.ServiceTypeNodePort,
+				[]string{"8.8.8.8", "fd00::1"},
+				corev1.ServiceStatus{},
+				false, false,
+			)
+
+			err := pcw.AddService(service)
+			Expect(err).NotTo(HaveOccurred(), "failed to add the service")
+			Expect(fakePort.tPortOpenCount).To(Equal(5), "each port should be opened once")
+
+			err = pcw.DeleteService(service)
+			Expect(err).NotTo(HaveOccurred(), "failed to delete the service")
+			Expect(fakePort.tPortCloseCount).To(Equal(5), "each port should be closed once")
+			Expect(fakePort.tPortsMap).To(BeEmpty(), "no claim should be left")
+		})
+
+		It("should claim an ExternalIP port with the number of a NodePort of another protocol", func() {
+			// TCP NodePort 30080 does not cover UDP port 30080 on the
+			// ExternalIPs.
+			fakePort := &fakePortManager{
+				tPortOpen: []int32{30080, 8080, 8080, 30081, 30080, 30080},
+				tProtocolOpen: []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolTCP, corev1.ProtocolTCP,
+					corev1.ProtocolUDP, corev1.ProtocolUDP, corev1.ProtocolUDP},
+				tIPOpen:    []string{"", "8.8.8.8", "fd00::1", "", "8.8.8.8", "fd00::1"},
+				tPortClose: []int32{30080, 8080, 8080, 30081, 30080, 30080},
+				tProtocolClose: []corev1.Protocol{corev1.ProtocolTCP, corev1.ProtocolTCP, corev1.ProtocolTCP,
+					corev1.ProtocolUDP, corev1.ProtocolUDP, corev1.ProtocolUDP},
+				tIPClose:  []string{"", "8.8.8.8", "fd00::1", "", "8.8.8.8", "fd00::1"},
+				tPortsMap: make(map[utilnet.LocalPort]bool),
+			}
+			pcw := &portClaimWatcher{port: fakePort}
+
+			service := newService("service1", "namespace1", "10.129.0.2",
+				[]corev1.ServicePort{
+					{
+						Name:     "tcp",
+						NodePort: 30080,
+						Port:     8080,
+						Protocol: corev1.ProtocolTCP,
+					},
+					{
+						Name:     "udp",
+						NodePort: 30081,
+						Port:     30080,
+						Protocol: corev1.ProtocolUDP,
+					},
+				},
+				corev1.ServiceTypeNodePort,
+				[]string{"8.8.8.8", "fd00::1"},
+				corev1.ServiceStatus{},
+				false, false,
+			)
+
+			err := pcw.AddService(service)
+			Expect(err).NotTo(HaveOccurred(), "failed to add the service")
+			Expect(fakePort.tPortOpenCount).To(Equal(6), "the ports of both protocols should be opened")
+
+			err = pcw.DeleteService(service)
+			Expect(err).NotTo(HaveOccurred(), "failed to delete the service")
+			Expect(fakePort.tPortCloseCount).To(Equal(6), "the ports of both protocols should be closed")
+			Expect(fakePort.tPortsMap).To(BeEmpty(), "no claim should be left")
+		})
+
+		DescribeTable("should move the claim of a LoadBalancer service without node port allocation",
+			func(oldNodePort, newNodePort int32, expectedIPs []string) {
+				fakePort := &fakePortManager{
+					tIPOpen:   expectedIPs,
+					tIPClose:  expectedIPs,
+					tPortsMap: make(map[utilnet.LocalPort]bool),
+				}
+				pcw := &portClaimWatcher{port: fakePort}
+
+				// Without a NodePort the port is claimed on the ExternalIP,
+				// with it the port is claimed as a NodePort.
+				newLBService := func(nodePort int32) *corev1.Service {
+					return newLoadBalancerService(false, []string{"8.8.8.8"},
+						corev1.ServicePort{NodePort: nodePort, Port: 30080, Protocol: corev1.ProtocolTCP})
+				}
+				oldService := newLBService(oldNodePort)
+				newService := newLBService(newNodePort)
+
+				err := pcw.AddService(oldService)
+				Expect(err).NotTo(HaveOccurred(), "failed to add the service")
+				Expect(fakePort.tPortOpenCount).To(Equal(1), "the port should be claimed once")
+
+				err = pcw.UpdateService(oldService, newService)
+				Expect(err).NotTo(HaveOccurred(), "failed to update the service")
+				Expect(fakePort.tPortOpenCount).To(Equal(2), "the new claim should be opened")
+				Expect(fakePort.tPortCloseCount).To(Equal(1), "the old claim should be closed")
+
+				err = pcw.DeleteService(newService)
+				Expect(err).NotTo(HaveOccurred(), "failed to delete the service")
+				Expect(fakePort.tPortCloseCount).To(Equal(2), "the new claim should be closed")
+				Expect(fakePort.tPortsMap).To(BeEmpty(), "no claim should be left")
+			},
+			Entry("from the ExternalIP to the NodePort when the NodePort is set", int32(0), int32(30080), []string{"8.8.8.8", ""}),
+			Entry("from the NodePort to the ExternalIP when the NodePort is cleared", int32(30080), int32(0), []string{"", "8.8.8.8"}),
+		)
+
+		It("should open a single socket for a NodePort that is also a local ExternalIP port", func() {
+			lpm := newSocketPortManager()
+			port := freeTCPPort()
+
+			service := newService("service1", "namespace1", "10.129.0.2",
+				[]corev1.ServicePort{
+					{
+						NodePort: port,
+						Port:     port,
+						Protocol: corev1.ProtocolTCP,
+					},
+				},
+				corev1.ServiceTypeNodePort,
+				[]string{"127.0.0.1"},
+				corev1.ServiceStatus{},
+				false, false,
+			)
+
+			Expect(handleService(service, lpm.open)).To(BeEmpty(), "failed to claim the ports of the service")
+			Expect(lpm.portsMap).To(HaveLen(1), "only the NodePort should be claimed")
+			Expect(isTCPPortFree(port)).To(BeFalse(), "the NodePort should be held")
+
+			Expect(handleService(service, lpm.close)).To(BeEmpty(), "failed to release the ports of the service")
+			Expect(lpm.portsMap).To(BeEmpty(), "no claim should be left")
+			Expect(isTCPPortFree(port)).To(BeTrue(), "the NodePort should be released")
+		})
+	})
+
 	Context("open/close check operations", func() {
 		It("should open and close ports", func() {
 			app.Action = func(*cli.Context) error {

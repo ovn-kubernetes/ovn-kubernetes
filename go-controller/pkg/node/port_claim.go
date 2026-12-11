@@ -160,7 +160,8 @@ func (p *portClaimWatcher) AddService(svc *corev1.Service) error {
 }
 
 func (p *portClaimWatcher) UpdateService(old, new *corev1.Service) error {
-	if reflect.DeepEqual(old.Spec.ExternalIPs, new.Spec.ExternalIPs) && reflect.DeepEqual(old.Spec.Ports, new.Spec.Ports) {
+	if reflect.DeepEqual(old.Spec.ExternalIPs, new.Spec.ExternalIPs) && reflect.DeepEqual(old.Spec.Ports, new.Spec.Ports) &&
+		old.Spec.Type == new.Spec.Type {
 		return nil
 	}
 	var errors, raw_errors []error
@@ -191,16 +192,39 @@ func (p *portClaimWatcher) SyncServices(_ []interface{}) error {
 
 func handleService(svc *corev1.Service, handler handler) []error {
 	errors := []error{}
-	if !util.ServiceTypeHasNodePort(svc) && len(svc.Spec.ExternalIPs) == 0 {
-		return errors
+	// A NodePort is claimed whenever it is set on a NodePort or LoadBalancer
+	// service. A LoadBalancer service with allocateLoadBalancerNodePorts set
+	// to false still exposes the NodePorts that it already had and the ones
+	// that the user requests. An ExternalName service can carry a nodePort
+	// value too, but it does not expose it.
+	exposesNodePorts := svc.Spec.Type == corev1.ServiceTypeNodePort || svc.Spec.Type == corev1.ServiceTypeLoadBalancer
+
+	// A NodePort is claimed on all the node addresses. An ExternalIP port of
+	// the same service with the same number and protocol is covered by that
+	// claim and cannot be opened a second time.
+	type protocolPort struct {
+		protocol corev1.Protocol
+		port     int32
+	}
+	nodePorts := map[protocolPort]struct{}{}
+	if exposesNodePorts && len(svc.Spec.ExternalIPs) > 0 {
+		for _, svcPort := range svc.Spec.Ports {
+			if svcPort.NodePort > 0 {
+				nodePorts[protocolPort{svcPort.Protocol, svcPort.NodePort}] = struct{}{}
+			}
+		}
 	}
 
 	for _, svcPort := range svc.Spec.Ports {
-		if util.ServiceTypeHasNodePort(svc) {
+		if exposesNodePorts && svcPort.NodePort > 0 {
 			klog.V(5).Infof("Handle NodePort service %s port %d", svc.Name, svcPort.NodePort)
 			if err := handlePort(getDescription(svcPort.Name, svc, true), svc, "", svcPort.NodePort, svcPort.Protocol, handler); err != nil {
 				errors = append(errors, err)
 			}
+		}
+		if _, covered := nodePorts[protocolPort{svcPort.Protocol, svcPort.Port}]; covered {
+			klog.V(5).Infof("ExternalIPs service %s port %d is covered by a NodePort of the service", svc.Name, svcPort.Port)
+			continue
 		}
 		for _, externalIP := range svc.Spec.ExternalIPs {
 			klog.V(5).Infof("Handle ExternalIPs service %s external IP %s port %d", svc.Name, externalIP, svcPort.Port)
