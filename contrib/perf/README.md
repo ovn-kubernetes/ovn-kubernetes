@@ -78,7 +78,9 @@ Pods and replaces 1,500 through namespace churn. Each count includes the real
 ovnkube-node Pods. Extra workers are watch clients with unique node names and
 no scheduled Pods. They establish their own TLS connections, read the same
 encoded watch streams as remote workers, and poll the publisher Lease in peer
-mode. This isolates established Node and Pod watch traffic. The simulated
+mode. A closed watch resumes from the last complete event’s resource version,
+and the summary reports the number of reopens. This isolates established Node
+and Pod watch traffic. The simulated
 workers do not add kubelets, VM traffic, or unrelated OVN controllers.
 
 The `fanout-*-counters-*` artifacts contain ten-second snapshots and a summary

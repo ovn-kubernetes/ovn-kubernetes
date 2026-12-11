@@ -51,10 +51,16 @@ def summarize(directory):
         }
 
     first = samples[0]
+    if first["optimized"]:
+        for kind in ("icpodpeers", "icnodepeers"):
+            counts = [sample["server"].get(kind + "_open", 0) for sample in samples]
+            if min(counts) < first["target"]:
+                raise ValueError(f"{kind} watches below target: minimum {min(counts)}")
     start, end = seconds(job["timestamp"]), seconds(job["endTimestamp"])
     result = {
         "worker_total": first["target"], "real": first["real"], "peers": first["optimized"],
         "pods": len(latencies), "nodes": job["totalNodes"], "uuid": job["uuid"],
+        "reopened_streams": samples[-1]["watchReopens"],
         "workload": window(start, end),
         "initial": window(start, seconds(job["churnStartTimestamp"])),
         "churn": window(seconds(job["churnStartTimestamp"]), seconds(job["churnEndTimestamp"])),

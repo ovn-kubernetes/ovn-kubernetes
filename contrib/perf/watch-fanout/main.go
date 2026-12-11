@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -26,6 +27,9 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 )
@@ -36,6 +40,7 @@ const protobuf = "application/vnd.kubernetes.protobuf"
 type resource struct {
 	path, selector, accept, revision string
 	bytes                            atomic.Int64
+	reopens                          atomic.Int64
 }
 
 func request(ctx context.Context, client *http.Client, endpoint, accept string) (*http.Response, error) {
@@ -77,27 +82,127 @@ type counter struct{ total *atomic.Int64 }
 
 func (c counter) Write(p []byte) (int, error) { c.total.Add(int64(len(p))); return len(p), nil }
 
-// Reject a closed stream. Continuing after a lost reader would measure a smaller fan-out.
+var errInvalidFrame = errors.New("invalid watch frame")
+
+// Retain the most recent complete event so a closed watch can resume at its
+// revision. Only the final event needs decoding, even during a Pod burst.
+func lastFrame(input io.Reader, proto bool) ([]byte, error) {
+	reader := bufio.NewReaderSize(input, 8192)
+	var latest, next []byte
+	for {
+		if proto {
+			var header [4]byte
+			if _, err := io.ReadFull(reader, header[:]); err != nil {
+				return latest, err
+			}
+			size := int(binary.BigEndian.Uint32(header[:]))
+			if size <= 0 || size > 16<<20 {
+				return nil, fmt.Errorf("%w: protobuf size %d", errInvalidFrame, size)
+			}
+			if cap(next) < size {
+				next = make([]byte, size)
+			}
+			next = next[:size]
+			if _, err := io.ReadFull(reader, next); err != nil {
+				return latest, err
+			}
+		} else {
+			next = next[:0]
+			for {
+				piece, err := reader.ReadSlice('\n')
+				next = append(next, piece...)
+				if len(next) > 16<<20 {
+					return nil, fmt.Errorf("%w: oversized JSON event", errInvalidFrame)
+				}
+				if err == nil {
+					break
+				}
+				if err != bufio.ErrBufferFull {
+					return latest, err
+				}
+			}
+		}
+		latest, next = next, latest
+	}
+}
+
+func revisionOf(frame []byte, proto bool) (string, error) {
+	var event metav1.WatchEvent
+	var err error
+	if proto {
+		err = event.Unmarshal(frame)
+	} else {
+		err = json.Unmarshal(frame, &event)
+	}
+	if err != nil {
+		return "", err
+	}
+	if event.Type == "ERROR" {
+		return "", errors.New("API server returned an in-stream watch error")
+	}
+	if !proto {
+		var metadata metav1.PartialObjectMetadata
+		err = json.Unmarshal(event.Object.Raw, &metadata)
+		return metadata.ResourceVersion, err
+	}
+	obj, _, err := scheme.Codecs.UniversalDeserializer().Decode(event.Object.Raw, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	md, err := meta.Accessor(obj)
+	if err != nil {
+		return "", err
+	}
+	return md.GetResourceVersion(), nil
+}
+
 func openWatch(ctx context.Context, client *http.Client, host, node string, r *resource, group *errgroup.Group) error {
 	opts := url.Values{"watch": {"true"}, "allowWatchBookmarks": {"true"}, "resourceVersion": {r.revision}, "timeoutSeconds": {"7200"}}
 	if r.selector != "" {
 		opts.Set("fieldSelector", r.selector+"="+node)
 	}
-	resp, err := request(ctx, client, host+r.path+"?"+opts.Encode(), r.accept)
+	open := func() (*http.Response, error) {
+		resp, err := request(ctx, client, host+r.path+"?"+opts.Encode(), r.accept)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.HasPrefix(resp.Header.Get("Content-Type"), strings.Split(r.accept, ",")[0]) {
+			resp.Body.Close()
+			return nil, fmt.Errorf("%s: unexpected watch encoding %q", r.path, resp.Header.Get("Content-Type"))
+		}
+		return resp, nil
+	}
+	resp, err := open()
 	if err != nil {
 		return err
 	}
-	if !strings.HasPrefix(resp.Header.Get("Content-Type"), strings.Split(r.accept, ",")[0]) {
-		resp.Body.Close()
-		return fmt.Errorf("%s: unexpected watch encoding %q", r.path, resp.Header.Get("Content-Type"))
-	}
 	group.Go(func() error {
-		defer resp.Body.Close()
-		_, err := io.Copy(counter{&r.bytes}, resp.Body)
-		if ctx.Err() != nil {
-			return nil
+		proto := strings.HasPrefix(r.accept, protobuf)
+		for {
+			last, readErr := lastFrame(io.TeeReader(resp.Body, counter{&r.bytes}), proto)
+			resp.Body.Close()
+			if ctx.Err() != nil {
+				return nil
+			}
+			if errors.Is(readErr, errInvalidFrame) {
+				return fmt.Errorf("%s watch on %s: %w", node, r.path, readErr)
+			}
+			if len(last) > 0 {
+				rv, err := revisionOf(last, proto)
+				if err != nil || rv == "" {
+					return fmt.Errorf("%s: cannot resume %s: missing revision or invalid event: %v", node, r.path, err)
+				}
+				opts.Set("resourceVersion", rv)
+			}
+			resp, err = open()
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return fmt.Errorf("%s: reopen %s: %w", node, r.path, err)
+			}
+			r.reopens.Add(1)
 		}
-		return fmt.Errorf("%s watch on %s closed: %v", node, r.path, err)
 	})
 	return nil
 }
@@ -137,7 +242,7 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "process_cpu_seconds_total ") && !strings.HasPrefix(line, "process_start_time_seconds ") && !strings.HasPrefix(line, "apiserver_watch_events_sizes_sum{") {
+		if !strings.HasPrefix(line, "process_cpu_seconds_total ") && !strings.HasPrefix(line, "process_start_time_seconds ") && !strings.HasPrefix(line, "apiserver_longrunning_requests{") && !strings.HasPrefix(line, "apiserver_watch_events_sizes_sum{") {
 			continue
 		}
 		f := strings.Fields(line)
@@ -154,7 +259,13 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 		}
 		for _, kind := range []string{"pods", "nodes", "icpodpeers", "icnodepeers"} {
 			if strings.Contains(f[0], `resource="`+kind+`"`) {
-				values[kind] += val
+				if strings.HasPrefix(f[0], "apiserver_longrunning_requests{") {
+					if strings.Contains(f[0], `verb="WATCH"`) {
+						values[kind+"_open"] += val
+					}
+				} else {
+					values[kind] += val
+				}
 			}
 		}
 	}
@@ -165,10 +276,12 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 		return errors.New("missing API server metrics")
 	}
 	read := map[string]int64{}
+	reopens := map[string]int64{}
 	for _, r := range resources {
 		read[r.path] = r.bytes.Load()
+		reopens[r.path] = r.reopens.Load()
 	}
-	return enc.Encode(map[string]any{"time": time.Now().UTC(), "phase": phase, "target": target, "real": real, "optimized": mode, "server": values, "syntheticResponseBytes": read})
+	return enc.Encode(map[string]any{"time": time.Now().UTC(), "phase": phase, "target": target, "real": real, "optimized": mode, "server": values, "syntheticResponseBytes": read, "watchReopens": reopens})
 }
 
 func run() error {
