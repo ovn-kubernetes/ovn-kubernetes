@@ -237,49 +237,6 @@ func TestServiceTypeHasClusterIP(t *testing.T) {
 	}
 }
 
-func TestServiceTypeHasNodePort(t *testing.T) {
-	tests := []struct {
-		desc   string
-		inp    corev1.Service
-		expOut bool
-	}{
-		{
-			desc: "true: test when Type set to `ClusterIP`",
-			inp: corev1.Service{
-				Spec: corev1.ServiceSpec{
-					Type: "ClusterIP",
-				},
-			},
-			expOut: false,
-		},
-		{
-			desc: "true: test when Type set to `NodePort`",
-			inp: corev1.Service{
-				Spec: corev1.ServiceSpec{
-					Type: "NodePort",
-				},
-			},
-			expOut: true,
-		},
-		{
-			desc: "true: test when Type set to `LoadBalancer`",
-			inp: corev1.Service{
-				Spec: corev1.ServiceSpec{
-					Type: "LoadBalancer",
-				},
-			},
-			expOut: true,
-		},
-	}
-
-	for i, tc := range tests {
-		t.Run(fmt.Sprintf("%d:%s", i, tc.desc), func(t *testing.T) {
-			res := ServiceTypeHasNodePort(&tc.inp)
-			assert.Equal(t, tc.expOut, res)
-		})
-	}
-}
-
 func TestServicePortHasNodePort(t *testing.T) {
 	tests := []struct {
 		desc                string

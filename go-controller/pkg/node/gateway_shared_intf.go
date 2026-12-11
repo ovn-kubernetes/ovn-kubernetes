@@ -911,8 +911,7 @@ func serviceUpdateNotNeeded(old, new *corev1.Service) bool {
 		reflect.DeepEqual(new.Spec.Type, old.Spec.Type) &&
 		reflect.DeepEqual(new.Status.LoadBalancer.Ingress, old.Status.LoadBalancer.Ingress) &&
 		reflect.DeepEqual(new.Spec.ExternalTrafficPolicy, old.Spec.ExternalTrafficPolicy) &&
-		reflect.DeepEqual(new.Spec.InternalTrafficPolicy, old.Spec.InternalTrafficPolicy) &&
-		reflect.DeepEqual(new.Spec.AllocateLoadBalancerNodePorts, old.Spec.AllocateLoadBalancerNodePorts)
+		reflect.DeepEqual(new.Spec.InternalTrafficPolicy, old.Spec.InternalTrafficPolicy)
 }
 
 // AddService handles configuring shared gateway bridge flows to steer External IP, Node Port, Ingress LB traffic into OVN
@@ -1055,9 +1054,9 @@ func (npw *nodePortWatcher) UpdateService(ctx context.Context, old, new *corev1.
 }
 
 // deleteConntrackForUpdatedUDPServiceIPPorts deletes the conntrack entries for the updated UDP ports of the service.
-// The conntrack entries are deleted for the old IP:port:targetPort combinations (IP:port:targetPort:nodePort for
-// NodePort type services) if they are not present in the corresponding new combinations for External and LB IP,
-// ClusterIP and Node IP.
+// The conntrack entries are deleted for the old IP:port:targetPort combinations if they are not present in the
+// corresponding new combinations for External and LB IP, ClusterIP and Node IP. The nodePort is part of the
+// combination for the Node IPs, and for the External and LB IPs of a service with externalTrafficPolicy Local.
 func (npw *nodePortWatcher) deleteConntrackForUpdatedUDPServiceIPPorts(old, new *corev1.Service) error {
 	// Skip if there are no service IPs and ports changed
 	if apiequality.Semantic.DeepEqual(old.Spec.Ports, new.Spec.Ports) &&
@@ -1070,36 +1069,41 @@ func (npw *nodePortWatcher) deleteConntrackForUpdatedUDPServiceIPPorts(old, new 
 
 	klog.V(5).Infof("Service %s/%s IPs/ports changed, evaluating UDP conntrack cleanup", old.Namespace, old.Name)
 
-	// Get the new IP:port:targetPort combinations for External and LB IP and ClusterIP. Get the new
-	// Node IP:port:targetPort:nodePort combinations for Node IP. Delete the conntrack entries
-	// for the old combinations that are not present in the corresponding new combinations.
+	// Get the new IP:port:targetPort combinations for External and LB IP and ClusterIP, and the new
+	// IP:port:targetPort:nodePort combinations for Node IP (also for External and LB IP with
+	// externalTrafficPolicy Local). Delete the conntrack entries for the old combinations that are not
+	// present in the corresponding new combinations.
 	var deletedCount uint
 	var errs []error
 
-	// External and LB IPs
+	// External and LB IPs. With externalTrafficPolicy Local they are DNATed
+	// to the NodePort of the service port when it has one and to the local
+	// endpoints when it does not, so a NodePort that changes makes the old
+	// entries stale as well.
 	newExternalIPs := util.GetExternalAndLBIPs(new)
 	oldExternalIPs := util.GetExternalAndLBIPs(old)
-	extIPsDeletedCount, extIPsErrs := deleteStaleUDPConntrackForUDPPortsAndIPs(new.Spec.Ports, newExternalIPs, old.Spec.Ports, oldExternalIPs, old.Namespace, old.Name, false)
+	etpLocal := util.ServiceExternalTrafficPolicyLocal(old) || util.ServiceExternalTrafficPolicyLocal(new)
+	extIPsDeletedCount, extIPsErrs := deleteStaleUDPConntrackForUDPPortsAndIPs(new.Spec.Ports, newExternalIPs, old.Spec.Ports, oldExternalIPs, old.Namespace, old.Name, false, etpLocal)
 
 	// Cluster IPs
 	newClusterIPs := util.GetClusterIPs(new)
 	oldClusterIPs := util.GetClusterIPs(old)
-	clusterIPsDeletedCount, clusterIPsErrs := deleteStaleUDPConntrackForUDPPortsAndIPs(new.Spec.Ports, newClusterIPs, old.Spec.Ports, oldClusterIPs, old.Namespace, old.Name, false)
+	clusterIPsDeletedCount, clusterIPsErrs := deleteStaleUDPConntrackForUDPPortsAndIPs(new.Spec.Ports, newClusterIPs, old.Spec.Ports, oldClusterIPs, old.Namespace, old.Name, false, false)
 
-	// Node IPs
-	var nodeIPs []net.IP
-	if util.ServiceTypeHasNodePort(new) || util.ServiceTypeHasNodePort(old) {
-		nodeIPs, _ = npw.nodeIPManager.ListAddresses()
+	// Node IPs, only for the services that expose NodePorts
+	var newNodeIPs, oldNodeIPs []net.IP
+	newExposesNodePorts := util.ServiceExposesNodePorts(new)
+	oldExposesNodePorts := util.ServiceExposesNodePorts(old)
+	if newExposesNodePorts || oldExposesNodePorts {
+		nodeIPs, _ := npw.nodeIPManager.ListAddresses()
+		if newExposesNodePorts {
+			newNodeIPs = nodeIPs
+		}
+		if oldExposesNodePorts {
+			oldNodeIPs = nodeIPs
+		}
 	}
-	var newNodeIPs []net.IP
-	if util.ServiceTypeHasNodePort(new) {
-		newNodeIPs = nodeIPs
-	}
-	var oldNodeIPs []net.IP
-	if util.ServiceTypeHasNodePort(old) {
-		oldNodeIPs = nodeIPs
-	}
-	nodePortDeletedCount, nodePortErrs := deleteStaleUDPConntrackForUDPPortsAndIPs(new.Spec.Ports, newNodeIPs, old.Spec.Ports, oldNodeIPs, old.Namespace, old.Name, true)
+	nodePortDeletedCount, nodePortErrs := deleteStaleUDPConntrackForUDPPortsAndIPs(new.Spec.Ports, newNodeIPs, old.Spec.Ports, oldNodeIPs, old.Namespace, old.Name, true, true)
 
 	deletedCount = extIPsDeletedCount + clusterIPsDeletedCount + nodePortDeletedCount
 	errs = append(errs, extIPsErrs...)
@@ -1118,19 +1122,20 @@ type ipStringer interface {
 	~string | net.IP
 }
 
-// joinIPServicePort returns the IP:port:targetPort:nodePort combination of a service port for
-// a NodePort type service, otherwise returns IP:port:targetPort combination of the service port.
-func joinIPServicePort(ip string, servicePort corev1.ServicePort, isNodePort bool) string {
+// joinIPServicePort returns the IP:port:targetPort combination of a service port, followed by
+// its nodePort when withNodePort is set.
+func joinIPServicePort(ip string, servicePort corev1.ServicePort, withNodePort bool) string {
 	joinString := fmt.Sprintf("%s:%d:%s", ip, servicePort.Port, servicePort.TargetPort.String())
-	if isNodePort {
+	if withNodePort {
 		joinString = fmt.Sprintf("%s:%d", joinString, servicePort.NodePort)
 	}
 	return joinString
 }
 
 // deleteStaleUDPConntrackForUDPPortsAndIPs deletes the conntrack entries for the updated UDP ports of the service.
-// The conntrack entries are deleted for the old IP:port:targetPort combinations (IP:port:targetPort:nodePort for
-// NodePort type service) that are not present in the corresponding new combinations.
+// The conntrack entries are deleted for the old IP:port:targetPort combinations (IP:port:targetPort:nodePort when
+// compareNodePort is set) that are not present in the corresponding new combinations. The entries to delete are
+// the ones towards IP:nodePort when isNodePort is set, towards IP:port otherwise.
 func deleteStaleUDPConntrackForUDPPortsAndIPs[T ipStringer](
 	newServicePorts []corev1.ServicePort,
 	newIPs []T,
@@ -1139,11 +1144,12 @@ func deleteStaleUDPConntrackForUDPPortsAndIPs[T ipStringer](
 	namespace,
 	name string,
 	isNodePort bool,
+	compareNodePort bool,
 ) (uint, []error) {
 	var errs []error
 	var deletedCount uint
 
-	// Get the new IP:port:targetPort combinations (IP:port:targetPort:nodePort for NodePort type service)
+	// Get the new IP:port:targetPort combinations (IP:port:targetPort:nodePort when compareNodePort is set)
 	newIPPortTargetPorts := sets.New[string]()
 	for _, newPort := range newServicePorts {
 		if newPort.Protocol != corev1.ProtocolUDP {
@@ -1151,14 +1157,18 @@ func deleteStaleUDPConntrackForUDPPortsAndIPs[T ipStringer](
 		}
 		for _, newIP := range newIPs {
 			newIPStr := fmt.Sprint(newIP)
-			newIPPortTargetPorts.Insert(joinIPServicePort(newIPStr, newPort, isNodePort))
+			newIPPortTargetPorts.Insert(joinIPServicePort(newIPStr, newPort, compareNodePort))
 		}
 	}
 
-	// Delete the conntrack entries for the old IP:port:targetPort combinations (IP:port:targetPort:nodePort for
-	// NodePort type service) that are not present in the corresponding new combinations
+	// Delete the conntrack entries for the old IP:port:targetPort combinations (IP:port:targetPort:nodePort when
+	// compareNodePort is set) that are not present in the corresponding new combinations
 	for _, oldPort := range oldServicePorts {
 		if oldPort.Protocol != corev1.ProtocolUDP {
+			continue
+		}
+		// A port without a NodePort has no node IP entries to delete
+		if isNodePort && oldPort.NodePort == 0 {
 			continue
 		}
 		port := oldPort.Port
@@ -1171,7 +1181,7 @@ func deleteStaleUDPConntrackForUDPPortsAndIPs[T ipStringer](
 		}
 		for _, oldIP := range oldIPs {
 			oldIPStr := fmt.Sprint(oldIP)
-			if !newIPPortTargetPorts.Has(joinIPServicePort(oldIPStr, oldPort, isNodePort)) {
+			if !newIPPortTargetPorts.Has(joinIPServicePort(oldIPStr, oldPort, compareNodePort)) {
 				deleted, err := util.DeleteConntrackServicePort(oldIPStr, port, oldPort.Protocol,
 					netlink.ConntrackOrigDstIP, nil)
 				if err != nil {
@@ -1208,11 +1218,14 @@ func (npw *nodePortWatcher) deleteConntrackForService(service *corev1.Service) e
 	if err := deleteConntrackForServiceVIP(externalIPs, service.Spec.Ports, service.Namespace, service.Name); err != nil {
 		return err
 	}
-	if util.ServiceTypeHasNodePort(service) {
+	if util.ServiceExposesNodePorts(service) {
 		// remove conntrack entries for NodePorts
 		nodeIPs, _ := npw.nodeIPManager.ListAddresses()
 		for _, nodeIP := range nodeIPs {
 			for _, svcPort := range service.Spec.Ports {
+				if !util.ServicePortHasNodePort(service, &svcPort) {
+					continue
+				}
 				if _, err := util.DeleteConntrackServicePort(nodeIP.String(), svcPort.NodePort, svcPort.Protocol,
 					netlink.ConntrackOrigDstIP, nil); err != nil {
 					return fmt.Errorf("failed to delete conntrack entry for service %s/%s with nodeIP %s, nodePort %d, protocol %s: %v",
