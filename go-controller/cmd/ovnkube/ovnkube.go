@@ -627,7 +627,8 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 			metrics.MetricNodeReadyDuration.Set(time.Since(startTime).Seconds())
 
 			<-ctx.Done()
-			nodeControllerManager.Stop(isOVNKubeControllerSyncd)
+			stopCtx := context.Background()
+			nodeControllerManager.Stop(stopCtx, isOVNKubeControllerSyncd)
 		}()
 	}
 

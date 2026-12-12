@@ -7,6 +7,7 @@
 package managementport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -85,7 +86,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			netlinkOpsMock.On("LinkByName", "non-existent-netdev").Return(nil, fmt.Errorf("netlink mock error"))
 			netlinkOpsMock.On("IsLinkNotFoundError", mock.Anything).Return(false)
 
-			err := mgmtPortDpu.create()
+			err := mgmtPortDpu.create(context.Background())
 			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
 			Expect(err).To(HaveOccurred())
 		})
@@ -100,7 +101,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 				nil, fmt.Errorf("failed to get interface"))
 			netlinkOpsMock.On("IsLinkNotFoundError", mock.Anything).Return(true)
 
-			err := mgmtPortDpu.create()
+			err := mgmtPortDpu.create(context.Background())
 			Expect(err).To(HaveOccurred())
 			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
 		})
@@ -117,7 +118,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			netlinkOpsMock.On("IsLinkNotFoundError", mock.Anything).Return(true)
 			netlinkOpsMock.On("LinkSetDown", linkMock).Return(nil)
 			netlinkOpsMock.On("LinkSetName", linkMock, types.K8sMgmtIntfName+"_0").Return(fmt.Errorf("failed to set name"))
-			err := mgmtPortDpu.create()
+			err := mgmtPortDpu.create(context.Background())
 			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
 			Expect(err).To(HaveOccurred())
 		})
@@ -164,7 +165,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(watchFactory.Start()).To(Succeed())
 
-			err = mgmtPortDpu.create()
+			err = mgmtPortDpu.create(context.Background())
 			Expect(err).ToNot(HaveOccurred())
 			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
 			Expect(mgmtPortDpu.link).To(Equal(linkMock))
@@ -216,7 +217,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(watchFactory.Start()).To(Succeed())
 
-			err = mgmtPortDpu.create()
+			err = mgmtPortDpu.create(context.Background())
 			Expect(err).ToNot(HaveOccurred())
 			Expect(execMock.CalledMatchesExpected()).To(BeTrue(), execMock.ErrorDesc)
 			Expect(mgmtPortDpu.link).To(Equal(linkMock))
@@ -268,7 +269,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			vdpaOpsMock.On("GetVdpaDeviceByPci", deviceID).Return(nil, fmt.Errorf("no vdpa device"))
 			sriovnetOpsMock.On("GetNetDevicesFromPci", deviceID).Return(nil, fmt.Errorf("no device"))
 
-			err := mgmtPortDpuHost.create()
+			err := mgmtPortDpuHost.create(context.Background())
 			Expect(err).To(HaveOccurred())
 			Expect(errors.Is(err, errMgmtPortDeviceNotFound)).To(BeTrue())
 		})
@@ -278,7 +279,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 				deviceID: "",
 			}
 
-			err := mgmtPortDpuHost.create()
+			err := mgmtPortDpuHost.create(context.Background())
 			Expect(err).To(HaveOccurred())
 			Expect(errors.Is(err, errMgmtPortDeviceNotFound)).To(BeFalse(),
 				"empty deviceID should not be confused with PCI device gone")
@@ -326,7 +327,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			vdpaOpsMock.On("GetVdpaDeviceByPci", deviceID).Return(nil, fmt.Errorf("no vdpa device"))
 			sriovnetOpsMock.On("GetNetDevicesFromPci", deviceID).Return([]string{""}, nil)
 
-			err := mgmtPortDpuHost.create()
+			err := mgmtPortDpuHost.create(context.Background())
 			Expect(err).To(HaveOccurred())
 			Expect(errors.Is(err, errMgmtPortDeviceNotFound)).To(BeTrue())
 			Expect(err.Error()).To(ContainSubstring("resolved to empty netdev name"))
@@ -362,7 +363,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			netlinkOpsMock.On("LinkByName", mock.Anything).Return(nil, fmt.Errorf(
 				"createPlatformManagementPort error"))
 
-			err = mgmtPortDpuHost.create()
+			err = mgmtPortDpuHost.create(context.Background())
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("createPlatformManagementPort error"))
 
@@ -393,7 +394,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			netlinkOpsMock.On("LinkByName", mock.Anything).Return(nil, fmt.Errorf(
 				"createPlatformManagementPort error"))
 
-			err = mgmtPortDpuHost.create()
+			err = mgmtPortDpuHost.create(context.Background())
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("createPlatformManagementPort error"))
 		})
@@ -438,7 +439,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 				hostSubnets: []*net.IPNet{ipnet},
 				netInfo:     netInfoMock,
 			}
-			Expect(SetupManagementPortNFTSets()).To(Succeed())
+			Expect(SetupManagementPortNFTSets(context.Background())).To(Succeed())
 			mgmtPort := newManagementPortNetdev(deviceID, cfg, nil, ovsClient)
 			linkMock := &mocks.Link{}
 			linkMock.On("Attrs").Return(&netlink.LinkAttrs{
@@ -448,7 +449,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			netlinkOpsMock.On("LinkByName", types.K8sMgmtIntfName).Return(linkMock, nil)
 			netlinkOpsMock.On("LinkSetUp", linkMock).Return(nil)
 
-			err = mgmtPort.doReconcile()
+			err = mgmtPort.doReconcile(context.Background())
 			Expect(err).NotTo(HaveOccurred())
 			expectSysctl("ipv4/conf/"+types.K8sMgmtIntfName+"/forwarding", "1")
 		})
@@ -467,7 +468,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 				hostSubnets: []*net.IPNet{ipnet},
 				netInfo:     netInfoMock,
 			}
-			Expect(SetupManagementPortNFTSets()).To(Succeed())
+			Expect(SetupManagementPortNFTSets(context.Background())).To(Succeed())
 			mgmtPort := newManagementPortNetdev(deviceID, cfg, nil, ovsClient)
 			linkMock := &mocks.Link{}
 			linkMock.On("Attrs").Return(&netlink.LinkAttrs{
@@ -482,7 +483,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			netlinkOpsMock.On("LinkByName", types.K8sMgmtIntfName).Return(linkMock, nil)
 			netlinkOpsMock.On("LinkSetUp", linkMock).Return(nil)
 
-			err = mgmtPort.doReconcile()
+			err = mgmtPort.doReconcile(context.Background())
 			Expect(err).NotTo(HaveOccurred())
 			expectSysctl("ipv4/conf/"+types.K8sMgmtIntfName+"/forwarding", "1")
 		})
@@ -512,7 +513,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 			// bringupManagementPortLink fails with transient error
 			netlinkOpsMock.On("LinkSetDown", linkMock2).Return(fmt.Errorf("transient error"))
 
-			err = mgmtPort.doReconcile()
+			err = mgmtPort.doReconcile(context.Background())
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("failed to recreate management port"))
 			Expect(errors.Is(err, errMgmtPortDeviceNotFound)).To(BeFalse())
@@ -540,7 +541,7 @@ var _ = Describe("Mananagement port DPU tests", func() {
 				panic("klog.Fatal called")
 			}
 
-			Expect(func() { _ = mgmtPort.doReconcile() }).To(PanicWith("klog.Fatal called"))
+			Expect(func() { _ = mgmtPort.doReconcile(context.Background()) }).To(PanicWith("klog.Fatal called"))
 		})
 	})
 })
