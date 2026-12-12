@@ -247,11 +247,11 @@ Routing Policies
    102 ip4.src == 10.244.0.0/16 && ip4.dst == 10.244.0.0/16                                                           allow
    102 ip4.src == 10.244.0.0/16 && ip4.dst == 100.64.0.0/16                                                           allow
 
-   100 ip4.src == 10.244.1.3                                                                                          reroute  100.64.0.3, 100.64.0.4
+    99 ip4.src == 10.244.1.3                                                                                          reroute  100.64.0.3, 100.64.0.4
 ```
 - Rules with `1004` priority are responsible for redirecting `pod -> local host IP` traffic.  
 - Rules with `102` priority are added by OVN-Kubernetes when EgressIP feature is enabled, they ensure that east-west traffic is not using egress IPs.
-- The rule with `100` priority is added for the pod matching `egressip-prod` EgressIP, and it redirects the traffic to one of the egress nodes (ECMP is used to balance the traffic between next hops).
+- The catch-all rule at priority `99` redirects traffic from the pod matching the `egressip-prod` EgressIP to one of the egress nodes. ECMP balances traffic across the next hops. When TrafficClass is enabled, matching selective EgressIP rules use priority `100`.
 
 For a pod attached to the cluster default network and once the redirected traffic reaches one of the egress nodes it gets SNATed in the gateway router:
 ```shell
@@ -304,7 +304,7 @@ Routing Policies
   102 ip4.src == 10.244.0.0/16 && ip4.dst == 100.64.0.0/16                                                          allow
   102                                     pkt.mark == 42                                                            allow
 
-  100 ip4.src == 10.244.0.13                                                                                        reroute  10.244.1.2  pkt_mark=1009
+   99 ip4.src == 10.244.0.13                                                                                        reroute  10.244.1.2  pkt_mark=1009
 ```
 
 IPTables will have the following chain in NAT table and also rules within that chain to source NAT to the correct IP address:
@@ -336,12 +336,12 @@ COMMIT
 ...
 ```
 
-IPRoute2 rules will look like the following - note rule with priority `6000` and also the table `1111`:
+IPRoute2 rules will look like the following - note rule with priority `6001` and also the table `1111`:
 ```shell
 sh-5.2# ip rule
 0:	from all lookup local
 30:	from all fwmark 0x1745ec lookup 7
-6000:	from 10.244.2.3 lookup 1111
+6001:	from 10.244.2.3 lookup 1111
 32766:	from all lookup main
 32767:	from all lookup default
 ```
@@ -388,9 +388,10 @@ This is required to make `pod -> node IP` traffic behave the same regardless of 
 Implementation details: https://github.com/ovn-kubernetes/ovn-kubernetes/commit/e2c981a42a28e6213d9daf3b4489c18dc2b84b19.
 
 For local gateway mode, in which an Egress IP is assigned to a non-primary interface, an IP rule is added to send packets
-to the main routing table at a priority higher than that of EgressIP IP rules, which are set to priority `6000`:
+to the main routing table at a priority higher than that of selective and catch-all EgressIP IP rules,
+which use priorities `6000` and `6001`, respectively:
 ```shell
-5999:	from all fwmark 0x3f0 lookup main
+4999:	from all fwmark 0x3f0 lookup main
 ```
 Note: `0x3f0` is `1008` in hexadecimal. Lower IP rule priority number indicates higher precedence versus higher IP rule priority number.
 
@@ -430,7 +431,7 @@ Routing Policies
        102 ip4.src == 10.244.0.0/16 && ip4.dst == 10.244.0.0/16           allow
        102 ip4.src == 10.244.0.0/16 && ip4.dst == 100.64.0.0/16           allow
        102                                     pkt.mark == 42           allow
-       100                             ip4.src == 10.244.0.13         reroute                10.244.1.2               pkt_mark=1009
+        99                             ip4.src == 10.244.0.13         reroute                10.244.1.2               pkt_mark=1009
 ```
 
 And in each node an nftable chain is added in postrouting hook with priority `srcnat+1` 

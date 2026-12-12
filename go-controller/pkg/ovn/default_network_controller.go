@@ -21,6 +21,7 @@ import (
 
 	hotypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/hybrid-overlay/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
 	egressipv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressip/v1"
 	egressqoslisters "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressqos/v1/apis/listers/egressqos/v1"
@@ -118,7 +119,9 @@ type DefaultNetworkController struct {
 	efController    *efcontroller.EFController
 
 	// retry framework for egress IP
-	retryEgressIPs *retry.RetryFramework
+	retryEgressIPs      *retry.RetryFramework
+	trafficClassHandler *factory.Handler
+	trafficClassOwners  controller.Reconciler
 	// retry framework for egress IP Namespaces
 	retryEgressIPNamespaces *retry.RetryFramework
 	// retry framework for egress IP Pods
@@ -358,6 +361,7 @@ func (oc *DefaultNetworkController) Start(ctx context.Context) error {
 // Stop gracefully stops the controller
 func (oc *DefaultNetworkController) Stop() {
 	oc.DeregisterNodeHandler()
+	oc.stopTrafficClassWatch()
 	if oc.dnsNameResolver != nil {
 		oc.dnsNameResolver.Shutdown()
 	}
@@ -365,6 +369,7 @@ func (oc *DefaultNetworkController) Stop() {
 		oc.efController.Stop()
 	}
 	if oc.eIPC != nil {
+		oc.eIPC.StopTrafficConditions()
 		oc.eIPC.StopNADReconciler()
 	}
 	if oc.routeImportManager != nil {
@@ -717,6 +722,9 @@ func (oc *DefaultNetworkController) run(ctx context.Context) error {
 	}
 
 	if config.OVNKubernetesFeature.EnableEgressIP {
+		if err := oc.eIPC.StartTrafficConditions(oc.stopChan); err != nil {
+			return err
+		}
 		if err := oc.eIPC.StartNADReconciler(); err != nil {
 			return err
 		}
@@ -742,6 +750,12 @@ func (oc *DefaultNetworkController) run(ctx context.Context) error {
 		}
 		if err := WithSyncDurationMetric("egress node", oc.WatchEgressNodes); err != nil {
 			return err
+		}
+		// Start watching classes before EgressIP startup applies the current selection.
+		if config.OVNKubernetesFeature.EnableTrafficClass {
+			if err := WithSyncDurationMetric("egress traffic class", oc.WatchTrafficClass); err != nil {
+				return err
+			}
 		}
 		if err := WithSyncDurationMetric("egress ip", oc.WatchEgressIP); err != nil {
 			return err
