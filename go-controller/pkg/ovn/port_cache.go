@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -26,8 +27,9 @@ type PortCache struct {
 }
 
 type lpInfo struct {
-	name string
-	uuid string
+	name   string
+	uuid   string
+	podUID ktypes.UID
 	// Network controller that wrote this applied cache entry.
 	appliedNetworkName string
 	logicalSwitch      string
@@ -35,6 +37,9 @@ type lpInfo struct {
 	mac                net.HardwareAddr
 	// Last open-port annotation whose ACL update or removal succeeded.
 	udnOpenPorts string
+	// needsReconcile keeps a partially programmed port eligible for setup
+	// retries without losing the addresses and UUID needed for teardown.
+	needsReconcile bool
 	// expires, if non-nil, indicates that this object is scheduled to be
 	// removed at the given time
 	expires time.Time
@@ -129,6 +134,7 @@ func (c *PortCache) add(pod *corev1.Pod, logicalSwitch, nadKey, appliedNetworkNa
 	c.Lock()
 	defer c.Unlock()
 	portInfo := cloneLPInfo(&lpInfo{
+		podUID:             pod.UID,
 		logicalSwitch:      logicalSwitch,
 		name:               logicalPort,
 		uuid:               uuid,
@@ -160,6 +166,43 @@ func (c *PortCache) updateUDNOpenPorts(pod *corev1.Pod, annotation string) error
 	}
 	info.udnOpenPorts = annotation
 	return nil
+}
+
+// markPodForReconcile retains partial port state while forcing setup to run
+// again. A subsequent successful add replaces the entry and clears the flag.
+func (c *PortCache) markPodForReconcile(pod *corev1.Pod, networkName string) {
+	c.Lock()
+	defer c.Unlock()
+	for _, info := range c.cache[pod.Namespace+"/"+pod.Name] {
+		if info.appliedNetworkName == networkName {
+			info.needsReconcile = true
+		}
+	}
+}
+
+// invalidatePodForNetwork forgets this controller's applied port observations
+// for one pod. The shared pod reconciler retains its independent applied-state
+// snapshot, so delete retries remain safe while the next desired-state pass is
+// forced to verify/create the actual logical ports again.
+func (c *PortCache) invalidatePodForNetwork(pod *corev1.Pod, networkName string) {
+	podName := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+	c.Lock()
+	defer c.Unlock()
+
+	infoMap, ok := c.cache[podName]
+	if !ok {
+		return
+	}
+	for nadKey, info := range infoMap {
+		if info == nil || info.appliedNetworkName != networkName {
+			continue
+		}
+		klog.V(5).Infof("port-cache(%s): invalidating port after dependency change for network %s", info.name, networkName)
+		delete(infoMap, nadKey)
+	}
+	if len(infoMap) == 0 {
+		delete(c.cache, podName)
+	}
 }
 
 // removeAllForNetwork clears applied port state for a cleaned-up network.

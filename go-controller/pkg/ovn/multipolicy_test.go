@@ -622,6 +622,9 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 					alternateAppliedPort.name: alternateAppliedPort.uuid,
 				}
 				expectMembership(appliedMembership)
+				if cleanup != "level driven" {
+					udnController.DeregisterPodHandler()
+				}
 
 				// Neither an annotation edit nor an expiring cache entry proves an
 				// applied LSP is gone. Keep both ports protected while retrying.
@@ -636,13 +639,63 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 
 				pod, err = fakeOvn.fakeClient.KubeClient.CoreV1().Pods(namespace1.Name).Update(context.TODO(), shrunkPod, metav1.UpdateOptions{})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "update the pod to select only the original attachment")
-				gomega.Expect(udnController.ReconcilePod(context.Background(), nil, pod, nil, false)).To(gomega.Succeed(), "reconcile the reduced attachment selection")
+				if cleanup == "level driven" {
+					expectMembership(map[string]string{firstAppliedPort.name: firstAppliedPort.uuid})
+					// Wait until the shrink reconcile begins retiring the port, not
+					// just the membership change made above. Pod-key serialization
+					// keeps reattachment behind the in-flight teardown.
+					gomega.Eventually(func() bool {
+						info, err := udnController.logicalPortCache.get(pod, alternateNADKey)
+						return err != nil || !info.expires.IsZero()
+					}).Should(gomega.BeTrue())
+
+					pod.Annotations[nettypes.NetworkAttachmentAnnot] = alternateNADKey
+					pod, err = fakeOvn.fakeClient.KubeClient.CoreV1().Pods(namespace1.Name).Update(context.TODO(), pod, metav1.UpdateOptions{})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					// Reattachment creates a new LSP; the deleted port's UUID is no
+					// longer a valid policy membership expectation.
+					oldAlternateUUID := alternateAppliedPort.uuid
+					gomega.Eventually(func() bool {
+						info, err := udnController.logicalPortCache.get(pod, alternateNADKey)
+						if err != nil || !info.expires.IsZero() || info.uuid == oldAlternateUUID {
+							return false
+						}
+						alternateAppliedPort = info
+						return true
+					}).Should(gomega.BeTrue())
+					expectMembership(map[string]string{alternateAppliedPort.name: alternateAppliedPort.uuid})
+
+					delete(pod.Annotations, nettypes.NetworkAttachmentAnnot)
+					pod, err = fakeOvn.fakeClient.KubeClient.CoreV1().Pods(namespace1.Name).Update(context.TODO(), pod, metav1.UpdateOptions{})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "remove the pod network-selection annotation")
+
+					expectMembership(map[string]string{})
+
+					// Drain and stop background pod reconciliation before injecting stale
+					// membership. Otherwise the detached-pod update can legitimately race
+					// this retry-path setup and remove the injected state itself.
+					udnController.DeregisterPodHandler()
+
+					// A retry must retire a stale record for a deleted attachment.
+					// Do not substitute a live port: the prerequisite intentionally
+					// preserves protection until the recorded UUID is gone.
+					staleMembership := map[string]string{firstAppliedPort.name: firstAppliedPort.uuid}
+					np.setLocalPortsForPod(pod, staleMembership)
+					gomega.Expect(np.getLocalPortsForPod(podIdentity)).To(gomega.Equal(staleMembership))
+
+					_, err = udnController.ReconcilePod(context.Background(), pod, pod, nil)
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					expectMembership(map[string]string{})
+
+					return nil
+				}
+				gomega.Expect(udnController.reconcileNetworkPolicyPortGroups(pod)).To(gomega.Succeed(), "reconcile the reduced attachment selection")
 				expectMembership(appliedMembership)
 
 				pod.Annotations[nettypes.NetworkAttachmentAnnot] = alternateNADKey
 				pod, err = fakeOvn.fakeClient.KubeClient.CoreV1().Pods(namespace1.Name).Update(context.TODO(), pod, metav1.UpdateOptions{})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "switch the pod to the alternate attachment")
-				gomega.Expect(udnController.ReconcilePod(context.Background(), nil, pod, nil, false)).To(gomega.Succeed(), "reconcile the alternate attachment selection")
+				gomega.Expect(udnController.reconcileNetworkPolicyPortGroups(pod)).To(gomega.Succeed(), "reconcile the alternate attachment selection")
 				expectMembership(appliedMembership)
 
 				delete(pod.Annotations, nettypes.NetworkAttachmentAnnot)
@@ -654,7 +707,7 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 
 				// Forced retries must also preserve the still-connected ports,
 				// regardless of the logical port cache's expiration state.
-				gomega.Expect(udnController.ReconcilePod(context.Background(), pod, pod, nil, true)).To(gomega.Succeed(), "reconcile removed selection while retaining applied-port protection")
+				gomega.Expect(udnController.reconcileNetworkPolicyPortGroups(pod)).To(gomega.Succeed(), "reconcile removed selection while retaining applied-port protection")
 				expectMembership(appliedMembership)
 				for _, applied := range []*lpInfo{firstAppliedPort, alternateAppliedPort} {
 					lsp, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient, &nbdb.LogicalSwitchPort{UUID: applied.uuid})
@@ -669,7 +722,7 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 				// Losing the applied cache must not remove protection either;
 				// the recorded UUIDs can still be resolved from NBDB.
 				udnController.logicalPortCache.removeAllForNetwork(userDefinedNetworkName)
-				gomega.Expect(udnController.ReconcilePod(context.Background(), pod, pod, nil, true)).To(gomega.Succeed(), "recover policy membership after losing the port cache")
+				gomega.Expect(udnController.reconcileNetworkPolicyPortGroups(pod)).To(gomega.Succeed(), "recover policy membership after losing the port cache")
 				expectMembership(appliedMembership)
 
 				switch cleanup {
@@ -682,7 +735,7 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 							_, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient, &nbdb.LogicalSwitchPort{UUID: applied.uuid})
 							return err
 						}, 2*time.Second).Should(gomega.MatchError(libovsdbclient.ErrNotFound), "wait for attachment port %s to leave NBDB before reconciling policy membership", applied.name)
-						gomega.Expect(udnController.ReconcilePod(context.Background(), nil, pod, nil, false)).To(gomega.Succeed(), "remove policy membership after port teardown")
+						gomega.Expect(udnController.reconcileNetworkPolicyPortGroups(pod)).To(gomega.Succeed(), "remove policy membership after port teardown")
 						delete(appliedMembership, applied.name)
 						expectMembership(appliedMembership)
 					}
@@ -690,12 +743,11 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 					pod.Labels = nil
 					pod, err = fakeOvn.fakeClient.KubeClient.CoreV1().Pods(namespace1.Name).Update(context.TODO(), pod, metav1.UpdateOptions{})
 					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "remove the pod labels matching the policy")
-					gomega.Expect(udnController.ReconcilePod(context.Background(), nil, pod, nil, false)).To(gomega.Succeed(), "remove policy membership after the pod stops matching the selector")
+					gomega.Expect(udnController.reconcileNetworkPolicyPortGroups(pod)).To(gomega.Succeed(), "remove policy membership after the pod stops matching the selector")
 					expectMembership(map[string]string{})
 				case "pod deletion":
-					// Delete through the watcher so queued updates finish before cleanup.
-					gomega.Expect(fakeOvn.fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).
-						Delete(context.Background(), pod.Name, metav1.DeleteOptions{})).To(gomega.Succeed(), "delete the pod and its applied attachments")
+					_, err = udnController.ReconcilePod(context.Background(), pod, nil, udnController.GetPodState(pod))
+					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "remove policy membership and ports after pod deletion")
 					expectMembership(map[string]string{})
 					for _, applied := range []*lpInfo{firstAppliedPort, alternateAppliedPort} {
 						gomega.Eventually(func() error {
@@ -710,6 +762,7 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 
 			gomega.Expect(app.Run([]string{app.Name})).To(gomega.Succeed(), "run the applied-attachment policy retention scenario")
 		},
+			ginkgo.Entry("through level-driven detach and reattachment", "level driven"),
 			ginkgo.Entry("until the recorded logical ports are deleted", "port teardown"),
 			ginkgo.Entry("while the policy still selects the pod", "selector change"),
 			ginkgo.Entry("until the pod is deleted", "pod deletion"),

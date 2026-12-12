@@ -170,22 +170,40 @@ func (oc *DefaultNetworkController) deleteLogicalPort(pod *corev1.Pod, portInfo 
 		return nil
 	}
 
-	canCleanup, err := oc.canCleanupPodIPResources(pod, pInfo.logicalSwitch, pInfo.ips)
-	if err != nil {
-		return fmt.Errorf("cannot determine if IP resources can be cleaned up for pod %s: %w", podDesc, err)
-	}
-	if !canCleanup {
+	var canCleanup, cleanupPodNetworkState bool
+	// A newer target on this node can reuse the same SNAT. Keep the ownership
+	// check and deletion serialized with its SNAT setup transaction.
+	err = kubevirt.WithLiveMigrationVMLock(pod, func() error {
+		var err error
+		canCleanup, err = oc.canCleanupPodIPResources(pod, pInfo.logicalSwitch, pInfo.ips)
+		if err != nil {
+			return fmt.Errorf("cannot determine if IP resources can be cleaned up for pod %s: %w", podDesc, err)
+		}
+		failedMigrationTarget, err := kubevirt.IsFailedLiveMigrationTarget(oc.watchFactory.PodCoreInformer().Lister(), pod)
+		if err != nil {
+			return err
+		}
+		cleanupPodNetworkState = canCleanup || failedMigrationTarget
+		if config.Gateway.DisableSNATMultipleGWs && cleanupPodNetworkState {
+			if err := oc.deletePodSNAT(pInfo.logicalSwitch, []*net.IPNet{}, pInfo.ips); err != nil {
+				return fmt.Errorf("cannot delete GR SNAT for pod %s: %w", podDesc, err)
+			}
+		}
 		return nil
+	})
+	if err != nil {
+		return err
 	}
 
-	if config.Gateway.DisableSNATMultipleGWs {
-		if err := oc.deletePodSNAT(pInfo.logicalSwitch, []*net.IPNet{}, pInfo.ips); err != nil {
-			return fmt.Errorf("cannot delete GR SNAT for pod %s: %w", podDesc, err)
+	if cleanupPodNetworkState {
+		podNsName := ktypes.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
+		if err := oc.deleteGWRoutesForPod(podNsName, pInfo.ips); err != nil {
+			return fmt.Errorf("cannot delete GW Routes for pod %s: %w", podDesc, err)
 		}
 	}
-	podNsName := ktypes.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}
-	if err := oc.deleteGWRoutesForPod(podNsName, pInfo.ips); err != nil {
-		return fmt.Errorf("cannot delete GW Routes for pod %s: %w", podDesc, err)
+
+	if !canCleanup {
+		return nil
 	}
 
 	if kubevirt.IsPodLiveMigratable(pod) {
@@ -241,21 +259,26 @@ func (oc *DefaultNetworkController) canCleanupPodIPResources(pod *corev1.Pod, sw
 	return oc.lsManager.OwnsIPs(switchName, oc.podIPOwner(pod, types.DefaultNetworkName), ips), nil
 }
 
-func (oc *DefaultNetworkController) addLogicalPort(ctx context.Context, pod *corev1.Pod) (policyReconciled bool, err error) {
+func (oc *DefaultNetworkController) addLogicalPort(ctx context.Context, pod *corev1.Pod) (bool, error) {
+	_, policyReconciled, err := oc.addLogicalPortWithAnnotation(ctx, pod)
+	return policyReconciled, err
+}
+
+func (oc *DefaultNetworkController) addLogicalPortWithAnnotation(ctx context.Context, pod *corev1.Pod) (podAnnotation *util.PodAnnotation, policyReconciled bool, err error) {
 	// If a node does node have an assigned hostsubnet don't wait for the logical switch to appear
 	switchName := pod.Spec.NodeName
 	if oc.lsManager.IsNonHostSubnetSwitch(switchName) {
-		return false, nil
+		return nil, false, nil
 	}
 
 	_, networkMap, err := util.GetDefaultPodNADToNetworkMapping(pod)
 	if err != nil {
 		// multus won't add this Pod if this fails, should never happen
-		return false, fmt.Errorf("error getting default-network's network-attachment for pod %s/%s: %v", pod.Namespace, pod.Name, err)
+		return nil, false, fmt.Errorf("error getting default-network's network-attachment for pod %s/%s: %v", pod.Namespace, pod.Name, err)
 	}
 	// for default network, networkMap either is empty or contains only one network selection element
 	if len(networkMap) > 1 {
-		return false, fmt.Errorf("more than one NAD requested on default network for pod %s/%s", pod.Namespace, pod.Name)
+		return nil, false, fmt.Errorf("more than one NAD requested on default network for pod %s/%s", pod.Namespace, pod.Name)
 	}
 
 	var network *nadapi.NetworkSelectionElement
@@ -266,7 +289,6 @@ func (oc *DefaultNetworkController) addLogicalPort(ctx context.Context, pod *cor
 	var libovsdbExecuteTime time.Duration
 	var lsp *nbdb.LogicalSwitchPort
 	var ops []ovsdb.Operation
-	var podAnnotation *util.PodAnnotation
 	var openPortsErr error
 	var newlyCreatedPort bool
 	// Keep track of how long syncs take.
@@ -279,60 +301,67 @@ func (oc *DefaultNetworkController) addLogicalPort(ctx context.Context, pod *cor
 	nadKey := types.DefaultNetworkName
 	ops, lsp, podAnnotation, newlyCreatedPort, err = oc.addLogicalPortToNetwork(ctx, pod, nadKey, network, nil)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 
 	// If default network is not primary, update secondaryPods port group to isolate default network
 	networkRole, err := oc.GetNetworkRole(pod)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if networkRole == types.NetworkRoleInfrastructure && util.IsNetworkSegmentationSupportEnabled() {
 		pgName := libovsdbutil.GetPortGroupName(oc.getSecondaryPodsPortGroupDbIDs())
 		if ops, err = libovsdbops.AddPortsToPortGroupOps(oc.nbClient, ops, pgName, lsp.UUID); err != nil {
-			return false, err
+			return nil, false, err
 		}
 		// set open ports for UDN pods, use function without transact, since lsp is not created yet.
 		ops, openPortsErr, err = oc.setUDNPodOpenPortsOps(pod.Namespace+"/"+pod.Name, pod.Annotations, lsp.Name, ops)
 		if err != nil {
-			return false, fmt.Errorf("failed to set UDN pod %s/%s open ports: %w", pod.Namespace, pod.Name, utilerrors.Join(openPortsErr, err))
+			return nil, false, fmt.Errorf("failed to set UDN pod %s/%s open ports: %w", pod.Namespace, pod.Name, utilerrors.Join(openPortsErr, err))
 		}
 	}
 
 	// Ensure namespace port group membership before pod setup succeeds.
 	ops, err = oc.addPodToNamespacePortGroupOps(ops, pod.Namespace, lsp.UUID)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 
-	if config.Gateway.DisableSNATMultipleGWs {
-		// Add NAT rules to pods if disable SNAT is set. External gateway routes
-		// (and the associated per-pod SNAT removal) are programmed by the
-		// AdminPolicyBasedExternalRoute controller.
-		snatOps, err := oc.AddPodSNATOps(pod.Spec.NodeName, podAnnotation.IPs)
-		if err != nil {
-			return false, err
+	// Build and commit VM SNATs under the same lock as failed-target cleanup.
+	// Annotation allocation above takes this lock separately, before this step.
+	err = kubevirt.WithLiveMigrationVMLock(pod, func() error {
+		if config.Gateway.DisableSNATMultipleGWs {
+			// External gateway routes and their per-pod SNAT removal are managed
+			// by the AdminPolicyBasedExternalRoute controller.
+			snatOps, err := oc.AddPodSNATOps(pod.Spec.NodeName, podAnnotation.IPs)
+			if err != nil {
+				return err
+			}
+			ops = append(ops, snatOps...)
 		}
-		ops = append(ops, snatOps...)
-	}
 
-	recordOps, txOkCallBack, _, err := oc.AddConfigDurationRecord("pod", pod.Namespace, pod.Name)
-	if err != nil {
-		klog.Errorf("Config duration recorder: %v", err)
-	}
-	ops = append(ops, recordOps...)
+		recordOps, txOkCallBack, _, err := oc.AddConfigDurationRecord("pod", pod.Namespace, pod.Name)
+		if err != nil {
+			klog.Errorf("Config duration recorder: %v", err)
+		}
+		ops = append(ops, recordOps...)
 
-	transactStart := time.Now()
-	policyReconciled, err = oc.transactPodLogicalPort(pod, nadKey, switchName, lsp, podAnnotation, ops)
-	libovsdbExecuteTime = time.Since(transactStart)
+		transactStart := time.Now()
+		policyReconciled, err = oc.transactPodLogicalPort(pod, nadKey, switchName, lsp, podAnnotation, ops)
+		libovsdbExecuteTime = time.Since(transactStart)
+		if err != nil {
+			return err
+		}
+		txOkCallBack()
+		return nil
+	})
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if openPortsErr != nil {
 		// Setup and retries commit fail-closed ACLs just like updates.
 		oc.recordPodErrorEvent(pod, openPortsErr)
 	}
-	txOkCallBack()
 	oc.podRecorder.AddLSP(pod.UID, oc.GetNetInfo())
 
 	if oc.onLogicalPortCacheAdd != nil {
@@ -341,7 +370,7 @@ func (oc *DefaultNetworkController) addLogicalPort(ctx context.Context, pod *cor
 
 	if kubevirt.IsPodLiveMigratable(pod) {
 		if err := oc.ensureDHCP(pod, podAnnotation, lsp); err != nil {
-			return false, fmt.Errorf("failed configuring DHCP for default network at pod %s/%s: %w", pod.Namespace, pod.Name, err)
+			return nil, false, fmt.Errorf("failed configuring DHCP for default network at pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
 	}
 
@@ -349,7 +378,7 @@ func (oc *DefaultNetworkController) addLogicalPort(ctx context.Context, pod *cor
 	if newlyCreatedPort {
 		metrics.RecordPodCreated(pod, oc.GetNetInfo())
 	}
-	return policyReconciled, nil
+	return podAnnotation, policyReconciled, nil
 }
 
 func (oc *DefaultNetworkController) allocateSyncPodsIPs(pod *corev1.Pod) (string, *util.PodAnnotation, error) {
