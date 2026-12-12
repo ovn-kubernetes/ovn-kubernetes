@@ -3406,7 +3406,7 @@ spec:
 				// (capturing) before generating any traffic, so the capture cannot miss the
 				// EgressIP transition and reading the capture in Step 8 cannot race the pod
 				// startup. A failure or timeout to start aborts the spec here.
-				startTcpdumpMonitorPodOnNode(f, retryTimeout, monitorPodName, egress1Node.name, secondaryIface.InfName,
+				startTcpdumpMonitorPodOnNode(f, retryTimeout, podNamespace.Name, monitorPodName, egress1Node.name, secondaryIface.InfName,
 					"-n -vv -l", monitorFilter)
 				framework.Logf("Traffic monitor pod started on node %s", egress1Node.name)
 
