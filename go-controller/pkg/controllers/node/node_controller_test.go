@@ -21,6 +21,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/syncmap"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
@@ -32,6 +33,8 @@ type fakeNodeHandler struct {
 	reconcileCalls int
 	deleteCalls    int
 	lastOldNode    *corev1.Node
+	lastOldState   *NodeAnnotationState
+	lastNewState   *NodeAnnotationState
 	gatewaySyncs   []string
 }
 
@@ -39,7 +42,8 @@ func (f *fakeNodeHandler) GetNetworkName() string {
 	return f.netName
 }
 
-func (f *fakeNodeHandler) ReconcileNode(_ context.Context, oldNode *corev1.Node, newNode *corev1.Node, _, _ *NodeAnnotationState) error {
+func (f *fakeNodeHandler) ReconcileNode(_ context.Context, oldNode *corev1.Node, newNode *corev1.Node, oldState, newState *NodeAnnotationState) error {
+	f.lastOldState, f.lastNewState = oldState, newState
 	if oldNode != nil {
 		f.lastOldNode = oldNode.DeepCopy()
 	} else {
@@ -105,7 +109,7 @@ func TestNodeControllerStartFailure(t *testing.T) {
 		handlers:           syncmap.NewSyncMap[NodeHandler](),
 		nodeReconciliation: map[string]map[string]bool{},
 		nodeActive:         map[string]map[string]struct{}{},
-		nodeCache:          map[string]map[string]*corev1.Node{},
+		nodeCache:          map[string]map[string]nodeCacheEntry{},
 		annotationCache:    NewNodeAnnotationCache(),
 	}
 
@@ -131,7 +135,7 @@ func TestRegisterNetworkControllerBootstrapFailure(t *testing.T) {
 		handlers:           syncmap.NewSyncMap[NodeHandler](),
 		nodeReconciliation: map[string]map[string]bool{},
 		nodeActive:         map[string]map[string]struct{}{},
-		nodeCache:          map[string]map[string]*corev1.Node{},
+		nodeCache:          map[string]map[string]nodeCacheEntry{},
 		annotationCache:    NewNodeAnnotationCache(),
 	}
 
@@ -156,7 +160,7 @@ func TestRegisterNetworkControllerPanicsOnDuplicateNetworkHandler(t *testing.T) 
 		handlers:           syncmap.NewSyncMap[NodeHandler](),
 		nodeReconciliation: map[string]map[string]bool{},
 		nodeActive:         map[string]map[string]struct{}{},
-		nodeCache:          map[string]map[string]*corev1.Node{},
+		nodeCache:          map[string]map[string]nodeCacheEntry{},
 		annotationCache:    NewNodeAnnotationCache(),
 	}
 	h1 := &fakeNodeHandler{netName: "net-a"}
@@ -222,7 +226,7 @@ func TestReconcileUpdateScopedNetworkOnly(t *testing.T) {
 		handlers:           handlers,
 		nodeReconciliation: map[string]map[string]bool{},
 		nodeActive:         map[string]map[string]struct{}{},
-		nodeCache:          map[string]map[string]*corev1.Node{},
+		nodeCache:          map[string]map[string]nodeCacheEntry{},
 		annotationCache:    NewNodeAnnotationCache(),
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
@@ -345,6 +349,50 @@ func TestNodeControllerFiltersRemoteNetworkActivityByNodeName(t *testing.T) {
 	}
 }
 
+func TestReconcileNodeReusesConfiguredAnnotationState(t *testing.T) {
+	if err := config.PrepareTestConfig(); err != nil {
+		t.Fatalf("failed to prepare test config: %v", err)
+	}
+	handler := &fakeNodeHandler{netName: "net-a"}
+	handlers := syncmap.NewSyncMap[NodeHandler]()
+	handlers.Store(handler.netName, handler)
+	nodeWithSubnet := func(subnet string) *corev1.Node {
+		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-a",
+			Annotations: map[string]string{types.NodeSubnetsAnnotation: `{"default":["` + subnet + `"]}`},
+		}}
+	}
+	oldNode, newNode := nodeWithSubnet("10.0.0.0/24"), nodeWithSubnet("10.0.1.0/24")
+
+	c := &NodeController{
+		networkManager:     networkmanager.Default().Interface(),
+		nodeLister:         newNodeLister(t, newNode),
+		handlers:           handlers,
+		nodeReconciliation: map[string]map[string]bool{},
+		nodeActive:         map[string]map[string]struct{}{handler.netName: {"node-a": {}}},
+		nodeNetworks:       map[string]map[string]struct{}{"node-a": {handler.netName: {}}},
+		nodeCache:          map[string]map[string]nodeCacheEntry{},
+		annotationCache:    NewNodeAnnotationCache(),
+	}
+	oldState := c.annotationCache.UpdateNodeAnnotationState(oldNode, true)
+	c.setCachedNode(handler.netName, oldNode, oldState)
+	// Another network already moved the shared annotation cache to the new value.
+	c.annotationCache.UpdateNodeAnnotationState(newNode, true)
+
+	if err := c.reconcileNode(context.Background(), scopedNodeQueueKey("node-a", handler.netName)); err != nil {
+		t.Fatalf("reconcileNode returned error: %v", err)
+	}
+	if handler.lastOldState != oldState {
+		t.Fatal("expected the old node's configured annotation state to be reused, not re-parsed")
+	}
+	if subnets, err := handler.lastOldState.Subnets(types.DefaultNetworkName); err != nil || len(subnets) != 1 || subnets[0].String() != "10.0.0.0/24" {
+		t.Fatalf("expected old state subnets [10.0.0.0/24], got %v (err: %v)", subnets, err)
+	}
+	if _, cachedState := c.getCachedNode(handler.netName, "node-a"); cachedState != handler.lastNewState {
+		t.Fatal("expected the reconciled annotation state to be cached with the node")
+	}
+}
+
 func TestReconcileUpdateFailureKeepsConfiguredCacheAndStoresLatestInformerNode(t *testing.T) {
 	handler := &fakeNodeHandler{
 		netName:      "net-a",
@@ -358,8 +406,8 @@ func TestReconcileUpdateFailureKeepsConfiguredCacheAndStoresLatestInformerNode(t
 		handlers:           syncmap.NewSyncMap[NodeHandler](),
 		nodeReconciliation: map[string]map[string]bool{},
 		nodeActive:         map[string]map[string]struct{}{},
-		nodeCache: map[string]map[string]*corev1.Node{
-			handler.netName: {oldNode.Name: oldNode.DeepCopy()},
+		nodeCache: map[string]map[string]nodeCacheEntry{
+			handler.netName: {oldNode.Name: {node: oldNode.DeepCopy()}},
 		},
 		annotationCache: NewNodeAnnotationCache(),
 	}
@@ -370,7 +418,7 @@ func TestReconcileUpdateFailureKeepsConfiguredCacheAndStoresLatestInformerNode(t
 		t.Fatal("expected reconcileUpdate to fail")
 	}
 
-	cachedNode := c.getCachedNode(handler.netName, oldNode.Name)
+	cachedNode, _ := c.getCachedNode(handler.netName, oldNode.Name)
 	if cachedNode == nil || cachedNode.Annotations["v"] != "old" {
 		t.Fatalf("expected configured cache to retain old node, got %#v", cachedNode)
 	}
@@ -395,12 +443,13 @@ func TestReconcileDeleteFallsBackToLatestInformerNode(t *testing.T) {
 		handlers:           syncmap.NewSyncMap[NodeHandler](),
 		nodeReconciliation: map[string]map[string]bool{},
 		nodeActive:         map[string]map[string]struct{}{},
-		nodeCache:          map[string]map[string]*corev1.Node{},
+		nodeCache:          map[string]map[string]nodeCacheEntry{},
 		annotationCache:    NewNodeAnnotationCache(),
 	}
 	c.setLatestInformerNode(handler.netName, newNode)
 
-	if err := c.reconcileDelete(context.Background(), handler, newNode.Name, handler.netName, c.getCachedNode(handler.netName, newNode.Name), nil); err != nil {
+	oldNode, oldState := c.getCachedNode(handler.netName, newNode.Name)
+	if err := c.reconcileDelete(context.Background(), handler, newNode.Name, handler.netName, oldNode, oldState); err != nil {
 		t.Fatalf("reconcileDelete returned error: %v", err)
 	}
 	if handler.deleteCalls != 1 {
@@ -431,7 +480,7 @@ func TestReconcileNodeRemoteNodeBecomesActiveTreatsAsAdd(t *testing.T) {
 		handlers:           handlers,
 		nodeReconciliation: map[string]map[string]bool{},
 		nodeActive:         map[string]map[string]struct{}{},
-		nodeCache:          map[string]map[string]*corev1.Node{},
+		nodeCache:          map[string]map[string]nodeCacheEntry{},
 		annotationCache:    NewNodeAnnotationCache(),
 	}
 	node := &corev1.Node{
@@ -482,8 +531,8 @@ func TestReconcileNodeRemoteNodeBecomesInactiveDeletes(t *testing.T) {
 		nodeActive: map[string]map[string]struct{}{
 			handler.netName: {"node-a": {}},
 		},
-		nodeCache: map[string]map[string]*corev1.Node{
-			handler.netName: {"node-a": oldNode.DeepCopy()},
+		nodeCache: map[string]map[string]nodeCacheEntry{
+			handler.netName: {"node-a": {node: oldNode.DeepCopy()}},
 		},
 		annotationCache: NewNodeAnnotationCache(),
 	}
@@ -523,7 +572,7 @@ func TestReconcileNodeDeleteCacheMissStillClearsState(t *testing.T) {
 		handlers:           handlers,
 		nodeReconciliation: map[string]map[string]bool{handler.netName: {"node-a": true}},
 		nodeActive:         map[string]map[string]struct{}{handler.netName: {"node-a": {}}},
-		nodeCache:          map[string]map[string]*corev1.Node{},
+		nodeCache:          map[string]map[string]nodeCacheEntry{},
 		annotationCache:    NewNodeAnnotationCache(),
 	}
 
@@ -620,7 +669,7 @@ func TestLocalNodeQueueRetriesUntilReconcileSucceeds(t *testing.T) {
 		handlers:           syncmap.NewSyncMap[NodeHandler](),
 		nodeReconciliation: map[string]map[string]bool{},
 		nodeActive:         map[string]map[string]struct{}{},
-		nodeCache:          map[string]map[string]*corev1.Node{},
+		nodeCache:          map[string]map[string]nodeCacheEntry{},
 		annotationCache:    NewNodeAnnotationCache(),
 	}
 	c.localNodeController = controller.NewReconciler("topology-test-local", &controller.ReconcilerConfig{
@@ -675,7 +724,7 @@ func newLocalQueueControllerForTest(t *testing.T, nodeName string, shared, local
 		handlers:            syncmap.NewSyncMap[NodeHandler](),
 		nodeReconciliation:  map[string]map[string]bool{},
 		nodeActive:          map[string]map[string]struct{}{},
-		nodeCache:           map[string]map[string]*corev1.Node{},
+		nodeCache:           map[string]map[string]nodeCacheEntry{},
 		annotationCache:     NewNodeAnnotationCache(),
 	}
 }

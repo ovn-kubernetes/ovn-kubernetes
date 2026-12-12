@@ -81,7 +81,7 @@ type NodeController struct {
 	nodeNetworks map[string]map[string]struct{}
 	// nodeCache contains configured node state
 	// keyed by network -> nodeName
-	nodeCache map[string]map[string]*corev1.Node
+	nodeCache map[string]map[string]nodeCacheEntry
 	// latestInformerNodeCache contains the latest informer object seen for a node
 	// even if reconciliation failed. It is only used as a delete fallback when
 	// no configured node state exists in nodeCache.
@@ -110,7 +110,7 @@ func NewController(wf *factory.WatchFactory, name string, networkManager network
 		nodeReconciliation:      map[string]map[string]bool{},
 		nodeActive:              map[string]map[string]struct{}{},
 		nodeNetworks:            map[string]map[string]struct{}{},
-		nodeCache:               map[string]map[string]*corev1.Node{},
+		nodeCache:               map[string]map[string]nodeCacheEntry{},
 		latestInformerNodeCache: map[string]map[string]*corev1.Node{},
 		annotationCache:         NewNodeAnnotationCache(),
 	}
@@ -315,7 +315,7 @@ func (c *NodeController) reconcileNodeLocked(ctx context.Context, handler NodeHa
 		updateAnnoCacheOnDelete = true
 	}
 
-	oldNode := c.getCachedNode(netName, nodeName)
+	oldNode, oldState := c.getCachedNode(netName, nodeName)
 	nodeHadNetwork := c.nodeHasNetwork(netName, nodeName)
 	nodeHasNetwork := c.networkManager.NodeHasNetwork(nodeName, netName)
 
@@ -345,7 +345,9 @@ func (c *NodeController) reconcileNodeLocked(ctx context.Context, handler NodeHa
 		c.deleteNodeActive(netName, nodeName)
 	}
 
-	oldState := c.annotationCache.updateNodeAnnotationState(oldNode, updateAnnoCacheOnDelete)
+	if oldState == nil {
+		oldState = c.annotationCache.updateNodeAnnotationState(oldNode, updateAnnoCacheOnDelete)
+	}
 	if needsDelete {
 		if delErr := c.reconcileDelete(ctx, handler, nodeName, netName, oldNode, oldState); delErr != nil {
 			return fmt.Errorf("%s: failed to delete node %s for network %s: %w", c.name, nodeName, netName, delErr)
@@ -383,7 +385,7 @@ func (c *NodeController) reconcileUpdate(ctx context.Context, handler NodeHandle
 	}
 
 	// successful update, now update caches
-	c.setCachedNode(netName, newNode)
+	c.setCachedNode(netName, newNode, newState)
 	c.deleteNodeReconciliation(netName, newNode.Name)
 
 	return nil
@@ -646,29 +648,41 @@ func parseScopedNodeQueueKey(key string) (nodeName, netName string) {
 	return parts[0], parts[1]
 }
 
-// getCachedNode returns a cached node by name for read-only access.
-// WARNING: The returned node MUST NOT be modified. It is a shared reference
-// from the controller cache. All verified usages are read-only.
-func (c *NodeController) getCachedNode(netName, nodeName string) *corev1.Node {
-	c.stateMu.RLock()
-	defer c.stateMu.RUnlock()
-	return c.nodeCache[netName][nodeName]
+// nodeCacheEntry is the last node successfully reconciled for a network together
+// with its parsed annotations. Keeping the parsed state avoids re-parsing the
+// old node's multi-network annotations on the next reconcile, after another
+// network has already moved the shared annotation cache to a newer value.
+type nodeCacheEntry struct {
+	node  *corev1.Node
+	state *NodeAnnotationState
 }
 
-// setCachedNode stores a reference to the node in cache.
-// The node is from the k8s informer cache (immutable), safe to cache by reference.
-func (c *NodeController) setCachedNode(netName string, node *corev1.Node) {
+// getCachedNode returns a cached node by name and its parsed annotation state
+// for read-only access.
+// WARNING: The returned node and state MUST NOT be modified. They are shared
+// references from the controller cache. All verified usages are read-only.
+func (c *NodeController) getCachedNode(netName, nodeName string) (*corev1.Node, *NodeAnnotationState) {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
+	cached := c.nodeCache[netName][nodeName]
+	return cached.node, cached.state
+}
+
+// setCachedNode stores a reference to the node and its parsed annotation state
+// in cache. The node is from the k8s informer cache (immutable), safe to cache
+// by reference.
+func (c *NodeController) setCachedNode(netName string, node *corev1.Node, state *NodeAnnotationState) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 
 	if c.nodeCache == nil {
-		c.nodeCache = make(map[string]map[string]*corev1.Node)
+		c.nodeCache = make(map[string]map[string]nodeCacheEntry)
 	}
 	if c.nodeCache[netName] == nil {
-		c.nodeCache[netName] = make(map[string]*corev1.Node)
+		c.nodeCache[netName] = make(map[string]nodeCacheEntry)
 	}
 
-	c.nodeCache[netName][node.Name] = node
+	c.nodeCache[netName][node.Name] = nodeCacheEntry{node: node, state: state}
 }
 
 // getLatestInformerNode returns the latest informer node for read-only access.
