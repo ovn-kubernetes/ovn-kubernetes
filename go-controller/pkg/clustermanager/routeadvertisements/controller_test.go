@@ -51,6 +51,7 @@ import (
 	ratypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1"
 	rafake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1/apis/clientset/versioned/fake"
 	apitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/types"
+	uplinkv1alpha1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1"
 	userdefinednetworkv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1"
 	vtepv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
@@ -59,6 +60,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+	uplinkutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/uplink"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
@@ -354,6 +356,217 @@ func TestConflictingVTEPNodes(t *testing.T) {
 	}
 }
 
+// TestConcurrentRAsResolveSharedVTEPOwnership checks that RAs in different
+// tenant VRFs agree on a conflicting underlay prefix, preserve an established
+// advertiser, and recover when the competing RA is removed.
+func TestConcurrentRAsResolveSharedVTEPOwnership(t *testing.T) {
+	const prefix = "100.64.0.1/32"
+	for _, scenario := range []struct {
+		name, decision string
+		established    bool
+	}{
+		{
+			name:     "new conflict rejects both nodes",
+			decision: "no unique established advertiser",
+		},
+		{
+			name:        "existing advertiser keeps ownership",
+			decision:    "preserving established advertiser node, excluding nodes [node1]",
+			established: true,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			tt := newFRRReconcileTest(t, g, "eth0")
+			nm := &networkmanager.FakeNetworkManager{PrimaryNetworks: map[string]util.NetInfo{}}
+			tt.c.nm = nm
+			// 1. Separate tenant VRFs still share the default-VRF underlay.
+			// Give their selected nodes the same VTEP address to force a conflict.
+			tt.addNetwork(nm, &testNAD{
+				Name:                 "blue",
+				Namespace:            "blue",
+				Network:              util.GenerateCUDNNetworkName("blue"),
+				Topology:             types.Layer3Topology,
+				Subnet:               "10.2.0.0/16",
+				Labels:               map[string]string{"tenant": "blue"},
+				EVPNVTEPName:         "shared",
+				EVPNIPVRFVNI:         2000,
+				EVPNIPVRFRouteTarget: "1:2000",
+			})
+			tt.addNetwork(nm, &testNAD{
+				Name:                 "red",
+				Namespace:            "red",
+				Network:              util.GenerateCUDNNetworkName("red"),
+				Topology:             types.Layer3Topology,
+				Subnet:               "10.3.0.0/16",
+				Labels:               map[string]string{"tenant": "red"},
+				EVPNVTEPName:         "shared",
+				EVPNIPVRFVNI:         2001,
+				EVPNIPVRFRouteTarget: "1:2001",
+			})
+			for _, namespaceName := range []string{"blue", "red"} {
+				namespace := (&testNamespace{
+					Name:   namespaceName,
+					Labels: map[string]string{"advertise": "true"},
+				}).Namespace()
+				_, err := tt.fakeClientset.KubeClient.CoreV1().Namespaces().Create(t.Context(), namespace, metav1.CreateOptions{})
+				g.Expect(err).To(gomega.Succeed(), "create a namespace on tenant network %s", namespaceName)
+				g.Eventually(func() (*corev1.Namespace, error) {
+					return tt.c.namespaceLister.Get(namespaceName)
+				}, 5*time.Second).Should(gomega.Equal(namespace), "cache tenant %s's EgressIP selection", namespaceName)
+			}
+
+			// The fixture already created node "node" and RA "ra". Update them
+			// for blue, then create the separate node and RA for red.
+			blueNode := (&testNode{
+				Name:              "node",
+				Labels:            map[string]string{"owner": "ra"},
+				SubnetsAnnotation: `{"cluster_udn_blue":"10.2.1.0/24"}`,
+				VTEPIPs:           map[string][]string{"shared": {"100.64.0.1"}},
+			}).Node()
+			_, err := tt.fakeClientset.KubeClient.CoreV1().Nodes().Update(t.Context(), blueNode, metav1.UpdateOptions{})
+			g.Expect(err).To(gomega.Succeed(), "update the fixture's node with blue's subnet and VTEP address")
+			tt.updateRA((&testRA{
+				Name:               "ra",
+				TargetVRF:          "blue",
+				AdvertiseEgressIPs: true,
+				NetworkSelector:    map[string]string{"tenant": "blue"},
+				NodeSelector:       map[string]string{"owner": "ra"},
+			}).RouteAdvertisements())
+
+			redNode := (&testNode{
+				Name:              "node1",
+				Labels:            map[string]string{"owner": "other"},
+				SubnetsAnnotation: `{"cluster_udn_red":"10.3.1.0/24"}`,
+				VTEPIPs:           map[string][]string{"shared": {"100.64.0.1"}},
+			}).Node()
+			_, err = tt.fakeClientset.KubeClient.CoreV1().Nodes().Create(t.Context(), redNode, metav1.CreateOptions{})
+			g.Expect(err).To(gomega.Succeed(), "create red's node with a conflicting VTEP address")
+			tt.createRAAndWaitForInformer((&testRA{
+				Name:               "other",
+				TargetVRF:          "red",
+				AdvertiseEgressIPs: true,
+				NetworkSelector:    map[string]string{"tenant": "red"},
+				NodeSelector:       map[string]string{"owner": "other"},
+			}).RouteAdvertisements())
+
+			for _, node := range []*corev1.Node{blueNode, redNode} {
+				g.Eventually(func() (*corev1.Node, error) {
+					return tt.c.nodeLister.Get(node.Name)
+				}, 5*time.Second).Should(gomega.Equal(node), "cache node %s before resolving ownership", node.Name)
+			}
+			vtep := &vtepv1.VTEP{ObjectMeta: metav1.ObjectMeta{Name: "shared"}, Spec: vtepv1.VTEPSpec{CIDRs: []vtepv1.CIDR{"100.64.0.0/16"}}}
+			_, err = tt.fakeClientset.VTEPClient.K8sV1().VTEPs().Create(t.Context(), vtep, metav1.CreateOptions{})
+			g.Expect(err).To(gomega.Succeed(), "create the VTEP referenced by both tenant networks")
+			g.Eventually(func() (*vtepv1.VTEP, error) { return tt.c.vtepLister.Get(vtep.Name) }, 5*time.Second).
+				Should(gomega.Equal(vtep), "cache the shared VTEP before resolving ownership")
+			eip := (&testEIP{Name: "shared", EIPs: map[string]string{"node": "192.0.2.1", "node1": "192.0.2.2"},
+				NamespaceSelector: map[string]string{"advertise": "true"}}).EgressIP()
+			_, err = tt.fakeClientset.EgressIPClient.K8sV1().EgressIPs().Create(t.Context(), eip, metav1.CreateOptions{})
+			g.Expect(err).To(gomega.Succeed(), "provide tenant routes that require underlay reachability")
+			g.Eventually(func() (*eiptypes.EgressIP, error) { return tt.c.eipLister.Get(eip.Name) }, 5*time.Second).
+				Should(gomega.Equal(eip), "cache EgressIP routes before generating both tenants' advertisements")
+			configs := tt.fakeClientset.FRRClient.ApiV1beta1().FRRConfigurations("frrNamespace")
+			source, err := configs.Get(t.Context(), "frrConfig", metav1.GetOptions{})
+			g.Expect(err).To(gomega.Succeed(), "read the template shared by both tenant RAs")
+			for _, vrf := range []string{"blue", "red"} {
+				router := *source.Spec.BGP.Routers[0].DeepCopy()
+				router.VRF = vrf
+				source.Spec.BGP.Routers = append(source.Spec.BGP.Routers, router)
+			}
+			_, err = configs.Update(t.Context(), source, metav1.UpdateOptions{})
+			g.Expect(err).To(gomega.Succeed(), "provide tenant routers alongside the shared underlay router")
+			want := []string{}
+			if scenario.established {
+				owner := generatedFRRConfig(generateName+"established", "node", true)
+				owner.Routers[0].Prefixes = []string{prefix}
+				owner.Routers[0].Neighbors[0].Advertise = []string{prefix}
+				_, err = configs.Create(t.Context(), owner.FRRConfiguration(), metav1.CreateOptions{})
+				g.Expect(err).To(gomega.Succeed(), "seed the established underlay advertiser")
+				want = append(want, "ra/frrConfig/node")
+			}
+			tt.waitForFRRCache()
+			// 2. Overlap both reconciliations and check every write, so convergence
+			// cannot hide a temporary competing advertisement or loss of ownership.
+			client := tt.fakeClientset.FRRClient.(*frrfake.Clientset)
+			initialActions := len(client.Actions())
+			tt.reconcileTogether("ra", "other")
+			for _, name := range []string{"ra", "other"} {
+				ra, err := tt.c.raClient.K8sV1().RouteAdvertisements().Get(t.Context(), name, metav1.GetOptions{})
+				g.Expect(err).To(gomega.Succeed(), "read RA %s after concurrent conflict resolution", name)
+				condition := meta.FindStatusCondition(ra.Status.Conditions, conditionTypeDegraded)
+				g.Expect(condition).NotTo(gomega.BeNil(), "RA %s must report its conflict decision", name)
+				g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue), "RA %s must report the VTEP conflict as degraded", name)
+				g.Expect(condition.Message).To(gomega.ContainSubstring("VTEP prefix "+prefix), "RA %s must identify the disputed prefix", name)
+				g.Expect(condition.Message).To(gomega.ContainSubstring(scenario.decision), "RA %s must agree on underlay ownership", name)
+			}
+			expectOwnerNodeSelector := func(cfg *frrapi.FRRConfiguration) {
+				t.Helper()
+				key := cfg.Annotations[types.OvnRouteAdvertisementsKey]
+				selector, err := metav1.LabelSelectorAsSelector(&cfg.Spec.NodeSelector)
+				g.Expect(err).To(gomega.Succeed(),
+					"configuration %q exporting VTEP prefix %s has an invalid node selector %+v", key, prefix, cfg.Spec.NodeSelector)
+				g.Expect(selector.Matches(labels.Set(blueNode.Labels))).To(gomega.BeTrue(),
+					"configuration %q exporting VTEP prefix %s must select owner %q with selector %q", key, prefix, blueNode.Name, selector.String())
+				g.Expect(selector.Matches(labels.Set(redNode.Labels))).To(gomega.BeFalse(),
+					"configuration %q exporting VTEP prefix %s must exclude competing node %q with selector %q", key, prefix, redNode.Name, selector.String())
+			}
+			for _, action := range client.Actions()[initialActions:] {
+				var cfg *frrapi.FRRConfiguration
+				switch action.GetVerb() {
+				case "create":
+					cfg = action.(ctesting.CreateAction).GetObject().(*frrapi.FRRConfiguration)
+				case "update":
+					cfg = action.(ctesting.UpdateAction).GetObject().(*frrapi.FRRConfiguration)
+				case "delete":
+					g.Expect(action.(ctesting.DeleteAction).GetName()).NotTo(gomega.Equal(generateName+"established"), "conflict resolution must preserve the established configuration")
+					continue
+				default:
+					continue
+				}
+				exports := util.RouteAdvertisementsConfigurationExportsPrefix(cfg, "", prefix)
+				if exports {
+					g.Expect(want).To(gomega.ContainElement(cfg.Annotations[types.OvnRouteAdvertisementsKey]), "only the established owner may publish the disputed prefix")
+					expectOwnerNodeSelector(cfg)
+				}
+				if cfg.Name == generateName+"established" {
+					g.Expect(exports).To(gomega.BeTrue(), "updates must retain the established underlay prefix")
+				}
+			}
+			advertisers := func() []string {
+				var owners []string
+				for _, name := range []string{"ra", "other"} {
+					for key, cfg := range tt.generatedConfigs(name) {
+						if util.RouteAdvertisementsConfigurationExportsPrefix(cfg, "", prefix) {
+							expectOwnerNodeSelector(cfg)
+							owners = append(owners, key)
+						}
+					}
+				}
+				return owners
+			}
+			g.Expect(advertisers()).To(gomega.ConsistOf(want), "both reconciliations must leave the same ownership decision in the API")
+			tt.waitForFRRCache()
+			// 3. Remove the competing RA. The surviving node can now advertise
+			// the prefix even though the unselected node still has the same address.
+			err = tt.c.raClient.K8sV1().RouteAdvertisements().Delete(t.Context(), "other", metav1.DeleteOptions{})
+			g.Expect(err).To(gomega.Succeed(), "remove the competing RA")
+			g.Eventually(func() bool {
+				_, err := tt.c.raLister.Get("other")
+				return apierrors.IsNotFound(err)
+			}, 5*time.Second).
+				Should(gomega.BeTrue(), "cache the competing RA's deletion before recovery")
+			g.Expect(tt.c.reconcile(t.Context(), "other")).To(gomega.Succeed(), "clean up the deleted RA")
+			g.Expect(tt.c.reconcile(t.Context(), "ra")).To(gomega.Succeed(), "reconcile the surviving RA after the conflict clears")
+			g.Expect(advertisers()).To(gomega.ConsistOf("ra/frrConfig/node"), "the surviving node must advertise the released prefix")
+			ra, err := tt.c.raClient.K8sV1().RouteAdvertisements().Get(t.Context(), "ra", metav1.GetOptions{})
+			g.Expect(err).To(gomega.Succeed(), "read the surviving RA's recovery status")
+			g.Expect(meta.IsStatusConditionTrue(ra.Status.Conditions, conditionTypeAccepted)).To(gomega.BeTrue(), "the surviving RA must be accepted after recovery")
+			g.Expect(meta.IsStatusConditionFalse(ra.Status.Conditions, conditionTypeDegraded)).To(gomega.BeTrue(), "removing the competing claim must clear degradation")
+		})
+	}
+}
+
 // TestGetNodeVTEPPrefixes checks selection isolation, canonical host prefixes,
 // and enforcement of each VTEP's configured CIDRs.
 func TestGetNodeVTEPPrefixes(t *testing.T) {
@@ -434,6 +647,86 @@ func TestGetDPUHostGatewayNextHopsUsesDPUHostAddressAnnotation(t *testing.T) {
 	node.Annotations[util.OVNNodePrimaryDPUHostAddr] = `{"ipv4":"172.18.255.254/16"}`
 	_, err = c.getDPUHostGatewayNextHops(node, selected, types.DefaultNetworkName)
 	g.Expect(errors.Is(err, errPending)).To(gomega.BeTrue(), "a DPU host waits for its gateway state")
+}
+
+// TestConcurrentRAsReadSharedNodeAndUplink checks that both RAs generate routes
+// using the current node subnets and uplink addresses, then adopt changes to
+// those shared inputs during another round of concurrent reconciliation.
+func TestConcurrentRAsReadSharedNodeAndUplink(t *testing.T) {
+	g := gomega.NewWithT(t)
+	previousUplink := config.OVNKubernetesFeature.EnableUplink
+	t.Cleanup(func() { config.OVNKubernetesFeature.EnableUplink = previousUplink })
+	previousIPv4, previousIPv6 := config.IPv4Mode, config.IPv6Mode
+	t.Cleanup(func() { config.IPv4Mode, config.IPv6Mode = previousIPv4, previousIPv6 })
+	config.OVNKubernetesFeature.EnableUplink = true
+	tt := newFRRReconcileTest(t, g, "eth0")
+	config.Gateway.Mode = config.GatewayModeShared
+	config.IPv4Mode, config.IPv6Mode = true, true
+	config.Default.ClusterSubnets = append(config.Default.ClusterSubnets, config.CIDRNetworkEntry{
+		CIDR: ovntest.MustParseIPNet("fd01::/48"), HostSubnetLength: 64,
+	})
+	nm := &networkmanager.FakeNetworkManager{PrimaryNetworks: map[string]util.NetInfo{}}
+	tt.c.nm = nm
+	tt.addNetwork(nm, &testNAD{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"),
+		Topology: types.Layer3Topology, Subnet: "10.2.0.0/16,fd02::/48", Uplink: "shared", Labels: map[string]string{"selected": "true"}})
+	tt.updateRA((&testRA{Name: "ra", TargetVRF: "blue", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}}).RouteAdvertisements())
+	tt.createRAAndWaitForInformer((&testRA{Name: "other", TargetVRF: "blue", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}}).RouteAdvertisements())
+	sources := tt.fakeClientset.FRRClient.ApiV1beta1().FRRConfigurations("frrNamespace")
+	source, err := sources.Get(t.Context(), "frrConfig", metav1.GetOptions{})
+	g.Expect(err).To(gomega.Succeed(), "read the shared template before selecting the network's VRF")
+	source.Spec.BGP.Routers[0].VRF = "blue"
+	_, err = sources.Update(t.Context(), source, metav1.UpdateOptions{})
+	g.Expect(err).To(gomega.Succeed(), "peer through the network that owns the explicit uplink")
+	tt.waitForFRRCache()
+	node := (&testNode{Name: "node", DPUHostAddressAnnotation: `{"ipv4":"172.18.0.1/24","ipv6":"fd00::1/64"}`,
+		L3GatewayConfigAnnotation: `{"default":{"mode":"shared","mac-address":"52:54:00:4c:e6:00","ip-addresses":["172.18.0.1/24","fd00::1/64"],"next-hops":["172.18.0.254","fd00::ffff"]}}`,
+	}).Node()
+	state := &uplinkv1alpha1.UplinkState{
+		ObjectMeta: metav1.ObjectMeta{Name: uplinkutil.StateName("shared", "node")},
+		Spec:       uplinkv1alpha1.UplinkStateSpec{UplinkName: "shared", NodeName: "node"},
+		Status: uplinkv1alpha1.UplinkStateStatus{Conditions: []metav1.Condition{
+			{Type: uplinkv1alpha1.UplinkStateConditionResolved, Status: metav1.ConditionTrue},
+		}},
+	}
+	states := tt.fakeClientset.UplinkClient.K8sV1alpha1().UplinkStates()
+	_, err = states.Create(t.Context(), state, metav1.CreateOptions{})
+	g.Expect(err).To(gomega.Succeed(), "create the explicit uplink shared by both RAs")
+	for _, phase := range []struct {
+		name, subnet4, subnet6, nextHop4, nextHop6 string
+	}{
+		{"initial inputs", "10.2.1.0/24", "fd02:0:0:1::/64", "172.19.0.1", "fd19::1"},
+		{"changed inputs", "10.2.2.0/24", "fd02:0:0:2::/64", "172.19.0.2", "fd19::2"},
+	} {
+		// Publish the node and uplink changes before starting either RA, so
+		// both reconciliations must generate routes from the updated inputs.
+		node = node.DeepCopy()
+		node.Annotations[types.NodeSubnetsAnnotation] = fmt.Sprintf(`{"default":"1.1.0.0/24","cluster_udn_blue":[%q,%q]}`, phase.subnet4, phase.subnet6)
+		_, err = tt.fakeClientset.KubeClient.CoreV1().Nodes().Update(t.Context(), node, metav1.UpdateOptions{})
+		g.Expect(err).To(gomega.Succeed(), "%s: publish the shared node subnets", phase.name)
+		g.Eventually(func() (*corev1.Node, error) { return tt.c.nodeLister.Get(node.Name) }, 5*time.Second).
+			Should(gomega.Equal(node), "%s: cache the shared node before generation", phase.name)
+		state = state.DeepCopy()
+		state.Status.IPAddresses = []uplinkv1alpha1.IPAddressCIDR{
+			uplinkv1alpha1.IPAddressCIDR(phase.nextHop4 + "/24"), uplinkv1alpha1.IPAddressCIDR(phase.nextHop6 + "/64"),
+		}
+		_, err = states.Update(t.Context(), state, metav1.UpdateOptions{})
+		g.Expect(err).To(gomega.Succeed(), "%s: publish the shared uplink addresses", phase.name)
+		g.Eventually(func() (*uplinkv1alpha1.UplinkState, error) { return tt.c.uplinkStateLister.Get(state.Name) }, 5*time.Second).
+			Should(gomega.Equal(state), "%s: cache the resolved uplink before generation", phase.name)
+		tt.reconcileTogether("ra", "other")
+		for _, name := range []string{"ra", "other"} {
+			cfg := tt.generatedConfigs(name)[name+"/frrConfig/node"]
+			g.Expect(cfg).NotTo(gomega.BeNil(), "%s: RA %s must generate its own configuration", phase.name, name)
+			g.Expect(cfg.Spec.BGP.Routers).To(gomega.HaveLen(1), "%s: RA %s must render the shared template router", phase.name, name)
+			router := cfg.Spec.BGP.Routers[0]
+			g.Expect(router.Prefixes).To(gomega.ConsistOf(phase.subnet4, phase.subnet6), "%s: RA %s must use the current node subnets", phase.name, name)
+			g.Expect(router.Neighbors).To(gomega.HaveLen(1), "%s: RA %s must retain its peer", phase.name, name)
+			g.Expect(router.Neighbors[0].ToAdvertise.NextHop).To(gomega.Equal(frrapi.NextHop{IPv4: phase.nextHop4, IPv6: phase.nextHop6}),
+				"%s: RA %s must use the explicit uplink's current addresses", phase.name, name)
+		}
+		tt.waitForFRRCache()
+		tt.waitForDefaultNADCache()
+	}
 }
 
 type testPod struct {
@@ -651,6 +944,7 @@ type testNAD struct {
 	IsSecondary           bool
 	Topology              string
 	Transport             string
+	Uplink                string
 	OwnUpdate             bool
 	EVPNVTEPName          string
 	EVPNMACVRFVNI         int32
@@ -699,6 +993,9 @@ func (tn testNAD) NAD() *nadtypes.NetworkAttachmentDefinition {
 	}
 	if tn.Transport != "" {
 		cniConfig["transport"] = tn.Transport
+	}
+	if tn.Uplink != "" {
+		cniConfig["uplink"] = tn.Uplink
 	}
 
 	// Add EVPN configuration if present
@@ -4533,6 +4830,88 @@ func (tt *frrReconcileTest) addNetwork(nm *networkmanager.FakeNetworkManager, na
 	}, 5*time.Second).Should(gomega.Equal(object), "cache must observe NAD %s/%s", nad.Namespace, nad.Name)
 }
 
+// concurrentFRRLister holds the first template reads until all participating
+// reconciliations arrive, so the tests cannot pass by running them sequentially.
+type concurrentFRRLister struct {
+	frrlisters.FRRConfigurationLister
+	arrived chan struct{}
+	release chan struct{}
+}
+
+// List captures the selected templates and blocks until the test releases all
+// participating reconciliations. Later calls use the informer without blocking.
+func (l *concurrentFRRLister) List(selector labels.Selector) ([]*frrapi.FRRConfiguration, error) {
+	objects, err := l.FRRConfigurationLister.List(selector)
+	select {
+	case <-l.release:
+		return objects, err
+	default:
+	}
+	l.arrived <- struct{}{}
+	<-l.release
+	return objects, err
+}
+
+// runConcurrentRAActions starts each action in a separate goroutine behind a
+// shared gate, then releases them together and waits for all actions to finish.
+func runConcurrentRAActions(actions ...func()) {
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for _, action := range actions {
+		workers.Go(func() {
+			<-start
+			action()
+		})
+	}
+	close(start)
+	workers.Wait()
+}
+
+// reconcileTogether runs one reconciliation per RA and waits until all of them
+// have read their templates before allowing any to continue. It checks each
+// result after the goroutines finish and restores the original lister.
+func (tt *frrReconcileTest) reconcileTogether(names ...string) {
+	tt.t.Helper()
+	lister := tt.c.frrLister
+	gate := &concurrentFRRLister{
+		FRRConfigurationLister: lister,
+		arrived:                make(chan struct{}, len(names)),
+		release:                make(chan struct{}),
+	}
+	tt.c.frrLister = gate
+	var workers sync.WaitGroup
+	var release sync.Once
+	defer func() {
+		release.Do(func() { close(gate.release) })
+		workers.Wait()
+		tt.c.frrLister = lister
+	}()
+	errs := make([]error, len(names))
+	for i, name := range names {
+		workers.Go(func() { errs[i] = tt.c.reconcile(tt.t.Context(), name) })
+	}
+	for range names {
+		tt.g.Eventually(gate.arrived, 5*time.Second).Should(gomega.Receive(),
+			"all RAs %v must reach template selection before any may finish", names)
+	}
+	release.Do(func() { close(gate.release) })
+	workers.Wait()
+	for i, name := range names {
+		tt.g.Expect(errs[i]).To(gomega.Succeed(), "concurrent reconciliation of RA %s", name)
+	}
+}
+
+// createRAAndWaitForInformer creates an RA through the fake client and waits
+// for the informer to observe it, so reconciliation can select it from the cache.
+func (tt *frrReconcileTest) createRAAndWaitForInformer(ra *ratypes.RouteAdvertisements) {
+	tt.t.Helper()
+	_, err := tt.c.raClient.K8sV1().RouteAdvertisements().Create(tt.t.Context(), ra, metav1.CreateOptions{})
+	tt.g.Expect(err).To(gomega.Succeed(), "create RA %s", ra.Name)
+	tt.g.Eventually(func() (*ratypes.RouteAdvertisements, error) {
+		return tt.c.raLister.Get(ra.Name)
+	}, 5*time.Second).Should(gomega.Equal(ra), "cache RA %s before starting concurrent reconciliation", ra.Name)
+}
+
 // generatedFRRConfig returns an FRRConfiguration generated for the test
 // RouteAdvertisements on the given node, carrying the validated marker
 // annotation or not.
@@ -4742,6 +5121,56 @@ func TestController_reconcileOnNetworkActivity(t *testing.T) {
 	err = fakeClientset.RouteAdvertisementsClient.K8sV1().RouteAdvertisements().Delete(context.Background(), "ra", metav1.DeleteOptions{})
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	g.Eventually(func() []string { return c.getRAsForNetwork(networkName) }, 5*time.Second).Should(gomega.BeEmpty())
+}
+
+// TestConcurrentRANetworkSubscriptions checks that concurrent subscription
+// updates and callback lookups preserve each RA's entries through withdrawal.
+func TestConcurrentRANetworkSubscriptions(t *testing.T) {
+	const advertisers = 16
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	var actions []func()
+	var names, survivors []string
+	for i := range advertisers {
+		name := fmt.Sprintf("advertiser-%d", i)
+		names = append(names, name)
+		if i%2 != 0 {
+			survivors = append(survivors, name)
+		}
+		actions = append(actions, func() {
+			for range 32 {
+				tt.c.setRANetworks(name, []string{"shared", name})
+				tt.c.getRAsForNetwork("shared")
+			}
+		})
+	}
+	runConcurrentRAActions(actions...)
+	g.Expect(tt.c.getRAsForNetwork("shared")).To(gomega.ConsistOf(names), "all concurrent subscribers must remain registered")
+
+	// Half the RAs withdraw while the others change networks. Callback scans
+	// run alongside these writes, and must not erase surviving subscriptions.
+	actions = nil
+	for i, name := range names {
+		actions = append(actions, func() {
+			if i%2 == 0 {
+				tt.c.deleteRANetworks(name)
+			} else {
+				tt.c.setRANetworks(name, []string{"replacement", name})
+			}
+			for range 32 {
+				tt.c.getRAsForNetwork("shared")
+				tt.c.getRAsForNetwork("replacement")
+			}
+		})
+	}
+	runConcurrentRAActions(actions...)
+	g.Expect(tt.c.getRAsForNetwork("shared")).To(gomega.BeEmpty(), "no RA still selects the former shared network")
+	g.Expect(tt.c.getRAsForNetwork("replacement")).To(gomega.ConsistOf(survivors), "withdrawals must preserve all surviving RAs")
+	for _, name := range survivors {
+		g.Expect(tt.c.getRAsForNetwork(name)).To(gomega.ConsistOf(name), "RA %s must retain its independent network", name)
+		tt.c.deleteRANetworks(name)
+	}
+	g.Expect(tt.c.raNetworks).To(gomega.BeEmpty(), "removing the remaining RAs must leave no stale subscriptions")
 }
 
 // TestCrossRASelectionEvents checks that claims are reevaluated on RA changes
@@ -5982,6 +6411,73 @@ func TestControllerReconcileSwappedEgressIPs(t *testing.T) {
 	tt.expectRAStatus(true, false)
 }
 
+// TestConcurrentRAsFollowSharedEgressIP checks that both RAs move a shared
+// EgressIP to its new node and withdraw it when its namespace stops matching.
+func TestConcurrentRAsFollowSharedEgressIP(t *testing.T) {
+	for _, address := range []string{"192.0.2.10", "2001:db8::10"} {
+		t.Run(address, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			tt := newFRRReconcileTest(t, g, "eth0")
+			tt.updateRA((&testRA{Name: "ra", SelectsDefault: true, AdvertisePods: true, AdvertiseEgressIPs: true}).RouteAdvertisements())
+			tt.createRAAndWaitForInformer((&testRA{Name: "other", SelectsDefault: true, AdvertisePods: true, AdvertiseEgressIPs: true}).RouteAdvertisements())
+			node := (&testNode{Name: "node1", SubnetsAnnotation: `{"default":"1.1.1.0/24"}`}).Node()
+			_, err := tt.fakeClientset.KubeClient.CoreV1().Nodes().Create(t.Context(), node, metav1.CreateOptions{})
+			g.Expect(err).To(gomega.Succeed(), "create the second possible EgressIP owner")
+			g.Eventually(func() (*corev1.Node, error) { return tt.c.nodeLister.Get(node.Name) }, 5*time.Second).
+				Should(gomega.Equal(node), "cache both possible EgressIP owners")
+			namespace := (&testNamespace{Name: "egress-users", Labels: map[string]string{"advertise": "true"}}).Namespace()
+			_, err = tt.fakeClientset.KubeClient.CoreV1().Namespaces().Create(t.Context(), namespace, metav1.CreateOptions{})
+			g.Expect(err).To(gomega.Succeed(), "create a namespace selected by the shared EgressIP")
+			g.Eventually(func() (*corev1.Namespace, error) { return tt.c.namespaceLister.Get(namespace.Name) }, 5*time.Second).
+				Should(gomega.Equal(namespace), "cache the EgressIP's namespace selection")
+			eip := (&testEIP{Name: "shared", EIPs: map[string]string{"node": address}, NamespaceSelector: map[string]string{"advertise": "true"}}).EgressIP()
+			eips := tt.fakeClientset.EgressIPClient.K8sV1().EgressIPs()
+			_, err = eips.Create(t.Context(), eip, metav1.CreateOptions{})
+			g.Expect(err).To(gomega.Succeed(), "create the shared EgressIP with the first node already recorded in its status")
+			prefix := address + util.GetIPFullMaskString(address)
+			for _, owner := range []string{"node", "node1", ""} {
+				// Move the assignment, then remove its namespace selection. Pod
+				// routes remain throughout, so withdrawal must remove only the EgressIP.
+				if owner != "" {
+					eip = eip.DeepCopy()
+					eip.Status.Items[0].Node = owner
+					_, err = eips.Update(t.Context(), eip, metav1.UpdateOptions{})
+					g.Expect(err).To(gomega.Succeed(), "assign EgressIP %s to node %s", address, owner)
+				} else {
+					namespace = namespace.DeepCopy()
+					namespace.Labels["advertise"] = "false"
+					_, err = tt.fakeClientset.KubeClient.CoreV1().Namespaces().Update(t.Context(), namespace, metav1.UpdateOptions{})
+					g.Expect(err).To(gomega.Succeed(), "stop selecting the namespace while keeping the EgressIP object")
+				}
+				g.Eventually(func() (*eiptypes.EgressIP, error) { return tt.c.eipLister.Get(eip.Name) }, 5*time.Second).
+					Should(gomega.Equal(eip), "both RAs must see the current EgressIP assignment")
+				g.Eventually(func() (*corev1.Namespace, error) { return tt.c.namespaceLister.Get(namespace.Name) }, 5*time.Second).
+					Should(gomega.Equal(namespace), "both RAs must see the current namespace selection")
+				tt.reconcileTogether("ra", "other")
+				for _, name := range []string{"ra", "other"} {
+					configs := tt.generatedConfigs(name)
+					g.Expect(configs).To(gomega.HaveLen(2), "RA %s must keep both nodes' pod advertisements", name)
+					for nodeName, subnet := range map[string]string{"node": "1.1.0.0/24", "node1": "1.1.1.0/24"} {
+						cfg := configs[name+"/frrConfig/"+nodeName]
+						g.Expect(cfg).NotTo(gomega.BeNil(), "RA %s must retain its configuration for %s", name, nodeName)
+						g.Expect(cfg.Spec.BGP.Routers).To(gomega.HaveLen(1), "RA %s must render one router on %s", name, nodeName)
+						want := []string{subnet}
+						if nodeName == owner {
+							want = append(want, prefix)
+						}
+						g.Expect(cfg.Spec.BGP.Routers[0].Prefixes).To(gomega.ConsistOf(want), "RA %s on %s must reflect EgressIP owner %q", name, nodeName, owner)
+						exportsEgressIP := util.RouteAdvertisementsConfigurationExportsPrefix(cfg, "", prefix)
+						g.Expect(exportsEgressIP).To(gomega.Equal(nodeName == owner),
+							"RA %s on %s has the wrong peer export for EgressIP %s with owner %q", name, nodeName, prefix, owner)
+					}
+				}
+				tt.waitForFRRCache()
+				tt.waitForDefaultNADCache()
+			}
+		})
+	}
+}
+
 // Truncating diagnostics must not hide a transient error from retry logic.
 func TestNodeGenerationErrorReporting(t *testing.T) {
 	g := gomega.NewWithT(t)
@@ -6171,6 +6667,113 @@ func TestSharedNADRetainsBothAdvertisements(t *testing.T) {
 	egressOnly.Annotations[types.OvnRouteAdvertisementsIntentKey] = nad.Annotations[types.OvnRouteAdvertisementsIntentKey]
 	checkEvent(changedVRF, egressOnly) // West keeps its reference after dropping pod advertisement.
 	checkEvent(egressOnly, nad)
+}
+
+// Both RAs prepare patches from the same NAD version. Exercise both write
+// orders so the retry preserves the other RA's withdrawal or updated intent.
+func TestConcurrentNADWithdrawalPreservesOtherRAUpdate(t *testing.T) {
+	const withdrawingRA = "ra"
+	const updatingRA = "other"
+
+	for _, tc := range []struct {
+		name, firstRA, retryRA string
+	}{
+		// "other" switches from green to blue first. When "ra" retries its
+		// withdrawal, it must remove only its own entries and keep "other" on blue.
+		{"intent update wins and withdrawal preserves the new VRF", updatingRA, withdrawingRA},
+		// "ra" withdraws first. The original patch for "other" still contains
+		// the red VRF intent for "ra". The retry must keep that intent out of the NAD.
+		{"withdrawal wins and intent update keeps the withdrawn RA out", withdrawingRA, updatingRA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			tt := newFRRReconcileTest(t, g, "eth0")
+			key := config.Default.ClusterDefaultNetworkNAD
+			nads := tt.c.nadClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(key.Namespace)
+			nad, err := nads.Get(t.Context(), key.Name, metav1.GetOptions{})
+			g.Expect(err).To(gomega.Succeed(), "read the shared NAD before seeding its resource version")
+			// Both RAs already advertise this NAD. Keep the cache at this version
+			// while they prepare competing withdrawal and intent-update patches.
+			nad.ResourceVersion = "1"
+			nad.Annotations[types.OvnRouteAdvertisementsKey] = `["ra","other"]`
+			nad.Annotations[types.OvnRouteAdvertisementsIntentKey] = `{"ra":{"targetVRF":"red"},"other":{"targetVRF":"green"}}`
+			_, err = nads.Update(t.Context(), nad, metav1.UpdateOptions{})
+			g.Expect(err).To(gomega.Succeed(), "seed both RAs' references and initial intents on the shared NAD")
+
+			store := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			g.Expect(store.Add(nad)).To(gomega.Succeed(), "seed the cache at resource version 1")
+			tt.c.nadLister = nadlisters.NewNetworkAttachmentDefinitionLister(store)
+			tt.c.pendingNAD = newPendingWrites(store)
+			// The fake API must reject stale resource versions, as a real API server
+			// would. Otherwise the second patch could silently overwrite the first.
+			client := tt.fakeClientset.NetworkAttchDefClient.(*nadfake.Clientset)
+			applyPatch := ctesting.ObjectReaction(client.Tracker())
+			version := 1
+			client.PrependReactor("patch", "network-attachment-definitions", func(action ctesting.Action) (bool, runtime.Object, error) {
+				var patch nadtypes.NetworkAttachmentDefinition
+				if err := json.Unmarshal(action.(ctesting.PatchAction).GetPatch(), &patch); err != nil {
+					return true, nil, fmt.Errorf("decode NAD patch: %w", err)
+				}
+				if patch.ResourceVersion != fmt.Sprint(version) {
+					return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), key.Name, errors.New("stale resource version"))
+				}
+				handled, obj, err := applyPatch(action)
+				if err != nil {
+					return handled, obj, err
+				}
+				updated := obj.(*nadtypes.NetworkAttachmentDefinition).DeepCopy()
+				version++
+				updated.ResourceVersion = fmt.Sprint(version)
+				return true, updated, client.Tracker().Update(action.GetResource(), updated, key.Namespace)
+			})
+
+			newIntent := &util.RouteAdvertisementsIntent{TargetVRF: "blue"}
+			// Build the patch that removes one RA from the shared NAD or changes
+			// the other RA's VRF to blue. After a conflict, rebuild the patch from
+			// the updated NAD so the retry preserves the change that already succeeded.
+			prepare := func(ra string, current *nadtypes.NetworkAttachmentDefinition) []nadUpdate {
+				t.Helper()
+				var intent *util.RouteAdvertisementsIntent
+				var selected []*nadtypes.NetworkAttachmentDefinition
+				if ra == updatingRA {
+					intent = newIntent
+					selected = []*nadtypes.NetworkAttachmentDefinition{current}
+				}
+				updates, err := tt.c.getNADUpdates(ra, intent, selected)
+				g.Expect(err).To(gomega.Succeed(), "prepare the NAD patch for RA %s at resource version %s", ra, current.ResourceVersion)
+				g.Expect(updates).To(gomega.HaveLen(1), "RA %s must have one patch for the shared NAD", ra)
+				return updates
+			}
+
+			first := prepare(tc.firstRA, nad)
+			stale := prepare(tc.retryRA, nad)
+			_, err = tt.c.applyNADUpdates(t.Context(), tc.firstRA, first)
+			g.Expect(err).To(gomega.Succeed(), "RA %s must apply its patch at the current resource version", tc.firstRA)
+			_, err = tt.c.applyNADUpdates(t.Context(), tc.retryRA, stale)
+			g.Expect(apierrors.IsConflict(err)).To(gomega.BeTrue(), "RA %s must conflict after RA %s changes the NAD: %v", tc.retryRA, tc.firstRA, err)
+
+			nad, err = nads.Get(t.Context(), key.Name, metav1.GetOptions{})
+			g.Expect(err).To(gomega.Succeed(), "read the winning patch from the API")
+			g.Expect(store.Update(nad)).To(gomega.Succeed(), "let the losing RA observe the winner's patch")
+			retry := prepare(tc.retryRA, nad)
+			_, err = tt.c.applyNADUpdates(t.Context(), tc.retryRA, retry)
+			g.Expect(err).To(gomega.Succeed(), "RA %s must apply its rebuilt patch", tc.retryRA)
+
+			nad, err = nads.Get(t.Context(), key.Name, metav1.GetOptions{})
+			g.Expect(err).To(gomega.Succeed(), "read the NAD after both patches complete")
+			refs, intents, err := parseNADAdvertisements(nad.Annotations)
+			g.Expect(err).To(gomega.Succeed(), "decode the final NAD annotations")
+			g.Expect(refs).To(gomega.ConsistOf(updatingRA), "withdrawal must leave only the remaining RA's reference")
+			g.Expect(intents).To(gomega.Equal(map[string]util.RouteAdvertisementsIntent{
+				updatingRA: *newIntent,
+			}), "withdrawal must preserve the remaining RA's updated intent")
+			g.Expect(store.Update(nad)).To(gomega.Succeed(), "observe both completed patches")
+			for _, name := range []string{withdrawingRA, updatingRA} {
+				g.Expect(tt.c.pendingNAD.waiting(name)).To(gomega.BeFalse(), "RA %s must no longer wait for its patch", name)
+			}
+			g.Expect(tt.c.pendingNAD.byKey).To(gomega.BeEmpty(), "completed NAD patches must leave no pending entries")
+		})
+	}
 }
 
 func TestController_rejectedUpdateWithdrawsConfigurations(t *testing.T) {
