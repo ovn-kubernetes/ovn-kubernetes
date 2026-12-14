@@ -397,7 +397,8 @@ jobs:
     env:
       JOB_NAME: "Upgrade-Tests-${{ matrix.gateway-mode }}-dualstack"
       MONITOR_BIN: "${{ github.workspace }}/test/_artifacts/bin/e2e-monitor"
-      # Both stages split the default-network tests by the Serial label.
+      # Each stage splits both suites by the Serial label. Keep their focus
+      # expressions separate because test names overlap across networks.
       # Limit the focus to features affected by version skew to keep each
       # stage around 40 minutes.
       CDN_SKEW_TESTS: "\
@@ -587,6 +588,12 @@ jobs:
       run: |
         "$MONITOR_BIN" stop --report-dir "${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/monitors"
 
+    - name: Run serial E2E Network Segmentation after nodes-first
+      run: |
+        PARALLEL=false JOB_NAME="${JOB_NAME}-nodes-first-udn-serial" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/network-segmentation-serial" \
+          WHAT="Serial $UDN_SKEW_TESTS"
+
     - name: Run serial E2E control-plane skew tests after nodes-first
       run: |
         PARALLEL=false JOB_NAME="${JOB_NAME}-nodes-first-serial" make -C test control-plane \
@@ -625,6 +632,12 @@ jobs:
       if: always() && steps.start_control_plane_last.outcome == 'success'
       run: |
         "$MONITOR_BIN" stop --report-dir "${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/monitors"
+
+    - name: Run serial E2E Network Segmentation after control-plane-last
+      run: |
+        PARALLEL=false JOB_NAME="${JOB_NAME}-control-plane-last-udn-serial" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/network-segmentation-serial" \
+          WHAT="Serial $UDN_SKEW_TESTS"
 
     - name: Run serial E2E control-plane skew tests after control-plane-last
       run: |

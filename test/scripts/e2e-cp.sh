@@ -115,6 +115,19 @@ if [ "$OVN_NETWORK_QOS_ENABLE" != "true" ]; then
   skip "e2e NetworkQoS validation"
 fi
 
+# Strip Serial before selecting the suite so "Serial Network Segmentation ..."
+# applies both labels and keeps the remaining text as the Ginkgo focus.
+SERIAL_LABEL="Serial"
+if [[ "${WHAT}" == "$SERIAL_LABEL" || "${WHAT}" == "$SERIAL_LABEL "* ]]; then
+  require_label "$SERIAL_LABEL"
+  if [[ "${WHAT}" == "$SERIAL_LABEL" ]]; then
+    [ $# -eq 0 ] || shift
+  else
+    WHAT="${WHAT#"$SERIAL_LABEL "}"
+    set -- "$WHAT"
+  fi
+fi
+
 # Only run Node IP/MAC address migration tests if they are explicitly requested
 IP_MIGRATION_TESTS="Node IP and MAC address migration"
 if [[ "${WHAT}" != "${IP_MIGRATION_TESTS}"* ]]; then
@@ -183,17 +196,6 @@ fi
 CLUSTER_NETWORK_CONNECT_TESTS="ClusterNetworkConnect"
 if [[ "${WHAT}" != "${CLUSTER_NETWORK_CONNECT_TESTS}"* ]]; then
   skip "$CLUSTER_NETWORK_CONNECT_TESTS"
-fi
-
-SERIAL_LABEL="Serial"
-if [[ "${WHAT}" == "$SERIAL_LABEL" || "${WHAT}" == "$SERIAL_LABEL "* ]]; then
-  require_label "$SERIAL_LABEL"
-  # Allow the serial phase to reuse the same focus as the parallel phase.
-  if [[ "${WHAT}" == "$SERIAL_LABEL" ]]; then
-    [ $# -eq 0 ] || shift
-  else
-    set -- "${WHAT#"$SERIAL_LABEL "}"
-  fi
 fi
 
 if [ "$ENABLE_UPLINK" != true ]; then
