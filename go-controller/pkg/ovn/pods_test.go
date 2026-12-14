@@ -37,6 +37,7 @@ import (
 	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
+	apbroutecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/controller/apbroute"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
@@ -55,6 +56,14 @@ func (c *podCleanupFailureClient) Transact(ctx context.Context, ops ...ovsdb.Ope
 		if op.Op == ovsdb.OperationDelete && op.Table == c.failDeleteTable {
 			return nil, fmt.Errorf("injected %s cleanup failure", c.failDeleteTable)
 		}
+		// OVN removes static routes when the router drops its reference.
+		if c.failDeleteTable == nbdb.LogicalRouterStaticRouteTable && op.Table == nbdb.LogicalRouterTable {
+			for _, mutation := range op.Mutations {
+				if mutation.Column == "static_routes" && mutation.Mutator == ovsdb.MutateOperationDelete {
+					return nil, fmt.Errorf("injected %s cleanup failure", c.failDeleteTable)
+				}
+			}
+		}
 	}
 	return c.Client.Transact(ctx, ops...)
 }
@@ -66,6 +75,7 @@ type failPodPolicyCleanupClient struct {
 type pausePodTransactionClient struct {
 	libovsdbclient.Client
 	table   string
+	op      string
 	started chan struct{}
 	release chan struct{}
 	once    sync.Once
@@ -73,7 +83,7 @@ type pausePodTransactionClient struct {
 
 func (c *pausePodTransactionClient) Transact(ctx context.Context, operations ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
 	for _, operation := range operations {
-		if operation.Table == c.table && operation.Op != ovsdb.OperationWait {
+		if operation.Table == c.table && operation.Op != ovsdb.OperationWait && (c.op == "" || c.op == operation.Op) {
 			c.once.Do(func() { close(c.started) })
 			select {
 			case <-c.release:
@@ -522,6 +532,476 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 	})
 
 	ginkgo.Context("during execution", func() {
+		startFailedMigration := func(successorIP string) (testPod, *corev1.Pod, *corev1.Pod, *corev1.Pod) {
+			config.Gateway.DisableSNATMultipleGWs = true
+			t := newTPod(node1Name, "10.128.1.0/24", "10.128.1.2", "10.128.1.1",
+				"failed-target", "10.128.1.3", "0a:58:0a:80:01:03", "namespace1")
+			failed := ovntest.NewPod(t.namespace, t.podName, t.nodeName, t.podIP)
+			setPodAnnotations(failed, t)
+			failed.Labels = map[string]string{kubevirtv1.MigrationJobLabel: "failed-migration", kubevirtv1.VirtualMachineNameLabel: "vm1", kubevirtv1.AppLabel: "virt-launcher"}
+			failed.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+			failed.Annotations[kubevirtv1.DomainAnnotation] = "vm1"
+			failed.Status.Phase = corev1.PodFailed
+			failed.CreationTimestamp = metav1.NewTime(time.Unix(2, 0))
+			source := failed.DeepCopy()
+			source.Name, source.UID = "source", "source"
+			source.Spec.NodeName = node2Name
+			source.Status.Phase = corev1.PodRunning
+			source.CreationTimestamp = metav1.NewTime(time.Unix(1, 0))
+			newer := failed.DeepCopy()
+			newer.Name, newer.UID = "newer-target", "newer-target"
+			newer.Status.Phase = corev1.PodRunning
+			newer.CreationTimestamp = metav1.NewTime(time.Unix(3, 0))
+
+			if successorIP == "" {
+				delete(newer.Annotations, ovntypes.OvnPodAnnotationName)
+			} else {
+				successor := t
+				successor.podIP = successorIP
+				newer.Status.PodIP = successorIP
+				newer.Status.PodIPs = []corev1.PodIP{{IP: successorIP}}
+				setPodAnnotations(newer, successor)
+			}
+
+			nat := &nbdb.NAT{UUID: uuid.NewString(), Type: nbdb.NATTypeSNAT, LogicalIP: t.podIP, ExternalIP: "192.0.2.10"}
+			router := &nbdb.LogicalRouter{UUID: uuid.NewString(), Name: ovntypes.GWRouterPrefix + node1Name, Nat: []string{nat.UUID}}
+			initialDB.NBData = append(getDefaultNetExpectedPodsAndSwitches([]testPod{t}, []string{node1Name}), router, nat)
+			node := newNode(node1Name, "192.0.2.10/24")
+			node.Annotations[util.OvnNodeL3GatewayConfig] = `{"default":{"mode":"local","mac-address":"7e:57:f8:f0:3c:51","ip-addresses":["192.0.2.10/24"]}}`
+			dns := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Namespace: config.Kubernetes.DNSServiceNamespace, Name: config.Kubernetes.DNSServiceName},
+				Spec:       corev1.ServiceSpec{ClusterIP: "10.96.0.10", ClusterIPs: []string{"10.96.0.10"}},
+			}
+			fakeOvn.startWithDBSetup(initialDB, source, failed, newer, dns, node, ovntest.NewNamespace(t.namespace))
+			t.populateLogicalSwitchCache(fakeOvn)
+			oc := fakeOvn.controller
+			gomega.Expect(oc.WatchNamespaces()).To(gomega.Succeed(), "start namespace reconciliation")
+			return t, source, failed, newer
+		}
+
+		ginkgo.It("does not copy the old VM annotation to a replacement launcher", func() {
+			_, _, _, target := startFailedMigration("")
+			oc := fakeOvn.controller
+			stale := target.DeepCopy()
+			stale.UID = "previous"
+			_, err := oc.ensurePodAnnotation(context.Background(), stale, ovntypes.DefaultNetworkName)
+			gomega.Expect(err).To(gomega.MatchError(apierrors.IsNotFound, "IsNotFound"), "the previous launcher no longer exists")
+			gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("UID")), "explain why the launcher was rejected")
+			current, err := fakeOvn.fakeClient.KubeClient.CoreV1().Pods(target.Namespace).Get(context.Background(), target.Name, metav1.GetOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "read the replacement from the API")
+			gomega.Expect(current.Annotations).NotTo(gomega.HaveKey(ovntypes.OvnPodAnnotationName), "the stale worker must leave the replacement alone")
+			annotation, err := oc.ensurePodAnnotation(context.Background(), current, ovntypes.DefaultNetworkName)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "the current launcher can inherit the VM address")
+			gomega.Expect(annotation.IPs).To(gomega.Equal(ovntest.MustParseIPNets("10.128.1.3/24")), "inherit the source address")
+		})
+
+		ginkgo.DescribeTable("cleans up failed target SNAT for an IP from another zone", func(reused bool, wantSNATs int) {
+			_, source, failed, _ := startFailedMigration("10.128.1.4")
+			oc := fakeOvn.controller
+			oc.lsManager.DeleteSwitch(node1Name)
+			if reused {
+				store := oc.watchFactory.PodCoreInformer().Informer().GetStore()
+				// The informer can still report the source with the same IP.
+				other := source.DeepCopy()
+				other.Name, other.UID, other.Spec.NodeName = "other", "other", node1Name
+				// OVN can install SNAT before the kubelet publishes the IP.
+				other.Status.PodIP, other.Status.PodIPs = "", nil
+				other.Labels[kubevirtv1.VirtualMachineNameLabel] = "vm2"
+				other.Annotations[kubevirtv1.DomainAnnotation] = "vm2"
+				gomega.Expect(store.Add(other)).To(gomega.Succeed(), "another VM took over the IP on the target node")
+			}
+
+			gomega.Expect(oc.deleteLogicalPort(context.Background(), failed, nil)).To(gomega.Succeed(), "clean up the failed migration target")
+			gomega.Eventually(func() ([]nbdb.NAT, error) {
+				var nats []nbdb.NAT
+				err := fakeOvn.nbClient.List(context.Background(), &nats)
+				return nats, err
+			}, 2*time.Second).Should(gomega.HaveLen(wantSNATs), "keep the target node's SNAT only if another VM uses the IP there")
+		},
+			ginkgo.Entry("keeps SNAT after another VM takes over the IP", true, 1),
+			ginkgo.Entry("removes SNAT when only the source on another node uses the IP", false, 0),
+		)
+
+		ginkgo.It("retains failed target cleanup when the successor uses a different IP", func() {
+			_, source, failed, newer := startFailedMigration("10.128.1.4")
+			oc := fakeOvn.controller
+			// Startup skips the failed target and its successor uses a different IP.
+			gomega.Expect(oc.syncPods(context.Background(), []interface{}{source, failed, newer})).To(gomega.Succeed())
+			ips := ovntest.MustParseIPNets("10.128.1.3/24")
+			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, oc.podIPOwner(failed, ovntypes.DefaultNetworkName), ips)).To(gomega.BeFalse())
+			oc.nbClient = &podCleanupFailureClient{Client: fakeOvn.nbClient, failDeleteTable: nbdb.NATTable}
+			gomega.Expect(oc.deleteLogicalPort(context.Background(), failed, nil)).To(gomega.MatchError(gomega.ContainSubstring("injected NAT cleanup failure")))
+			gomega.Expect(oc.lsManager.AllocateIPs(node1Name, "next-owner", ips)).To(
+				gomega.MatchError(ipallocator.ErrAllocatedByOther), "a failed cleanup must keep the IP reserved")
+			gomega.Expect(oc.watchFactory.PodCoreInformer().Informer().GetStore().Delete(source)).To(gomega.Succeed(), "retire the last launcher using the old IP")
+			oc.nbClient = fakeOvn.nbClient
+			gomega.Expect(oc.deleteLogicalPort(context.Background(), failed, nil)).To(gomega.Succeed(), "retry cleanup with the temporary reservation")
+			gomega.Eventually(func() ([]nbdb.NAT, error) {
+				var nats []nbdb.NAT
+				err := fakeOvn.nbClient.List(context.Background(), &nats)
+				return nats, err
+			}, 2*time.Second).Should(gomega.BeEmpty(), "a different IP does not take over the target's SNAT")
+			gomega.Expect(oc.lsManager.AllocateIPs(node1Name, "next-owner", ips)).To(gomega.Succeed(), "release the orphaned IP after cleanup")
+		})
+
+		startCleanupWorker := func(oc *DefaultNetworkController, pod *corev1.Pod, release func()) (<-chan error, context.CancelFunc, func()) {
+			ctx, cancel := context.WithCancel(context.Background())
+			result := make(chan error, 1)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				result <- oc.deleteLogicalPort(ctx, pod, nil)
+			}()
+			return result, cancel, func() {
+				cancel()
+				release()
+				gomega.Eventually(done, 5*time.Second).Should(gomega.BeClosed(), "join cleanup before stopping the controller")
+			}
+		}
+
+		ginkgo.DescribeTable("retries pod cleanup after cancellation", func(duringSNAT bool, operation string) {
+			_, source, failed, _ := startFailedMigration("10.128.1.4")
+			oc := fakeOvn.controller
+			paused := &pausePodTransactionClient{Client: fakeOvn.nbClient, table: nbdb.NATTable, started: make(chan struct{}), release: make(chan struct{})}
+			if duringSNAT {
+				oc.nbClient = paused
+			}
+			key := types.NamespacedName{Namespace: failed.Namespace, Name: failed.Name}
+			ips := ovntest.MustParseIPNets("10.128.1.3/24")
+			err := oc.externalGatewayRouteInfo.CreateOrLoad(key, func(*apbroutecontroller.RouteInfo) error {
+				done, cancel, stop := startCleanupWorker(oc, failed, func() { close(paused.release) })
+				defer stop()
+				if duringSNAT {
+					gomega.Eventually(paused.started, 5*time.Second).Should(gomega.BeClosed(), "wait for SNAT deletion")
+				} else {
+					gomega.Eventually(func() bool {
+						return ovntest.GoroutineHasFrames("ovn.(*DefaultNetworkController).deleteGWRoutesForPod", "LockKeyWithContext")
+					}, 5*time.Second).Should(gomega.BeTrue(), "wait for the busy gateway route")
+				}
+				cancel()
+				var cleanupErr error
+				gomega.Eventually(done, 5*time.Second).Should(gomega.Receive(&cleanupErr),
+					"canceled cleanup must stop while the gateway route is locked")
+				gomega.Expect(cleanupErr).To(gomega.MatchError(context.Canceled))
+				gomega.Expect(cleanupErr).To(gomega.MatchError(gomega.ContainSubstring(operation)),
+					"keep the failed operation in the cancellation error")
+				return nil
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "release the gateway route")
+			gomega.Expect(oc.lsManager.AllocateIPs(node1Name, "next-owner", ips)).To(
+				gomega.MatchError(ipallocator.ErrAllocatedByOther), "keep the address reserved for retry")
+			oc.nbClient = fakeOvn.nbClient
+			gomega.Expect(oc.deleteLogicalPort(context.Background(), failed, nil)).To(gomega.Succeed(), "finish cleanup on retry")
+			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, oc.podIPOwner(source, ovntypes.DefaultNetworkName), ips)).To(
+				gomega.BeTrue(), "hand the temporary reservation to the source on the other node")
+		},
+			ginkgo.Entry("during SNAT deletion", true, "cannot delete GR SNAT"),
+			ginkgo.Entry("while waiting for the gateway route", false, "cannot delete gateway routes"),
+		)
+
+		ginkgo.DescribeTable("hands off a temporary reservation when a successor appears during SNAT deletion", func(node string) {
+			_, source, failed, newer := startFailedMigration("10.128.1.3")
+			oc := fakeOvn.controller
+			store := oc.watchFactory.PodCoreInformer().Informer().GetStore()
+			gomega.Expect(store.Delete(source)).To(gomega.Succeed(), "retire the source before the successor appears")
+			gomega.Expect(store.Delete(newer)).To(gomega.Succeed(), "start teardown before seeing the successor")
+			newer = newer.DeepCopy()
+			newer.Spec.NodeName = node
+			paused := &pausePodTransactionClient{Client: fakeOvn.nbClient, table: nbdb.NATTable, started: make(chan struct{}), release: make(chan struct{})}
+			oc.nbClient = paused
+			resume := sync.OnceFunc(func() { close(paused.release) })
+			done, _, stop := startCleanupWorker(oc, failed, resume)
+			defer stop()
+			gomega.Eventually(paused.started, 5*time.Second).Should(gomega.BeClosed(), "wait for the temporary IP reservation")
+			gomega.Expect(store.Add(newer)).To(gomega.Succeed(), "publish the successor before old cleanup finishes")
+			resume()
+			gomega.Eventually(done, 5*time.Second).Should(gomega.Receive(gomega.Succeed()), "finish the failed target's cleanup")
+			ips := ovntest.MustParseIPNets("10.128.1.3/24")
+			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, oc.podIPOwner(newer, ovntypes.DefaultNetworkName), ips)).To(
+				gomega.BeTrue(), "the successor must inherit the temporary reservation before its worker runs")
+		},
+			ginkgo.Entry("on the same node", node1Name),
+			ginkgo.Entry("on a different node", node2Name),
+		)
+
+		ginkgo.It("hands the cleanup reservation to a launcher that inherits the IP during a retry", func() {
+			ctx := context.Background()
+			_, _, failed, newer := startFailedMigration("")
+			oc := fakeOvn.controller
+			store := oc.watchFactory.PodCoreInformer().Informer().GetStore()
+			gomega.Expect(store.Delete(newer)).To(gomega.Succeed(), "start cleanup before the new target arrives")
+			oc.nbClient = &podCleanupFailureClient{Client: fakeOvn.nbClient, failDeleteTable: nbdb.NATTable}
+			gomega.Expect(oc.deleteLogicalPort(ctx, failed, nil)).To(gomega.MatchError(gomega.ContainSubstring("injected NAT cleanup failure")))
+			oc.nbClient = fakeOvn.nbClient
+
+			gomega.Expect(store.Add(newer)).To(gomega.Succeed(), "publish the unannotated target")
+			allocate := func() error {
+				_, _, err := oc.allocatePodAnnotation(ctx, newer, nil, newer.Name, ovntypes.DefaultNetworkName, nil, ovntypes.NetworkRolePrimary)
+				return err
+			}
+			gomega.Expect(allocate()).To(gomega.MatchError(ipallocator.ErrAllocatedByOther), "cleanup still holds the inherited address")
+			gomega.Eventually(func() bool {
+				pod, err := oc.watchFactory.GetPod(newer.Namespace, newer.Name)
+				return err == nil && pod.Annotations[ovntypes.OvnPodAnnotationName] != ""
+			}).Should(gomega.BeTrue(), "publish the inherited address before reserving it")
+
+			gomega.Expect(oc.deleteLogicalPort(ctx, failed, nil)).To(gomega.Succeed(), "retry cleanup after the successor is annotated")
+			ips := ovntest.MustParseIPNets("10.128.1.3/24")
+			gomega.Expect(oc.lsManager.AllocateIPs(node1Name, "other-pod", ips)).To(
+				gomega.MatchError(ipallocator.ErrAllocatedByOther), "the inherited IP must stay reserved between retries")
+			gomega.Expect(allocate()).To(gomega.Succeed(), "the successor can use the inherited address")
+		})
+
+		ginkgo.DescribeTable("retains failed target cleanup when an unconfigured successor disappears", func(sourceGone bool) {
+			_, source, failed, newer := startFailedMigration("")
+			oc := fakeOvn.controller
+			owner := oc.podIPOwner(failed, ovntypes.DefaultNetworkName)
+			ips := ovntest.MustParseIPNets("10.128.1.3/24")
+			gomega.Expect(oc.lsManager.AllocateIPs(node1Name, owner, ips)).To(gomega.Succeed(), "reserve the running VM's IP")
+			gomega.Expect(oc.deleteLogicalPort(context.Background(), failed, nil)).To(gomega.MatchError(gomega.ContainSubstring("before handing off cleanup")), "keep the failed target pending while its successor has no cleanup addresses")
+			gomega.Expect(oc.watchFactory.PodCoreInformer().Informer().GetStore().Delete(newer)).To(gomega.Succeed())
+			gomega.Expect(oc.deleteLogicalPort(context.Background(), newer, nil)).To(gomega.Succeed(), "the unannotated successor has no port to clean")
+			var nats []nbdb.NAT
+			gomega.Expect(fakeOvn.nbClient.List(context.Background(), &nats)).To(gomega.Succeed())
+			gomega.Expect(nats).To(gomega.HaveLen(1), "the retained failed target still owns SNAT cleanup")
+			if sourceGone {
+				gomega.Expect(oc.watchFactory.PodCoreInformer().Informer().GetStore().Delete(source)).To(gomega.Succeed())
+				migrated := source.DeepCopy()
+				migrated.Name, migrated.UID = "migrated", "migrated"
+				migrated.Spec.NodeName = "node3"
+				migrated.CreationTimestamp = metav1.NewTime(time.Unix(4, 0))
+				gomega.Expect(oc.watchFactory.PodCoreInformer().Informer().GetStore().Add(migrated)).To(gomega.Succeed())
+			}
+			gomega.Expect(oc.deleteLogicalPort(context.Background(), failed, nil)).To(gomega.Succeed(), "retry retained cleanup after the unconfigured successor disappears")
+			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips)).To(gomega.BeTrue(), "cleanup must preserve the VM's reservation")
+			gomega.Eventually(func() ([]nbdb.NAT, error) {
+				var nats []nbdb.NAT
+				err := fakeOvn.nbClient.List(context.Background(), &nats)
+				return nats, err
+			}).Should(gomega.BeEmpty(), "remove the failed target's orphaned SNAT")
+		},
+			ginkgo.Entry("while the source is running", false),
+			ginkgo.Entry("after the VM migrates again and the original source disappears", true),
+		)
+
+		ginkgo.It("retains failed target cleanup while the successor commits SNAT", func() {
+			t, _, failed, newer := startFailedMigration("10.128.1.3")
+			oc := fakeOvn.controller
+			paused := &pausePodTransactionClient{Client: fakeOvn.nbClient, table: nbdb.NATTable, started: make(chan struct{}), release: make(chan struct{})}
+			oc.nbClient = paused
+			release := sync.OnceFunc(func() { close(paused.release) })
+			var workers sync.WaitGroup
+			defer func() {
+				release()
+				done := make(chan struct{})
+				go func() { workers.Wait(); close(done) }()
+				gomega.Eventually(done, 5*time.Second).Should(gomega.BeClosed())
+			}()
+			// Pause the newer target inside its SNAT transaction, after annotation
+			// preparation has released the VM lock. Cleanup must wait on the
+			// transaction's lock; the earlier annotation lock cannot mask it.
+			added := make(chan error, 1)
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				_, err := oc.addLogicalPort(context.Background(), newer)
+				added <- err
+			}()
+			gomega.Eventually(paused.started).Should(gomega.BeClosed())
+			deleted := make(chan error, 1)
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				deleted <- oc.deleteLogicalPort(context.Background(), failed, nil)
+			}()
+			waitForOVNWorkerAtMutex("ovn.(*DefaultNetworkController).deleteLogicalPort", "kubevirt.WithLiveMigrationVMLock")
+			gomega.Expect(deleted).NotTo(gomega.Receive(), "cleanup must wait for the SNAT transaction")
+			release()
+			gomega.Eventually(added).Should(gomega.Receive(gomega.Succeed()))
+			gomega.Eventually(deleted).Should(gomega.Receive(gomega.Succeed()))
+			gomega.Eventually(func() ([]nbdb.NAT, error) {
+				var nats []nbdb.NAT
+				err := fakeOvn.nbClient.List(context.Background(), &nats)
+				return nats, err
+			}).Should(gomega.ConsistOf(gomega.SatisfyAll(
+				gomega.HaveField("LogicalIP", t.podIP), gomega.HaveField("ExternalIP", "192.0.2.10"),
+			)))
+			_, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient,
+				&nbdb.LogicalSwitchPort{Name: util.GetLogicalPortName(newer.Namespace, newer.Name)})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			_, err = libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient,
+				&nbdb.LogicalSwitchPort{Name: util.GetLogicalPortName(failed.Namespace, failed.Name)})
+			gomega.Expect(errors.Is(err, libovsdbclient.ErrNotFound)).To(gomega.BeTrue(), "retire only the failed launcher's port")
+		})
+
+		ginkgo.It("cancels VM port setup while waiting for ownership", func() {
+			config.Gateway.DisableSNATMultipleGWs = true
+			t := newTPod(node1Name, "10.128.1.0/24", "10.128.1.2", "10.128.1.1", "target", "10.128.1.3", "0a:58:0a:80:01:03", "namespace1")
+			pod := ovntest.NewPod(t.namespace, t.podName, t.nodeName, t.podIP)
+			setPodAnnotations(pod, t)
+			pod.Labels = map[string]string{kubevirtv1.VirtualMachineNameLabel: "vm1", kubevirtv1.AppLabel: "virt-launcher"}
+			pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+			pod.Annotations[kubevirtv1.DomainAnnotation] = "vm1"
+			fakeOvn.startWithDBSetup(initialDB, pod, newNode(node1Name, "192.0.2.10/24"), ovntest.NewNamespace(t.namespace))
+			t.populateLogicalSwitchCache(fakeOvn)
+			oc := fakeOvn.controller
+			gomega.Expect(oc.WatchNamespaces()).To(gomega.Succeed())
+			locked, gate := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			ctx, cancel := context.WithCancel(context.Background())
+			var workers sync.WaitGroup
+			defer func() {
+				cancel()
+				release()
+				done := make(chan struct{})
+				go func() { workers.Wait(); close(done) }()
+				gomega.Eventually(done, 5*time.Second).Should(gomega.BeClosed(), "join canceled setup before stopping its fixtures")
+			}()
+			lockDone := make(chan error, 1)
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				lockDone <- kubevirt.WithLiveMigrationVMLock(context.Background(), pod, func() error { close(locked); <-gate; return nil })
+			}()
+			gomega.Eventually(locked, time.Second).Should(gomega.BeClosed(), "hold the VM lock before setup")
+			result := make(chan error, 1)
+			workers.Add(1)
+			go func() { defer workers.Done(); _, err := oc.addLogicalPort(ctx, pod); result <- err }()
+			gomega.Eventually(func() bool {
+				return ovntest.GoroutineHasFrames("ovn.(*DefaultNetworkController).addLogicalPort", "LockKeyWithContext")
+			}, 5*time.Second).Should(gomega.BeTrue())
+			cancel()
+			gomega.Eventually(result, time.Second).Should(gomega.Receive(gomega.MatchError(context.Canceled)), "setup must stop while the VM lock is still held")
+			release()
+			gomega.Eventually(lockDone, time.Second).Should(gomega.Receive(gomega.Succeed()))
+			_, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient, &nbdb.LogicalSwitchPort{Name: t.portName})
+			gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound), "canceled setup must not create the port")
+			var nats []nbdb.NAT
+			gomega.Expect(fakeOvn.nbClient.List(context.Background(), &nats)).To(gomega.Succeed())
+			gomega.Expect(nats).To(gomega.BeEmpty(), "canceled setup must not create SNAT")
+		})
+
+		ginkgo.Describe("holds VM ownership through route cleanup and IP release", func() {
+			var (
+				t                   testPod
+				oc                  *DefaultNetworkController
+				completed, newer    *corev1.Pod
+				ips                 []*net.IPNet
+				owner               string
+				workers             sync.WaitGroup
+				release             func()
+				routesDone, deleted chan error
+			)
+			ginkgo.BeforeEach(func() {
+				t = newTPod(node1Name, "10.128.1.0/24", "10.128.1.2", "10.128.1.1",
+					"completed", "10.128.1.3", "0a:58:0a:80:01:03", "namespace1")
+				completed = ovntest.NewPod(t.namespace, t.podName, t.nodeName, t.podIP)
+				setPodAnnotations(completed, t)
+				completed.Labels = map[string]string{kubevirtv1.VirtualMachineNameLabel: "vm1", kubevirtv1.AppLabel: "virt-launcher"}
+				completed.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+				completed.Annotations[kubevirtv1.DomainAnnotation] = "vm1"
+				completed.Status.Phase = corev1.PodSucceeded
+				initialDB.NBData = getDefaultNetExpectedPodsAndSwitches([]testPod{t}, []string{node1Name})
+				fakeOvn.startWithDBSetup(initialDB, completed, newNode(node1Name, "192.0.2.10/24"), ovntest.NewNamespace(t.namespace))
+				t.populateLogicalSwitchCache(fakeOvn)
+				oc = fakeOvn.controller
+				gomega.Expect(oc.WatchNamespaces()).To(gomega.Succeed())
+				ips = ovntest.MustParseIPNets("10.128.1.3/24")
+				owner = oc.podIPOwner(completed, ovntypes.DefaultNetworkName)
+				gomega.Expect(oc.lsManager.AllocateIPs(node1Name, owner, ips)).To(gomega.Succeed())
+
+				routesLocked, releaseRoutes := make(chan struct{}), make(chan struct{})
+				release = sync.OnceFunc(func() { close(releaseRoutes) })
+				workers = sync.WaitGroup{}
+				ginkgo.DeferCleanup(func() {
+					release()
+					done := make(chan struct{})
+					go func() { workers.Wait(); close(done) }()
+					gomega.Eventually(done, 5*time.Second).Should(gomega.BeClosed(), "join both workers before controller shutdown")
+				})
+				routesDone = make(chan error, 1)
+				workers.Add(1)
+				go func() {
+					defer workers.Done()
+					routesDone <- oc.externalGatewayRouteInfo.CreateOrLoad(types.NamespacedName{Namespace: completed.Namespace, Name: completed.Name}, func(*apbroutecontroller.RouteInfo) error {
+						close(routesLocked)
+						<-releaseRoutes
+						return nil
+					})
+				}()
+				gomega.Eventually(routesLocked, 5*time.Second).Should(gomega.BeClosed())
+				deleted = make(chan error, 1)
+				workers.Add(1)
+				go func() { defer workers.Done(); deleted <- oc.deleteLogicalPort(context.Background(), completed, nil) }()
+				waitForOVNWorkerAtMutex("ovn.(*DefaultNetworkController).deleteLogicalPort", "apbroute.(*ExternalGatewayRouteInfoCache).Cleanup")
+
+				gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips)).To(gomega.BeTrue(), "retain the IP until gateway route cleanup finishes")
+				newer = completed.DeepCopy()
+				newer.Name, newer.UID, newer.Status.Phase = "new-launcher", "new-launcher", corev1.PodRunning
+			})
+
+			finishRoutes := func() {
+				ginkgo.GinkgoHelper()
+				release()
+				gomega.Eventually(routesDone, 5*time.Second).Should(gomega.Receive(gomega.Succeed()), "finish the route update")
+			}
+			publishSuccessor := func() {
+				ginkgo.GinkgoHelper()
+				gomega.Expect(oc.watchFactory.PodCoreInformer().Informer().GetStore().Add(newer)).To(gomega.Succeed(), "publish the successor during route cleanup")
+			}
+
+			ginkgo.It("releases the original reservation", func() {
+				finishRoutes()
+				gomega.Eventually(deleted, 5*time.Second).Should(gomega.Receive(gomega.Succeed()), "finish cleanup without a successor")
+				gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips)).To(gomega.BeFalse(), "release the original reservation")
+			})
+
+			ginkgo.DescribeTable("checks the successor address before release", func(ip string, inherited bool) {
+				t.podIP = ip
+				setPodAnnotations(newer, t)
+				publishSuccessor()
+				finishRoutes()
+				gomega.Eventually(deleted, 5*time.Second).Should(gomega.Receive(gomega.Succeed()), "finish old launcher cleanup")
+				gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips)).To(gomega.Equal(inherited), "only inherited IPs stay reserved before successor setup")
+			},
+				ginkgo.Entry("keeps an inherited IP", "10.128.1.3", true),
+				ginkgo.Entry("releases the previous IP when the successor uses a different IP", "10.128.1.4", false),
+			)
+
+			ginkgo.It("retries until the successor publishes its IP", func() {
+				delete(newer.Annotations, ovntypes.OvnPodAnnotationName)
+				publishSuccessor()
+				finishRoutes()
+				gomega.Eventually(deleted, 5*time.Second).Should(gomega.Receive(gomega.MatchError(gomega.ContainSubstring("waiting for network annotation"))), "retry unresolved ownership")
+				gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips)).To(gomega.BeTrue(), "reserve the IP until inheritance is known")
+
+				t.podIP = "10.128.1.4"
+				annotated := newer.DeepCopy()
+				setPodAnnotations(annotated, t)
+				gomega.Expect(oc.watchFactory.PodCoreInformer().Informer().GetStore().Update(annotated)).To(gomega.Succeed(), "publish the successor's own IP")
+				gomega.Expect(oc.deleteLogicalPort(context.Background(), completed, nil)).To(gomega.Succeed(), "retry with known ownership")
+				gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips)).To(gomega.BeFalse(), "release the previous IP after retry")
+			})
+
+			ginkgo.It("serializes a new launcher behind cleanup", func() {
+				publishSuccessor()
+				allocated := make(chan error, 1)
+				workers.Add(1)
+				go func() {
+					defer workers.Done()
+					_, _, err := oc.allocatePodAnnotation(context.Background(), newer, nil, newer.Name,
+						ovntypes.DefaultNetworkName, &nadapi.NetworkSelectionElement{}, ovntypes.NetworkRolePrimary)
+					allocated <- err
+				}()
+				waitForOVNWorkerAtMutex("ovn.(*BaseNetworkController).allocatePodAnnotation", "kubevirt.WithLiveMigrationVMLock")
+				gomega.Expect(allocated).NotTo(gomega.Receive(), "the successor must wait until old cleanup finishes")
+				finishRoutes()
+				gomega.Eventually(deleted, 5*time.Second).Should(gomega.Receive(gomega.Succeed()), "finish old launcher cleanup")
+				gomega.Eventually(allocated, 5*time.Second).Should(gomega.Receive(gomega.Succeed()), "finish successor allocation")
+				gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips)).To(gomega.BeTrue(), "the new launcher's reservation must survive old cleanup")
+			})
+		})
+
 		ginkgo.DescribeTable("reconciles UDN open ports from committed state and retries failed updates", func(ipv6 bool) {
 			config.OVNKubernetesFeature.EnableMultiNetwork = true
 			config.OVNKubernetesFeature.EnableNetworkSegmentation = true
@@ -1652,7 +2132,8 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 		})
 
 		ginkgo.It("preserves the IP inherited while remote VM cleanup waits for the VM lock", func() {
-			pod := ovntest.NewPod("namespace1", "source", node2Name, "10.128.1.3")
+			config.IPv4Mode, config.IPv6Mode = true, true
+			pod := ovntest.NewPod("namespace1", "source", node2Name, "10.128.1.3 fd00::3")
 			pod.Status.Phase = corev1.PodSucceeded
 			pod.Labels = map[string]string{kubevirtv1.AppLabel: "virt-launcher", kubevirtv1.VirtualMachineNameLabel: "vm1"}
 			pod.Annotations = map[string]string{
@@ -1661,27 +2142,80 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 			}
 			fakeOvn.startWithDBSetup(initialDB, pod)
 			oc := fakeOvn.controller
-			ips := ovntest.MustParseIPNets("10.128.1.3/24")
+			ips := ovntest.MustParseIPNets("10.128.1.3/24", "fd00::3/64")
 			owner := oc.podIPOwner(pod, ovntypes.DefaultNetworkName)
-			gomega.Expect(oc.lsManager.AddOrUpdateSwitch(node1Name, ovntest.MustParseIPNets("10.128.1.0/24"), nil, nil)).To(gomega.Succeed(), "add the local VM subnet")
+			gomega.Expect(oc.lsManager.AddOrUpdateSwitch(node1Name, ovntest.MustParseIPNets("10.128.1.0/24", "fd00::/64"), nil, nil)).To(gomega.Succeed(), "add the local VM subnet")
 			done := make(chan error, 1)
 			err := kubevirt.WithLiveMigrationVMLock(context.Background(), pod, func() error {
 				go func() { done <- oc.removeRemoteZonePod(context.Background(), pod) }()
 				waitForOVNWorkerAtMutex("ovn.(*DefaultNetworkController).removeRemoteZonePod", "kubevirt.WithLiveMigrationVMLock")
 				launcher := pod.DeepCopy()
 				launcher.Name, launcher.UID, launcher.Status.Phase = "target", "target", corev1.PodRunning
+				launcher.Status.PodIPs = launcher.Status.PodIPs[:1]
+				launcher.Annotations[ovntypes.OvnPodAnnotationName] = `{"default":{"ip_addresses":["10.128.1.3/24"],"mac_address":"0a:58:0a:80:01:03"}}`
 				gomega.Expect(oc.watchFactory.PodCoreInformer().Informer().GetStore().Add(launcher)).To(gomega.Succeed(), "publish the live launcher")
 				return oc.lsManager.AllocateIPs(node1Name, owner, ips)
 			})
 			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "reserve the inherited IP")
 			gomega.Eventually(done, 5*time.Second).Should(gomega.Receive(gomega.Succeed()), "finish remote cleanup")
-			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips)).To(gomega.BeTrue(), "the active VM still owns its IP")
+			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips[:1])).To(gomega.BeTrue(), "the active VM still owns its IPv4 address")
+			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips[1:])).To(gomega.BeFalse(), "release the unused IPv6 address")
 
 			launcher, err := oc.watchFactory.GetPod(pod.Namespace, "target")
 			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "look up the last launcher")
 			gomega.Expect(oc.watchFactory.PodCoreInformer().Informer().GetStore().Delete(launcher)).To(gomega.Succeed(), "remove the last launcher")
 			gomega.Expect(oc.removeRemoteZonePod(context.Background(), pod)).To(gomega.Succeed(), "clean up the completed VM")
-			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips)).To(gomega.BeFalse(), "release the IP after the last launcher exits")
+			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips[:1])).To(gomega.BeFalse(), "release IPv4 after the last launcher exits")
+		})
+
+		ginkgo.It("retains failed target IPs until its remote route is removed", func() {
+			config.IPv4Mode, config.IPv6Mode = true, true
+			failed := ovntest.NewPod("namespace1", "failed", node2Name, "10.128.1.3 fd00::3")
+			failed.Status.Phase = corev1.PodFailed
+			failed.Labels = map[string]string{kubevirtv1.AppLabel: "virt-launcher", kubevirtv1.MigrationJobLabel: "migration"}
+			failed.Annotations = map[string]string{
+				kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation: "",
+				kubevirtv1.DomainAnnotation:                             "vm1",
+			}
+			source := ovntest.NewPod(failed.Namespace, "source", node1Name, "10.128.1.3")
+			source.Labels = map[string]string{kubevirtv1.AppLabel: "virt-launcher"}
+			source.Annotations = map[string]string{
+				kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation: "",
+				kubevirtv1.DomainAnnotation:                             "vm1",
+				ovntypes.OvnPodAnnotationName:                           `{"default":{"ip_addresses":["10.128.1.3/24"],"mac_address":"0a:58:0a:80:01:03"}}`,
+			}
+			route := &nbdb.LogicalRouterStaticRoute{
+				UUID: uuid.NewString(), IPPrefix: "fd00::3/128", Nexthop: "fd01::2",
+				ExternalIDs: map[string]string{
+					string(libovsdbops.ObjectNameKey): failed.Namespace + "/vm1",
+					kubevirt.OvnZoneExternalIDKey:     kubevirt.OvnRemoteZone,
+					ovntypes.NodeExternalID:           node2Name,
+				},
+			}
+			router := &nbdb.LogicalRouter{Name: ovntypes.OVNClusterRouter, StaticRoutes: []string{route.UUID}}
+			initialDB.NBData = append(initialDB.NBData, router, route)
+			fakeOvn.startWithDBSetup(initialDB, failed, source)
+			oc := fakeOvn.controller
+			ips := ovntest.MustParseIPNets("10.128.1.3/24", "fd00::3/64")
+			owner := oc.podIPOwner(failed, ovntypes.DefaultNetworkName)
+			gomega.Expect(oc.lsManager.AddOrUpdateSwitch(node1Name,
+				ovntest.MustParseIPNets("10.128.1.0/24", "fd00::/64"), nil, nil)).To(gomega.Succeed(), "add the source subnets")
+			gomega.Expect(oc.lsManager.AllocateIPs(node1Name, owner, ips)).To(gomega.Succeed(), "reserve the VM addresses")
+
+			oc.nbClient = &podCleanupFailureClient{Client: fakeOvn.nbClient, failDeleteTable: nbdb.LogicalRouterStaticRouteTable}
+			err := oc.removePod(context.Background(), failed, nil)
+			gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("injected Logical_Router_Static_Route cleanup failure")))
+			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips)).To(gomega.BeTrue(), "keep IPv6 reserved while its route points to the failed target")
+
+			oc.nbClient = fakeOvn.nbClient
+			gomega.Expect(oc.removePod(context.Background(), failed, nil)).To(gomega.Succeed(), "retry after route deletion recovers")
+			gomega.Eventually(func(g gomega.Gomega) {
+				current, err := libovsdbops.GetLogicalRouter(fakeOvn.nbClient, &nbdb.LogicalRouter{Name: ovntypes.OVNClusterRouter})
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "read the cluster router after retrying target cleanup")
+				g.Expect(current.StaticRoutes).NotTo(gomega.ContainElement(route.UUID), "detach the failed target's IPv6 route")
+			}, 2*time.Second).Should(gomega.Succeed(), "wait for the cluster router to drop the failed target's route")
+			gomega.Expect(oc.lsManager.OwnsIPs(node1Name, owner, ips[:1])).To(gomega.BeTrue(), "the source still uses IPv4")
+			gomega.Expect(oc.lsManager.AllocateIPs(node1Name, "next-owner", ips[1:])).To(gomega.Succeed(), "IPv6 can be reused after route deletion")
 		})
 
 		ginkgo.DescribeTable("retains pod IPs until KubeVirt cleanup succeeds", func(local bool, failDeleteTable string) {
@@ -1759,18 +2293,23 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 			expectedRouter.StaticRoutes = nil
 			expectedAfterFailure := []libovsdbtest.TestData{logicalSwitch, &expectedRouter}
 			expectedLSP := *lsp
+			expectedRouter.Policies = nil
 			if failDeleteTable == nbdb.DHCPOptionsTable {
-				expectedRouter.Policies = nil
 				expectedAfterFailure = append(expectedAfterFailure, dhcpv4, dhcpv6)
 			} else {
-				// DHCP and static-route cleanup committed before policy deletion failed.
-				expectedAfterFailure = append(expectedAfterFailure, policy)
 				expectedLSP.Dhcpv4Options, expectedLSP.Dhcpv6Options = nil, nil
+				if failDeleteTable == nbdb.LogicalRouterStaticRouteTable {
+					expectedRouter.StaticRoutes = router.StaticRoutes
+					expectedAfterFailure = append(expectedAfterFailure, route)
+				} else {
+					expectedRouter.Policies = router.Policies
+					expectedAfterFailure = append(expectedAfterFailure, policy)
+				}
 			}
 			if local {
 				expectedAfterFailure = append(expectedAfterFailure, &expectedLSP)
 			}
-			gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(expectedAfterFailure...))
+			gomega.Eventually(fakeOvn.nbClient, 5*time.Second).Should(libovsdbtest.HaveData(expectedAfterFailure...), "only the failed cleanup should remain")
 
 			ginkgo.By("retrying partial VM cleanup before releasing the pod's IPs")
 			oc.nbClient = fakeOvn.nbClient
@@ -1784,6 +2323,7 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 		},
 			ginkgo.Entry("local pod, DHCP cleanup failure", true, nbdb.DHCPOptionsTable),
 			ginkgo.Entry("local pod, routing cleanup failure after DHCP deletion", true, nbdb.LogicalRouterPolicyTable),
+			ginkgo.Entry("local pod, policy cleanup survives route failure", true, nbdb.LogicalRouterStaticRouteTable),
 			ginkgo.Entry("remote pod, DHCP cleanup failure", false, nbdb.DHCPOptionsTable),
 			ginkgo.Entry("remote pod, routing cleanup failure after DHCP deletion", false, nbdb.LogicalRouterPolicyTable),
 		)
@@ -2332,7 +2872,7 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 
 	ginkgo.Context("on startup", func() {
 
-		ginkgo.DescribeTable("preserves the current owner's SNAT when cleaning up a completed pod after restart", func(completedOwner bool) {
+		ginkgo.DescribeTable("preserves the current owner's SNAT when cleaning up a completed pod after restart", func(completedOwner, failedTarget bool) {
 			config.IPv4Mode, config.IPv6Mode = true, true
 			config.Gateway.DisableSNATMultipleGWs = true
 			const namespace = "namespace1"
@@ -2346,6 +2886,12 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 			var err error
 			stale.Annotations, err = util.MarshalPodAnnotation(stale.Annotations, annotation, ovntypes.DefaultNetworkName)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			if failedTarget {
+				stale.Status.Phase = corev1.PodFailed
+				stale.Labels = map[string]string{kubevirtv1.MigrationJobLabel: "failed-migration", kubevirtv1.VirtualMachineNameLabel: "vm1", kubevirtv1.AppLabel: "virt-launcher"}
+				stale.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+				stale.Annotations[kubevirtv1.DomainAnnotation] = "vm1"
+			}
 			owner := ovntest.NewPod(namespace, "owner", node1Name, ips[0].IP.String())
 			owner.Status.Phase = corev1.PodRunning
 			if completedOwner {
@@ -2390,8 +2936,9 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 			))
 			gomega.Expect(oc.lsManager.AllocateIPs(node1Name, "next-owner", ips)).To(gomega.Succeed())
 		},
-			ginkgo.Entry("running owner", false),
-			ginkgo.Entry("completed owner awaiting cleanup", true),
+			ginkgo.Entry("running owner", false, false),
+			ginkgo.Entry("completed owner awaiting cleanup", true, false),
+			ginkgo.Entry("running owner after a failed migration", false, true),
 		)
 
 		ginkgo.It("reconciles a new pod", func() {

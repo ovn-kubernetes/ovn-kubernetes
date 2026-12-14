@@ -4,6 +4,7 @@
 package addressset
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -98,12 +99,15 @@ func (f *FakeAddressSetFactory) NewAddressSetOps(dbIDs *libovsdbops.DbObjectIDs,
 
 // EnsureAddressSet returns set object
 func (f *FakeAddressSetFactory) EnsureAddressSet(dbIDs *libovsdbops.DbObjectIDs) (AddressSet, error) {
-	as, _, err := f.EnsureAddressSetOps(dbIDs)
+	as, _, err := f.EnsureAddressSetOps(context.Background(), dbIDs)
 	return as, err
 }
 
 // EnsureAddressSetOps returns set object and ops
-func (f *FakeAddressSetFactory) EnsureAddressSetOps(dbIDs *libovsdbops.DbObjectIDs) (AddressSet, []ovsdb.Operation, error) {
+func (f *FakeAddressSetFactory) EnsureAddressSetOps(ctx context.Context, dbIDs *libovsdbops.DbObjectIDs) (AddressSet, []ovsdb.Operation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if err := f.asf.validateDbIDs(dbIDs); err != nil {
 		return nil, nil, fmt.Errorf("failed to ensure address set: %w", err)
 	}
@@ -393,6 +397,14 @@ func (as *fakeAddressSets) AddAddressesReturnOps(addresses []string) ([]ovsdb.Op
 	return ops, nil
 }
 
+func (as *fakeAddressSets) GetAddressesWithContext(ctx context.Context) ([]string, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	v4, v6 := as.GetAddresses()
+	return v4, v6, nil
+}
+
 func (as *fakeAddressSets) GetAddresses() ([]string, []string) {
 	as.Lock()
 	defer as.Unlock()
@@ -432,6 +444,13 @@ func (as *fakeAddressSets) SetAddresses(addresses []string) error {
 	return as.AddAddresses(addresses)
 }
 
+func (as *fakeAddressSets) DeleteAddressesWithContext(ctx context.Context, addresses []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return as.DeleteAddresses(addresses)
+}
+
 func (as *fakeAddressSets) DeleteAddresses(addresses []string) error {
 	_, err := as.DeleteAddressesReturnOps(addresses)
 	return err
@@ -454,6 +473,13 @@ func (as *fakeAddressSets) DeleteAddressesReturnOps(addresses []string) ([]ovsdb
 		}
 	}
 	return ops, nil
+}
+
+func (as *fakeAddressSets) DestroyWithContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return as.Destroy()
 }
 
 func (as *fakeAddressSets) Destroy() error {

@@ -189,8 +189,11 @@ func (oc *DefaultNetworkController) ensureLocalZonePod(ctx context.Context, pod 
 		}()
 	}
 
+	liveMigratable := kubevirt.IsPodLiveMigratable(pod)
+	var podAnnotation *util.PodAnnotation
+
 	if !util.PodWantsHostNetwork(pod) && addPort {
-		policyReconciled, err = oc.addLogicalPort(ctx, pod)
+		podAnnotation, policyReconciled, err = oc.addLogicalPortWithAnnotation(ctx, pod)
 		if err != nil {
 			return false, fmt.Errorf("addLogicalPort failed for %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
@@ -217,9 +220,9 @@ func (oc *DefaultNetworkController) ensureLocalZonePod(ctx context.Context, pod 
 		}
 	}
 
-	if kubevirt.IsPodLiveMigratable(pod) {
+	if liveMigratable {
 		v4Subnets, v6Subnets := util.GetClusterSubnetsWithHostPrefix()
-		return policyReconciled, kubevirt.EnsureDefaultNetworkForLocalMigratablePod(ctx, oc.watchFactory, oc.nbClient, oc.lsManager, pod, nil, append(v4Subnets, v6Subnets...))
+		return policyReconciled, kubevirt.EnsureDefaultNetworkForLocalMigratablePod(ctx, oc.watchFactory, oc.nbClient, oc.lsManager, pod, podAnnotation, append(v4Subnets, v6Subnets...))
 	}
 
 	return policyReconciled, nil
@@ -300,18 +303,14 @@ func (oc *DefaultNetworkController) removeLocalZonePod(ctx context.Context, pod 
 	return nil
 }
 
-// removeRemoteZonePod releases local addresses after the last VM launcher exits.
+// removeRemoteZonePod releases local addresses that no launcher still uses.
 func (oc *DefaultNetworkController) removeRemoteZonePod(ctx context.Context, pod *corev1.Pod) error {
 	if !kubevirt.IsPodLiveMigratable(pod) {
 		return nil
 	}
-	// All launchers share the same IP owner. A new launcher must not reserve
-	// these addresses between the completion check and the release.
+	// All launchers share the same IP owner. Serialize local reservations
+	// with the check for inherited addresses and their release.
 	return kubevirt.WithLiveMigrationVMLock(ctx, pod, func() error {
-		completed, err := kubevirt.AllVMPodsAreCompleted(oc.watchFactory.PodCoreInformer().Lister(), pod)
-		if err != nil || !completed {
-			return err
-		}
 		ips, err := util.GetPodCIDRsWithFullMask(pod, oc.GetNetInfo(), nil)
 		if err != nil && !errors.Is(err, util.ErrNoPodIPFound) {
 			return fmt.Errorf("failed to get pod ips for the pod %s/%s: %w", pod.Namespace, pod.Name, err)
@@ -320,7 +319,11 @@ func (oc *DefaultNetworkController) removeRemoteZonePod(ctx context.Context, pod
 		if !local {
 			return nil
 		}
-		return oc.releasePodIPs(pod, ovntypes.DefaultNetworkName, &lpInfo{logicalSwitch: switchName, ips: ips})
+		unused, err := kubevirt.UnsharedVMIPs(oc.watchFactory.PodCoreInformer().Lister(), pod, ips)
+		if err != nil || len(unused) == 0 {
+			return err
+		}
+		return oc.releasePodIPs(pod, ovntypes.DefaultNetworkName, &lpInfo{logicalSwitch: switchName, ips: unused})
 	})
 }
 
