@@ -186,9 +186,14 @@ if [[ "${WHAT}" != "${CLUSTER_NETWORK_CONNECT_TESTS}"* ]]; then
 fi
 
 SERIAL_LABEL="Serial"
-if [[ "${WHAT}" = "$SERIAL_LABEL" ]]; then
+if [[ "${WHAT}" == "$SERIAL_LABEL" || "${WHAT}" == "$SERIAL_LABEL "* ]]; then
   require_label "$SERIAL_LABEL"
-  [ $# -eq 0 ] || shift # don't "focus" on Serial since we filter by label
+  # Allow the serial phase to reuse the same focus as the parallel phase.
+  if [[ "${WHAT}" == "$SERIAL_LABEL" ]]; then
+    [ $# -eq 0 ] || shift
+  else
+    set -- "${WHAT#"$SERIAL_LABEL "}"
+  fi
 fi
 
 if [ "$ENABLE_UPLINK" != true ]; then
