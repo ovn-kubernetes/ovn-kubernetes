@@ -594,6 +594,11 @@ func (oc *Layer3UserDefinedNetworkController) Reconcile(ctx context.Context, net
 		func(node string) {
 			oc.addNodeFailed.Store(node, true)
 			oc.gatewaysFailed.Store(node, true)
+			// A new cluster subnet needs EgressIP exemptions even when
+			// the local node keeps its existing host subnet.
+			if config.OVNKubernetesFeature.EnableEgressIP && oc.IsPrimaryNetwork() {
+				oc.syncEIPNodeRerouteFailed.Store(node, true)
+			}
 		},
 	); err != nil {
 		return err

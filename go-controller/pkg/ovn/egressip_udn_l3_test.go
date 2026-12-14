@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
+	"strings"
 	"time"
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
@@ -23,9 +25,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
@@ -132,39 +134,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 	})
 
 	ginkgo.Context("sync", func() {
-		ginkgo.It("queues local nodes when EgressIP primary Layer3 UDN adds a subnet", func() {
-			netInfoBefore := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
-			nadBefore, err := newNetworkAttachmentDefinition(ns, nadName, *netInfoBefore.netconf())
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			node, err := newNodeWithUserDefinedNetworks(node1Name, "192.168.126.202/24", netInfoBefore)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-			fakeOvn.startWithDBSetup(
-				libovsdbtest.TestSetup{},
-				node,
-				&nadv1.NetworkAttachmentDefinitionList{Items: []nadv1.NetworkAttachmentDefinition{*nadBefore}},
-			)
-
-			l3Controller, ok := fakeOvn.fullL3UDNControllers[netInfoBefore.netName]
-			gomega.Expect(ok).To(gomega.BeTrue())
-			l3Controller.lastNADKeys = sets.New[string](ns + "/" + nadName)
-			gomega.Expect(fakeOvn.registerUDNNodeHandler(netInfoBefore.netName)).To(gomega.Succeed())
-
-			netInfoAfter := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16,192.169.0.0/16", "192.168.1.0/24")
-			nadAfter, err := newNetworkAttachmentDefinition(ns, nadName, *netInfoAfter.netconf())
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			parsedNetInfoAfter, err := util.ParseNADInfo(nadAfter)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			mutableNetInfoAfter := util.NewMutableNetInfo(parsedNetInfoAfter)
-			mutableNetInfoAfter.SetNetworkID(2)
-
-			reconciledNodes := sets.New[string]()
-			gomega.Expect(l3Controller.reconcile(context.Background(), mutableNetInfoAfter, func(node string) {
-				reconciledNodes.Insert(node)
-			})).To(gomega.Succeed())
-			gomega.Expect(reconciledNodes.Has(node1Name)).To(gomega.BeTrue())
-		})
-
 		startWithUDNRouter := func(network userDefinedNetInfo, exemption *nbdb.LogicalRouterPolicy, objects ...runtime.Object) (util.NetInfo, *corev1.Node) {
 			ginkgo.GinkgoHelper()
 			nad, err := newNetworkAttachmentDefinition(ns, nadName, *network.netconf())
@@ -446,75 +415,131 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 			gomega.Expect(v4).To(gomega.ConsistOf(podIP), "recovery must restore the selected pod IP without another pod event")
 		})
 
-		ginkgo.It("creates no-reroute policies without source routes for each primary Layer3 UDN subnet", func() {
-			netInfo := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16,192.169.0.0/16", "192.168.1.0/24")
-			nad, err := newNetworkAttachmentDefinition(ns, nadName, *netInfo.netconf())
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			node, err := newNodeWithUserDefinedNetworks(node1Name, "192.168.126.202/24", netInfo)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			parsedNetInfo, err := util.ParseNADInfo(nad)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			mutableNetInfo := util.NewMutableNetInfo(parsedNetInfo)
-			mutableNetInfo.SetNetworkID(2)
-			routerName := mutableNetInfo.GetNetworkScopedClusterRouterName()
-			udnEnabledSvcV4, _ := addressset.GetTestDbAddrSets(udnenabledsvc.GetAddressSetDBIDs(), []string{})
-
-			fakeOvn.startWithDBSetup(
-				libovsdbtest.TestSetup{
-					NBData: []libovsdbtest.TestData{
-						&nbdb.LogicalRouter{
-							Name:        routerName,
-							UUID:        routerName + "-UUID",
-							ExternalIDs: util.GenerateExternalIDsForSwitchOrRouter(mutableNetInfo),
-						},
-						udnEnabledSvcV4,
-					},
-				},
-				node,
-				&nadv1.NetworkAttachmentDefinitionList{Items: []nadv1.NetworkAttachmentDefinition{*nad}},
-			)
-			gomega.Expect(fakeOvn.eIPController.SyncNodeCache()).To(gomega.Succeed())
-
-			gomega.Expect(fakeOvn.eIPController.ensureRouterPoliciesForNetwork(mutableNetInfo)).To(gomega.Succeed())
-			routes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(
-				fakeOvn.nbClient,
-				&nbdb.LogicalRouter{Name: routerName},
-				func(route *nbdb.LogicalRouterStaticRoute) bool {
-					return route.Policy != nil &&
-						*route.Policy == nbdb.LogicalRouterStaticRoutePolicySrcIP
-				},
-			)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			gomega.Expect(routes).To(gomega.BeEmpty())
-
-			findNoRerouteMatches := func(policyName egressIPNoReroutePolicyName) []string {
-				policies, err := libovsdbops.FindALogicalRouterPoliciesWithPredicate(
-					fakeOvn.nbClient,
-					routerName,
-					func(policy *nbdb.LogicalRouterPolicy) bool {
-						return policy.Priority == ovntypes.DefaultNoRereoutePriority &&
-							policy.ExternalIDs[libovsdbops.ObjectNameKey.String()] == string(policyName) &&
-							policy.ExternalIDs[libovsdbops.NetworkKey.String()] == mutableNetInfo.GetNetworkName()
-					},
-				)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				matches := make([]string, 0, len(policies))
-				for _, policy := range policies {
-					matches = append(matches, policy.Match)
-				}
-				return matches
+		ginkgo.DescribeTable("updates egress policies when a primary Layer3 UDN adds a subnet without changing the node", func(egressIP bool, subnets, addedSubnet string) {
+			config.OVNKubernetesFeature.EnableEgressIP = egressIP
+			initialSubnets := strings.Split(subnets, ",")
+			config.IPv6Mode = util.MatchFirstCIDRStringFamily(true, initialSubnets) != ""
+			config.Gateway.V6MasqueradeSubnet = "fd69::/112"
+			network := dummyPrimaryLayer3UserDefinedNetwork(subnets, "192.168.1.0/24")
+			nad, err := newNetworkAttachmentDefinition(ns, nadName, *network.netconf())
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create the initial UDN attachment")
+			node, err := newNodeWithUserDefinedNetworks(node1Name, "192.168.126.202/24", network)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create the UDN node")
+			udnEnabledSvcV4, udnEnabledSvcV6 := addressset.GetTestDbAddrSets(udnenabledsvc.GetAddressSetDBIDs(), nil)
+			data := []libovsdbtest.TestData{udnEnabledSvcV4}
+			hostSubnets := testing.MustParseIPNets(network.hostsubnets)
+			joinIPs := []*net.IPNet{gwRouterJoinIPAddress()}
+			if config.IPv6Mode {
+				data = append(data, udnEnabledSvcV6)
+				hostSubnets = append(hostSubnets, testing.MustParseIPNet("fd10:0:0:1::/64"))
+				joinIPs = append(joinIPs, testing.MustParseIPNet("fd99::4/64"))
+				configureDualStackUDNNode(node, network.netName, hostSubnets)
 			}
-			gomega.Expect(findNoRerouteMatches(NoReRoutePodToJoin)).To(gomega.ContainElements(
-				fmt.Sprintf("ip4.src == %s && ip4.dst == %s", "192.168.0.0/16", config.Gateway.V4JoinSubnet),
-				fmt.Sprintf("ip4.src == %s && ip4.dst == %s", "192.169.0.0/16", config.Gateway.V4JoinSubnet),
-			))
-			gomega.Expect(findNoRerouteMatches(NoReRoutePodToPod)).To(gomega.ContainElements(
-				"ip4.src == 192.168.0.0/16 && ip4.dst == 192.168.0.0/16",
-				"ip4.src == 192.168.0.0/16 && ip4.dst == 192.169.0.0/16",
-				"ip4.src == 192.169.0.0/16 && ip4.dst == 192.168.0.0/16",
-				"ip4.src == 192.169.0.0/16 && ip4.dst == 192.169.0.0/16",
-			))
-		})
+			fakeOvn.startWithDBSetup(
+				libovsdbtest.TestSetup{NBData: data},
+				node, &nadv1.NetworkAttachmentDefinitionList{Items: []nadv1.NetworkAttachmentDefinition{*nad}},
+			)
+			util.GetExec().(*testing.FakeExec).AddFakeCmdsNoOutputNoError([]string{
+				"ovn-nbctl --timeout=15 --columns=_uuid list Load_Balancer_Group",
+			})
+			udn := fakeOvn.fullL3UDNControllers[network.netName]
+			gomega.Expect(udn.init(context.Background())).To(gomega.Succeed(), "failed to initialize the UDN controller")
+			gomega.Expect(udn.RegisterNodeHandler()).To(gomega.Succeed(), "failed to register the UDN node handler")
+			routerName := udn.GetNetworkScopedClusterRouterName()
+
+			ginkgo.By("installing interconnect routes to the remote node's host subnets")
+			remoteRoute := func(prefix, nextHop string) *nbdb.LogicalRouterStaticRoute {
+				return &nbdb.LogicalRouterStaticRoute{
+					IPPrefix: prefix,
+					Nexthop:  nextHop,
+					ExternalIDs: map[string]string{
+						"ic-node":                  node2Name,
+						ovntypes.NetworkExternalID: network.netName,
+					},
+				}
+			}
+			remoteRoutes := []*nbdb.LogicalRouterStaticRoute{remoteRoute("192.168.2.0/24", "100.88.0.4")}
+			if config.IPv6Mode {
+				remoteRoutes = append(remoteRoutes, remoteRoute("fd10:0:0:2::/64", "fd97::4"))
+			}
+			ops, err := libovsdbops.CreateLogicalRouterStaticRoutesOps(fakeOvn.nbClient, nil, routerName, remoteRoutes...)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build remote host routes")
+			_, err = libovsdbops.TransactAndCheckAndSetUUIDs(fakeOvn.nbClient, remoteRoutes, ops)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to install remote host routes")
+			networkIDs := standardNonDefaultNetworkExtIDs(udn.GetNetInfo())
+			var wantRoutes []libovsdbtest.TestData
+			for _, route := range remoteRoutes {
+				wantRoutes = append(wantRoutes, route)
+			}
+			for _, joinIP := range joinIPs {
+				ip := joinIP.IP.String()
+				prefix := "0.0.0.0/0"
+				if utilnet.IsIPv6(joinIP.IP) {
+					prefix = "::/0"
+				}
+				ids := defaultEgressRouteExternalIDs(routerName, prefix)
+				maps.Copy(ids, networkIDs)
+				wantRoutes = append(wantRoutes,
+					&nbdb.LogicalRouterStaticRoute{IPPrefix: ip, Nexthop: ip, ExternalIDs: networkIDs},
+					&nbdb.LogicalRouterStaticRoute{IPPrefix: prefix, Nexthop: ip, ExternalIDs: ids})
+			}
+
+			checkEgress := func(g gomega.Gomega, want util.NetInfo) {
+				policies, err := libovsdbops.FindALogicalRouterPoliciesWithPredicate(fakeOvn.nbClient, routerName, func(p *nbdb.LogicalRouterPolicy) bool {
+					// Exclude only the same-node policies. A stale egress policy
+					// can still match traffic even if it lost its owner IDs.
+					return fmt.Sprint(p.Priority) != ovntypes.NodeSubnetPolicyPriority || !maps.Equal(p.ExternalIDs, networkIDs)
+				})
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read UDN router policies")
+				expected := appendDefaultEgressExpectedPolicies(nil, &nbdb.LogicalRouter{Name: routerName}, node1Name, want, hostSubnets, joinIPs)
+				if egressIP {
+					expected = append(expected, expectedUDNExemptions(want)...)
+				}
+				g.Expect(policies).To(libovsdbtest.ConsistOfIgnoringUUIDs(expected...), "unexpected router policies for %v", want.Subnets())
+
+				routes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(
+					fakeOvn.nbClient, &nbdb.LogicalRouter{Name: routerName}, func(*nbdb.LogicalRouterStaticRoute) bool { return true })
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read UDN routes")
+				for _, remote := range remoteRoutes {
+					g.Expect(routes).To(gomega.ContainElement(remote), "expected the original interconnect route to %s", remote.IPPrefix)
+				}
+				g.Expect(routes).To(libovsdbtest.ConsistOfIgnoringUUIDs(wantRoutes...), "unexpected egress routes for %s", routerName)
+			}
+			checkEgress(gomega.Default, getNetInfoFromNAD(nad))
+
+			ginkgo.By("restoring the legacy source route for each original cluster subnet")
+			var legacy []*nbdb.LogicalRouterStaticRoute
+			for _, prefix := range initialSubnets {
+				joinIP, err := util.MatchFirstIPNetFamily(utilnet.IsIPv6CIDRString(prefix), joinIPs)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "missing gateway for %s", prefix)
+				legacy = append(legacy, &nbdb.LogicalRouterStaticRoute{
+					IPPrefix: prefix,
+					Policy:   ptr.To(nbdb.LogicalRouterStaticRoutePolicySrcIP),
+					Nexthop:  joinIP.IP.String(),
+				})
+			}
+			ops, err = libovsdbops.CreateLogicalRouterStaticRoutesOps(fakeOvn.nbClient, nil, routerName, legacy...)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build legacy source routes for %v", initialSubnets)
+			_, err = libovsdbops.TransactAndCheck(fakeOvn.nbClient, ops)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to install legacy source routes for %v", initialSubnets)
+
+			expanded := network
+			expanded.clustersubnets += "," + addedSubnet
+			nadAfter, err := newNetworkAttachmentDefinition(ns, nadName, *expanded.netconf())
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create the expanded UDN attachment")
+			updated, err := util.ParseNADInfo(nadAfter)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to parse the expanded UDN attachment")
+			updatedNetwork := util.NewMutableNetInfo(updated)
+			updatedNetwork.AddNADs(util.GetNADName(ns, nadName))
+			gomega.Expect(udn.Reconcile(context.Background(), updatedNetwork)).To(gomega.Succeed(), "failed to reconcile the new subnet %s", addedSubnet)
+			gomega.Eventually(func(g gomega.Gomega) {
+				checkEgress(g, updated)
+			}, 10*time.Second).Should(gomega.Succeed(), "failed to reconcile UDN egress after adding %s", addedSubnet)
+		},
+			ginkgo.Entry("with EgressIP", true, "192.168.0.0/16", "192.169.0.0/16"),
+			ginkgo.Entry("without EgressIP", false, "192.168.0.0/16", "192.169.0.0/16"),
+			ginkgo.Entry("adding only an IPv6 subnet to a dual-stack UDN with EgressIP", true, "192.168.0.0/16,fd10::/48", "fd20::/48"),
+		)
 
 		ginkgo.It("should remove stale LRPs for marks and configures missing LRP marks", func() {
 			app.Action = func(ctx *cli.Context) error {
@@ -3481,6 +3506,24 @@ func addL3GatewayConfig(annotations map[string]string, nodeIPv4CIDR, mac string)
 		mac,
 		nodeIPv4CIDR,
 	)
+}
+
+func configureDualStackUDNNode(node *corev1.Node, network string, hostSubnets []*net.IPNet) {
+	ginkgo.GinkgoHelper()
+	_, err := util.UpdateNodeHostSubnetAnnotation(node.Annotations, hostSubnets, network)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to set the dual-stack UDN host subnets")
+	_, err = util.UpdateNodeHostSubnetAnnotation(node.Annotations, testing.MustParseIPNets(v4Node1Subnet, "fd40::/64"), ovntypes.DefaultNetworkName)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to set the default network host subnets")
+	node.Annotations[util.OvnTransitSwitchPortAddr] = `{"ipv4":"100.88.0.3/16","ipv6":"fd97::3/64"}`
+	node.Annotations[util.OvnNodeIfAddr] = `{"ipv4":"192.168.126.202/24","ipv6":"fd30::2/64"}`
+	node.Annotations[util.OVNNodeHostCIDRs] = `["192.168.126.202/24","fd30::2/64"]`
+	gateway, err := util.ParseNodeL3GatewayAnnotation(node)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read the node gateway")
+	gateway.IPAddresses = append(gateway.IPAddresses, testing.MustParseIPNet("fd30::2/64"))
+	gateway.NextHops = append(gateway.NextHops, testing.MustParseIP("fd30::1"))
+	annotation, err := json.Marshal(map[string]*util.L3GatewayConfig{ovntypes.DefaultNetworkName: gateway})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to encode the dual-stack gateway")
+	node.Annotations[util.OvnNodeL3GatewayConfig] = string(annotation)
 }
 
 // returns the address set with externalID "k8s.ovn.org/name": "egressip-served-pods""
