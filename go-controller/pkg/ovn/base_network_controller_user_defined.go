@@ -768,7 +768,7 @@ func (bsnc *BaseUserDefinedNetworkController) addLogicalPortToNetworkForNAD(ctx 
 		if err != nil {
 			return false, err
 		}
-		bsnc.logicalPortCache.remove(pod, nadKey)
+		bsnc.logicalPortCache.remove(pod, nadKey, bsnc.GetNetworkName())
 	}
 
 	if shouldHandleLiveMigration && kubevirtLiveMigrationStatus.IsTargetDomainReady() {
@@ -1020,7 +1020,7 @@ func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(_ c
 
 	removePortInfoFromCache := func(nadKey string, deletedPortInfo *lpInfo) {
 		if replacementPod == nil {
-			bsnc.logicalPortCache.remove(pod, nadKey)
+			bsnc.logicalPortCache.remove(pod, nadKey, bsnc.GetNetworkName())
 			return
 		}
 		// Do not remove name-keyed cache state that has already been replaced.
@@ -1031,7 +1031,7 @@ func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(_ c
 		}
 		currentPortInfo, err := bsnc.logicalPortCache.get(replacementPod, nadKey)
 		if err == nil && currentPortInfo.uuid == deletedPortInfo.uuid {
-			bsnc.logicalPortCache.remove(replacementPod, nadKey)
+			bsnc.logicalPortCache.remove(replacementPod, nadKey, bsnc.GetNetworkName())
 		}
 	}
 

@@ -2245,7 +2245,7 @@ var _ = ginkgo.Describe("OVN Pod Operations", func() {
 					_, err := fakeOvn.controller.logicalPortCache.get(pod, ovntypes.DefaultNetworkName)
 					return err
 				}, 2*time.Second).Should(gomega.Succeed(), "wait for cache publication after the NBDB transaction")
-				fakeOvn.controller.logicalPortCache.remove(pod, ovntypes.DefaultNetworkName)
+				fakeOvn.controller.logicalPortCache.remove(pod, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName)
 				gomega.Eventually(func() bool {
 					info, err := fakeOvn.controller.logicalPortCache.get(pod, ovntypes.DefaultNetworkName)
 					return err == nil && !info.expires.IsZero()

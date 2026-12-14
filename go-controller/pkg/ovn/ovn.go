@@ -222,7 +222,7 @@ func (oc *DefaultNetworkController) ensureRemoteZonePod(_ context.Context, pod *
 // failure indicates the pod tear down should be retried later.
 func (oc *DefaultNetworkController) removePod(ctx context.Context, pod *corev1.Pod, portInfo *lpInfo) error {
 	// Clear applied state regardless of which zone handles the delete.
-	defer oc.logicalPortCache.remove(pod, ovntypes.DefaultNetworkName)
+	defer oc.logicalPortCache.remove(pod, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName)
 
 	if err := kubevirt.CleanUpLiveMigratablePod(oc.nbClient, oc.watchFactory, pod); err != nil {
 		return err

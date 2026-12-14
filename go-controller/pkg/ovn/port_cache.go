@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -26,8 +27,9 @@ type PortCache struct {
 }
 
 type lpInfo struct {
-	name string
-	uuid string
+	name   string
+	uuid   string
+	podUID ktypes.UID
 	// Network controller that wrote this applied cache entry.
 	appliedNetworkName string
 	logicalSwitch      string
@@ -35,6 +37,12 @@ type lpInfo struct {
 	mac                net.HardwareAddr
 	// Last open-port annotation whose ACL update or removal succeeded.
 	udnOpenPorts string
+	// needsReconcile keeps a partially programmed port eligible for setup
+	// retries without losing the addresses and UUID needed for teardown.
+	needsReconcile bool
+	// ipamOnly records a bootstrap reservation without evidence of an LSP.
+	// Teardown releases these addresses without deleting a port by name.
+	ipamOnly bool
 	// expires, if non-nil, indicates that this object is scheduled to be
 	// removed at the given time
 	expires time.Time
@@ -111,6 +119,23 @@ func (c *PortCache) getAll(pod *corev1.Pod) (map[string]*lpInfo, error) {
 	return nil, fmt.Errorf("logical port cache for pod %s not found", podName)
 }
 
+// activePortUUIDs returns the unexpired attachments for this pod instance on one network.
+func (c *PortCache) activePortUUIDs(pod *corev1.Pod, network string) map[string]string {
+	c.RLock()
+	defer c.RUnlock()
+	var ports map[string]string
+	for _, info := range c.cache[pod.Namespace+"/"+pod.Name] {
+		if info.podUID != pod.UID || info.appliedNetworkName != network || !info.expires.IsZero() {
+			continue
+		}
+		if ports == nil {
+			ports = map[string]string{}
+		}
+		ports[info.name] = info.uuid
+	}
+	return ports
+}
+
 // Add inserts a pod's logical port into the cache.
 func (c *PortCache) Add(pod *corev1.Pod, logicalSwitch, nadKey, appliedNetworkName, uuid string, mac net.HardwareAddr, ips []*net.IPNet) {
 	_ = c.add(pod, logicalSwitch, nadKey, appliedNetworkName, uuid, mac, ips)
@@ -126,9 +151,8 @@ func (c *PortCache) add(pod *corev1.Pod, logicalSwitch, nadKey, appliedNetworkNa
 	} else {
 		logicalPort = util.GetUserDefinedNetworkLogicalPortName(pod.Namespace, pod.Name, nadKey)
 	}
-	c.Lock()
-	defer c.Unlock()
 	portInfo := cloneLPInfo(&lpInfo{
+		podUID:             pod.UID,
 		logicalSwitch:      logicalSwitch,
 		name:               logicalPort,
 		uuid:               uuid,
@@ -139,14 +163,17 @@ func (c *PortCache) add(pod *corev1.Pod, logicalSwitch, nadKey, appliedNetworkNa
 	})
 	klog.V(5).Infof("port-cache(%s): added port %+v with IP: %s and MAC: %s",
 		logicalPort, portInfo, portInfo.ips, portInfo.mac)
-	m, ok := c.cache[podName]
-	if ok {
-		m[nadKey] = portInfo
-	} else {
-		m = map[string]*lpInfo{nadKey: portInfo}
-		c.cache[podName] = m
+	c.store(podName, nadKey, portInfo)
+	return portInfo
+}
+
+func (c *PortCache) store(podName, nadKey string, info *lpInfo) {
+	c.Lock()
+	defer c.Unlock()
+	if c.cache[podName] == nil {
+		c.cache[podName] = map[string]*lpInfo{}
 	}
-	return cloneLPInfo(portInfo)
+	c.cache[podName][nadKey] = cloneLPInfo(info)
 }
 
 // updateUDNOpenPorts records a successful open-port ACL update.
@@ -160,6 +187,18 @@ func (c *PortCache) updateUDNOpenPorts(pod *corev1.Pod, annotation string) error
 	}
 	info.udnOpenPorts = annotation
 	return nil
+}
+
+// markPodForReconcile retains partial port state while forcing setup to run
+// again. A subsequent successful add replaces the entry and clears the flag.
+func (c *PortCache) markPodForReconcile(pod *corev1.Pod, networkName string) {
+	c.Lock()
+	defer c.Unlock()
+	for _, info := range c.cache[pod.Namespace+"/"+pod.Name] {
+		if info.podUID == pod.UID && info.appliedNetworkName == networkName {
+			info.needsReconcile = true
+		}
+	}
 }
 
 // removeAllForNetwork clears applied port state for a cleaned-up network.
@@ -180,7 +219,7 @@ func (c *PortCache) removeAllForNetwork(networkName string) {
 	}
 }
 
-func (c *PortCache) remove(pod *corev1.Pod, nadKey string) {
+func (c *PortCache) remove(pod *corev1.Pod, nadKey, networkName string) {
 	var logicalPort string
 
 	podName := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
@@ -198,7 +237,7 @@ func (c *PortCache) remove(pod *corev1.Pod, nadKey string) {
 		return
 	}
 	info, ok := infoMap[nadKey]
-	if !ok || !info.expires.IsZero() {
+	if !ok || info.podUID != pod.UID || info.appliedNetworkName != networkName || !info.expires.IsZero() {
 		klog.V(5).Infof("port-cache(%s): port not found in cache or already marked for removal", logicalPort)
 		return
 	}

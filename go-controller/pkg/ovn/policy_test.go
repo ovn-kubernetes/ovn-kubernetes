@@ -1725,7 +1725,7 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 
 				// Cache expiration is a retryable observation, not evidence that this
 				// selected pod should be removed from policy port groups.
-				fakeOvn.controller.logicalPortCache.remove(pod, types.DefaultNetworkName)
+				fakeOvn.controller.logicalPortCache.remove(pod, types.DefaultNetworkName, types.DefaultNetworkName)
 				err = fakeOvn.controller.reconcileNetworkPolicyPortGroups(pod)
 				gomega.Expect(err).To(gomega.HaveOccurred(), "retry policy reconciliation while the applied port cache entry is unavailable")
 				gomega.Expect(err.Error()).To(gomega.ContainSubstring("scheduled for removal"), "policy reconciliation must report that the cache entry is pending removal")
