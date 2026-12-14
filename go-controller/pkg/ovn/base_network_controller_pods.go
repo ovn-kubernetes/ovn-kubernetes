@@ -142,9 +142,9 @@ func (bnc *BaseNetworkController) deleteStaleLogicalSwitchPortsOnSwitch(ctx cont
 		Name: switchName,
 	}
 
-	ops, err := libovsdbops.DeleteLogicalSwitchPortsWithPredicateOps(bnc.nbClient, nil, &sw, p)
+	ops, err := libovsdbops.DeleteLogicalSwitchPortsByPredicateOpsWithContext(ctx, bnc.nbClient, nil, &sw, p)
 	if err != nil {
-		return fmt.Errorf("could not generate ops to delete stale ports from logical switch %s (%+v)", switchName, err)
+		return fmt.Errorf("could not generate ops to delete stale ports from logical switch %s: %w", switchName, err)
 	}
 
 	_, err = libovsdbops.TransactAndCheckWithContext(ctx, bnc.nbClient, ops)
@@ -1020,15 +1020,19 @@ func (bnc *BaseNetworkController) allocatePodAnnotationForUserDefinedNetwork(ctx
 	if lsp != nil && len(network.IPRequest) == 0 {
 		mac, ips, err := bnc.getPortAddresses(switchName, lsp)
 		if err != nil {
-			return nil, false, fmt.Errorf("failed to get pod addresses for pod %s/%s/%s on node %s, err: %v",
-				nadKey, pod.Namespace, pod.Name, switchName, err)
+			// The allocator checks the current pod's annotation first. Let it
+			// repair the port without using an unreadable address as a request.
+			annotation, annotationErr := util.UnmarshalPodAnnotation(pod.Annotations, nadKey)
+			if annotationErr != nil || (bnc.doesNetworkRequireIPAM() && len(annotation.IPs) == 0) {
+				return nil, false, fmt.Errorf("failed to read port %s addresses for pod %s/%s: %w", lsp.Name, pod.Namespace, pod.Name, err)
+			}
+		} else {
+			network.MacRequest = mac.String()
+			network.IPRequest = util.StringSlice(ips)
+			reallocate = true
+			klog.V(5).Infof("Will attempt to use LSP IP addresses %v and mac %s for pod %s/%s/%s",
+				network.IPRequest, network.MacRequest, nadKey, pod.Namespace, pod.Name)
 		}
-		network.MacRequest = mac.String()
-		network.IPRequest = util.StringSlice(ips)
-		reallocate = true
-
-		klog.V(5).Infof("Will attempt to use LSP IP addresses %v and mac %s for pod %s/%s/%s",
-			network.IPRequest, network.MacRequest, nadKey, pod.Namespace, pod.Name)
 	}
 
 	var ipAllocator subnetipallocator.IPAllocator

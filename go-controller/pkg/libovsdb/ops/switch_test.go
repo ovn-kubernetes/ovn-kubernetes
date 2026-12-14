@@ -95,6 +95,48 @@ func TestFindLogicalSwitchPortsByNamespaceAndNetwork(t *testing.T) {
 	}
 }
 
+func TestCanceledSwitchPortQueries(t *testing.T) {
+	port := &nbdb.LogicalSwitchPort{UUID: "port", Name: "port"}
+	sw := &nbdb.LogicalSwitch{UUID: "sw", Name: "sw", Ports: []string{port.UUID}}
+	nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{sw, port}}, nil)
+	if err != nil {
+		t.Fatalf("create switch port lookup harness: %v", err)
+	}
+	t.Cleanup(cleanup.Cleanup)
+
+	t.Run("discover retained ports", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ports, err := FindLogicalSwitchPortsWithContext(ctx, nbClient, func(*nbdb.LogicalSwitchPort) bool {
+			cancel()
+			return true
+		})
+		if !errors.Is(err, context.Canceled) || len(ports) != 0 {
+			t.Fatalf("canceled discovery returned ports %v and error %v", ports, err)
+		}
+	})
+	t.Run("remove orphaned ports", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ops, err := DeleteLogicalSwitchPortsByPredicateOpsWithContext(ctx, nbClient, nil, sw, func(*nbdb.LogicalSwitchPort) bool {
+			cancel()
+			return true
+		})
+		if !errors.Is(err, context.Canceled) || len(ops) != 0 {
+			t.Fatalf("canceled cleanup returned operations %v and error %v", ops, err)
+		}
+	})
+	t.Run("retire a previous pod's port", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		client := &cancelCacheReadClient{t: t, cancel: cancel}
+		ops, err := DeleteLogicalSwitchPortsOpsWithContext(ctx, client, nil, sw, port)
+		if !errors.Is(err, context.Canceled) || len(ops) != 0 {
+			t.Fatalf("canceled port deletion returned operations %v and error %v", ops, err)
+		}
+	})
+}
+
 func TestLogicalSwitchPortOperationsDoNotFallBackToClientIndex(t *testing.T) {
 	port := &nbdb.LogicalSwitchPort{
 		UUID: "port", Name: "port", ExternalIDs: map[string]string{"namespace": "ns", ovntypes.NetworkExternalID: "net"},

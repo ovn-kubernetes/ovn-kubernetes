@@ -136,6 +136,11 @@ func TestPortCacheDeletePreservesReplacement(t *testing.T) {
 			replacement.UID = tc.uid
 			const nadKey = "namespace/nad"
 			cache.add(replacement, "switch", nadKey, tc.network, "replacement-port", nil, nil)
+			ports := map[string]*lpInfo{}
+			cache.copyActivePorts(oldPod, "network", ports)
+			if len(ports) != 0 {
+				t.Fatal("old pod teardown picked up the replacement's cached port")
+			}
 			cache.remove(oldPod, nadKey, "network")
 			port, err := cache.get(replacement, nadKey)
 			if err != nil {
@@ -144,10 +149,19 @@ func TestPortCacheDeletePreservesReplacement(t *testing.T) {
 			if !port.expires.IsZero() {
 				t.Fatal("old pod teardown scheduled the replacement's port for expiration")
 			}
+			cache.copyActivePorts(replacement, tc.network, ports)
+			if ports[nadKey] == nil || ports[nadKey].uuid != "replacement-port" {
+				t.Fatal("missing active replacement port")
+			}
+			delete(ports, nadKey)
 			cache.remove(replacement, nadKey, tc.network)
 			port, err = cache.get(replacement, nadKey)
 			if err != nil {
 				t.Fatalf("get replacement port after its own teardown: %v", err)
+			}
+			cache.copyActivePorts(replacement, tc.network, ports)
+			if len(ports) != 0 {
+				t.Fatal("an expiring port must not reappear in the active snapshot")
 			}
 			if port.expires.IsZero() {
 				t.Fatal("replacement teardown did not schedule its own port for expiration")

@@ -43,8 +43,7 @@ type lpInfo struct {
 	// ipamOnly records a bootstrap reservation without evidence of an LSP.
 	// Teardown releases these addresses without deleting a port by name.
 	ipamOnly bool
-	// expires, if non-nil, indicates that this object is scheduled to be
-	// removed at the given time
+	// A nonzero expiration marks a port retained for delete handlers.
 	expires time.Time
 }
 
@@ -119,13 +118,29 @@ func (c *PortCache) getAll(pod *corev1.Pod) (map[string]*lpInfo, error) {
 	return nil, fmt.Errorf("logical port cache for pod %s not found", podName)
 }
 
+func (info *lpInfo) activeFor(pod *corev1.Pod, network string) bool {
+	return info.podUID == pod.UID && info.appliedNetworkName == network && info.expires.IsZero()
+}
+
+// copyActivePorts overlays live ports on the last applied and partial snapshots.
+// The cache is shared by all networks and may already hold a replacement pod.
+func (c *PortCache) copyActivePorts(pod *corev1.Pod, network string, ports map[string]*lpInfo) {
+	c.RLock()
+	defer c.RUnlock()
+	for nadKey, info := range c.cache[pod.Namespace+"/"+pod.Name] {
+		if info.activeFor(pod, network) {
+			ports[nadKey] = cloneLPInfo(info)
+		}
+	}
+}
+
 // activePortUUIDs returns the unexpired attachments for this pod instance on one network.
 func (c *PortCache) activePortUUIDs(pod *corev1.Pod, network string) map[string]string {
 	c.RLock()
 	defer c.RUnlock()
 	var ports map[string]string
 	for _, info := range c.cache[pod.Namespace+"/"+pod.Name] {
-		if info.podUID != pod.UID || info.appliedNetworkName != network || !info.expires.IsZero() {
+		if !info.activeFor(pod, network) {
 			continue
 		}
 		if ports == nil {
@@ -237,7 +252,7 @@ func (c *PortCache) remove(pod *corev1.Pod, nadKey, networkName string) {
 		return
 	}
 	info, ok := infoMap[nadKey]
-	if !ok || info.podUID != pod.UID || info.appliedNetworkName != networkName || !info.expires.IsZero() {
+	if !ok || !info.activeFor(pod, networkName) {
 		klog.V(5).Infof("port-cache(%s): port not found in cache or already marked for removal", logicalPort)
 		return
 	}
