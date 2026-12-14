@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 func TestPortCacheSnapshotsAreIndependent(t *testing.T) {
@@ -70,7 +71,7 @@ func TestPortCacheSnapshotsAreIndependent(t *testing.T) {
 
 	// Scheduling asynchronous cache expiration mutates the cached lpInfo. A
 	// previously captured applied-state snapshot must remain stable for retries.
-	cache.remove(pod, nadKey)
+	cache.remove(pod, nadKey, networkName)
 	if !allInfo.expires.IsZero() {
 		t.Fatalf("cache expiration mutated the applied-state snapshot: %v", allInfo.expires)
 	}
@@ -114,5 +115,144 @@ func TestPortCacheSnapshotsAreIndependent(t *testing.T) {
 	}
 	if freshInfo.mac[0] != expectedMAC[0] || !freshInfo.ips[0].IP.Equal(expectedIP) {
 		t.Fatal("mutating get result changed the cache")
+	}
+}
+
+func TestPortCacheDeletePreservesReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		uid     types.UID
+		network string
+	}{
+		{name: "recreated pod", uid: "replacement", network: "network"},
+		{name: "NAD reassigned to another network", uid: "old", network: "new-network"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stopChan := make(chan struct{})
+			t.Cleanup(func() { close(stopChan) })
+			cache := NewPortCache(stopChan)
+			oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "namespace", Name: "pod", UID: "old"}}
+			replacement := oldPod.DeepCopy()
+			replacement.UID = tc.uid
+			const nadKey = "namespace/nad"
+			cache.add(replacement, "switch", nadKey, tc.network, "replacement-port", nil, nil)
+			cache.remove(oldPod, nadKey, "network")
+			port, err := cache.get(replacement, nadKey)
+			if err != nil {
+				t.Fatalf("get replacement port after old pod teardown: %v", err)
+			}
+			if !port.expires.IsZero() {
+				t.Fatal("old pod teardown scheduled the replacement's port for expiration")
+			}
+			cache.remove(replacement, nadKey, tc.network)
+			port, err = cache.get(replacement, nadKey)
+			if err != nil {
+				t.Fatalf("get replacement port after its own teardown: %v", err)
+			}
+			if port.expires.IsZero() {
+				t.Fatal("replacement teardown did not schedule its own port for expiration")
+			}
+		})
+	}
+}
+
+func TestMarkPodForReconcilePreservesScopedPortState(t *testing.T) {
+	stopChan := make(chan struct{})
+	t.Cleanup(func() { close(stopChan) })
+	cache := NewPortCache(stopChan)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "namespace", Name: "pod", UID: "current"}}
+	otherPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "namespace", Name: "other-pod"}}
+	entries := []struct {
+		pod     *corev1.Pod
+		nad     string
+		network string
+		pending bool
+	}{
+		{pod, "namespace/target-nad", "target-network", true},
+		{pod, "namespace/second-target-nad", "target-network", true},
+		{pod, "namespace/other-nad", "other-network", false},
+		{otherPod, "namespace/target-nad", "target-network", false},
+	}
+	for _, entry := range entries {
+		cache.add(entry.pod, "switch", entry.nad, entry.network, "port-uuid", nil, nil)
+	}
+	snapshot, err := cache.getAll(pod)
+	if err != nil {
+		t.Fatalf("snapshot pod ports before invalidation: %v", err)
+	}
+	previous := pod.DeepCopy()
+	previous.UID = "previous"
+	cache.markPodForReconcile(previous, "target-network")
+	for _, entry := range entries {
+		port, err := cache.get(entry.pod, entry.nad)
+		if err != nil || port.needsReconcile {
+			t.Fatalf("stale replay changed pod %s NAD %s: port=%v err=%v", entry.pod.Name, entry.nad, port, err)
+		}
+	}
+	cache.markPodForReconcile(pod, "target-network")
+	for _, entry := range entries {
+		info, err := cache.get(entry.pod, entry.nad)
+		if err != nil {
+			t.Fatalf("read pod %s NAD %s after marking for retry: %v", entry.pod.Name, entry.nad, err)
+		}
+		if info.needsReconcile != entry.pending || info.uuid != "port-uuid" {
+			t.Fatalf("unexpected retry state for pod %s NAD %s: %+v", entry.pod.Name, entry.nad, info)
+		}
+		if entry.pod == pod && snapshot[entry.nad].needsReconcile {
+			t.Fatal("marking a port changed the previously captured applied-state snapshot")
+		}
+		cache.add(entry.pod, "switch", entry.nad, entry.network, "port-uuid", nil, nil)
+		info, err = cache.get(entry.pod, entry.nad)
+		if err != nil {
+			t.Fatalf("read pod %s NAD %s after setup: %v", entry.pod.Name, entry.nad, err)
+		}
+		if info.needsReconcile {
+			t.Fatal("successful port setup did not clear pending retry state")
+		}
+	}
+}
+
+func TestRemoveAllForNetworkPreservesOtherNetworks(t *testing.T) {
+	stopChan := make(chan struct{})
+	t.Cleanup(func() { close(stopChan) })
+	cache := NewPortCache(stopChan)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "namespace", Name: "pod"}}
+	targetOnlyPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "namespace", Name: "target-only-pod"}}
+	otherOnlyPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "namespace", Name: "other-only-pod"}}
+	const targetNetwork = "target-network"
+	entries := []struct {
+		pod     *corev1.Pod
+		nad     string
+		network string
+	}{
+		{pod, "namespace/target-nad", targetNetwork},
+		{pod, "namespace/second-target-nad", targetNetwork},
+		{pod, "namespace/other-nad", "other-network"},
+		{targetOnlyPod, "namespace/target-nad", targetNetwork},
+		{otherOnlyPod, "namespace/other-nad", "other-network"},
+	}
+	for _, entry := range entries {
+		cache.add(entry.pod, "switch", entry.nad, entry.network, entry.nad, nil, nil)
+	}
+
+	cache.removeAllForNetwork(targetNetwork)
+
+	for _, entry := range entries {
+		info, err := cache.get(entry.pod, entry.nad)
+		if entry.network == targetNetwork {
+			if err == nil {
+				t.Errorf("cleanup retained target-network port for pod %s NAD %s", entry.pod.Name, entry.nad)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("cleanup removed another network's port for pod %s NAD %s: %v", entry.pod.Name, entry.nad, err)
+		}
+		if info.uuid != entry.nad || info.appliedNetworkName != entry.network {
+			t.Errorf("cleanup changed another network's port: %+v", info)
+		}
+	}
+	if _, err := cache.getAll(targetOnlyPod); err == nil {
+		t.Error("cleanup retained an empty pod cache entry")
 	}
 }

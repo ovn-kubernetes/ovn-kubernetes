@@ -627,7 +627,7 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 				// applied LSP is gone. Keep both ports protected while retrying.
 				shrunkPod := pod.DeepCopy()
 				shrunkPod.Annotations[nettypes.NetworkAttachmentAnnot] = nadNamespacedName
-				udnController.logicalPortCache.remove(shrunkPod, nadNamespacedName)
+				udnController.logicalPortCache.remove(shrunkPod, nadNamespacedName, udnController.GetNetworkName())
 				err = udnController.reconcileNetworkPolicyPortGroups(shrunkPod)
 				gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("scheduled for removal")), "policy reconciliation must retry while the selected attachment is pending cache removal")
 				expectMembership(appliedMembership)
@@ -649,8 +649,8 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 				pod, err = fakeOvn.fakeClient.KubeClient.CoreV1().Pods(namespace1.Name).Update(context.TODO(), pod, metav1.UpdateOptions{})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "remove the pod network-selection annotation")
 
-				udnController.logicalPortCache.remove(pod, nadNamespacedName)
-				udnController.logicalPortCache.remove(pod, alternateNADKey)
+				udnController.logicalPortCache.remove(pod, nadNamespacedName, udnController.GetNetworkName())
+				udnController.logicalPortCache.remove(pod, alternateNADKey, udnController.GetNetworkName())
 
 				// Forced retries must also preserve the still-connected ports,
 				// regardless of the logical port cache's expiration state.
