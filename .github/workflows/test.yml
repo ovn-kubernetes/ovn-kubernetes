@@ -646,6 +646,7 @@ jobs:
           WHAT="Serial $CDN_SKEW_TESTS"
 
     - name: Upload E2E monitor diagnostics
+      id: monitor_diagnostics
       if: always()
       continue-on-error: true
       uses: actions/upload-artifact@v7
@@ -655,6 +656,32 @@ jobs:
           test/_artifacts/junit/*/monitors/monitor.log
           test/_artifacts/junit/*/monitors/intervals.json
         if-no-files-found: ignore
+
+    - name: Summarize E2E monitors
+      if: always() && steps.start_nodes_first.outcome != 'skipped'
+      continue-on-error: true
+      env:
+        DIAGNOSTICS_URL: ${{ steps.monitor_diagnostics.outputs.artifact-url }}
+        SECOND_STAGE: ${{ steps.start_control_plane_last.outcome }}
+      run: |
+        {
+          echo "## E2E monitors — $OVN_GATEWAY_MODE gateway"
+          for stage in nodes-first control-plane-last; do
+            echo
+            echo "### $stage"
+            echo
+            if [[ "$stage" == control-plane-last && "$SECOND_STAGE" == skipped ]]; then
+              echo "Monitoring did not start."
+              continue
+            fi
+            "$MONITOR_BIN" summary --report-dir "test/_artifacts/junit/$stage/monitors" ||
+              echo "Monitor report unavailable. Check the monitor logs."
+          done
+          if [[ -n "$DIAGNOSTICS_URL" ]]; then
+            echo
+            echo "[Download monitor logs and full timelines]($DIAGNOSTICS_URL)"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
 
     - name: Upload E2E JUnit reports
       if: always()

@@ -28,7 +28,7 @@ func main() {
 	}
 }
 
-const usage = "Usage: e2e-monitor list [flags] | start --kubeconfig path [flags] | stop [--report-dir dir]"
+const usage = "Usage: e2e-monitor list [flags] | start --kubeconfig path [flags] | stop [--report-dir dir] | summary [--report-dir dir]"
 
 // start launches this private command with an inherited readiness pipe.
 const collectCommand = "collect"
@@ -51,8 +51,11 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if action == "stop" {
+	switch action {
+	case "stop":
 		return stop(opts.reportDir)
+	case "summary":
+		return printSummary(opts.reportDir)
 	}
 
 	selected := selectMonitors(opts.name, opts.label)
@@ -95,8 +98,8 @@ func parseFlags(action string, args []string) (options, error) {
 		if action != "list" {
 			flags.StringVar(&opts.kubeconfig, "kubeconfig", "", "Required `path` to the cluster kubeconfig")
 		}
-	case "stop":
-		// The report directory identifies the running collector.
+	case "stop", "summary":
+		// These commands only need the report directory.
 	default:
 		return opts, fmt.Errorf("unknown command %q\n%s", action, usage)
 	}

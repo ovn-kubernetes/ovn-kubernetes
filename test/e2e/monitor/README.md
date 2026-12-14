@@ -43,6 +43,17 @@ The outcome of the operation being monitored does not affect its verdict.
 - `intervals.json` contains timestamped intervals grouped by monitor and invariant.
 - `junit_monitor.xml` contains one case per evaluated invariant.
 
+The GitHub Actions job summary shows the run times, invariant counts and
+up to 20 failures or gaps per stage. It links to the full timelines and
+monitor logs. You can render the same Markdown locally from `intervals.json`.
+
+```sh
+/tmp/e2e-monitor summary --report-dir /tmp/monitor-reports
+```
+
+The summary command requires no cluster access. Its exit status indicates
+whether it could read and render the report. Use `stop` for the test verdict.
+
 A check fails if any recorded interval is unmet or unknown, or if there are
 no intervals. If a signal interrupts the collector or a monitor lifecycle
 error occurs, JUnit records a run error, preserves failures and marks
