@@ -89,8 +89,20 @@ func (na *NodeAllocator) Init(ctx context.Context) error {
 
 	clusterSubnets := na.netInfo.Subnets()
 
+	// For L2 BGP block networks, subnets are stored with HostSubnetLength=0 (flat L2 semantics).
+	// Use the per-family BGP block lengths as the host subnet length for the allocator instead.
+	ipv4BlockLen, ipv6BlockLen := na.netInfo.L2BGPNodeBlockLengths()
+
 	for _, clusterSubnet := range clusterSubnets {
-		if err := na.clusterSubnetAllocator.AddNetworkRange(clusterSubnet.CIDR, clusterSubnet.HostSubnetLength); err != nil {
+		hostSubnetLen := clusterSubnet.HostSubnetLength
+		if hostSubnetLen == 0 {
+			if utilnet.IsIPv4CIDR(clusterSubnet.CIDR) {
+				hostSubnetLen = ipv4BlockLen
+			} else {
+				hostSubnetLen = ipv6BlockLen
+			}
+		}
+		if err := na.clusterSubnetAllocator.AddNetworkRange(clusterSubnet.CIDR, hostSubnetLen); err != nil {
 			return err
 		}
 		klog.V(5).Infof("Added network range %s to cluster subnet allocator", clusterSubnet.CIDR)
@@ -143,12 +155,22 @@ func (na *NodeAllocator) AddSubnets(subnets []config.CIDRNetworkEntry) error {
 		return nil
 	}
 
+	ipv4BlockLen, ipv6BlockLen := na.netInfo.L2BGPNodeBlockLengths()
+
 	for _, subnet := range subnets {
-		if err := na.clusterSubnetAllocator.AddNetworkRange(subnet.CIDR, subnet.HostSubnetLength); err != nil {
-			return fmt.Errorf("failed to add network range %s/%d: %w", subnet.CIDR.String(), subnet.HostSubnetLength, err)
+		hostSubnetLen := subnet.HostSubnetLength
+		if hostSubnetLen == 0 {
+			if utilnet.IsIPv4CIDR(subnet.CIDR) {
+				hostSubnetLen = ipv4BlockLen
+			} else {
+				hostSubnetLen = ipv6BlockLen
+			}
+		}
+		if err := na.clusterSubnetAllocator.AddNetworkRange(subnet.CIDR, hostSubnetLen); err != nil {
+			return fmt.Errorf("failed to add network range %s/%d: %w", subnet.CIDR.String(), hostSubnetLen, err)
 		}
 		klog.V(5).Infof("Added new network range %s/%d to cluster subnet allocator for network %s",
-			subnet.CIDR.String(), subnet.HostSubnetLength, na.netInfo.GetNetworkName())
+			subnet.CIDR.String(), hostSubnetLen, na.netInfo.GetNetworkName())
 	}
 	na.recordSubnetCount()
 
@@ -763,7 +785,12 @@ func (na *NodeAllocator) allocateNodeSubnets(allocator SubnetAllocator, nodeName
 
 func (na *NodeAllocator) hasNodeSubnetAllocation() bool {
 	// we only allocate subnets for L3 user-defined network or default network
-	return na.netInfo.TopologyType() == types.Layer3Topology || !na.netInfo.IsUserDefinedNetwork()
+	if na.netInfo.TopologyType() == types.Layer3Topology || !na.netInfo.IsUserDefinedNetwork() {
+		return true
+	}
+	// For L2 UDNs, enable per-node block allocation when BGP node blocks are configured.
+	ipv4Len, ipv6Len := na.netInfo.L2BGPNodeBlockLengths()
+	return ipv4Len > 0 || ipv6Len > 0
 }
 
 func (na *NodeAllocator) HasNodeSubnetAllocation() bool {
