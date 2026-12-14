@@ -149,6 +149,13 @@ func (oc *DefaultNetworkController) ReconcilePod(ctx context.Context, oldPod, ne
 		oc.logicalPortCache.remove(newPod, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName)
 		return nil, nil
 	}
+	// EgressIP may have seen the pod before its local port and IPs were ready.
+	if addPort && oc.eIPC != nil {
+		if err := oc.eIPC.addEgressIPPodRetry(newPod, "pod logical port reconcile"); err != nil {
+			klog.Warningf("Failed to enqueue EgressIP retry for pod %s/%s after logical port reconcile: %v",
+				newPod.Namespace, newPod.Name, err)
+		}
+	}
 	return oc.GetPodState(newPod), nil
 }
 

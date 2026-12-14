@@ -919,6 +919,19 @@ func (e *EgressIPController) addPodEgressIPAssignmentsWithLock(ni util.NetInfo, 
 	return e.addPodEgressIPAssignments(ni, name, statusAssignments, mark, pod)
 }
 
+// withAssignmentNodeLocks serializes assignment changes with both node
+// controllers. Acquire distinct node keys in the same order on add and delete.
+func (e *EgressIPController) withAssignmentNodeLocks(podNode, egressNode string, fn func() error) error {
+	first, second := min(podNode, egressNode), max(podNode, egressNode)
+	e.nodeState.LockKey(first)
+	defer e.nodeState.UnlockKey(first)
+	if first != second {
+		e.nodeState.LockKey(second)
+		defer e.nodeState.UnlockKey(second)
+	}
+	return fn()
+}
+
 // addPodEgressIPAssignments tracks the setup made for each egress IP matching
 // pod w.r.t to each status. This is mainly done to avoid a lot of duplicated
 // work on ovnkube-controller restarts when all egress IP handlers will most likely
@@ -954,6 +967,8 @@ func (e *EgressIPController) addPodEgressIPAssignments(ni util.NetInfo, name str
 		podIPs = append(podIPs, ipNet.IP)
 	}
 	podState, exists := e.podAssignment.Load(podKey)
+	var pendingSNATRestoreErr error
+	podIPsChanged := false
 	if !exists {
 		remainingAssignments = statusAssignments
 		podState = &podAssignmentState{
@@ -964,14 +979,16 @@ func (e *EgressIPController) addPodEgressIPAssignments(ni util.NetInfo, name str
 			network:              ni,
 		}
 	} else if podState.egressIPName == name || podState.egressIPName == "" {
-		podIPsChanged := !util.IsIPsEqual(podState.podIPs, podIPs)
+		pendingSNATRestoreErr = e.restorePendingReprogrammedPodSNATs(ni, pod, podState)
+		podIPsChanged = !util.IsIPsEqual(podState.podIPs, podIPs)
 		// We do the setup only if this egressIP object is the one serving this pod OR
 		// podState.egressIPName can be empty if no re-routes were found in
 		// syncPodAssignmentCache for the existing pod, we will treat this case as a new add
 		for _, status := range statusAssignments {
 			// Add the status if it's not already in the cache, or if it exists but is in pending state
 			// (meaning it was populated during EIP sync and needs to be processed for the pod).
-			if value, exists := podState.egressStatuses.statusMap[status]; !exists || value == egressStatusStatePending {
+			if value, exists := podState.egressStatuses.statusMap[status]; !exists ||
+				value == egressStatusStatePending || value == egressStatusStatePendingReprogramSNATRestore {
 				remainingAssignments = append(remainingAssignments, status)
 			} else if podIPsChanged {
 				// A pod can be re-created with the same name but a different IP.
@@ -1005,79 +1022,63 @@ func (e *EgressIPController) addPodEgressIPAssignments(ni util.NetInfo, name str
 	}
 	for _, staleStatus := range staleAssignments {
 		klog.V(2).Infof("Deleting stale pod egress IP status: %v for EgressIP: %s and pod: %s/%s/%v", staleStatus, name, pod.Namespace, pod.Name, podIPNets)
-		// When deleting stale status during assignment, assignStandby=true is passed, but standby promotion
-		// will never occur because standbyEgressIPNames is empty (or doesn't contain this EgressIP) at this point:
-		// - If podState is new, standbyEgressIPNames is initialized empty
-		// - If this EIP is already active, it was removed from standbyEgressIPNames
-		// - If another EIP is active, we return early and never reach this code
-		// Additionally, even if statusMap becomes temporarily empty, new statuses are added immediately after.
-		err = e.deletePodEgressIPAssignments(ni, name, []egressipv1.EgressIPStatusItem{staleStatus}, pod, true)
+		// This EgressIP still serves the pod. Finish moving its assignment
+		// before considering any standby EgressIP.
+		err = e.deletePodEgressIPAssignments(ni, name, []egressipv1.EgressIPStatusItem{staleStatus}, pod, false)
 		if err != nil {
-			klog.Warningf("Failed to delete stale EgressIP status %s/%v for pod %s: %v", name, staleStatus, podKey, err)
+			return utilerrors.Join(fmt.Errorf("failed to delete stale EgressIP status %s/%v for pod %s: %w",
+				name, staleStatus, podKey, err), pendingSNATRestoreErr)
 		}
-		delete(podState.egressStatuses.statusMap, staleStatus)
 	}
 	if len(reprogramAssignments) > 0 {
 		klog.V(2).Infof("Pod %s IPs changed, forcing egress IP status reprogram for statuses: %+v", podKey, reprogramAssignments)
-		if err := e.deletePodEgressIPAssignments(ni, name, reprogramAssignments, pod, false); err != nil {
-			return fmt.Errorf("failed to force reprogram of pod %s statuses %v for egress IP %s: %w",
-				podKey, reprogramAssignments, name, err)
-		}
 		for _, status := range reprogramAssignments {
-			delete(podState.egressStatuses.statusMap, status)
+			if err := e.deletePodEgressIPAssignmentsWithOptions(ni, name, []egressipv1.EgressIPStatusItem{status}, pod, false, false); err != nil {
+				reprogramErr := fmt.Errorf("failed to force reprogram of pod %s status %v for egress IP %s: %w",
+					podKey, status, name, err)
+				e.podAssignment.Store(podKey, podState)
+				return utilerrors.Join(reprogramErr, e.restorePendingReprogrammedPodSNATs(ni, pod, podState))
+			}
 		}
 		remainingAssignments = append(remainingAssignments, reprogramAssignments...)
+	}
+	// Compensation entries keep statusMap nonempty after the last old NAT is
+	// deleted. Retire the old addresses explicitly, and keep podIPs unchanged
+	// on failure so the retry still knows which addresses need removal.
+	if podIPsChanged && e.isPodScheduledOnLocalNode(pod) {
+		if err := e.deletePodIPsFromAddressSet(ni.GetNetworkName(), e.controllerName, podState.podIPs...); err != nil {
+			return utilerrors.Join(fmt.Errorf("failed to remove previous addresses for pod %s during EgressIP reprogram: %w", podKey, err),
+				e.restorePendingReprogrammedPodSNATs(ni, pod, podState))
+		}
 	}
 	podState.podIPs = podIPs
 	// We store podState into podAssignment cache at this place for two reasons.
 	// 1. When podAssignmentState is newly created.
 	// 2. deletePodEgressIPAssignments might clean the podAssignment cache, make sure we add it back.
 	e.podAssignment.Store(podKey, podState)
-	// We need to proceed with add only under two conditions
-	// 1) egressNode present in at least one status is managed by this controller
-	// (NOTE: The relation between egressIPName and nodeName is 1:1 i.e in the same object the given node will be present only in one status)
-	// 2) the pod being added is scheduled on this controller's node
-	proceed := false
-	for _, status := range statusAssignments {
-		e.nodeState.LockKey(status.Node)
-		isLocalEgressNode, loadedEgressNode := e.getNodeLocality(status.Node)
-		if loadedEgressNode && isLocalEgressNode {
-			proceed = true
-			e.nodeState.UnlockKey(status.Node)
-			break
-		}
-		e.nodeState.UnlockKey(status.Node)
-	}
-	if !proceed && !e.isPodScheduledOnLocalNode(pod) {
-		return nil // nothing to do if none of the status nodes are local to this controller and the pod is also remote
-	}
 	for _, status := range remainingAssignments {
-		klog.V(2).Infof("Adding pod egress IP status: %v for EgressIP: %s and pod: %s/%s/%v", status, name, pod.Namespace, pod.Name, podIPNets)
-		nodesToLock := []string{status.Node, pod.Spec.NodeName}
-		// Sort nodes lexicographically to ensure node locks are acquired in
-		// same order, preventing deadlock situations.
-		sort.Strings(nodesToLock)
-		err = e.nodeState.DoWithLock(nodesToLock[0], func(_ string) error {
-			if status.Node == pod.Spec.NodeName {
-				// we are safe, no need to grab lock again
-				if err := e.addPodEgressIPAssignment(ni, name, status, mark, pod, podIPNets); err != nil {
-					return fmt.Errorf("unable to create egressip configuration for pod %s/%s/%v, err: %w", pod.Namespace, pod.Name, podIPNets, err)
-				}
-				podState.egressStatuses.statusMap[status] = ""
+		err := e.withAssignmentNodeLocks(pod.Spec.NodeName, status.Node, func() error {
+			localEgress, observed := e.getNodeLocality(status.Node)
+			if !observed {
+				return fmt.Errorf("EgressIP assignment %v for pod %s awaits node reconciliation", status, podKey)
+			}
+			if !localEgress && !e.isPodScheduledOnLocalNode(pod) {
+				// Neither end of this assignment needs programming on this node.
 				return nil
 			}
-			return e.nodeState.DoWithLock(nodesToLock[1], func(_ string) error {
-				// we need to grab lock again for pod's node
-				if err := e.addPodEgressIPAssignment(ni, name, status, mark, pod, podIPNets); err != nil {
-					return fmt.Errorf("unable to create egressip configuration for pod %s/%s/%v, err: %w", pod.Namespace, pod.Name, podIPNets, err)
-				}
-				podState.egressStatuses.statusMap[status] = ""
-				return nil
-			})
+			return e.addPodEgressIPAssignment(ni, name, status, mark, pod, podIPNets)
 		})
 		if err != nil {
-			return err
+			return utilerrors.Join(fmt.Errorf("failed to add EgressIP assignment %v for pod %s: %w", status, podKey, err),
+				e.restorePendingReprogrammedPodSNATs(ni, pod, podState))
 		}
+		podState.egressStatuses.statusMap[status] = ""
+	}
+	if podState.hasPendingReprogramSNATRestores() {
+		if pendingSNATRestoreErr != nil {
+			return pendingSNATRestoreErr
+		}
+		return fmt.Errorf("pod %s still has pending default-SNAT compensation after egress IP reprogram", podKey)
 	}
 	if e.isPodScheduledOnLocalNode(pod) {
 		if err := e.addPodIPsToAddressSet(ni.GetNetworkName(), e.controllerName, podIPs...); err != nil {
@@ -1085,6 +1086,38 @@ func (e *EgressIPController) addPodEgressIPAssignments(ni util.NetInfo, name str
 		}
 	}
 	return nil
+}
+
+// restorePendingReprogrammedPodSNATs restores default SNAT when replacing
+// an EgressIP assignment fails. Keep each failed restore pending for retry.
+func (e *EgressIPController) restorePendingReprogrammedPodSNATs(ni util.NetInfo, pod *corev1.Pod, podState *podAssignmentState) error {
+	if podState == nil || !podState.hasPendingReprogramSNATRestores() {
+		return nil
+	}
+	if !ni.IsDefault() {
+		podState.clearPendingReprogramSNATRestores()
+		e.podAssignment.Store(getPodKey(pod), podState)
+		return nil
+	}
+
+	// Store before attempting compensation because the preceding delete may
+	// have removed the last ordinary status (and the whole cache entry).
+	e.podAssignment.Store(getPodKey(pod), podState)
+	return e.nodeState.DoWithLock(pod.Spec.NodeName, func(_ string) error {
+		if _, observed := e.getNodeLocality(pod.Spec.NodeName); !observed {
+			return fmt.Errorf("default-SNAT compensation for pod %s awaits node reconciliation", getPodKey(pod))
+		}
+		var errs []error
+		for _, status := range podState.pendingReprogramSNATRestores() {
+			if err := e.addExternalGWPodSNAT(ni, pod.Namespace, pod.Name, status); err != nil {
+				errs = append(errs, fmt.Errorf("failed to restore external GW pod SNAT for pod %s after egress IP status %v reprogram: %w",
+					getPodKey(pod), status, err))
+				continue
+			}
+			podState.egressStatuses.statusMap[status] = egressStatusStatePending
+		}
+		return utilerrors.Join(errs...)
+	})
 }
 
 // deleteEgressIPAssignments performs a full egress IP setup deletion on a per
@@ -1235,6 +1268,12 @@ func (e *EgressIPController) deletePodEgressIPAssignmentsUsingCache(name string,
 // If assignStandby is true, any standby EgressIP for the pod will be promoted to active.
 func (e *EgressIPController) deletePodEgressIPAssignments(ni util.NetInfo, name string, statusesToRemove []egressipv1.EgressIPStatusItem, pod *corev1.Pod,
 	assignStandby bool) error {
+	return e.deletePodEgressIPAssignmentsWithOptions(ni, name, statusesToRemove, pod, assignStandby, true)
+}
+
+// deletePodEgressIPAssignmentsWithOptions *must* be called with podAssignment lock on pod.
+func (e *EgressIPController) deletePodEgressIPAssignmentsWithOptions(ni util.NetInfo, name string, statusesToRemove []egressipv1.EgressIPStatusItem, pod *corev1.Pod,
+	assignStandby, restoreExternalGWPodSNAT bool) error {
 	podKey := getPodKey(pod)
 	podStatus, exists := e.podAssignment.Load(podKey)
 	if !exists {
@@ -1249,29 +1288,17 @@ func (e *EgressIPController) deletePodEgressIPAssignments(ni util.NetInfo, name 
 				continue
 			}
 			klog.V(2).Infof("Deleting pod egress IP status: %v for EgressIP: %s and pod: %s/%s", statusToRemove, name, pod.Name, pod.Namespace)
-			nodesToLock := []string{statusToRemove.Node, pod.Spec.NodeName}
-			// Sort nodes lexicographically to ensure node locks are acquired in
-			// same order, preventing deadlock situations.
-			sort.Strings(nodesToLock)
-			err := e.nodeState.DoWithLock(nodesToLock[0], func(_ string) error {
-				if statusToRemove.Node == pod.Spec.NodeName {
-					// we are safe, no need to grab lock again
-					if err := e.deletePodEgressIPAssignment(ni, name, statusToRemove, pod); err != nil {
-						return err
-					}
-					podStatus.egressStatuses.delete(statusToRemove)
-					return nil
-				}
-				return e.nodeState.DoWithLock(nodesToLock[1], func(_ string) error {
-					if err := e.deletePodEgressIPAssignment(ni, name, statusToRemove, pod); err != nil {
-						return err
-					}
-					podStatus.egressStatuses.delete(statusToRemove)
-					return nil
-				})
+			err := e.withAssignmentNodeLocks(pod.Spec.NodeName, statusToRemove.Node, func() error {
+				return e.deletePodEgressIPAssignment(ni, name, statusToRemove, pod, restoreExternalGWPodSNAT)
 			})
 			if err != nil {
 				return err
+			}
+			// Record the committed deletion before address-set cleanup can fail.
+			if restoreExternalGWPodSNAT {
+				podStatus.egressStatuses.delete(statusToRemove)
+			} else {
+				podStatus.egressStatuses.statusMap[statusToRemove] = egressStatusStatePendingReprogramSNATRestore
 			}
 		}
 	}
@@ -2667,7 +2694,10 @@ func InitClusterEgressPolicies(nbClient libovsdbclient.Client, addressSetFactory
 
 // egressStatusStatePending marks entries populated during EIP sync and
 // indicates they must be reconciled again for the pod.
-const egressStatusStatePending = "pending"
+const (
+	egressStatusStatePending                     = "pending"
+	egressStatusStatePendingReprogramSNATRestore = "pending-reprogram-snat-restore"
+)
 
 type statusMap map[egressipv1.EgressIPStatusItem]string
 
@@ -2675,9 +2705,43 @@ type egressStatuses struct {
 	// statusMap tracks per EIP status assignment for a pod.
 	// Key: egressipv1.EgressIPStatusItem {EgressIP, Node}
 	// Values:
-	//   ""                      -> applied/reconciled
-	//   egressStatusStatePending -> populated during EIP sync, pending reconcile.
+	//   ""                                             -> applied/reconciled
+	//   egressStatusStatePending                        -> pending assignment reconcile
+	//   egressStatusStatePendingReprogramSNATRestore    -> assignment deleted and default-SNAT compensation pending
 	statusMap
+}
+
+func (e egressStatuses) pendingReprogramSNATRestores() []egressipv1.EgressIPStatusItem {
+	pending := make([]egressipv1.EgressIPStatusItem, 0)
+	for status, state := range e.statusMap {
+		if state == egressStatusStatePendingReprogramSNATRestore {
+			pending = append(pending, status)
+		}
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		if pending[i].Node == pending[j].Node {
+			return pending[i].EgressIP < pending[j].EgressIP
+		}
+		return pending[i].Node < pending[j].Node
+	})
+	return pending
+}
+
+func (e egressStatuses) hasPendingReprogramSNATRestores() bool {
+	for _, state := range e.statusMap {
+		if state == egressStatusStatePendingReprogramSNATRestore {
+			return true
+		}
+	}
+	return false
+}
+
+func (e egressStatuses) clearPendingReprogramSNATRestores() {
+	for status, state := range e.statusMap {
+		if state == egressStatusStatePendingReprogramSNATRestore {
+			e.statusMap[status] = egressStatusStatePending
+		}
+	}
 }
 
 func (e egressStatuses) contains(potentialStatus egressipv1.EgressIPStatusItem) bool {
@@ -2836,6 +2900,12 @@ func (e *EgressIPController) addPodEgressIPAssignment(ni util.NetInfo, egressIPN
 		return fmt.Errorf("failed to get node %s egress IP config: %w", eNode.Name, err)
 	}
 	isOVNNetwork := util.IsOVNNetwork(parsedNodeEIPConfig, eIPIP)
+	// The local gateway can still SNAT a remote pod after its node is
+	// deleted. Reroute policies need the pod node's locality before we
+	// can mark the assignment applied.
+	if !loadedPodNode && !(isLocalEgressNode && ni.IsDefault() && isOVNNetwork && !e.isPodScheduledOnLocalNode(pod)) {
+		return fmt.Errorf("EgressIP assignment %v for pod %s awaits node reconciliation", status, getPodKey(pod))
+	}
 	nextHopIP, err := e.getNextHop(ni, status.Node, status.EgressIP, egressIPName, isLocalEgressNode, isOVNNetwork)
 	if err != nil {
 		return fmt.Errorf("failed to determine next hop for pod %s/%s when configuring egress IP %s"+
@@ -2912,7 +2982,7 @@ func (e *EgressIPController) addPodEgressIPAssignment(ni util.NetInfo, egressIPN
 // deletePodEgressIPAssignment deletes the OVN programmed egress IP
 // configuration mentioned for addPodEgressIPAssignment.
 // This function should be called with lock on nodeState cache key status.Node and pod.Spec.NodeName
-func (e *EgressIPController) deletePodEgressIPAssignment(ni util.NetInfo, egressIPName string, status egressipv1.EgressIPStatusItem, pod *corev1.Pod) (err error) {
+func (e *EgressIPController) deletePodEgressIPAssignment(ni util.NetInfo, egressIPName string, status egressipv1.EgressIPStatusItem, pod *corev1.Pod, restoreExternalGWPodSNAT bool) (err error) {
 	if config.Metrics.EnableScaleMetrics {
 		start := time.Now()
 		defer func() {
@@ -2924,6 +2994,11 @@ func (e *EgressIPController) deletePodEgressIPAssignment(ni util.NetInfo, egress
 		}()
 	}
 	isLocalEgressNode, loadedEgressNode := e.getNodeLocality(status.Node)
+	if !restoreExternalGWPodSNAT && !loadedEgressNode {
+		// Reprogramming must retain the old IP snapshot until this node's
+		// ownership is known; otherwise its old NAT may survive the delete.
+		return fmt.Errorf("EgressIP assignment %v for pod %s awaits node reconciliation", status, getPodKey(pod))
+	}
 	isLocalPod, loadedPodNode := e.getNodeLocality(pod.Spec.NodeName)
 	var nextHopIP string
 	var isOVNNetwork bool
@@ -2950,7 +3025,7 @@ func (e *EgressIPController) deletePodEgressIPAssignment(ni util.NetInfo, egress
 	routerName := ni.GetNetworkScopedClusterRouterName()
 	var ops []ovsdb.Operation
 	// For CDN only, add SNATs to support external GW feature
-	if ni.IsDefault() && (!loadedPodNode || isLocalPod) {
+	if restoreExternalGWPodSNAT && ni.IsDefault() && (!loadedPodNode || isLocalPod) {
 		ops, err = e.addExternalGWPodSNATOps(ni, nil, pod.Namespace, pod.Name, status)
 		if err != nil {
 			return err
@@ -3055,6 +3130,10 @@ func (e *EgressIPController) addExternalGWPodSNATOps(ni util.NetInfo, ops []ovsd
 			if err != nil {
 				return nil, err
 			}
+			// A status removes the default SNAT only for its own IP family;
+			// compensation must not reintroduce a default SNAT for another
+			// family whose EgressIP assignment was re-added successfully.
+			podIPs = util.MatchAllIPNetFamily(utilnet.IsIPv6String(status.EgressIP), podIPs)
 
 			isNetworkAdvertised := util.IsPodNetworkAdvertisedAtNode(ni, pod.Spec.NodeName)
 			var clusterNodeIPsAddrSetDbIDs *libovsdbops.DbObjectIDs
