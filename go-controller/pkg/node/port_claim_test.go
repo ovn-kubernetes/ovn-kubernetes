@@ -340,7 +340,7 @@ var _ = Describe("Node Operations", func() {
 					false, false,
 				)
 
-				err := pcw.AddService(service)
+				err := pcw.AddService(context.Background(), service)
 				Expect(err).To(MatchError("error claiming port for service: namespace1/service1: address already in use"),
 					"AddService should return the failed port claim")
 				Expect(fakePort.tPortOpenCount).To(Equal(1), "the remaining port should still be claimed")
