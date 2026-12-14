@@ -396,6 +396,32 @@ jobs:
         gateway-mode: [local, shared]
     env:
       JOB_NAME: "Upgrade-Tests-${{ matrix.gateway-mode }}-dualstack"
+      # Limit the focus to features affected by version skew to keep each
+      # stage around 40 minutes.
+      CDN_SKEW_TESTS: "\
+        Should validate the egress IP functionality against remote hosts|\
+        Should re-assign egress IPs when node readiness / reachability goes down/up|\
+        Should validate the egress firewall policy functionality for allowed IP|\
+        Should validate the egress firewall policy functionality for allowed CIDR and port|\
+        should provide Internet connection continuously when|\
+        Validating ingress traffic|\
+        queries to the nodePort service shall work|\
+        Creates a host-network service|\
+        session-affinity|\
+        Maintains service connectivity during rolling update|\
+        e2e network policy hairpinning validation|\
+        Network Policy: ICMP bypass"
+      # Use table names to avoid matching unrelated primary UDN contexts.
+      # Check isolation once with CUDN and overlapping CIDRs only with L2.
+      # The L3 case probes 20x20 pod pairs and takes another 4 to 8 minutes.
+      UDN_SKEW_TESTS: "\
+        Network Segmentation can perform east/west traffic between nodes|\
+        created using ClusterUserDefinedNetwork is isolated from the default network|\
+        isolates overlapping CIDRs with L2 primary UDN|\
+        Network Segmentation: services|\
+        Network Segmentation: Node Annotations|\
+        UserDefinedNetwork CRD Controller|\
+        ClusterUserDefinedNetwork CRD Controller"
       PLATFORM_IPV4_SUPPORT: "true"
       PLATFORM_IPV6_SUPPORT: "true"
       OVN_HYBRID_OVERLAY_ENABLE: "false"
@@ -533,30 +559,17 @@ jobs:
         JOB_NAME="${JOB_NAME}-nodes-first" make -C test shard-conformance \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/shard-conformance"
 
-    # Primary UDN east/west, isolation, overlapping CIDRs, services, node
-    # annotations and the UDN/CUDN controllers: the state that crosses the
-    # cluster-manager/node boundary. Table names are used instead of the
-    # "a user defined primary network" context because that string also
-    # matches the pod2Egress and services contexts. Isolation runs for one
-    # creation method only (CUDN), since the method does not change the
-    # node-side behaviour, and overlapping CIDRs runs only its L2 entry: the
-    # L3 entry probes 20x20 pod pairs with 2s connect timeouts and takes 4 to
-    # 8 minutes for the same isolation check.
     - name: Run E2E Network Segmentation after nodes-first
       run: |
         JOB_NAME="${JOB_NAME}-nodes-first-udn" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/network-segmentation" \
-          WHAT="Network Segmentation can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
+          WHAT="$UDN_SKEW_TESTS"
 
-    # Default-network features whose protocol spans cluster-manager and node:
-    # EgressIP assignment vs. node programming, egress firewall ACLs, ingress
-    # and NodePort service paths, and the control plane disruption tests.
-    # Narrowed to named tests to keep each stage around 40 minutes.
     - name: Run E2E control-plane skew suites after nodes-first
       run: |
         JOB_NAME="${JOB_NAME}-nodes-first-cp" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/control-plane-skew" \
-          WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass"
+          WHAT="$CDN_SKEW_TESTS"
 
     - name: ovn upgrade stage 2 (control-plane-last)
       run: |
@@ -572,17 +585,13 @@ jobs:
       run: |
         JOB_NAME="${JOB_NAME}-control-plane-last-udn" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/network-segmentation" \
-          WHAT="Network Segmentation can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
+          WHAT="$UDN_SKEW_TESTS"
 
-    # Default-network features whose protocol spans cluster-manager and node:
-    # EgressIP assignment vs. node programming, egress firewall ACLs, ingress
-    # and NodePort service paths, and the control plane disruption tests.
-    # Narrowed to named tests to keep each stage around 40 minutes.
     - name: Run E2E control-plane skew suites after control-plane-last
       run: |
         JOB_NAME="${JOB_NAME}-control-plane-last-cp" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/control-plane-skew" \
-          WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass"
+          WHAT="$CDN_SKEW_TESTS"
 
     - name: Upload E2E JUnit reports
       if: always()
