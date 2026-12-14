@@ -45,7 +45,7 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 		dnsServiceIPv4    = "10.127.5.3"
 		dnsServiceIPv6    = "fd7b:6b4d:7b25:d22f::3"
 		clusterCIDRIPv4   = "10.128.0.0/16"
-		clusterCIDRIPv6   = "fe00::/64"
+		clusterCIDRIPv6   = "fd10::/14"
 		subnetSuffixIPv4  = "/24"
 		subnetSuffixIPv6  = "/64"
 	)
@@ -595,7 +595,7 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 				},
 				{
 					CIDR:             parsedClusterCIDRIPv6,
-					HostSubnetLength: 24,
+					HostSubnetLength: 64,
 				},
 			}
 

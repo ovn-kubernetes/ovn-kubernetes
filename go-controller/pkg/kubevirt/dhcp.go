@@ -4,11 +4,13 @@
 package kubevirt
 
 import (
+	"errors"
 	"fmt"
 	"net"
 
 	corev1 "k8s.io/api/core/v1"
 	ktypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	utilnet "k8s.io/utils/net"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
@@ -17,6 +19,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
@@ -91,11 +94,53 @@ func EnsureDHCPOptionsForLSP(controllerName string, nbClient libovsdbclient.Clie
 	if err != nil {
 		return fmt.Errorf("failed composing DHCP options: %v", err)
 	}
-	err = libovsdbops.CreateOrUpdateDhcpOptions(nbClient, lsp, dhcpConfigs.V4, dhcpConfigs.V6)
+	return WithLiveMigrationVMLock(pod, func() error {
+		if err := libovsdbops.CreateOrUpdateDhcpOptions(nbClient, lsp, dhcpConfigs.V4, dhcpConfigs.V6); err != nil {
+			return fmt.Errorf("failed creation or updating OVN operations to add DHCP options: %v", err)
+		}
+		return nil
+	})
+}
+
+// deleteUnusedDefaultNetworkDHCPOptions preserves options referenced by live VM launchers.
+// The caller must hold the VM lock shared with DHCP setup: a replacement that
+// appears after this lookup can install its options only after cleanup finishes.
+func deleteUnusedDefaultNetworkDHCPOptions(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod, localNodeName string) error {
+	vmDescription, err := NewVMDescriptionFromPod(pod)
 	if err != nil {
-		return fmt.Errorf("failed creation or updating OVN operations to add DHCP options: %v", err)
+		return err
 	}
-	return nil
+	if vmDescription == nil {
+		return nil
+	}
+	vmPods, err := vmDescription.OwnedPods(watchFactory.PodCoreInformer().Lister())
+	if err != nil {
+		return err
+	}
+	used := sets.New[string]()
+	for _, vmPod := range vmPods {
+		if util.PodCompleted(vmPod) || vmPod.Spec.NodeName != localNodeName {
+			continue
+		}
+		port, err := libovsdbops.GetLogicalSwitchPort(nbClient, &nbdb.LogicalSwitchPort{Name: util.GetLogicalPortName(vmPod.Namespace, vmPod.Name)})
+		if errors.Is(err, libovsdbclient.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if port.Dhcpv4Options != nil {
+			used.Insert(*port.Dhcpv4Options)
+		}
+		if port.Dhcpv6Options != nil {
+			used.Insert(*port.Dhcpv6Options)
+		}
+	}
+	return libovsdbops.DeleteDHCPOptionsWithPredicate(nbClient, func(item *nbdb.DHCPOptions) bool {
+		owner := item.ExternalIDs[string(libovsdbops.OwnerControllerKey)]
+		return (owner == "" || owner == types.DefaultNetworkControllerName) &&
+			item.ExternalIDs[string(libovsdbops.ObjectNameKey)] == vmDescription.Key().String() && !used.Has(item.UUID)
+	})
 }
 
 func composeDHCPConfigs(controllerName string, vmKey ktypes.NamespacedName, podIPs []*net.IPNet, opts ...DHCPConfigsOpt) (*dhcpConfigs, error) {
@@ -183,6 +228,12 @@ func composeDHCPOptions(controllerName string, vmKey ktypes.NamespacedName, dhcp
 
 // DeleteDHCPOptions deletes OVN DHCP options owned by the VM associated with pod.
 func DeleteDHCPOptions(nbClient libovsdbclient.Client, pod *corev1.Pod) error {
+	return DeleteDHCPOptionsWithZone(nbClient, pod, "")
+}
+
+// DeleteDHCPOptionsWithZone deletes OVN DHCP options owned by the VM associated
+// with pod for the specified OVN zone. If zone is empty, all zones are deleted.
+func DeleteDHCPOptionsWithZone(nbClient libovsdbclient.Client, pod *corev1.Pod, zone string) error {
 	vmDescription, err := NewVMDescriptionFromPod(pod)
 	if err != nil {
 		return fmt.Errorf("failed discovering vm description at pod %s/%s:%w", pod.Namespace, pod.Name, err)
@@ -191,7 +242,10 @@ func DeleteDHCPOptions(nbClient libovsdbclient.Client, pod *corev1.Pod) error {
 		return nil
 	}
 	if err := libovsdbops.DeleteDHCPOptionsWithPredicate(nbClient, func(item *nbdb.DHCPOptions) bool {
-		return item.ExternalIDs[string(libovsdbops.ObjectNameKey)] == vmDescription.Key().String()
+		if item.ExternalIDs[string(libovsdbops.ObjectNameKey)] != vmDescription.Key().String() {
+			return false
+		}
+		return zone == "" || item.ExternalIDs[OvnZoneExternalIDKey] == zone
 	}); err != nil {
 		return err
 	}

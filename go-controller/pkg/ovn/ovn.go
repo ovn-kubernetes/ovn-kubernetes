@@ -201,7 +201,7 @@ func (oc *DefaultNetworkController) ensureLocalZonePod(ctx context.Context, pod 
 
 	if kubevirt.IsPodLiveMigratable(pod) {
 		v4Subnets, v6Subnets := util.GetClusterSubnetsWithHostPrefix()
-		return policyReconciled, kubevirt.EnsureDefaultNetworkForLocalMigratablePod(oc.watchFactory, oc.nbClient, oc.lsManager, pod, append(v4Subnets, v6Subnets...))
+		return policyReconciled, kubevirt.EnsureDefaultNetworkForLocalMigratablePod(oc.watchFactory, oc.nbClient, oc.lsManager, pod, nil, append(v4Subnets, v6Subnets...))
 	}
 
 	return policyReconciled, nil
@@ -213,7 +213,7 @@ func (oc *DefaultNetworkController) ensureLocalZonePod(ctx context.Context, pod 
 // It returns nil on success and error on failure; failure indicates the pod set up should be retried later.
 func (oc *DefaultNetworkController) ensureRemoteZonePod(_ context.Context, pod *corev1.Pod) error {
 	if kubevirt.IsPodLiveMigratable(pod) {
-		return kubevirt.EnsureRemoteZonePodAddressesToNodeRoute(oc.watchFactory, oc.nbClient, pod)
+		return kubevirt.EnsureRemoteZonePodAddressesToNodeRoute(oc.watchFactory, oc.nbClient, pod, oc.nodeName)
 	}
 	return nil
 }
