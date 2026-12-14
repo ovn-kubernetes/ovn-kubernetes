@@ -331,24 +331,6 @@ func (_m *InterfaceOVN) PatchPodStatusAnnotations(ctx context.Context, oldPod *a
 	return r0
 }
 
-// SetAnnotationsOnNamespace provides a mock function with given fields: ctx, namespaceName, annotations
-func (_m *InterfaceOVN) SetAnnotationsOnNamespace(ctx context.Context, namespaceName string, annotations map[string]interface{}) error {
-	ret := _m.Called(ctx, namespaceName, annotations)
-
-	if len(ret) == 0 {
-		panic("no return value specified for SetAnnotationsOnNamespace")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, string, map[string]interface{}) error); ok {
-		r0 = rf(ctx, namespaceName, annotations)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
 // SetAnnotationsOnNode provides a mock function with given fields: ctx, nodeName, annotations
 func (_m *InterfaceOVN) SetAnnotationsOnNode(ctx context.Context, nodeName string, annotations map[string]interface{}) error {
 	ret := _m.Called(ctx, nodeName, annotations)
