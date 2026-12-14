@@ -4,6 +4,7 @@
 package managementport
 
 import (
+	"context"
 	"net"
 	"time"
 
@@ -34,9 +35,9 @@ type Controller interface {
 // representor), the latter being generally when a management port as a whole is
 // implemented with more than one device.
 type managementPort interface {
-	create() error
+	create(context.Context) error
 	reconcilePeriod() time.Duration
-	doReconcile() error
+	doReconcile(context.Context) error
 }
 
 // GetAddresses, bot IPv4 and IPv6, of the management port
@@ -45,18 +46,19 @@ func (c *managementPortController) GetAddresses() []*net.IPNet {
 }
 
 func (c *managementPortController) Start(stopChan <-chan struct{}) error {
-	return c.start(stopChan)
+	ctx := context.Background()
+	return c.start(ctx, stopChan)
 }
 
 func (c *managementPortController) Reconcile() {
 	c.reconcile()
 }
 
-func start(mp managementPort, stopChan <-chan struct{}) (func(), error) {
+func start(ctx context.Context, mp managementPort, stopChan <-chan struct{}) (func(), error) {
 	if mp == nil {
 		return func() {}, nil
 	}
-	err := mp.create()
+	err := mp.create(ctx)
 	if err != nil {
 		return func() {}, err
 	}
@@ -72,6 +74,7 @@ func start(mp managementPort, stopChan <-chan struct{}) (func(), error) {
 			case <-timer.C:
 				reconcile()
 			case <-reconcileCh:
+				reconcileCtx := context.Background()
 				err := retry.OnError(
 					wait.Backoff{
 						Duration: 10 * time.Millisecond,
@@ -87,7 +90,7 @@ func start(mp managementPort, stopChan <-chan struct{}) (func(), error) {
 							return true
 						}
 					},
-					mp.doReconcile,
+					func() error { return mp.doReconcile(reconcileCtx) },
 				)
 				if err != nil {
 					klog.Errorf("Failed to reconcile management port: %v", err)

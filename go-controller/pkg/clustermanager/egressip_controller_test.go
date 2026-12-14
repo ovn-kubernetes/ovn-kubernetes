@@ -4825,7 +4825,7 @@ var _ = ginkgo.Describe("OVN cluster-manager EgressIP Operations", func() {
 
 				// 3. Verify EgressIP status is populated with node1 assignment
 				gomega.Eventually(func() []egressipv1.EgressIPStatusItem {
-					e, err := fakeClusterManagerOVN.eIPC.kube.GetEgressIP(egressIPName)
+					e, err := fakeClusterManagerOVN.eIPC.kube.GetEgressIP(context.Background(), egressIPName)
 					if err != nil {
 						return nil
 					}
@@ -4835,7 +4835,7 @@ var _ = ginkgo.Describe("OVN cluster-manager EgressIP Operations", func() {
 				}))
 
 				// 4. Verify the existing EgressIP and CPIC on node2 remain intact
-				existingEIPObj, err := fakeClusterManagerOVN.eIPC.kube.GetEgressIP("other-egressip")
+				existingEIPObj, err := fakeClusterManagerOVN.eIPC.kube.GetEgressIP(context.Background(), "other-egressip")
 				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to get existing EgressIP other-egressip")
 				gomega.Expect(existingEIPObj.Status.Items).To(gomega.HaveLen(1))
 				gomega.Expect(existingEIPObj.Status.Items[0].Node).To(gomega.Equal(node2Name))
