@@ -317,6 +317,19 @@ func TestParseNodeL3GatewayAnnotation(t *testing.T) {
 			errMatch:  fmt.Errorf("%s annotation for %s network not found", OvnNodeL3GatewayConfig, ovnDefaultNetworkGateway),
 		},
 		{
+			desc: "error: null entry for the default network",
+			inpNode: &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{
+						"k8s.ovn.org/l3-gateway-config": `{"default":null}`,
+						"k8s.ovn.org/node-chassis-id":   "79fdcfc4-6fe6-4cd3-8242-c0f85a4668ec",
+					},
+				},
+			},
+			errAssert: true,
+			errMatch:  fmt.Errorf("%s annotation for %s network is null", OvnNodeL3GatewayConfig, ovnDefaultNetworkGateway),
+		},
+		{
 			desc: "error: nod chassis ID annotation not found",
 			inpNode: &corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
@@ -343,9 +356,7 @@ func TestParseNodeL3GatewayAnnotation(t *testing.T) {
 			cfg, e := ParseNodeL3GatewayAnnotation(tc.inpNode)
 			if tc.errAssert {
 				t.Log(e)
-				assert.Error(t, e)
-			} else if tc.errMatch != nil {
-				assert.Contains(t, e.Error(), tc.errMatch.Error())
+				assert.ErrorContains(t, e, tc.errMatch.Error(), "unexpected error for the %s annotation", OvnNodeL3GatewayConfig)
 			} else {
 				assert.NotNil(t, cfg)
 			}
@@ -1113,6 +1124,36 @@ func TestParseNodeManagementPortAnnotation(t *testing.T) {
 			},
 			expectedOutput: nil,
 			expectError:    fmt.Errorf("failed to unmarshal management port annotation {\"default\":{} for node \"\": unexpected end of JSON input"),
+		},
+		{
+			desc: "if management port annotation has a null entry for a network",
+			node: &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{"k8s.ovn.org/node-mgmt-port": `{"default":{"DeviceId":"0000:01:00.6","PfId":0,"FuncId":4},"bluenet":null}`},
+				},
+			},
+			expectedOutput: NetworkDeviceDetailsMap{"default": &NetworkDeviceDetails{DeviceId: "0000:01:00.6", PfId: 0, FuncId: 4}},
+			expectError:    nil,
+		},
+		{
+			desc: "if management port annotation has a null entry for the default network",
+			node: &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{"k8s.ovn.org/node-mgmt-port": `{"default":null,"bluenet":{"DeviceId":"0000:01:00.8","PfId":1,"FuncId":6}}`},
+				},
+			},
+			expectedOutput: NetworkDeviceDetailsMap{"bluenet": &NetworkDeviceDetails{DeviceId: "0000:01:00.8", PfId: 1, FuncId: 6}},
+			expectError:    nil,
+		},
+		{
+			desc: "if management port annotation is a JSON null",
+			node: &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{"k8s.ovn.org/node-mgmt-port": `null`},
+				},
+			},
+			expectedOutput: NetworkDeviceDetailsMap{},
+			expectError:    nil,
 		},
 	}
 
