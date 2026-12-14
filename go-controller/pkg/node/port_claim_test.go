@@ -29,6 +29,8 @@ type fakePortManager struct {
 	tPortOpenCount  int
 	tPortCloseCount int
 	tPortsMap       map[utilnet.LocalPort]bool
+	// tPortOpenErr maps a port number to the error that open returns for it.
+	tPortOpenErr map[int32]error
 }
 
 type fakePortOpener struct{}
@@ -42,6 +44,9 @@ func (f *fakePortOpener) Close() error {
 }
 
 func (p *fakePortManager) open(desc string, ip string, port int32, protocol corev1.Protocol, _ *corev1.Service) error {
+	if err := p.tPortOpenErr[port]; err != nil {
+		return err
+	}
 	localPort, portError := newLocalPort(desc, ip, port, protocol)
 	if portError != nil {
 		return portError
@@ -301,6 +306,48 @@ var _ = Describe("Node Operations", func() {
 			}
 			err := app.Run([]string{app.Name})
 			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should return an error when a port cannot be claimed", func() {
+			app.Action = func(*cli.Context) error {
+
+				// The first NodePort cannot be opened on the node, the second
+				// one is claimed normally.
+				fakePort := &fakePortManager{
+					tPortOpen:    []int32{31112},
+					tPortsMap:    make(map[utilnet.LocalPort]bool),
+					tPortOpenErr: map[int32]error{31111: fmt.Errorf("address already in use")},
+				}
+				pcw := &portClaimWatcher{port: fakePort}
+
+				service := newService("service1", "namespace1", "10.129.0.2",
+					[]corev1.ServicePort{
+						{
+							NodePort: 31111,
+							Port:     8080,
+							Protocol: corev1.ProtocolTCP,
+						},
+						{
+							NodePort: 31112,
+							Port:     8081,
+							Protocol: corev1.ProtocolTCP,
+						},
+					},
+					corev1.ServiceTypeNodePort,
+					nil,
+					corev1.ServiceStatus{},
+					false, false,
+				)
+
+				err := pcw.AddService(service)
+				Expect(err).To(MatchError("error claiming port for service: namespace1/service1: address already in use"),
+					"AddService should return the failed port claim")
+				Expect(fakePort.tPortOpenCount).To(Equal(1), "the remaining port should still be claimed")
+
+				return nil
+			}
+			err := app.Run([]string{app.Name})
+			Expect(err).NotTo(HaveOccurred(), "failed to run the test app")
 		})
 	})
 

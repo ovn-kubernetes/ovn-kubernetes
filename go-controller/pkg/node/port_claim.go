@@ -151,7 +151,7 @@ func newPortClaimWatcher(recorder record.EventRecorder) (*portClaimWatcher, erro
 
 func (p *portClaimWatcher) AddService(svc *corev1.Service) error {
 	var errors []error
-	if raw_errors := handleService(svc, p.port.open); len(errors) > 0 {
+	if raw_errors := handleService(svc, p.port.open); len(raw_errors) > 0 {
 		for _, err := range raw_errors {
 			errors = append(errors, fmt.Errorf("error claiming port for service: %s/%s: %v", svc.Namespace, svc.Name, err))
 		}
