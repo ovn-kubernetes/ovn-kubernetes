@@ -85,11 +85,11 @@ func (bsnc *BaseUserDefinedNetworkController) getReplacementPod(pod *corev1.Pod)
 // pod deletion. If a replacement exists, reconcile its membership rather than
 // deleting everything under the shared namespace/name. This preserves the
 // replacement's protection while removing old membership it does not need.
-func (bsnc *BaseUserDefinedNetworkController) reconcileNetworkPolicyPortGroupsAfterDelete(pod, replacementPod *corev1.Pod) error {
+func (bsnc *BaseUserDefinedNetworkController) reconcileNetworkPolicyPortGroupsAfterDelete(ctx context.Context, pod, replacementPod *corev1.Pod) error {
 	if replacementPod != nil {
-		return bsnc.reconcileNetworkPolicyPortGroupsWithPortCheck(replacementPod, false)
+		return bsnc.reconcileNetworkPolicyPortGroupsWithPortCheck(ctx, replacementPod, false)
 	}
-	return bsnc.deletePodNetworkPolicyMembership(pod)
+	return bsnc.deletePodNetworkPolicyMembership(ctx, pod)
 }
 
 // getPodPortInfoFromNBDB discovers applied pod ports owned by this network. A
@@ -373,7 +373,7 @@ func (bsnc *BaseUserDefinedNetworkController) ReconcilePod(ctx context.Context, 
 			newPod.Namespace, newPod.Name, bsnc.GetNetworkName(), err)
 	}
 	if !policyReconciled {
-		if err := bsnc.reconcileNetworkPolicyPortGroups(newPod); err != nil {
+		if err := bsnc.reconcileNetworkPolicyPortGroups(ctx, newPod); err != nil {
 			return fmt.Errorf("failed to reconcile policy membership for pod %s/%s on network %s: %w",
 				newPod.Namespace, newPod.Name, bsnc.GetNetworkName(), err)
 		}
@@ -810,7 +810,7 @@ func (bsnc *BaseUserDefinedNetworkController) addLogicalPortToNetworkForNAD(ctx 
 	ops = append(ops, recordOps...)
 
 	transactStart := time.Now()
-	policyReconciled, err = bsnc.transactPodLogicalPort(pod, nadKey, switchName, lsp, podAnnotation, ops)
+	policyReconciled, err = bsnc.transactPodLogicalPort(ctx, pod, nadKey, switchName, lsp, podAnnotation, ops)
 	libovsdbExecuteTime = time.Since(transactStart)
 	if err != nil {
 		return false, err
@@ -841,13 +841,13 @@ func (bsnc *BaseUserDefinedNetworkController) addLogicalPortToNetworkForNAD(ctx 
 
 // removePodForUserDefinedNetwork tried to tear down a pod. It returns nil on success and error on failure;
 // failure indicates the pod tear down should be retried later.
-func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(_ context.Context, pod *corev1.Pod, portInfoMap map[string]*lpInfo) error {
+func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(ctx context.Context, pod *corev1.Pod, portInfoMap map[string]*lpInfo) error {
 	replacementPod, err := bsnc.getReplacementPod(pod)
 	if err != nil {
 		return err
 	}
 	if util.PodWantsHostNetwork(pod) || !util.PodScheduled(pod) {
-		if err := bsnc.reconcileNetworkPolicyPortGroupsAfterDelete(pod, replacementPod); err != nil {
+		if err := bsnc.reconcileNetworkPolicyPortGroupsAfterDelete(ctx, pod, replacementPod); err != nil {
 			return fmt.Errorf("failed to reconcile network policy membership while deleting ineligible pod %s/%s network %s: %w",
 				pod.Namespace, pod.Name, bsnc.GetNetworkName(), err)
 		}
@@ -1012,7 +1012,7 @@ func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(_ c
 	}
 
 	cleanupNetworkPolicyMembership := func() error {
-		if err := bsnc.reconcileNetworkPolicyPortGroupsAfterDelete(pod, replacementPod); err != nil {
+		if err := bsnc.reconcileNetworkPolicyPortGroupsAfterDelete(ctx, pod, replacementPod); err != nil {
 			return fmt.Errorf("failed to delete network policy membership for pod %s/%s network %s: %w", pod.Namespace, pod.Name, bsnc.GetNetworkName(), err)
 		}
 		return nil

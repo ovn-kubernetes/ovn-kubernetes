@@ -133,7 +133,7 @@ func (oc *DefaultNetworkController) ReconcilePod(ctx context.Context, oldPod, ne
 			newPod.Namespace, newPod.Name, oc.GetNetworkName(), err)
 	}
 	if !policyReconciled {
-		if err := oc.reconcileNetworkPolicyPortGroups(newPod); err != nil {
+		if err := oc.reconcileNetworkPolicyPortGroups(ctx, newPod); err != nil {
 			return fmt.Errorf("failed to reconcile policy membership for pod %s/%s on network %s: %w",
 				newPod.Namespace, newPod.Name, oc.GetNetworkName(), err)
 		}
@@ -239,7 +239,7 @@ func (oc *DefaultNetworkController) removePod(ctx context.Context, pod *corev1.P
 	}
 
 	// A failed port deletion must not remove policy protection from a live LSP.
-	if err := oc.deletePodNetworkPolicyMembership(pod); err != nil {
+	if err := oc.deletePodNetworkPolicyMembership(ctx, pod); err != nil {
 		return fmt.Errorf("failed to delete network policy membership for pod %s/%s: %w", pod.Namespace, pod.Name, err)
 	}
 
