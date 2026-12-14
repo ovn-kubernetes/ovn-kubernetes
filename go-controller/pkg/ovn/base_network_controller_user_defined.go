@@ -27,6 +27,7 @@ import (
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
+	ipallocator "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/ip"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
 	podcontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/pod"
@@ -235,10 +236,17 @@ func (bsnc *BaseUserDefinedNetworkController) getPodPortInfoFromNBDB(
 
 		mac, ips, err := bsnc.getPortAddresses(switchName, lsp)
 		if err != nil {
-			rowErrors = append(rowErrors, fmt.Errorf("failed to restore applied addresses from OVN pod port %s: %w", lsp.Name, err))
-			continue
-		}
-		if bsnc.allocatesPodAnnotation() && bsnc.doesNetworkRequireIPAM() {
+			// A stale UUID is enough to remove an older pod's port. Only
+			// the owning pod's annotation can identify addresses to release.
+			if ifaceIDVer == string(pod.UID) {
+				annotation, annotationErr := util.UnmarshalPodAnnotation(pod.Annotations, nadKey)
+				if annotationErr != nil {
+					rowErrors = append(rowErrors, fmt.Errorf("failed to recover addresses for port %s: %w", lsp.Name, utilerrors.Join(err, annotationErr)))
+					continue
+				}
+				mac, ips = annotation.MAC, annotation.IPs
+			}
+		} else if bsnc.allocatesPodAnnotation() && bsnc.doesNetworkRequireIPAM() {
 			_, rawIPs, err := libovsdbutil.ExtractPortAddresses(lsp)
 			if err != nil {
 				rowErrors = append(rowErrors, fmt.Errorf("failed to extract addresses from OVN pod port %s: %w", lsp.Name, err))
@@ -350,7 +358,7 @@ func (bsnc *BaseUserDefinedNetworkController) SyncPods(ctx context.Context, pods
 	}
 	// Skip teardown discovery for bootstrap pods with no port, reservation
 	// or annotation on this network.
-	ports, err := libovsdbops.FindLogicalSwitchPortWithPredicate(bsnc.nbClient, func(lsp *nbdb.LogicalSwitchPort) bool {
+	ports, err := libovsdbops.FindLogicalSwitchPortsWithContext(ctx, bsnc.nbClient, func(lsp *nbdb.LogicalSwitchPort) bool {
 		return lsp.ExternalIDs["pod"] == "true" && lsp.ExternalIDs[types.NetworkExternalID] == bsnc.GetNetworkName()
 	})
 	if err != nil {
@@ -479,32 +487,20 @@ func (bsnc *BaseUserDefinedNetworkController) liveAppliedPodPortNADs(pod *corev1
 // advancing the shared controller's last successfully applied pod snapshot.
 func (bsnc *BaseUserDefinedNetworkController) podPortsForReconcile(pod *corev1.Pod, applied map[string]*lpInfo) map[string]*lpInfo {
 	ports := make(map[string]*lpInfo)
-	merge := func(entries map[string]*lpInfo, activeOnly bool) {
+	network := bsnc.GetNetworkName()
+	merge := func(entries map[string]*lpInfo) {
 		for nadKey, info := range entries {
-			if info == nil || info.appliedNetworkName != bsnc.GetNetworkName() {
-				continue
-			}
-			// Expiring cache entries may be left by an already successful
-			// cleanup. Only a retained applied/pending snapshot can prove that
-			// their teardown still needs retrying.
-			if activeOnly && !info.expires.IsZero() {
-				continue
-			}
-			if info.podUID != pod.UID {
+			if info == nil || info.appliedNetworkName != network || info.podUID != pod.UID {
 				continue
 			}
 			ports[nadKey] = cloneLPInfo(info)
 		}
 	}
-	merge(applied, false)
+	merge(applied)
 	if pending, ok := bsnc.incompletePodPorts.Load(podReconcileKey(pod)); ok {
-		merge(pending.(map[string]*lpInfo), false)
+		merge(pending.(map[string]*lpInfo))
 	}
-	// The live cache is name-keyed and may belong to a replacement. Only
-	// merge entries written for this UID, even when no replacement is visible
-	// in the informer yet. Current cache entries supersede older snapshots.
-	cached, _ := bsnc.logicalPortCache.getAll(pod)
-	merge(cached, true)
+	bsnc.logicalPortCache.copyActivePorts(pod, network, ports)
 	return ports
 }
 
@@ -1398,7 +1394,10 @@ func (bsnc *BaseUserDefinedNetworkController) syncPodsForUserDefinedNetwork(ctx 
 	}
 	// get the list of logical switch ports (equivalent to pods). Reserve all existing Pod IPs to
 	// avoid subsequent new Pods getting the same duplicate Pod IP.
-	expectedLogicalPorts := make(map[string]bool)
+	expectedLogicalPorts, err := bsnc.restoreAppliedPodPorts(ctx, orderedPods)
+	if err != nil {
+		return err
+	}
 	for _, pod := range orderedPods {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1483,6 +1482,22 @@ func (bsnc *BaseUserDefinedNetworkController) syncPodsForUserDefinedNetwork(ctx 
 				if expectedLogicalPortName != "" {
 					expectedLogicalPorts[expectedLogicalPortName] = true
 				}
+				if bsnc.doesNetworkRequireIPAM() && bsnc.podPortsForReconcile(pod, nil)[nadKey] == nil {
+					switchName, err := bsnc.getExpectedSwitchName(pod)
+					if err != nil {
+						return err
+					}
+					if bsnc.lsManager.OwnsIPs(switchName, bsnc.podIPOwner(pod, nadKey), annotations.IPs) {
+						// Selection can change before the first live reconcile. Retain
+						// this reservation so a detached NAD can release it even when
+						// no port was created. Durable LSP snapshots take precedence.
+						bsnc.rememberIncompletePodPorts(pod, map[string]*lpInfo{nadKey: {
+							name: expectedLogicalPortName, podUID: pod.UID, ipamOnly: true,
+							appliedNetworkName: bsnc.GetNetworkName(), logicalSwitch: switchName,
+							ips: annotations.IPs, mac: annotations.MAC,
+						}})
+					}
+				}
 			} else if keepPort {
 				expectedLogicalPorts[bsnc.GetLogicalPortName(pod, nadKey)] = true
 			}
@@ -1493,6 +1508,134 @@ func (bsnc *BaseUserDefinedNetworkController) syncPodsForUserDefinedNetwork(ctx 
 		return err
 	}
 	return bsnc.deleteStaleLogicalSwitchPorts(ctx, expectedLogicalPorts)
+}
+
+// restoreAppliedPodPorts retains durable attachments even after their selection
+// is removed. Reserve their IPs before desired annotations only when this
+// controller manages IPAM; Layer2 and localnet still need their ports retained.
+func (bsnc *BaseUserDefinedNetworkController) restoreAppliedPodPorts(ctx context.Context, pods []*corev1.Pod) (map[string]bool, error) {
+	expectedPorts := make(map[string]bool)
+	allocateIPs := bsnc.allocatesPodAnnotation() && bsnc.doesNetworkRequireIPAM()
+	// Index each expected switch once instead of scanning every switch's
+	// Ports list for every restored attachment.
+	switchPorts := map[string]sets.Set[string]{}
+	for _, pod := range pods {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !util.PodScheduled(pod) || !bsnc.hasPodLogicalPort(pod) || util.PodWantsHostNetwork(pod) ||
+			(!allocateIPs && util.PodCompleted(pod)) {
+			continue
+		}
+		annotations, err := util.UnmarshalPodAnnotationAllNetworks(pod.Annotations)
+		if err != nil {
+			continue
+		}
+		expectedSwitch, err := bsnc.getExpectedSwitchName(pod)
+		if err != nil {
+			return nil, err
+		}
+		for nadKey := range annotations {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			nadName, _, err := util.GetNadFromIndexedNADKey(nadKey)
+			if err != nil {
+				continue
+			}
+			if network := bsnc.networkManager.GetNetworkNameForNADKey(nadName); network != "" && network != bsnc.GetNetworkName() {
+				continue
+			}
+			portName := bsnc.GetLogicalPortName(pod, nadKey)
+			lsp, err := libovsdbops.GetLogicalSwitchPortWithContext(ctx, bsnc.nbClient, &nbdb.LogicalSwitchPort{Name: portName})
+			if errors.Is(err, libovsdbclient.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("failed to look up pod port %s: %w", portName, err)
+			}
+			members, indexed := switchPorts[expectedSwitch]
+			if !indexed {
+				sw, switchErr := libovsdbops.GetLogicalSwitchWithContext(ctx, bsnc.nbClient, &nbdb.LogicalSwitch{Name: expectedSwitch})
+				if switchErr != nil && !errors.Is(switchErr, libovsdbclient.ErrNotFound) {
+					return nil, fmt.Errorf("failed to look up switch %s for pod port %s: %w", expectedSwitch, portName, switchErr)
+				}
+				members = sets.New[string]()
+				if switchErr == nil {
+					members.Insert(sw.Ports...)
+				}
+				switchPorts[expectedSwitch] = members
+			}
+			current, err := libovsdbops.GetLogicalSwitchPortWithContext(ctx, bsnc.nbClient, &nbdb.LogicalSwitchPort{Name: lsp.Name})
+			if err != nil {
+				return nil, fmt.Errorf("failed to recheck pod port %s: %w", portName, err)
+			}
+			if current.UUID != lsp.UUID {
+				return nil, fmt.Errorf("OVN pod port %s changed UUID while restoring IP ownership: found %s, expected %s", lsp.Name, current.UUID, lsp.UUID)
+			}
+			// A NAD can move networks before its old port is removed. Its name
+			// and pod UID still match, but that network owns the reservation.
+			if !members.Has(lsp.UUID) {
+				continue
+			}
+			lsp = current
+			switchName := expectedSwitch
+			owned := lsp.Options["iface-id-ver"] == string(pod.UID)
+			if !owned && !allocateIPs {
+				continue
+			}
+			mac, ips, err := bsnc.getPortAddresses(switchName, lsp)
+			if err != nil {
+				// Keep an unreadable port out of the stale sweep. Only the
+				// matching UID can supply addresses for it. The pod worker
+				// retries setup or teardown independently of network startup.
+				expectedPorts[portName] = true
+				klog.Warningf("Failed to read addresses of pod port %s: %v", portName, err)
+				if !owned {
+					continue
+				}
+				annotation, annotationErr := util.UnmarshalPodAnnotation(pod.Annotations, nadKey)
+				if annotationErr != nil {
+					continue
+				}
+				mac, ips = annotation.MAC, annotation.IPs
+			}
+			if allocateIPs && len(ips) == 0 {
+				continue
+			}
+			if !owned {
+				annotation, err := util.UnmarshalPodAnnotation(pod.Annotations, nadKey)
+				if err == nil && len(annotation.IPs) > 0 && !util.IsIPsEqual(util.IPNetsToIPs(ips), util.IPNetsToIPs(annotation.IPs)) {
+					// The name alone would keep the old port alive. Remove it
+					// before workers can reuse its IP for another pod.
+					ops, err := libovsdbops.DeleteLogicalSwitchPortsOpsWithContext(ctx, bsnc.nbClient, nil, &nbdb.LogicalSwitch{Name: switchName},
+						&nbdb.LogicalSwitchPort{UUID: lsp.UUID})
+					if err != nil {
+						return nil, fmt.Errorf("failed to prepare deletion of stale pod port %s: %w", lsp.Name, err)
+					}
+					if _, err := libovsdbops.TransactAndCheckWithContext(ctx, bsnc.nbClient, ops); err != nil {
+						return nil, fmt.Errorf("failed to delete stale pod port %s: %w", lsp.Name, err)
+					}
+				}
+				continue
+			}
+			if allocateIPs {
+				if err := bsnc.lsManager.AllocateIPs(switchName, bsnc.podIPOwner(pod, nadKey), ips); err != nil &&
+					(!ipallocator.IsErrAllocated(err) || errors.Is(err, ipallocator.ErrAllocatedByOther)) {
+					return nil, fmt.Errorf("failed to restore IP ownership for pod port %s: %w", lsp.Name, err)
+				}
+			}
+			expectedPorts[lsp.Name] = true
+			// A deselected interface never runs port setup. Publish its
+			// restored state so later events and new policies still see it.
+			bsnc.logicalPortCache.store(pod.Namespace+"/"+pod.Name, nadKey, &lpInfo{
+				name: lsp.Name, uuid: lsp.UUID, podUID: pod.UID,
+				appliedNetworkName: bsnc.GetNetworkName(), logicalSwitch: switchName,
+				mac: mac, ips: ips, needsReconcile: true,
+			})
+		}
+	}
+	return expectedPorts, nil
 }
 
 // AddNamespaceForUserDefinedNetwork creates corresponding addressset in ovn db for User Defined Network
