@@ -7216,7 +7216,7 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 				)
 				err := fakeOvn.controller.lsManager.AddOrUpdateSwitch(node1.Name, []*net.IPNet{ovntest.MustParseIPNet(v4Node1Subnet)}, nil, nil)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.controller.WatchEgressIPPods()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -7564,7 +7564,7 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 				)
 				err := fakeOvn.controller.lsManager.AddOrUpdateSwitch(node1.Name, []*net.IPNet{ovntest.MustParseIPNet(v4Node1Subnet)}, nil, nil)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				gomega.Expect(fakeOvn.controller.WatchPods()).To(gomega.Succeed())
+				gomega.Expect(fakeOvn.controller.WatchPods(context.Background())).To(gomega.Succeed())
 				gomega.Expect(fakeOvn.controller.WatchEgressIPPods()).To(gomega.Succeed())
 				gomega.Expect(fakeOvn.controller.WatchEgressIPNamespaces()).To(gomega.Succeed())
 				gomega.Expect(fakeOvn.controller.WatchEgressNodes()).To(gomega.Succeed())
@@ -7928,7 +7928,7 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					err = fakeOvn.controller.lsManager.AddOrUpdateSwitch(node2.Name, []*net.IPNet{ovntest.MustParseIPNet(v4Node2Subnet)}, nil, nil)
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
-					err = fakeOvn.controller.WatchPods()
+					err = fakeOvn.controller.WatchPods(context.Background())
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					err = fakeOvn.controller.WatchEgressIPPods()
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -9703,9 +9703,7 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 				n.IP = i
 				fakeOvn.controller.logicalPortCache.add(&egressPod, "", types.DefaultNetworkName, types.DefaultNetworkName, "", nil, []*net.IPNet{n})
 
-				err := fakeOvn.controller.WatchPods()
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchEgressIPPods()
+				err := fakeOvn.controller.WatchEgressIPPods()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.controller.WatchEgressIPNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -10671,7 +10669,7 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 				n.IP = i
 				fakeOvn.controller.logicalPortCache.add(&egressPod, "", types.DefaultNetworkName, types.DefaultNetworkName, "", nil, []*net.IPNet{n})
 
-				err := fakeOvn.controller.WatchPods()
+				err := fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.controller.WatchEgressIPPods()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -10868,9 +10866,7 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 				n.IP = i
 				fakeOvn.controller.logicalPortCache.add(&egressPod, "", types.DefaultNetworkName, types.DefaultNetworkName, "", nil, []*net.IPNet{n})
 
-				err := fakeOvn.controller.WatchPods()
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchEgressIPPods()
+				err := fakeOvn.controller.WatchEgressIPPods()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.controller.WatchEgressIPNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -11191,8 +11187,6 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 					ipv6net.IP = ipv6
 					fakeOvn.controller.logicalPortCache.add(&egressPod, "", types.DefaultNetworkName, types.DefaultNetworkName, "", nil, []*net.IPNet{n, ipv6net})
 
-					err = fakeOvn.controller.WatchPods()
-					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					err = fakeOvn.controller.WatchEgressIPPods()
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					err = fakeOvn.controller.WatchEgressIPNamespaces()

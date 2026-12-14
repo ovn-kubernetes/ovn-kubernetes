@@ -291,7 +291,7 @@ func createOrUpdateChassis(sbClient libovsdbclient.Client, chassis *sbdb.Chassis
 			},
 		})
 	}
-	created, ops, err := m.createOrUpdateOps(guards, encapModels...)
+	created, ops, err := m.createOrUpdateOps(context.Background(), guards, encapModels...)
 	if err != nil {
 		return err
 	}

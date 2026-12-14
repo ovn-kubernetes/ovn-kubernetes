@@ -227,8 +227,18 @@ func (c *SyncMapComparableKey[T1, T2]) GetKeys() []T1 {
 
 // DoWithLock takes care of locking and unlocking key.
 func (c *SyncMapComparableKey[T1, T2]) DoWithLock(key T1, f func(key T1) error) error {
-	c.LockKey(key)
+	return c.DoWithLockContext(context.Background(), key, f)
+}
+
+// DoWithLockContext skips f if the context is canceled while waiting for the key.
+func (c *SyncMapComparableKey[T1, T2]) DoWithLockContext(ctx context.Context, key T1, f func(key T1) error) error {
+	if err := c.LockKeyWithContext(ctx, key); err != nil {
+		return err
+	}
 	defer c.UnlockKey(key)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return f(key)
 }
 

@@ -852,7 +852,7 @@ var _ = Describe("CleanUpFailedLiveMigrationTargetPod", func() {
 		Expect(err).ToNot(HaveOccurred())
 		defer cleanup.Cleanup()
 
-		Expect(CleanUpFailedLiveMigrationTargetPod(nbClient, wf, &targetPod, zone)).To(Succeed())
+		Expect(CleanUpFailedLiveMigrationTargetPod(context.Background(), nbClient, wf, &targetPod, zone)).To(Succeed())
 
 		expectedRouter := *clusterRouter
 		expectedRouter.StaticRoutes = []string{sourceRoute.UUID, sourceRouteV6.UUID}

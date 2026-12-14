@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
@@ -56,6 +57,114 @@ func TestBaseNetworkController_GetLocalNode(t *testing.T) {
 	bnc.nodeName = "missing-node"
 	_, err = bnc.GetLocalNode()
 	g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
+}
+
+func TestWaitForLogicalSwitchSubnetsCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		elapsed time.Duration
+	}{
+		{name: "caller canceled", err: context.Canceled},
+		{name: "caller deadline", err: context.DeadlineExceeded, elapsed: time.Millisecond},
+		{name: "switch absent", err: errNodeNotFound, elapsed: 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				bnc := &BaseNetworkController{lsManager: logicalswitchmanager.NewLogicalSwitchManager()}
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				switch tc.err {
+				case context.Canceled:
+					cancel()
+				case context.DeadlineExceeded:
+					var deadlineCancel context.CancelFunc
+					ctx, deadlineCancel = context.WithTimeout(ctx, time.Millisecond)
+					defer deadlineCancel()
+				}
+				started := time.Now()
+				if err := bnc.waitForNodeLogicalSwitchSubnetsInCache(ctx, "missing"); !errors.Is(err, tc.err) {
+					t.Fatalf("waiting for switch subnets returned %v, want %v", err, tc.err)
+				}
+				if elapsed := time.Since(started); elapsed != tc.elapsed {
+					t.Fatalf("waiting for switch subnets took %v, want %v", elapsed, tc.elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestDeleteLSPPreservesSameNameReplacement(t *testing.T) {
+	g := gomega.NewWithT(t)
+	port := &nbdb.LogicalSwitchPort{UUID: "replacement", Name: "namespace_pod_nad"}
+	data := []libovsdbtest.TestData{
+		&nbdb.LogicalSwitch{UUID: "old-switch", Name: "old-network"},
+		&nbdb.LogicalSwitch{UUID: "new-switch", Name: "new-network", Ports: []string{port.UUID}}, port,
+	}
+	nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: data}, nil)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	t.Cleanup(cleanup.Cleanup)
+	bnc := &BaseNetworkController{CommonNetworkControllerInfo: CommonNetworkControllerInfo{nbClient: nbClient}}
+	// Old-network teardown retries after the new network has created a port
+	// with the same name. Only the old, already-removed UUID may be deleted.
+	ops, err := bnc.delLSPOps(port.Name, "old-network", "00000000-0000-0000-0000-000000000001")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	_, err = libovsdbops.TransactAndCheck(nbClient, ops)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Eventually(nbClient).Should(libovsdbtest.HaveData(data...))
+
+	// An annotation-only reservation is not evidence that the same-name row
+	// belongs to this pod. Return its IPAM state without touching that row.
+	reservation := &lpInfo{name: port.Name, logicalSwitch: "old-network", ipamOnly: true,
+		ips: ovntest.MustParseIPNets("10.0.0.3/24")}
+	released, err := bnc.deletePodLogicalPort(context.Background(), ovntest.NewPod("namespace", "pod", "node", "10.0.0.3"), reservation, "namespace/nad")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(released).To(gomega.Equal(reservation))
+	g.Eventually(nbClient).Should(libovsdbtest.HaveData(data...))
+
+	// Callers without retained state can still delete the discovered port by name.
+	ops, err = bnc.delLSPOps(port.Name, "new-network", "")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	_, err = libovsdbops.TransactAndCheck(nbClient, ops)
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Eventually(nbClient).Should(libovsdbtest.HaveData(
+		&nbdb.LogicalSwitch{UUID: "old-switch", Name: "old-network"},
+		&nbdb.LogicalSwitch{UUID: "new-switch", Name: "new-network"},
+	))
+}
+
+func TestSameIPSet(t *testing.T) {
+	v4 := ovntest.MustParseIPNet("10.0.0.1/24")
+	v4FullMask := ovntest.MustParseIPNet("10.0.0.1/32")
+	otherV4 := ovntest.MustParseIPNet("10.0.0.2/24")
+	v6 := ovntest.MustParseIPNet("fd00::1/64")
+	for _, tc := range []struct {
+		name string
+		a, b []*net.IPNet
+		want bool
+	}{
+		{name: "empty sets", want: true},
+		{name: "reordered dual stack", a: []*net.IPNet{v4, v6}, b: []*net.IPNet{v6, v4}, want: true},
+		{name: "different masks", a: []*net.IPNet{v4}, b: []*net.IPNet{v4FullMask}, want: true},
+		{name: "different addresses", a: []*net.IPNet{v4}, b: []*net.IPNet{otherV4}},
+		{name: "missing address", a: []*net.IPNet{v4, v6}, b: []*net.IPNet{v4}},
+		{name: "extra address", a: []*net.IPNet{v4}, b: []*net.IPNet{v4, v6}},
+		{name: "duplicates on left", a: []*net.IPNet{v4, v4}, b: []*net.IPNet{v4}, want: true},
+		{name: "duplicates on right", a: []*net.IPNet{v4}, b: []*net.IPNet{v4, v4}, want: true},
+		{name: "duplicate hides missing address", a: []*net.IPNet{v4, v6}, b: []*net.IPNet{v4, v4}},
+		{name: "duplicate hides extra address", a: []*net.IPNet{v4, v4}, b: []*net.IPNet{v4, v6}},
+		{name: "nil on left", a: []*net.IPNet{nil, v4}, b: []*net.IPNet{v4}, want: true},
+		{name: "nil on right", a: []*net.IPNet{v4}, b: []*net.IPNet{v4, nil}, want: true},
+		{name: "nil entries only", a: []*net.IPNet{nil}, b: []*net.IPNet{nil}, want: true},
+		{name: "nil is not an address", a: []*net.IPNet{nil}, b: []*net.IPNet{v4}},
+		{name: "address is not nil", a: []*net.IPNet{v4}, b: []*net.IPNet{nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sameIPSet(tc.a, tc.b); got != tc.want {
+				t.Errorf("sameIPSet(%v, %v) = %t, want %t", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestPodIPOwner(t *testing.T) {
@@ -131,7 +240,7 @@ func TestVMPodIPOwnershipOnStartup(t *testing.T) {
 	// Restore the remote target's reservation on its original source switch.
 	vms := map[ktypes.NamespacedName]bool{}
 	for _, pod := range []*corev1.Pod{stale, source, target} {
-		vms, _, _, err = oc.allocateSyncMigratablePodIPsOnZone(vms, pod)
+		vms, _, _, err = oc.allocateSyncMigratablePodIPsOnZone(context.Background(), vms, pod)
 		g.Expect(err).NotTo(gomega.HaveOccurred())
 	}
 	g.Expect(oc.lsManager.OwnsIPs("node", oc.podIPOwner(target, nad), ips)).To(gomega.BeTrue())
@@ -216,7 +325,7 @@ func TestMigratedVMPodIPOwnershipOnSubnetReuse(t *testing.T) {
 				for range 2 {
 					g.Expect(oc.syncPods(context.Background(), []interface{}{pod})).To(gomega.Succeed())
 				}
-				_, _, annotation, err := oc.allocateSyncMigratablePodIPsOnZone(map[ktypes.NamespacedName]bool{}, pod)
+				_, _, annotation, err := oc.allocateSyncMigratablePodIPsOnZone(context.Background(), map[ktypes.NamespacedName]bool{}, pod)
 				g.Expect(err).NotTo(gomega.HaveOccurred())
 				g.Expect(annotation.IPs).To(gomega.Equal(ips), "filtering reservations must not change the VM's annotation")
 				annotation, release, err := oc.allocatePodAnnotation(context.Background(), pod, nil, "namespace/migrated-vm", nad, nil, ovntypes.NetworkRolePrimary)
@@ -227,8 +336,9 @@ func TestMigratedVMPodIPOwnershipOnSubnetReuse(t *testing.T) {
 					other := pod.DeepCopy()
 					other.UID, other.Name = "other", "other"
 					other.Annotations[kubevirtv1.DomainAnnotation] = "other-vm"
+					g.Expect(wf.PodCoreInformer().Informer().GetStore().Add(other)).To(gomega.Succeed(), "publish the competing VM launcher")
 					_, _, err = oc.allocatePodAnnotation(context.Background(), other, nil, "namespace/other", nad, nil, ovntypes.NetworkRolePrimary)
-					g.Expect(errors.Is(err, ipallocator.ErrAllocatedByOther)).To(gomega.BeTrue())
+					g.Expect(err).To(gomega.MatchError(ipallocator.ErrAllocatedByOther), "the competing VM must not take a migrated IP")
 				}
 				owner := oc.podIPOwner(pod, nad)
 				ownedIPs := []*net.IPNet{}

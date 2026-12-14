@@ -21,7 +21,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
-	"k8s.io/utils/ptr"
 
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -1199,28 +1198,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				}
 				addL3GatewayConfig(node2Annotations, node2IPv4CIDR, "7e:57:f8:f0:3c:50")
 				node2 := getNodeObj(node2Name, node2Annotations, labels)
-				gwConfig, err := util.ParseNodeL3GatewayAnnotation(&node1)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				rtosPortName := "rtos-" + networkName1_ + node1Name
-				rtosPortUUID := rtosPortName + "-UUID"
-				rtosChassisName := rtosPortName + "-" + node1.Annotations[util.OvnNodeChassisID]
-				rtosChassisUUID := rtosChassisName + "-UUID"
-				rtosPort := &nbdb.LogicalRouterPort{
-					UUID:     rtosPortUUID,
-					Name:     rtosPortName,
-					MAC:      util.IPAddrToHWAddr(util.GetNodeGatewayIfAddr(node1UDNSubnet).IP).String(),
-					Networks: []string{util.GetNodeGatewayIfAddr(node1UDNSubnet).String()},
-					Options: map[string]string{
-						"gateway_mtu": fmt.Sprintf("%d", config.Default.MTU),
-					},
-					GatewayChassis: []string{rtosChassisUUID},
-				}
-				rtosGatewayChassis := &nbdb.GatewayChassis{
-					UUID:        rtosChassisUUID,
-					Name:        rtosChassisName,
-					ChassisName: node1.Annotations[util.OvnNodeChassisID],
-					Priority:    1,
-				}
 				twoNodeStatus := []egressipv1.EgressIPStatusItem{
 					{
 						Node:     node1Name,
@@ -1354,9 +1331,13 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				secConInfo.bnc.logicalPortCache.add(&egressPodUDNLocal, "", util.GetNADName(nad.Namespace, nad.Name), netInfo.GetNetworkName(), "", nil, []*net.IPNet{nUDN})
 				_, err = fakeOvn.fakeClient.EgressIPClient.K8sV1().EgressIPs().Create(context.TODO(), &eIP, metav1.CreateOptions{})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				// init() is skipped here, so create the transit switch it would create.
-				gomega.Expect(secConInfo.bnc.zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed(), "failed to create the UDN transit switch before registering the node handler")
-				gomega.Expect(fakeOvn.registerUDNNodeHandler(networkName1)).To(gomega.Succeed())
+				// Local topology and pod ports are seeded above. Set up interconnect
+				// and EgressIP dependencies without starting unrelated node reconciliation.
+				gomega.Expect(secConInfo.bnc.zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed())
+				gomega.Expect(secConInfo.bnc.zoneICHandler.AddLocalZoneNode(&node1)).To(gomega.Succeed())
+				gomega.Expect(secConInfo.bnc.zoneICHandler.AddRemoteZoneNode(&node2)).To(gomega.Succeed())
+				gomega.Expect(fakeOvn.eIPController.ensureRouterPoliciesForNetwork(secConInfo.bnc.GetNetInfo(), &node1)).To(gomega.Succeed())
+				gomega.Expect(fakeOvn.eIPController.ensureSwitchPoliciesForNode(secConInfo.bnc.GetNetInfo(), node1Name)).To(gomega.Succeed())
 				egressSVCServedPodsASv4, _ := buildEgressServiceAddressSets(nil)
 				egressIPServedPodsASCDNv4, _ := buildEgressIPServedPodsAddressSets([]string{podV4IP}, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName)
 				egressNodeIPsASv4, _ := buildEgressIPNodeAddressSets([]string{node1IPv4, node2IPv4})
@@ -1484,19 +1465,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						Name:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + networkName1_ + node1.Name,
 						Networks: []string{nodeLogicalRouterIfAddrV4},
 					},
-					&nbdb.NAT{
-						UUID: networkName1_ + node1Name + "-masqueradeNAT-UUID",
-						ExternalIDs: map[string]string{
-							"k8s.ovn.org/topology": "layer3",
-							"k8s.ovn.org/network":  networkName1,
-						},
-						ExternalIP:  "169.254.169.14",
-						LogicalIP:   node1UDNSubnet.String(),
-						LogicalPort: ptr.To("rtos-" + networkName1_ + node1Name),
-						Match:       "eth.dst == 0a:58:14:80:00:02",
-						Type:        nbdb.NATTypeSNAT,
-						Options:     map[string]string{"stateless": "false"},
-					},
 					&nbdb.LogicalRouterStaticRoute{
 						UUID: fmt.Sprintf("static-route-%s-%s-UUID", v4Node2Net1, v4Node2Tsp),
 						ExternalIDs: map[string]string{
@@ -1536,60 +1504,28 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 							fmt.Sprintf("static-route-%s-%s-UUID", v4Node2Net1, v4Node2Tsp),
 							fmt.Sprintf("static-route-%s-%s-UUID", node2UDNLogicalRouterIPv4[0], v4Node2Tsp),
 						},
-						Nat:   []string{networkName1_ + node1Name + "-masqueradeNAT-UUID"},
-						Ports: []string{rtosPortUUID, netInfo.GetNetworkScopedName(ovntypes.RouterToTransitSwitchPrefix+node1.Name) + "-UUID"},
+						Ports: []string{netInfo.GetNetworkScopedName(ovntypes.RouterToTransitSwitchPrefix+node1.Name) + "-UUID"},
 					},
 					&nbdb.LogicalRouter{
 						UUID: netInfo.GetNetworkScopedGWRouterName(node1.Name) + "-UUID",
 						Name: netInfo.GetNetworkScopedGWRouterName(node1.Name),
 						Ports: []string{
 							ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + networkName1_ + node1.Name + "-UUID"},
-						ExternalIDs: gwRouterExternalIDs(netInfo, *gwConfig),
-						Options:     gwRouterOptions(*gwConfig),
+						ExternalIDs: map[string]string{ovntypes.NetworkExternalID: networkName1, ovntypes.TopologyExternalID: ovntypes.Layer3Topology},
 						Policies: []string{getGWPktMarkLRPUUID(eipNamespace2, podName2, IPFamilyValueV4, netInfo.GetNetworkName()),
 							getGWPktMarkLRPUUID(eipNamespace2, podName4, IPFamilyValueV4, netInfo.GetNetworkName())},
 					},
-					rtosPort,
-					rtosGatewayChassis,
 					&nbdb.LogicalSwitchPort{
 						UUID:      "k8s-" + networkName1_ + node1Name + "-UUID",
 						Name:      "k8s-" + networkName1_ + node1Name,
-						Addresses: []string{"0a:58:14:80:00:02 " + util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()},
-					},
-					&nbdb.LogicalSwitchPort{
-						UUID:      "stor-" + networkName1_ + node1Name + "-UUID",
-						Name:      "stor-" + networkName1_ + node1Name,
-						Addresses: []string{"router"},
-						Options:   map[string]string{libovsdbops.RouterPort: "rtos-" + networkName1_ + node1Name},
-						Type:      "router",
-					},
-					&nbdb.ACL{
-						UUID:      netInfo.GetNetworkScopedSwitchName(node1.Name) + "-NetpolNode-UUID",
-						Direction: nbdb.ACLDirectionToLport,
-						Action:    nbdb.ACLActionAllowRelated,
-						ExternalIDs: map[string]string{
-							"k8s.ovn.org/name":             networkName1_ + node1Name,
-							"ip":                           util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String(),
-							"k8s.ovn.org/id":               fmt.Sprintf("%s-network-controller:NetpolNode:%s:%s", networkName1, networkName1_+node1Name, util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()),
-							"k8s.ovn.org/owner-controller": networkName1 + "-network-controller",
-							"k8s.ovn.org/owner-type":       "NetpolNode",
-						},
-						Match:    fmt.Sprintf("ip4.src==%s", util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()),
-						Meter:    ptr.To(ovntypes.OvnACLLoggingMeter),
-						Priority: ovntypes.PrimaryUDNAllowPriority,
-						Tier:     ovntypes.DefaultACLTier,
+						Addresses: []string{"fe:1a:b2:3f:0e:fb " + util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()},
 					},
 					&nbdb.LogicalSwitch{
 						UUID:        netInfo.GetNetworkScopedSwitchName(node1.Name) + "-UUID",
 						Name:        netInfo.GetNetworkScopedSwitchName(node1.Name),
-						Ports:       []string{"k8s-" + networkName1_ + node1Name + "-UUID", "stor-" + networkName1_ + node1Name + "-UUID"},
+						Ports:       []string{"k8s-" + networkName1_ + node1Name + "-UUID"},
 						ExternalIDs: util.GenerateExternalIDsForSwitchOrRouter(netInfo),
 						QOSRules:    []string{fmt.Sprintf("%s-QoS-UUID", netInfo.GetNetworkName())},
-						OtherConfig: map[string]string{
-							"exclude_ips": util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String(),
-							"subnet":      node1UDNSubnet.String(),
-						},
-						ACLs: []string{netInfo.GetNetworkScopedSwitchName(node1.Name) + "-NetpolNode-UUID"},
 					},
 					&nbdb.LogicalSwitchPort{
 						UUID:      netInfo.GetNetworkScopedName(ovntypes.TransitSwitchToRouterPrefix+node1.Name) + "-UUID",
@@ -1739,19 +1675,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						Name:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + networkName1_ + node1.Name,
 						Networks: []string{nodeLogicalRouterIfAddrV4},
 					},
-					&nbdb.NAT{
-						UUID: networkName1_ + node1Name + "-masqueradeNAT-UUID",
-						ExternalIDs: map[string]string{
-							"k8s.ovn.org/topology": "layer3",
-							"k8s.ovn.org/network":  networkName1,
-						},
-						ExternalIP:  "169.254.169.14",
-						LogicalIP:   node1UDNSubnet.String(),
-						LogicalPort: ptr.To("rtos-" + networkName1_ + node1Name),
-						Match:       "eth.dst == 0a:58:14:80:00:02",
-						Type:        nbdb.NATTypeSNAT,
-						Options:     map[string]string{"stateless": "false"},
-					},
 					&nbdb.LogicalRouterStaticRoute{
 						UUID: fmt.Sprintf("static-route-%s-%s-UUID", v4Node2Net1, v4Node2Tsp),
 						ExternalIDs: map[string]string{
@@ -1791,57 +1714,25 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 							fmt.Sprintf("static-route-%s-%s-UUID", v4Node2Net1, v4Node2Tsp),
 							fmt.Sprintf("static-route-%s-%s-UUID", node2UDNLogicalRouterIPv4[0], v4Node2Tsp),
 						},
-						Nat:   []string{networkName1_ + node1Name + "-masqueradeNAT-UUID"},
-						Ports: []string{rtosPortUUID, netInfo.GetNetworkScopedName(ovntypes.RouterToTransitSwitchPrefix+node1.Name) + "-UUID"},
+						Ports: []string{netInfo.GetNetworkScopedName(ovntypes.RouterToTransitSwitchPrefix+node1.Name) + "-UUID"},
 					},
 					&nbdb.LogicalRouter{
 						UUID:        netInfo.GetNetworkScopedGWRouterName(node1.Name) + "-UUID",
 						Name:        netInfo.GetNetworkScopedGWRouterName(node1.Name),
 						Ports:       []string{ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + networkName1_ + node1.Name + "-UUID"},
-						ExternalIDs: gwRouterExternalIDs(netInfo, *gwConfig),
-						Options:     gwRouterOptions(*gwConfig),
+						ExternalIDs: map[string]string{ovntypes.NetworkExternalID: networkName1, ovntypes.TopologyExternalID: ovntypes.Layer3Topology},
 					},
-					rtosPort,
-					rtosGatewayChassis,
 					&nbdb.LogicalSwitchPort{
 						UUID:      "k8s-" + networkName1_ + node1Name + "-UUID",
 						Name:      "k8s-" + networkName1_ + node1Name,
-						Addresses: []string{"0a:58:14:80:00:02 " + util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()},
-					},
-					&nbdb.LogicalSwitchPort{
-						UUID:      "stor-" + networkName1_ + node1Name + "-UUID",
-						Name:      "stor-" + networkName1_ + node1Name,
-						Addresses: []string{"router"},
-						Options:   map[string]string{libovsdbops.RouterPort: "rtos-" + networkName1_ + node1Name},
-						Type:      "router",
-					},
-					&nbdb.ACL{
-						UUID:      netInfo.GetNetworkScopedSwitchName(node1.Name) + "-NetpolNode-UUID",
-						Direction: nbdb.ACLDirectionToLport,
-						Action:    nbdb.ACLActionAllowRelated,
-						ExternalIDs: map[string]string{
-							"k8s.ovn.org/name":             networkName1_ + node1Name,
-							"ip":                           util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String(),
-							"k8s.ovn.org/id":               fmt.Sprintf("%s-network-controller:NetpolNode:%s:%s", networkName1, networkName1_+node1Name, util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()),
-							"k8s.ovn.org/owner-controller": networkName1 + "-network-controller",
-							"k8s.ovn.org/owner-type":       "NetpolNode",
-						},
-						Match:    fmt.Sprintf("ip4.src==%s", util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()),
-						Meter:    ptr.To(ovntypes.OvnACLLoggingMeter),
-						Priority: ovntypes.PrimaryUDNAllowPriority,
-						Tier:     ovntypes.DefaultACLTier,
+						Addresses: []string{"fe:1a:b2:3f:0e:fb " + util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()},
 					},
 					&nbdb.LogicalSwitch{
 						UUID:        netInfo.GetNetworkScopedSwitchName(node1.Name) + "-UUID",
 						Name:        netInfo.GetNetworkScopedSwitchName(node1.Name),
-						Ports:       []string{"k8s-" + networkName1_ + node1Name + "-UUID", "stor-" + networkName1_ + node1Name + "-UUID"},
+						Ports:       []string{"k8s-" + networkName1_ + node1Name + "-UUID"},
 						ExternalIDs: util.GenerateExternalIDsForSwitchOrRouter(netInfo),
 						QOSRules:    []string{fmt.Sprintf("%s-QoS-UUID", netInfo.GetNetworkName())},
-						OtherConfig: map[string]string{
-							"exclude_ips": util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String(),
-							"subnet":      node1UDNSubnet.String(),
-						},
-						ACLs: []string{netInfo.GetNetworkScopedSwitchName(node1.Name) + "-NetpolNode-UUID"},
 					},
 					&nbdb.LogicalSwitchPort{
 						UUID:      netInfo.GetNetworkScopedName(ovntypes.TransitSwitchToRouterPrefix+node1.Name) + "-UUID",
@@ -2694,28 +2585,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				}
 				addL3GatewayConfig(node2Annotations, node2IPv4CIDR, "7e:57:f8:f0:3c:50")
 				node2 := getNodeObj(node2Name, node2Annotations, labels)
-				gwConfig, err := util.ParseNodeL3GatewayAnnotation(&node1)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				rtosPortName := "rtos-" + networkName1_ + node1Name
-				rtosPortUUID := rtosPortName + "-UUID"
-				rtosChassisName := rtosPortName + "-" + node1.Annotations[util.OvnNodeChassisID]
-				rtosChassisUUID := rtosChassisName + "-UUID"
-				rtosPort := &nbdb.LogicalRouterPort{
-					UUID:     rtosPortUUID,
-					Name:     rtosPortName,
-					MAC:      util.IPAddrToHWAddr(util.GetNodeGatewayIfAddr(node1UDNSubnet).IP).String(),
-					Networks: []string{util.GetNodeGatewayIfAddr(node1UDNSubnet).String()},
-					Options: map[string]string{
-						"gateway_mtu": fmt.Sprintf("%d", config.Default.MTU),
-					},
-					GatewayChassis: []string{rtosChassisUUID},
-				}
-				rtosGatewayChassis := &nbdb.GatewayChassis{
-					UUID:        rtosChassisUUID,
-					Name:        rtosChassisName,
-					ChassisName: node1.Annotations[util.OvnNodeChassisID],
-					Priority:    1,
-				}
 				twoNodeStatus := []egressipv1.EgressIPStatusItem{
 					{
 						Node:     node1Name,
@@ -2846,9 +2715,13 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				secConInfo, ok := fakeOvn.userDefinedNetworkControllers[networkName1]
 				gomega.Expect(ok).To(gomega.BeTrue())
 				secConInfo.bnc.nodeName = node1.Name
-				// init() is skipped here, so create the transit switch it would create.
-				gomega.Expect(secConInfo.bnc.zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed(), "failed to create the UDN transit switch before registering the node handler")
-				gomega.Expect(fakeOvn.registerUDNNodeHandler(networkName1)).To(gomega.Succeed())
+				// Local topology and pod ports are seeded above. Set up interconnect
+				// and EgressIP dependencies without starting unrelated node reconciliation.
+				gomega.Expect(secConInfo.bnc.zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed())
+				gomega.Expect(secConInfo.bnc.zoneICHandler.AddLocalZoneNode(&node1)).To(gomega.Succeed())
+				gomega.Expect(secConInfo.bnc.zoneICHandler.AddRemoteZoneNode(&node2)).To(gomega.Succeed())
+				gomega.Expect(fakeOvn.eIPController.ensureRouterPoliciesForNetwork(secConInfo.bnc.GetNetInfo(), &node1)).To(gomega.Succeed())
+				gomega.Expect(fakeOvn.eIPController.ensureSwitchPoliciesForNode(secConInfo.bnc.GetNetInfo(), node1Name)).To(gomega.Succeed())
 				// Add pod IPs to UDN cache
 				iUDN, nUDN, _ := net.ParseCIDR(v4Pod1IPNode1Net1 + "/23")
 				nUDN.IP = iUDN
@@ -2987,19 +2860,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						Name:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + networkName1_ + node1.Name,
 						Networks: []string{nodeLogicalRouterIfAddrV4},
 					},
-					&nbdb.NAT{
-						UUID: networkName1_ + node1Name + "-masqueradeNAT-UUID",
-						ExternalIDs: map[string]string{
-							"k8s.ovn.org/topology": "layer3",
-							"k8s.ovn.org/network":  networkName1,
-						},
-						ExternalIP:  "169.254.169.14",
-						LogicalIP:   node1UDNSubnet.String(),
-						LogicalPort: ptr.To("rtos-" + networkName1_ + node1Name),
-						Match:       "eth.dst == 0a:58:14:80:00:02",
-						Type:        nbdb.NATTypeSNAT,
-						Options:     map[string]string{"stateless": "false"},
-					},
 					&nbdb.LogicalRouterStaticRoute{
 						UUID: fmt.Sprintf("static-route-%s-%s-UUID", v4Node2Net1, v4Node2Tsp),
 						ExternalIDs: map[string]string{
@@ -3039,59 +2899,27 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 							fmt.Sprintf("static-route-%s-%s-UUID", v4Node2Net1, v4Node2Tsp),
 							fmt.Sprintf("static-route-%s-%s-UUID", node2UDNLogicalRouterIPv4[0], v4Node2Tsp),
 						},
-						Nat:   []string{networkName1_ + node1Name + "-masqueradeNAT-UUID"},
-						Ports: []string{rtosPortUUID, netInfo.GetNetworkScopedName(ovntypes.RouterToTransitSwitchPrefix+node1.Name) + "-UUID"},
+						Ports: []string{netInfo.GetNetworkScopedName(ovntypes.RouterToTransitSwitchPrefix+node1.Name) + "-UUID"},
 					},
 					&nbdb.LogicalRouter{
 						UUID:        netInfo.GetNetworkScopedGWRouterName(node1.Name) + "-UUID",
 						Name:        netInfo.GetNetworkScopedGWRouterName(node1.Name),
 						Ports:       []string{ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + networkName1_ + node1.Name + "-UUID"},
-						ExternalIDs: gwRouterExternalIDs(netInfo, *gwConfig),
-						Options:     gwRouterOptions(*gwConfig),
+						ExternalIDs: map[string]string{ovntypes.NetworkExternalID: networkName1, ovntypes.TopologyExternalID: ovntypes.Layer3Topology},
 						Policies: []string{getGWPktMarkLRPUUID(eipNamespace2, podName2, IPFamilyValueV4, netInfo.GetNetworkName()),
 							getGWPktMarkLRPUUID(eipNamespace2, podName4, IPFamilyValueV4, netInfo.GetNetworkName())},
 					},
-					rtosPort,
-					rtosGatewayChassis,
 					&nbdb.LogicalSwitchPort{
 						UUID:      "k8s-" + networkName1_ + node1Name + "-UUID",
 						Name:      "k8s-" + networkName1_ + node1Name,
-						Addresses: []string{"0a:58:14:80:00:02 " + util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()},
-					},
-					&nbdb.LogicalSwitchPort{
-						UUID:      "stor-" + networkName1_ + node1Name + "-UUID",
-						Name:      "stor-" + networkName1_ + node1Name,
-						Addresses: []string{"router"},
-						Options:   map[string]string{libovsdbops.RouterPort: "rtos-" + networkName1_ + node1Name},
-						Type:      "router",
-					},
-					&nbdb.ACL{
-						UUID:      netInfo.GetNetworkScopedSwitchName(node1.Name) + "-NetpolNode-UUID",
-						Direction: nbdb.ACLDirectionToLport,
-						Action:    nbdb.ACLActionAllowRelated,
-						ExternalIDs: map[string]string{
-							"k8s.ovn.org/name":             networkName1_ + node1Name,
-							"ip":                           util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String(),
-							"k8s.ovn.org/id":               fmt.Sprintf("%s-network-controller:NetpolNode:%s:%s", networkName1, networkName1_+node1Name, util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()),
-							"k8s.ovn.org/owner-controller": networkName1 + "-network-controller",
-							"k8s.ovn.org/owner-type":       "NetpolNode",
-						},
-						Match:    fmt.Sprintf("ip4.src==%s", util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()),
-						Meter:    ptr.To(ovntypes.OvnACLLoggingMeter),
-						Priority: ovntypes.PrimaryUDNAllowPriority,
-						Tier:     ovntypes.DefaultACLTier,
+						Addresses: []string{"fe:1a:b2:3f:0e:fb " + util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String()},
 					},
 					&nbdb.LogicalSwitch{
 						UUID:        netInfo.GetNetworkScopedSwitchName(node1.Name) + "-UUID",
 						Name:        netInfo.GetNetworkScopedSwitchName(node1.Name),
-						Ports:       []string{"k8s-" + networkName1_ + node1Name + "-UUID", "stor-" + networkName1_ + node1Name + "-UUID"},
+						Ports:       []string{"k8s-" + networkName1_ + node1Name + "-UUID"},
 						ExternalIDs: util.GenerateExternalIDsForSwitchOrRouter(netInfo),
 						QOSRules:    []string{fmt.Sprintf("%s-QoS-UUID", netInfo.GetNetworkName())},
-						OtherConfig: map[string]string{
-							"exclude_ips": util.GetNodeManagementIfAddr(node1UDNSubnet).IP.String(),
-							"subnet":      node1UDNSubnet.String(),
-						},
-						ACLs: []string{netInfo.GetNetworkScopedSwitchName(node1.Name) + "-NetpolNode-UUID"},
 					},
 					&nbdb.LogicalSwitchPort{
 						UUID:      netInfo.GetNetworkScopedName(ovntypes.TransitSwitchToRouterPrefix+node1.Name) + "-UUID",

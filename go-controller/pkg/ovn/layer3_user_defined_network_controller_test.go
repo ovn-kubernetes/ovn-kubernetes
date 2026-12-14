@@ -212,7 +212,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 				Expect(fullL3UDNController.init(context.Background())).To(Succeed())
 
 				Expect(fakeOvn.controller.WatchNamespaces()).NotTo(HaveOccurred())
-				Expect(fakeOvn.controller.WatchPods()).NotTo(HaveOccurred())
+				Expect(fakeOvn.controller.WatchPods(context.Background())).NotTo(HaveOccurred())
 
 				userDefinedNetController, ok := fakeOvn.userDefinedNetworkControllers[userDefinedNetworkName]
 				Expect(ok).To(BeTrue())
@@ -222,7 +222,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 				Expect(fakeOvn.registerUDNNodeHandler(userDefinedNetworkName)).To(Succeed())
 				Expect(userDefinedNetController.bnc.WatchNamespaces()).To(Succeed())
 				Expect(fullL3UDNController.waitForLocalZoneNodeLogicalSwitches(context.Background())).To(Succeed())
-				Expect(userDefinedNetController.bnc.WatchPods()).To(Succeed())
+				Expect(userDefinedNetController.bnc.WatchPods(context.Background())).To(Succeed())
 
 				if netInfo.isPrimary {
 					Eventually(func() string {
@@ -534,7 +534,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 				Expect(fullL3UDNController.init(context.Background())).To(Succeed())
 
 				Expect(fakeOvn.controller.WatchNamespaces()).To(Succeed())
-				Expect(fakeOvn.controller.WatchPods()).To(Succeed())
+				Expect(fakeOvn.controller.WatchPods(context.Background())).To(Succeed())
 				userDefinedNetController, ok := fakeOvn.userDefinedNetworkControllers[userDefinedNetworkName]
 				Expect(ok).To(BeTrue())
 
@@ -543,7 +543,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 				Expect(fakeOvn.registerUDNNodeHandler(userDefinedNetworkName)).To(Succeed())
 				Expect(userDefinedNetController.bnc.WatchNamespaces()).To(Succeed())
 				Expect(fullL3UDNController.waitForLocalZoneNodeLogicalSwitches(context.Background())).To(Succeed())
-				Expect(userDefinedNetController.bnc.WatchPods()).To(Succeed())
+				Expect(userDefinedNetController.bnc.WatchPods(context.Background())).To(Succeed())
 
 				if netInfo.isPrimary {
 					Expect(userDefinedNetController.bnc.WatchNetworkPolicy()).To(Succeed())
@@ -628,7 +628,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 
 			// networkManager is already started by startWithDBSetup (via init()) and stopped by AfterEach (shutdown).
 			Expect(fakeOvn.controller.WatchNamespaces()).To(Succeed())
-			Expect(fakeOvn.controller.WatchPods()).To(Succeed())
+			Expect(fakeOvn.controller.WatchPods(context.Background())).To(Succeed())
 
 			// Run init() to create cluster-level entities (cluster router, join switch, LB groups, etc.),
 			// then start watchers so node sync creates per-node entities (node LS, GW router, etc.).
@@ -638,7 +638,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 			Expect(l3Controller.RegisterNodeHandler()).To(Succeed())
 			Expect(l3Controller.WatchNamespaces()).To(Succeed())
 			Expect(l3Controller.waitForLocalZoneNodeLogicalSwitches(context.Background())).To(Succeed())
-			Expect(l3Controller.WatchPods()).To(Succeed())
+			Expect(l3Controller.WatchPods(context.Background())).To(Succeed())
 			Expect(l3Controller.WatchNetworkPolicy()).To(Succeed())
 
 			// Wait for the controller to create UDN entities: assert any switches and routers exist with this network's external-ids,
@@ -680,6 +680,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 				nil,
 				nil,
 				NewPortCache(ctx.Done()),
+				nil,
 				nil,
 				nil,
 				nil,
@@ -1758,7 +1759,7 @@ var _ = Describe("Layer3 CUDN OutboundSNAT for no-overlay mode", func() {
 				_, err := userDefinedNetController.bnc.GetLocalNode()
 				return err
 			}).WithTimeout(5 * time.Second).Should(Succeed())
-			Expect(userDefinedNetController.bnc.WatchPods()).To(Succeed())
+			Expect(userDefinedNetController.bnc.WatchPods(context.Background())).To(Succeed())
 			By("Node created, gateway should be initialized")
 
 			// Wait for pod and gateway processing to complete

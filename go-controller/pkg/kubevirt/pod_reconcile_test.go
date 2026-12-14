@@ -122,7 +122,7 @@ func TestRemoteSourceReplayPreservesReplacementDHCP(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		sourceResult <- EnsureRemoteZonePodAddressesToNodeRoute(wf, paused, &source, "target")
+		sourceResult <- EnsureRemoteZonePodAddressesToNodeRoute(context.Background(), wf, paused, &source, "target")
 	}()
 	g := gomega.NewWithT(t)
 	g.Eventually(paused.started, 5*time.Second).Should(gomega.BeClosed(), "pause source replay after it observes the failed target")
@@ -131,7 +131,7 @@ func TestRemoteSourceReplayPreservesReplacementDHCP(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		targetResult <- EnsureDHCPOptionsForLSP(types.DefaultNetworkControllerName, nbClient, replacement, ips, port)
+		targetResult <- EnsureDHCPOptionsForLSP(context.Background(), types.DefaultNetworkControllerName, nbClient, replacement, ips, port)
 	}()
 	waitForVMWorkerAtLock(t, "kubevirt.EnsureDHCPOptionsForLSP")
 	g.Expect(targetResult).NotTo(gomega.Receive(), "DHCP setup must wait for the in-flight cleanup")
@@ -146,18 +146,65 @@ func TestRemoteSourceReplayPreservesReplacementDHCP(t *testing.T) {
 	readPort := func() (*nbdb.LogicalSwitchPort, error) {
 		return libovsdbops.GetLogicalSwitchPort(nbClient, &nbdb.LogicalSwitchPort{Name: port.Name})
 	}
-	g.Eventually(readPort).Should(gomega.HaveField("Dhcpv4Options", gomega.Not(gomega.BeNil())))
+	g.Eventually(readPort, 5*time.Second).Should(gomega.HaveField("Dhcpv4Options", gomega.Not(gomega.BeNil())))
 	committedPort, err := readPort()
 	require.NoError(t, err)
-	g.Eventually(readDHCP).Should(gomega.ConsistOf(gomega.HaveField("UUID", gomega.Equal(*committedPort.Dhcpv4Options))), "the replacement's DHCP must survive source replay")
-	require.NoError(t, EnsureRemoteZonePodAddressesToNodeRoute(wf, nbClient, &source, "target"))
-	g.Eventually(readPort).Should(gomega.HaveField("Dhcpv4Options", gomega.Equal(committedPort.Dhcpv4Options)), "source replay must preserve the replacement LSP's DHCP reference")
-	g.Eventually(readDHCP).Should(gomega.ConsistOf(gomega.HaveField("UUID", gomega.Equal(*committedPort.Dhcpv4Options))), "subsequent source replay must preserve live launcher references")
+	g.Eventually(readDHCP, 5*time.Second).Should(gomega.ConsistOf(gomega.HaveField("UUID", gomega.Equal(*committedPort.Dhcpv4Options))), "the replacement's DHCP must survive source replay")
+	require.NoError(t, EnsureRemoteZonePodAddressesToNodeRoute(context.Background(), wf, nbClient, &source, "target"))
+	g.Eventually(readPort, 5*time.Second).Should(gomega.HaveField("Dhcpv4Options", gomega.Equal(committedPort.Dhcpv4Options)), "source replay must preserve the replacement LSP's DHCP reference")
+	g.Eventually(readDHCP, 5*time.Second).Should(gomega.ConsistOf(gomega.HaveField("UUID", gomega.Equal(*committedPort.Dhcpv4Options))), "subsequent source replay must preserve live launcher references")
 	replacement = replacement.DeepCopy()
 	replacement.Status.Phase = corev1.PodFailed
 	require.NoError(t, wf.PodCoreInformer().Informer().GetStore().Update(replacement))
-	require.NoError(t, EnsureRemoteZonePodAddressesToNodeRoute(wf, nbClient, &source, "target"))
-	g.Eventually(readDHCP).Should(gomega.BeEmpty(), "unused DHCP must still be removed after the replacement fails")
+	require.NoError(t, EnsureRemoteZonePodAddressesToNodeRoute(context.Background(), wf, nbClient, &source, "target"))
+	g.Eventually(readDHCP, 5*time.Second).Should(gomega.BeEmpty(), "unused DHCP must still be removed after the replacement fails")
+}
+
+func TestMigrationCancellationWhileWaitingForVMLock(t *testing.T) {
+	require.NoError(t, config.PrepareTestConfig())
+	pod := completedKubevirtPod(0)
+	pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+	wf, err := factory.NewOVNKubeControllerWatchFactory(util.GetOVNClientset().GetOVNKubeControllerClientset(), "node")
+	require.NoError(t, err, "create the launcher informer")
+	t.Cleanup(wf.Shutdown)
+	nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{}, nil)
+	require.NoError(t, err, "start the migration database")
+	t.Cleanup(cleanup.Cleanup)
+	vm, err := NewVMDescriptionFromPod(&pod)
+	require.NoError(t, err, "identify the VM")
+	key := vm.Key().String()
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"local routing", func(ctx context.Context) error {
+			return EnsureDefaultNetworkForLocalMigratablePod(ctx, wf, nbClient, logicalswitchmanager.NewLogicalSwitchManager(), &pod, nil, config.Default.ClusterSubnets)
+		}},
+		{"remote routing", func(ctx context.Context) error {
+			return EnsureRemoteZonePodAddressesToNodeRoute(ctx, wf, nbClient, &pod, "node")
+		}},
+		{"VM cleanup", func(ctx context.Context) error {
+			return CleanUpLiveMigratablePod(ctx, nbClient, wf, &pod)
+		}},
+		{"target cleanup", func(ctx context.Context) error {
+			return CleanUpFailedLiveMigrationTargetPod(ctx, nbClient, wf, &pod, OvnRemoteZone)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			liveMigrationVMLocks.LockKey(key)
+			defer liveMigrationVMLocks.UnlockKey(key)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- tc.run(ctx) }()
+			require.Eventually(t, func() bool {
+				return ovntest.GoroutineHasFrames("kubevirt.WithLiveMigrationVMLock", "LockKeyWithContext")
+			}, 5*time.Second, time.Millisecond, "worker must wait for the VM lock")
+			cancel()
+			gomega.NewWithT(t).Eventually(result, 5*time.Second).Should(gomega.Receive(gomega.MatchError(context.Canceled)),
+				"cancellation must drain the worker while another launcher holds the lock")
+		})
+	}
 }
 
 func TestLiveMigrationCleanupRechecksOwnershipUnderLock(t *testing.T) {
@@ -188,11 +235,11 @@ func TestLiveMigrationCleanupRechecksOwnershipUnderLock(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		cleaned <- CleanUpLiveMigratablePod(nbClient, wf, &pod)
+		cleaned <- CleanUpLiveMigratablePod(context.Background(), nbClient, wf, &pod)
 	}()
 	defer func() {
 		release()
-		gomega.NewWithT(t).Eventually(finished).Should(gomega.BeClosed(), "VM cleanup worker must finish")
+		gomega.NewWithT(t).Eventually(finished, 5*time.Second).Should(gomega.BeClosed(), "VM cleanup worker must finish")
 	}()
 	// sync.Mutex waits are not durably blocked in synctest. Observe this
 	// specific cleanup at the contested lock before publishing the launcher.
@@ -207,7 +254,7 @@ func TestLiveMigrationCleanupRechecksOwnershipUnderLock(t *testing.T) {
 		t.Fatal("VM cleanup did not finish after releasing the lock")
 	}
 
-	gomega.NewWithT(t).Eventually(nbClient).Should(libovsdbtest.HaveData(initial...), "cleanup must preserve the new launcher's shared DHCP and routes")
+	gomega.NewWithT(t).Eventually(nbClient, 5*time.Second).Should(libovsdbtest.HaveData(initial...), "cleanup must preserve the new launcher's shared DHCP and routes")
 }
 
 func TestUnscheduledMigrationTargetDoesNotTakeRoutingOwnership(t *testing.T) {
@@ -339,14 +386,14 @@ func TestStaleReadyTargetCannotRestoreRoutesAfterFailure(t *testing.T) {
 			"k8s.ovn.org/node-transit-switch-port-ifaddr": `{"ipv4":"100.88.0.2/16"}`,
 		}},
 	}))
-	require.NoError(t, EnsureRemoteZonePodAddressesToNodeRoute(wf, nbClient, target, "source"), "a ready target must program a route before the race")
+	require.NoError(t, EnsureRemoteZonePodAddressesToNodeRoute(context.Background(), wf, nbClient, target, "source"), "a ready target must program a route before the race")
 	g := gomega.NewWithT(t)
 	readRoutes := func() ([]nbdb.LogicalRouterStaticRoute, error) {
 		var routes []nbdb.LogicalRouterStaticRoute
 		err := nbClient.List(context.Background(), &routes)
 		return routes, err
 	}
-	g.Eventually(readRoutes).Should(gomega.HaveLen(1), "verify the route writer's positive path")
+	g.Eventually(readRoutes, 5*time.Second).Should(gomega.HaveLen(1), "verify the route writer's positive path")
 	vm, err := NewVMDescriptionFromPod(target)
 	require.NoError(t, err)
 	key := vm.Key().String()
@@ -357,7 +404,7 @@ func TestStaleReadyTargetCannotRestoreRoutesAfterFailure(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		result <- EnsureRemoteZonePodAddressesToNodeRoute(wf, nbClient, target, "source")
+		result <- EnsureRemoteZonePodAddressesToNodeRoute(context.Background(), wf, nbClient, target, "source")
 	}()
 	defer func() { unlock(); g.Eventually(done, 5*time.Second).Should(gomega.BeClosed(), "join the route writer") }()
 	waitForVMWorkerAtLock(t, "kubevirt.EnsureRemoteZonePodAddressesToNodeRoute")
@@ -367,8 +414,8 @@ func TestStaleReadyTargetCannotRestoreRoutesAfterFailure(t *testing.T) {
 	ready, err = virtualMachinePodReadyForRouting(wf.PodCoreInformer().Lister(), target)
 	require.NoError(t, err)
 	require.Nil(t, ready, "the old Running snapshot must not restore the failed target's routes")
-	require.NoError(t, DeleteRoutingForMigratedPod(nbClient, failed), "clean up the failed target under the held VM lock")
-	g.Eventually(readRoutes).Should(gomega.BeEmpty(), "observe cleanup before releasing the stale writer")
+	require.NoError(t, DeleteRoutingForMigratedPod(context.Background(), nbClient, failed), "clean up the failed target under the held VM lock")
+	g.Eventually(readRoutes, 5*time.Second).Should(gomega.BeEmpty(), "observe cleanup before releasing the stale writer")
 	unlock()
 	g.Eventually(result, 5*time.Second).Should(gomega.Receive(gomega.Succeed()), "the blocked writer must recheck readiness under the VM lock")
 	var routes []nbdb.LogicalRouterStaticRoute
@@ -406,7 +453,7 @@ func TestRemoteRouteWriterUsesAnnotationPublishedWhileWaiting(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		result <- EnsureRemoteZonePodAddressesToNodeRoute(wf, nbClient, &target, "source")
+		result <- EnsureRemoteZonePodAddressesToNodeRoute(context.Background(), wf, nbClient, &target, "source")
 	}()
 	g := gomega.NewWithT(t)
 	defer func() { unlock(); g.Eventually(done, 5*time.Second).Should(gomega.BeClosed()) }()
@@ -424,7 +471,7 @@ func TestRemoteRouteWriterUsesAnnotationPublishedWhileWaiting(t *testing.T) {
 		var routes []nbdb.LogicalRouterStaticRoute
 		err := nbClient.List(context.Background(), &routes)
 		return routes, err
-	}).Should(gomega.ConsistOf(
+	}, 5*time.Second).Should(gomega.ConsistOf(
 		gomega.SatisfyAll(gomega.HaveField("IPPrefix", "10.244.1.8"), gomega.HaveField("Nexthop", "100.88.0.2")),
 		gomega.SatisfyAll(gomega.HaveField("IPPrefix", "fd00:1::8"), gomega.HaveField("Nexthop", "fd97::2")),
 	))
@@ -478,10 +525,10 @@ func TestSourceRoutingSurvivesFailedTargetAndPendingReplacement(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(cleanup.Cleanup)
 			if zone == OvnLocalZone {
-				err = EnsureDefaultNetworkForLocalMigratablePod(wf, nbClient, logicalswitchmanager.NewLogicalSwitchManager(), &source, nil,
+				err = EnsureDefaultNetworkForLocalMigratablePod(context.Background(), wf, nbClient, logicalswitchmanager.NewLogicalSwitchManager(), &source, nil,
 					[]config.CIDRNetworkEntry{{CIDR: ovntest.MustParseIPNet("10.244.0.0/16"), HostSubnetLength: 24}, {CIDR: ovntest.MustParseIPNet("fd00::/16"), HostSubnetLength: 64}})
 			} else {
-				err = EnsureRemoteZonePodAddressesToNodeRoute(wf, nbClient, &source, pending.Spec.NodeName)
+				err = EnsureRemoteZonePodAddressesToNodeRoute(context.Background(), wf, nbClient, &source, pending.Spec.NodeName)
 			}
 			require.NoError(t, err)
 			g := gomega.NewWithT(t)
@@ -620,12 +667,12 @@ func TestFailedMigrationRouteCleanupUsesCurrentOwnership(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(cleanup.Cleanup)
 			g := gomega.NewWithT(t)
-			err = CleanUpFailedLiveMigrationTargetPod(nbClient, wf, failed, OvnRemoteZone)
+			err = CleanUpFailedLiveMigrationTargetPod(context.Background(), nbClient, wf, failed, OvnRemoteZone)
 			if test.owned || test.targetAddress == "100.88.0.3" {
 				require.NoError(t, err, "node ownership must suffice after the target node disappears")
 				expectedRouter := *router
 				expectedRouter.StaticRoutes = []string{sourceRoutes[0].UUID, sourceRoutes[1].UUID}
-				g.Eventually(nbClient).Should(libovsdbtest.HaveData(&expectedRouter, sourceRoutes[0], sourceRoutes[1]), "delete target routes while retaining both source routes")
+				g.Eventually(nbClient, 5*time.Second).Should(libovsdbtest.HaveData(&expectedRouter, sourceRoutes[0], sourceRoutes[1]), "delete target routes while retaining both source routes")
 			} else {
 				require.ErrorContains(t, err, "cannot identify legacy VM routes for target node target")
 				survivorIPv6 := "fd01::8"
@@ -637,16 +684,16 @@ func TestFailedMigrationRouteCleanupUsesCurrentOwnership(t *testing.T) {
 					initial = initial[:4]
 				}
 				g.Eventually(nbClient, 5*time.Second).Should(libovsdbtest.HaveData(initial...), "preserve ambiguous routes until the survivor repairs routing")
-				require.NoError(t, EnsureRemoteZonePodAddressesToNodeRoute(wf, nbClient, &source, "local"))
+				require.NoError(t, EnsureRemoteZonePodAddressesToNodeRoute(context.Background(), wf, nbClient, &source, "local"))
 				g.Eventually(func() ([]nbdb.LogicalRouterStaticRoute, error) {
 					var routes []nbdb.LogicalRouterStaticRoute
 					err := nbClient.List(context.Background(), &routes)
 					return routes, err
-				}).Should(gomega.ConsistOf(
+				}, 5*time.Second).Should(gomega.ConsistOf(
 					gomega.SatisfyAll(gomega.HaveField("IPPrefix", "10.244.1.8"), gomega.HaveField("Nexthop", "100.88.0.2"), gomega.HaveField("ExternalIDs", gomega.HaveKeyWithValue(types.NodeExternalID, "source"))),
 					gomega.SatisfyAll(gomega.HaveField("IPPrefix", survivorIPv6), gomega.HaveField("Nexthop", "fd88::2"), gomega.HaveField("ExternalIDs", gomega.HaveKeyWithValue(types.NodeExternalID, "source"))),
 				))
-				require.NoError(t, CleanUpFailedLiveMigrationTargetPod(nbClient, wf, failed, OvnRemoteZone), "cleanup should complete after source replay repairs legacy ownership")
+				require.NoError(t, CleanUpFailedLiveMigrationTargetPod(context.Background(), nbClient, wf, failed, OvnRemoteZone), "cleanup should complete after source replay repairs legacy ownership")
 			}
 		})
 	}

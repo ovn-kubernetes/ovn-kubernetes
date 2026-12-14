@@ -159,7 +159,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 
@@ -296,7 +296,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 				ginkgo.By("Waiting for the policy to be processed")
@@ -441,7 +441,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 
@@ -586,7 +586,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 
@@ -746,7 +746,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 					injectNode(fakeOvn)
 					err := fakeOvn.controller.WatchNamespaces()
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
-					err = fakeOvn.controller.WatchPods()
+					err = fakeOvn.controller.WatchPods(context.Background())
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					fakeOvn.RunAPBExternalPolicyController()
 
@@ -961,7 +961,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 					injectNode(fakeOvn)
 					err := fakeOvn.controller.WatchNamespaces()
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
-					err = fakeOvn.controller.WatchPods()
+					err = fakeOvn.controller.WatchPods(context.Background())
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					fakeOvn.RunAPBExternalPolicyController()
 
@@ -1111,7 +1111,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 					injectNode(fakeOvn)
 					err := fakeOvn.controller.WatchNamespaces()
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
-					err = fakeOvn.controller.WatchPods()
+					err = fakeOvn.controller.WatchPods(context.Background())
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					fakeOvn.RunAPBExternalPolicyController()
 
@@ -1312,7 +1312,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 				gomega.Eventually(func() bool {
@@ -1461,7 +1461,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 
@@ -1617,7 +1617,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				injectNode(fakeOvn)
 				err = fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 				gomega.Eventually(func() bool {
@@ -1768,7 +1768,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 					injectNode(fakeOvn)
 					err := fakeOvn.controller.WatchNamespaces()
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
-					err = fakeOvn.controller.WatchPods()
+					err = fakeOvn.controller.WatchPods(context.Background())
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 					fakeOvn.RunAPBExternalPolicyController()
 
@@ -1975,7 +1975,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 
@@ -2095,7 +2095,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 
@@ -2224,7 +2224,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 
@@ -2497,7 +2497,7 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				t.populateLogicalSwitchCache(fakeOvn)
 
 				injectNode(fakeOvn)
-				err := fakeOvn.controller.WatchPods()
+				err := fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOvn.RunAPBExternalPolicyController()
 
@@ -3089,8 +3089,6 @@ var _ = ginkgo.Describe("OVN for APB External Route Operations", func() {
 				}
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 				fakeOvn.RunAPBExternalPolicyController()

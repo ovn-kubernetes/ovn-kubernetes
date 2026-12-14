@@ -63,6 +63,11 @@ func FindLogicalSwitchesWithPredicate(nbClient libovsdbclient.Client, p switchPr
 
 // GetLogicalSwitch looks up a logical switch from the cache
 func GetLogicalSwitch(nbClient libovsdbclient.Client, sw *nbdb.LogicalSwitch) (*nbdb.LogicalSwitch, error) {
+	return GetLogicalSwitchWithContext(context.Background(), nbClient, sw)
+}
+
+// GetLogicalSwitchWithContext looks up a logical switch with the caller's context.
+func GetLogicalSwitchWithContext(ctx context.Context, nbClient libovsdbclient.Client, sw *nbdb.LogicalSwitch) (*nbdb.LogicalSwitch, error) {
 	found := []*nbdb.LogicalSwitch{}
 	opModel := operationModel{
 		Model:          sw,
@@ -72,7 +77,7 @@ func GetLogicalSwitch(nbClient libovsdbclient.Client, sw *nbdb.LogicalSwitch) (*
 	}
 
 	m := newModelClient(nbClient)
-	err := m.Lookup(opModel)
+	err := m.lookupWithContext(ctx, opModel)
 	if err != nil {
 		return nil, err
 	}
@@ -363,6 +368,11 @@ func UpdateLogicalSwitchSetOtherConfig(nbClient libovsdbclient.Client, sw *nbdb.
 
 // GetLogicalSwitchPort looks up a logical switch port from the cache
 func GetLogicalSwitchPort(nbClient libovsdbclient.Client, lsp *nbdb.LogicalSwitchPort) (*nbdb.LogicalSwitchPort, error) {
+	return GetLogicalSwitchPortWithContext(context.Background(), nbClient, lsp)
+}
+
+// GetLogicalSwitchPortWithContext honors cancellation while reading the port cache.
+func GetLogicalSwitchPortWithContext(ctx context.Context, nbClient libovsdbclient.Client, lsp *nbdb.LogicalSwitchPort) (*nbdb.LogicalSwitchPort, error) {
 	found := []*nbdb.LogicalSwitchPort{}
 	opModel := operationModel{
 		Model:          lsp,
@@ -372,7 +382,7 @@ func GetLogicalSwitchPort(nbClient libovsdbclient.Client, lsp *nbdb.LogicalSwitc
 	}
 
 	m := newModelClient(nbClient)
-	err := m.Lookup(opModel)
+	err := m.lookupWithContext(ctx, opModel)
 	if err != nil {
 		return nil, err
 	}

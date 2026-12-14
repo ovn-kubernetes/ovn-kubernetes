@@ -4,6 +4,7 @@
 package util
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -40,6 +41,12 @@ var defaultRouteToExternalLocks = syncmap.NewSyncMap[struct{}]()
 // NOTE: This route is exactly the same as what is added by pod-live-migration feature and we keep the route exactly
 // same across the 3 features so that if the route already exists on the node, this is just a no-op
 func CreateDefaultRouteToExternal(nbClient libovsdbclient.Client, clusterRouter, gwRouterName string,
+	clusterSubnets []config.CIDRNetworkEntry, gatewayIPs []*net.IPNet) error {
+	return CreateDefaultRouteToExternalWithContext(context.Background(), nbClient, clusterRouter, gwRouterName, clusterSubnets, gatewayIPs)
+}
+
+// CreateDefaultRouteToExternalWithContext allows callers to cancel the route lock wait and transaction.
+func CreateDefaultRouteToExternalWithContext(ctx context.Context, nbClient libovsdbclient.Client, clusterRouter, gwRouterName string,
 	clusterSubnets []config.CIDRNetworkEntry, gatewayIPs []*net.IPNet) error {
 	for _, clusterSubnet := range clusterSubnets {
 		isClusterSubnetIPV6 := utilnet.IsIPv6String(clusterSubnet.CIDR.IP.String())
@@ -83,10 +90,10 @@ func CreateDefaultRouteToExternal(nbClient libovsdbclient.Client, clusterRouter,
 				lrsr.Policy != nil && *lrsr.Policy == nbdb.LogicalRouterStaticRoutePolicySrcIP
 
 		}
-		if err := defaultRouteToExternalLocks.DoWithLock(lockKey, func(_ string) error {
-			return libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicate(nbClient, clusterRouter, &lrsr, p)
+		if err := defaultRouteToExternalLocks.DoWithLockContext(ctx, lockKey, func(_ string) error {
+			return libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithContext(ctx, nbClient, clusterRouter, &lrsr, p)
 		}); err != nil {
-			return fmt.Errorf("unable to create pod to external catch-all reroute for gateway router %s, err: %v", gwRouterName, err)
+			return fmt.Errorf("unable to create pod to external catch-all reroute for gateway router %s, err: %w", gwRouterName, err)
 		}
 	}
 	return nil

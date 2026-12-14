@@ -35,6 +35,8 @@ func (oc *BaseLayer2UserDefinedNetworkController) stop() {
 		return
 	}
 	klog.Infof("Stop secondary %s network controller of network %s", oc.TopologyType(), oc.GetNetworkName())
+	oc.DeregisterPodHandler()
+	oc.DeregisterNodeHandler()
 	close(oc.stopChan)
 	oc.stopChan = nil
 	oc.cancelableCtx.Cancel()
@@ -45,9 +47,6 @@ func (oc *BaseLayer2UserDefinedNetworkController) stop() {
 	}
 	if oc.multiNetPolicyHandler != nil {
 		oc.watchFactory.RemoveMultiNetworkPolicyHandler(oc.multiNetPolicyHandler)
-	}
-	if oc.podHandler != nil {
-		oc.watchFactory.RemovePodHandler(oc.podHandler)
 	}
 	if oc.namespaceHandler != nil {
 		oc.watchFactory.RemoveNamespaceHandler(oc.namespaceHandler)
@@ -112,14 +111,14 @@ func (oc *BaseLayer2UserDefinedNetworkController) cleanup() error {
 	return nil
 }
 
-func (oc *BaseLayer2UserDefinedNetworkController) run(_ context.Context) error {
+func (oc *BaseLayer2UserDefinedNetworkController) run(ctx context.Context) error {
 	// WatchNamespaces() should be started first because it has no other
 	// dependencies.
 	if err := oc.WatchNamespaces(); err != nil {
 		return err
 	}
 
-	if err := oc.WatchPods(); err != nil {
+	if err := oc.WatchPods(ctx); err != nil {
 		return err
 	}
 
