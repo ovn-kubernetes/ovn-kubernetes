@@ -9,6 +9,8 @@ import (
 	kubevirtv1 "kubevirt.io/api/core/v1"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	listersv1 "k8s.io/client-go/listers/core/v1"
 	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 
@@ -65,14 +67,16 @@ func DeleteRoutingForMigratedPod(nbClient libovsdbclient.Client, pod *corev1.Pod
 // for a local live-migratable pod and refreshes its IPv4 gateway neighbor entry
 // when the migration target is ready.
 func EnsureDefaultNetworkForLocalMigratablePod(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client,
-	lsManager *logicalswitchmanager.LogicalSwitchManager, pod *corev1.Pod, clusterSubnets []config.CIDRNetworkEntry) error {
-	if err := ensureLocalZonePodAddressesToNodeRoute(watchFactory, nbClient, lsManager, pod, types.DefaultNetworkName, clusterSubnets); err != nil {
-		return fmt.Errorf("failed ensuring local-zone migration routes for pod %s/%s: %w", pod.Namespace, pod.Name, err)
-	}
-	if config.IPv4Mode {
-		return reconcileIPv4GatewayForMigratablePod(watchFactory, pod)
-	}
-	return nil
+	lsManager *logicalswitchmanager.LogicalSwitchManager, pod *corev1.Pod, podAnnotation *util.PodAnnotation, clusterSubnets []config.CIDRNetworkEntry) error {
+	return WithLiveMigrationVMLock(pod, func() error {
+		if err := ensureLocalZonePodAddressesToNodeRoute(watchFactory, nbClient, lsManager, pod, podAnnotation, types.DefaultNetworkName, clusterSubnets); err != nil {
+			return fmt.Errorf("failed ensuring local-zone migration routes for pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+		if config.IPv4Mode {
+			return reconcileIPv4GatewayForMigratablePod(watchFactory, pod)
+		}
+		return nil
+	})
 }
 
 // ensureLocalZonePodAddressesToNodeRoute adds static routes to the ovn_cluster_router logical router
@@ -84,17 +88,20 @@ func EnsureDefaultNetworkForLocalMigratablePod(watchFactory *factory.WatchFactor
 //     priority than route to use overlay in case of pod to pod communication
 //   - static route with VM ip as dst-ip prefix and output port the LRP pointing to the VM's node switch
 func ensureLocalZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client,
-	lsManager *logicalswitchmanager.LogicalSwitchManager, pod *corev1.Pod, nadKey string, clusterSubnets []config.CIDRNetworkEntry) error {
-	vmReady, err := virtualMachineReady(watchFactory, pod)
+	lsManager *logicalswitchmanager.LogicalSwitchManager, pod *corev1.Pod, podAnnotation *util.PodAnnotation, nadKey string, clusterSubnets []config.CIDRNetworkEntry) error {
+	current, err := virtualMachinePodReadyForRouting(watchFactory.PodCoreInformer().Lister(), pod)
 	if err != nil {
 		return err
 	}
-	if !vmReady {
+	if current == nil {
 		return nil
 	}
-	podAnnotation, err := util.UnmarshalPodAnnotation(pod.Annotations, nadKey)
-	if err != nil {
-		return fmt.Errorf("failed reading local pod annotation: %v", err)
+	pod = current
+	if podAnnotation == nil {
+		podAnnotation, err = util.UnmarshalPodAnnotation(pod.Annotations, nadKey)
+		if err != nil {
+			return fmt.Errorf("failed reading local pod annotation: %v", err)
+		}
 	}
 
 	nodeOwningSubnet, _ := ZoneContainsPodSubnet(lsManager, podAnnotation.IPs)
@@ -146,6 +153,7 @@ func ensureLocalZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory, 
 				OvnZoneExternalIDKey:         OvnLocalZone,
 				VirtualMachineExternalIDsKey: vmDescription.Key().Name,
 				NamespaceExternalIDsKey:      pod.Namespace,
+				types.NodeExternalID:         pod.Spec.NodeName,
 			},
 		}
 		if err := libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicate(nbClient, types.OVNClusterRouter, &ingressRoute, func(item *nbdb.LogicalRouterStaticRoute) bool {
@@ -178,23 +186,29 @@ func reconcileIPv4GatewayForMigratablePod(watchFactory *factory.WatchFactory, po
 // port of the node where the pod is running:
 //   - A dst-ip with live migrated pod ip as prefix and nexthop the pod's
 //     current node transit switch port.
-func EnsureRemoteZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod) error {
-	vmReady, err := virtualMachineReady(watchFactory, pod)
+func EnsureRemoteZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod, localNodeName string) error {
+	return WithLiveMigrationVMLock(pod, func() error {
+		return ensureRemoteZonePodAddressesToNodeRouteLocked(watchFactory, nbClient, pod, localNodeName)
+	})
+}
+
+func ensureRemoteZonePodAddressesToNodeRouteLocked(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod, localNodeName string) error {
+	current, err := virtualMachinePodReadyForRouting(watchFactory.PodCoreInformer().Lister(), pod)
 	if err != nil {
 		return err
 	}
-	if !vmReady {
+	if current == nil {
 		return nil
 	}
-	// DHCPOptions are only needed at the node is running the VM
-	// at that's the local zone node not the remote zone
-	if err := DeleteDHCPOptions(nbClient, pod); err != nil {
-		return err
-	}
-
+	pod = current
 	podAnnotation, err := util.UnmarshalPodAnnotation(pod.Annotations, types.DefaultNetworkName)
 	if err != nil {
 		return fmt.Errorf("failed reading remote pod annotation: %v", err)
+	}
+	// The source may resume routing while a replacement is preparing locally.
+	// Preserve DHCP used by live launchers even if migration status changed.
+	if err := deleteUnusedDefaultNetworkDHCPOptions(watchFactory, nbClient, pod, localNodeName); err != nil {
+		return err
 	}
 
 	vmRunningAtNodeOwningSubnet, err := nodeContainsPodSubnet(watchFactory, pod.Spec.NodeName, podAnnotation, types.DefaultNetworkName)
@@ -245,6 +259,7 @@ func EnsureRemoteZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory,
 				OvnZoneExternalIDKey:         OvnRemoteZone,
 				VirtualMachineExternalIDsKey: vmDescription.Key().Name,
 				NamespaceExternalIDsKey:      pod.Namespace,
+				types.NodeExternalID:         pod.Spec.NodeName,
 			},
 		}
 		if err := libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicate(nbClient, types.OVNClusterRouter, &route, func(item *nbdb.LogicalRouterStaticRoute) bool {
@@ -257,15 +272,65 @@ func EnsureRemoteZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory,
 	return nil
 }
 
-func virtualMachineReady(watchFactory *factory.WatchFactory, pod *corev1.Pod) (bool, error) {
-	isMigratedSourcePodStale, err := IsMigratedSourcePodStale(watchFactory, pod)
+func virtualMachinePodReadyForRouting(podLister listersv1.PodLister, pod *corev1.Pod) (*corev1.Pod, error) {
+	if util.PodWantsHostNetwork(pod) || !IsPodLiveMigratable(pod) {
+		return nil, nil
+	}
+	current, err := podLister.Pods(pod.Namespace).Get(pod.Name)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	if util.PodWantsHostNetwork(pod) || !IsPodLiveMigratable(pod) || isMigratedSourcePodStale {
-		return false, nil
+	if current.UID != pod.UID || util.PodCompleted(current) {
+		return nil, nil
 	}
+	vm, err := NewVMDescriptionFromPod(current)
+	if err != nil || vm == nil {
+		return nil, err
+	}
+	vmPods, err := vm.OwnedPods(podLister)
+	if err != nil {
+		return nil, err
+	}
+	// The target may fail or be replaced between Get and List. Decide both
+	// its readiness and migration role from the same immutable list snapshot.
+	current = nil
+	for _, vmPod := range vmPods {
+		if vmPod.UID == pod.UID {
+			current = vmPod
+			break
+		}
+	}
+	if current == nil || util.PodCompleted(current) {
+		return nil, nil
+	}
+	pod = current
+	migration, err := discoverLiveMigrationStatus(vmPods)
+	if err != nil {
+		return nil, err
+	}
+	if migration != nil && migration.SourcePod != nil && migration.SourcePod.UID == pod.UID {
+		// Source and target can have the same creation timestamp. Once the
+		// target is ready, a source replay must not take the routes back.
+		if migration.State == LiveMigrationFailed || !isPodReadyForRouting(migration.TargetPod) {
+			return pod, nil
+		}
+		return nil, nil
+	}
+	for _, vmPod := range vmPods {
+		if vmPod.CreationTimestamp.After(pod.CreationTimestamp.Time) {
+			return nil, nil
+		}
+	}
+	if isPodReadyForRouting(pod) {
+		return pod, nil
+	}
+	return nil, nil
+}
 
+func isPodReadyForRouting(pod *corev1.Pod) bool {
 	// When a virtual machine starts up, this
 	// label signals from KubeVirt that the VM is
 	// ready to receive traffic.
@@ -277,5 +342,5 @@ func virtualMachineReady(watchFactory *factory.WatchFactory, pod *corev1.Pod) (b
 	targetReadyTimestamp := pod.Annotations[kubevirtv1.MigrationTargetReadyTimestamp]
 
 	// VM is ready to receive traffic
-	return targetNode == pod.Spec.NodeName || targetReadyTimestamp != "", nil
+	return util.PodScheduled(pod) && (targetNode == pod.Spec.NodeName || targetReadyTimestamp != "")
 }
