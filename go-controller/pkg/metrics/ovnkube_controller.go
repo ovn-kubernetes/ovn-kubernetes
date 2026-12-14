@@ -15,7 +15,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	kapimtypes "k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/workqueue"
 	klog "k8s.io/klog/v2"
 
@@ -666,7 +665,6 @@ const (
 	addPod
 	cleanPod
 	addLogicalSwitchPort
-	queueCheckPeriod = time.Millisecond * 50
 	// prevent OOM by limiting queue size
 	queueLimit       = 10000
 	portBindingTable = "Port_Binding"
@@ -739,8 +737,9 @@ func (pr *PodRecorder) Run(sbClient libovsdbclient.Client, stop <-chan struct{})
 		},
 	})
 
+	go pr.runWorker()
 	go func() {
-		wait.Until(pr.runWorker, queueCheckPeriod, stop)
+		<-stop
 		pr.queue.ShutDown()
 	}()
 }
