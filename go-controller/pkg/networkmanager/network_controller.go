@@ -919,9 +919,16 @@ func (c *networkController) nodeAdvertisementsReady(raName string, intent util.R
 		return false, nil
 	}
 	vrf := intent.ResolvedVRF(network)
+	nodeLabel := util.RouteAdvertisementsNodeLabel(node.Name)
 	for _, obj := range configs {
 		cfg := obj.(*frrtypes.FRRConfiguration)
 		if !cfg.DeletionTimestamp.IsZero() {
+			continue
+		}
+		// Only consider configurations generated for this node. The FRR
+		// informer is not filtered by node label (gateway nodes need to see
+		// all FRRConfiguration templates), so filter here explicitly.
+		if cfg.Labels[types.OvnRouteAdvertisementsNodeKey] != nodeLabel {
 			continue
 		}
 		selector, err := metav1.LabelSelectorAsSelector(&cfg.Spec.NodeSelector)
@@ -943,7 +950,8 @@ func frrNeedsUpdate(old, new *frrtypes.FRRConfiguration) bool {
 		reflect.DeepEqual(old.DeletionTimestamp, new.DeletionTimestamp) {
 		return false
 	}
-	// The informer already filters objects to this node.
+	// Reconcile any change to a configuration that was generated for an RA,
+	// regardless of which node it targets.
 	return (old != nil && old.Labels[types.OvnRouteAdvertisementsKey] != "") ||
 		(new != nil && new.Labels[types.OvnRouteAdvertisementsKey] != "")
 }
