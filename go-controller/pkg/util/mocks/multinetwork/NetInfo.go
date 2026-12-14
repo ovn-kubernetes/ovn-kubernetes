@@ -670,6 +670,34 @@ func (_m *NetInfo) IPAMType() string {
 	return r0
 }
 
+// L2BGPNodeBlockLengths provides a mock function with no fields
+func (_m *NetInfo) L2BGPNodeBlockLengths() (int, int) {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for L2BGPNodeBlockLengths")
+	}
+
+	var r0 int
+	var r1 int
+	if rf, ok := ret.Get(0).(func() (int, int)); ok {
+		return rf()
+	}
+	if rf, ok := ret.Get(0).(func() int); ok {
+		r0 = rf()
+	} else {
+		r0 = ret.Get(0).(int)
+	}
+
+	if rf, ok := ret.Get(1).(func() int); ok {
+		r1 = rf()
+	} else {
+		r1 = ret.Get(1).(int)
+	}
+
+	return r0, r1
+}
+
 // IPMode provides a mock function with no fields
 func (_m *NetInfo) IPMode() (bool, bool) {
 	ret := _m.Called()

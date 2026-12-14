@@ -75,6 +75,10 @@ type NetInfo interface {
 	// Subnets presence instead. The only supported value for now is "dhcp"
 	// (that delegates IPAM to an external DHCP server).
 	IPAMType() string
+	// L2BGPNodeBlockLengths returns the per-node BGP advertisement block
+	// prefix lengths for IPv4 and IPv6 respectively. Both are zero when
+	// block-based BGP advertisement is not configured for this network.
+	L2BGPNodeBlockLengths() (int, int)
 
 	// dynamic information, can change over time
 
@@ -304,7 +308,7 @@ func (l *mutableNetInfo) equals(r *mutableNetInfo) bool {
 		reflect.DeepEqual(l.podNetworkAdvertisements, r.podNetworkAdvertisements) &&
 		reflect.DeepEqual(l.eipAdvertisements, r.eipAdvertisements) &&
 		l.bgpGateway == r.bgpGateway &&
-		reflect.DeepEqual(l.subnets, r.subnets)
+		cidrNetworkEntriesEqual(l.subnets, r.subnets)
 }
 
 func (l *mutableNetInfo) copyFrom(r *mutableNetInfo) {
@@ -771,6 +775,10 @@ func (nInfo *DefaultNetInfo) IPAMType() string {
 	return ""
 }
 
+func (nInfo *DefaultNetInfo) L2BGPNodeBlockLengths() (int, int) {
+	return 0, 0
+}
+
 // userDefinedNetInfo holds the network name information for a User Defined Network if non-nil
 type userDefinedNetInfo struct {
 	mutableNetInfo
@@ -807,6 +815,12 @@ type userDefinedNetInfo struct {
 	// subnets presence instead. The only supported value for now is "dhcp"
 	// (that delegates IPAM to an external DHCP server).
 	ipamType string
+
+	// l2BGPNodeBlockIPv4 and l2BGPNodeBlockIPv6 are the per-node BGP block
+	// prefix lengths for Layer2 networks. Zero means no block allocation
+	// (fall back to per-pod /32 advertisement).
+	l2BGPNodeBlockIPv4 int
+	l2BGPNodeBlockIPv6 int
 }
 
 func (nInfo *userDefinedNetInfo) GetNetInfo() NetInfo {
@@ -1066,6 +1080,10 @@ func (nInfo *userDefinedNetInfo) IPAMType() string {
 	return nInfo.ipamType
 }
 
+func (nInfo *userDefinedNetInfo) L2BGPNodeBlockLengths() (int, int) {
+	return nInfo.l2BGPNodeBlockIPv4, nInfo.l2BGPNodeBlockIPv6
+}
+
 // IPMode returns the ipv4/ipv6 mode
 func (nInfo *userDefinedNetInfo) IPMode() (bool, bool) {
 	return nInfo.ipv4mode, nInfo.ipv6mode
@@ -1194,6 +1212,11 @@ func (nInfo *userDefinedNetInfo) canReconcile(other NetInfo) bool {
 		return false
 	}
 
+	otherIPv4BlockLen, otherIPv6BlockLen := other.L2BGPNodeBlockLengths()
+	if nInfo.l2BGPNodeBlockIPv4 != otherIPv4BlockLen || nInfo.l2BGPNodeBlockIPv6 != otherIPv6BlockLen {
+		return false
+	}
+
 	// For Layer3 topology, adding subnets is considered compatible and reconcilable.
 	// CRD validation ensures only subnet additions are allowed.
 	if nInfo.topology != types.Layer3Topology && !cidrNetworkEntriesEqual(nInfo.Subnets(), other.Subnets()) {
@@ -1273,6 +1296,8 @@ func (nInfo *userDefinedNetInfo) copy() *userDefinedNetInfo {
 		uplink:                nInfo.uplink,
 		ipamType:              nInfo.ipamType,
 		macSecurityMode:       nInfo.macSecurityMode,
+		l2BGPNodeBlockIPv4:    nInfo.l2BGPNodeBlockIPv4,
+		l2BGPNodeBlockIPv6:    nInfo.l2BGPNodeBlockIPv6,
 	}
 	// copy mutables
 	c.mutableNetInfo.copyFrom(&nInfo.mutableNetInfo)
@@ -1310,6 +1335,12 @@ func newLayer3NetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error) 
 }
 
 func newLayer2NetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error) {
+	var ipv4BlockLen, ipv6BlockLen int
+	if netconf.BGPNodeBlocks != nil {
+		ipv4BlockLen = netconf.BGPNodeBlocks.IPv4
+		ipv6BlockLen = netconf.BGPNodeBlocks.IPv6
+	}
+
 	subnets, err := parseNetworkSubnets(netconf.Subnets, types.Layer2Topology)
 	if err != nil {
 		return nil, fmt.Errorf("invalid network subnets for %s netconf %s: %v", netconf.Topology, netconf.Name, err)
@@ -1378,6 +1409,8 @@ func newLayer2NetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error) 
 		evpn:                  netconf.EVPN,
 		uplink:                netconf.Uplink,
 		macSecurityMode:       netconf.MACSecurityMode,
+		l2BGPNodeBlockIPv4:    ipv4BlockLen,
+		l2BGPNodeBlockIPv6:    ipv6BlockLen,
 		mutableNetInfo: mutableNetInfo{
 			id:      types.InvalidID,
 			nads:    sets.Set[string]{},
