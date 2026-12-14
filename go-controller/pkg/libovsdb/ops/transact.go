@@ -19,11 +19,13 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 )
 
+const transactRetryInterval = 200 * time.Millisecond
+
 // TransactWithRetry will attempt a transaction several times if it receives an error indicating that the client
 // was not connected when the transaction occurred.
 func TransactWithRetry(ctx context.Context, c client.Client, ops []ovsdb.Operation) ([]ovsdb.OperationResult, error) {
 	var results []ovsdb.OperationResult
-	resultErr := wait.PollUntilContextCancel(ctx, 200*time.Millisecond, true, func(ctx context.Context) (bool, error) {
+	resultErr := wait.PollUntilContextCancel(ctx, transactRetryInterval, true, func(ctx context.Context) (bool, error) {
 		var err error
 		results, err = c.Transact(ctx, ops...)
 		if err == nil {
@@ -86,7 +88,47 @@ func TransactAndCheckWithContext(ctx context.Context, c client.Client, ops []ovs
 // the passed models if they were inserted and have a named-uuid (as built by
 // BuildNamedUUID)
 func TransactAndCheckAndSetUUIDs(client client.Client, models interface{}, ops []ovsdb.Operation) ([]ovsdb.OperationResult, error) {
-	results, err := TransactAndCheck(client, ops)
+	return transactAndSetUUIDs(context.Background(), client, models, ops)
+}
+
+// TransactAndCheckAndSetUUIDsWithContext stops retries on cancellation.
+// A connected insert can still return its UUID until the transaction deadline.
+func TransactAndCheckAndSetUUIDsWithContext(ctx context.Context, c client.Client, models interface{}, ops []ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	return transactAndSetUUIDs(ctx, insertClient{c}, models, ops)
+}
+
+type insertClient struct {
+	client.Client
+}
+
+func (c insertClient) Transact(ctx context.Context, ops ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	if !c.Connected() {
+		return nil, client.ErrNotConnected
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Dropping a committed insert's reply would lose the port UUID. Keep
+	// the transaction deadline, but let the outer retry loop handle shutdown.
+	deadline, _ := ctx.Deadline()
+	attempt, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	// libovsdb can enter its reconnect wait even after cancellation.
+	// It holds the connection lock throughout an RPC. While draining,
+	// check for a disconnect until the call returns or times out.
+	stop := context.AfterFunc(ctx, func() {
+		wait.UntilWithContext(attempt, func(context.Context) {
+			if !c.Connected() {
+				cancel()
+			}
+		}, 10*time.Millisecond)
+	})
+	defer stop()
+	return c.Client.Transact(attempt, ops...)
+}
+
+func transactAndSetUUIDs(ctx context.Context, c client.Client, models interface{}, ops []ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	results, err := TransactAndCheckWithContext(ctx, c, ops)
 	if err != nil {
 		return nil, err
 	}

@@ -725,14 +725,12 @@ func (bnc *BaseNetworkController) getLocalPolicyPortChanges(np *networkPolicy, p
 		}
 	}
 
-	nadKeys, err := bnc.getPodNADKeys(pod)
-	if err != nil {
-		// The desired NAD set is unknown, so none of the recorded ports can be
-		// safely classified as stale. Pod reconciliation reports the malformed
-		// attachment state separately.
+	nadKeys, selectionErr := bnc.getPodNADKeys(pod)
+	if selectionErr != nil {
+		// Invalid selection cannot identify stale ports. A new policy still
+		// needs to protect live attachments recovered from the cache.
 		klog.Warningf("Failed to get NAD keys for pod %s/%s for networkPolicy %s, preserving recorded membership: %v",
-			pod.Namespace, pod.Name, np.name, err)
-		return changes
+			pod.Namespace, pod.Name, np.name, selectionErr)
 	}
 
 	for _, nadKey := range nadKeys {
@@ -771,6 +769,32 @@ func (bnc *BaseNetworkController) getLocalPolicyPortChanges(np *networkPolicy, p
 		changes.portsToAdd[portInfo.name] = portInfo.uuid
 	}
 
+	// A new policy has no recorded membership to preserve. Include live
+	// interfaces that the pod no longer lists in its network selection.
+	if bnc.IsUserDefinedNetwork() && !bnc.IsPrimaryNetwork() {
+		for name, uuid := range bnc.logicalPortCache.activePortUUIDs(pod, bnc.GetNetworkName()) {
+			if expectedPortNames.Has(name) || recordedPorts[name] == uuid {
+				continue
+			}
+			_, err := libovsdbops.GetLogicalSwitchPort(bnc.nbClient, &nbdb.LogicalSwitchPort{UUID: uuid})
+			if errors.Is(err, libovsdbclient.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				changes.resolutionErrors = append(changes.resolutionErrors, fmt.Errorf("failed to check retained port %s: %w", name, err))
+				continue
+			}
+			expectedPortNames.Insert(name)
+			changes.portsToAdd[name] = uuid
+			if previous, ok := recordedPorts[name]; ok {
+				changes.portsToDelete[name] = previous
+			}
+		}
+	}
+
+	if selectionErr != nil {
+		return changes
+	}
 	for portName, portUUID := range recordedPorts {
 		if !expectedPortNames.Has(portName) {
 			if bnc.IsUserDefinedNetwork() {
@@ -947,19 +971,19 @@ type podPolicyUpdate struct {
 
 // transactPodLogicalPort keeps port creation and policy protection in one transaction.
 // The result is false if another attachment still needs reconciliation.
-func (bnc *BaseNetworkController) transactPodLogicalPort(pod *corev1.Pod, nadKey, switchName string,
+func (bnc *BaseNetworkController) transactPodLogicalPort(ctx context.Context, pod *corev1.Pod, nadKey, switchName string,
 	lsp *nbdb.LogicalSwitchPort, annotation *util.PodAnnotation, ops []ovsdb.Operation) (bool, error) {
 	var pending *pendingPodPort
 	if lsp != nil {
 		pending = &pendingPodPort{lsp: lsp, nadKey: nadKey, switchName: switchName, annotation: annotation}
 	}
-	unresolved, err := bnc.reconcilePodPolicyMembership(pod, false, pending, ops)
+	unresolved, err := bnc.reconcilePodPolicyMembership(ctx, pod, false, pending, ops)
 	return len(unresolved) == 0 && err == nil, err
 }
 
 // reconcilePodPolicyMembership commits membership changes with any pending port.
 // Unresolved attachments are returned separately so setup can continue with the next NAD.
-func (bnc *BaseNetworkController) reconcilePodPolicyMembership(pod *corev1.Pod, deleting bool,
+func (bnc *BaseNetworkController) reconcilePodPolicyMembership(ctx context.Context, pod *corev1.Pod, deleting bool,
 	pending *pendingPodPort, ops []ovsdb.Operation) ([]error, error) {
 	start := time.Now()
 	var lsp *nbdb.LogicalSwitchPort
@@ -1074,7 +1098,7 @@ func (bnc *BaseNetworkController) reconcilePodPolicyMembership(pod *corev1.Pod, 
 	if lsp != nil {
 		pendingUUID = lsp.UUID
 	}
-	if _, err := libovsdbops.TransactAndCheckAndSetUUIDs(bnc.nbClient, lsp, ops); err != nil {
+	if _, err := libovsdbops.TransactAndCheckAndSetUUIDsWithContext(ctx, bnc.nbClient, lsp, ops); err != nil {
 		return nil, fmt.Errorf("failed to transact policy membership for pod %s/%s: %w", pod.Namespace, pod.Name, err)
 	}
 	committed = true
@@ -1126,23 +1150,23 @@ func (bnc *BaseNetworkController) addPolicyPortGroupPortsOps(ops []ovsdb.Operati
 }
 
 // reconcileNetworkPolicyPortGroups handles updates that did not already reconcile membership during setup.
-func (bnc *BaseNetworkController) reconcileNetworkPolicyPortGroups(pod *corev1.Pod) error {
-	return bnc.reconcileNetworkPolicyPortGroupsWithPortCheck(pod, true)
+func (bnc *BaseNetworkController) reconcileNetworkPolicyPortGroups(ctx context.Context, pod *corev1.Pod) error {
+	return bnc.reconcileNetworkPolicyPortGroupsWithPortCheck(ctx, pod, true)
 }
 
 // During old-pod teardown the replacement's ports may not exist yet. Apply
 // safe membership changes, but leave unresolved ports for replacement setup;
 // making them a teardown error would prevent that setup from ever running.
-func (bnc *BaseNetworkController) reconcileNetworkPolicyPortGroupsWithPortCheck(pod *corev1.Pod, requirePorts bool) error {
-	unresolved, err := bnc.reconcilePodPolicyMembership(pod, false, nil, nil)
+func (bnc *BaseNetworkController) reconcileNetworkPolicyPortGroupsWithPortCheck(ctx context.Context, pod *corev1.Pod, requirePorts bool) error {
+	unresolved, err := bnc.reconcilePodPolicyMembership(ctx, pod, false, nil, nil)
 	if requirePorts {
 		return utilerrors.Join(append(unresolved, err)...)
 	}
 	return err
 }
 
-func (bnc *BaseNetworkController) deletePodNetworkPolicyMembership(pod *corev1.Pod) error {
-	_, err := bnc.reconcilePodPolicyMembership(pod, true, nil, nil)
+func (bnc *BaseNetworkController) deletePodNetworkPolicyMembership(ctx context.Context, pod *corev1.Pod) error {
+	_, err := bnc.reconcilePodPolicyMembership(ctx, pod, true, nil, nil)
 	return err
 }
 
@@ -1151,13 +1175,15 @@ type bootstrapLocalPolicyPodPorts struct {
 	ports map[string]string
 }
 
-// bootstrapLocalPodsForNetworkPolicy adds a new policy's initial membership in
-// one transaction. The caller holds the networkPolicies key lock from index
-// publication through the pod snapshot and recorded-state updates.
+const policyBootstrapBatchSize = 500
+
+// bootstrapLocalPodsForNetworkPolicy adds a new policy's ports in batches.
+// Keep each pod's policy and default-deny membership in the same transaction.
+// The caller holds the policy key lock until all batches finish.
 func (bnc *BaseNetworkController) bootstrapLocalPodsForNetworkPolicy(np *networkPolicy, pods []*corev1.Pod) error {
 	var resolutionErrors []error
 	portsToAdd := map[string]string{}
-	podPortsToRecord := make([]bootstrapLocalPolicyPodPorts, 0, len(pods))
+	podPortsToRecord := make([]bootstrapLocalPolicyPodPorts, 0, min(len(pods), policyBootstrapBatchSize))
 
 	for _, pod := range pods {
 		changes := bnc.getLocalPolicyPortChanges(np, pod, true, np.getLocalPortsForPod(pod), nil)
@@ -1176,6 +1202,13 @@ func (bnc *BaseNetworkController) bootstrapLocalPodsForNetworkPolicy(np *network
 			continue
 		}
 
+		if len(portsToAdd) > 0 && len(portsToAdd)+len(changes.portsToAdd) > policyBootstrapBatchSize {
+			if err := bnc.addPolicyPortBatch(np, portsToAdd, podPortsToRecord); err != nil {
+				return err
+			}
+			clear(portsToAdd)
+			podPortsToRecord = podPortsToRecord[:0]
+		}
 		podPortsToRecord = append(podPortsToRecord, bootstrapLocalPolicyPodPorts{
 			pod:   pod,
 			ports: changes.portsToAdd,
@@ -1185,10 +1218,16 @@ func (bnc *BaseNetworkController) bootstrapLocalPodsForNetworkPolicy(np *network
 		}
 	}
 
-	if len(portsToAdd) == 0 {
-		return utilerrors.Join(resolutionErrors...)
+	if len(portsToAdd) > 0 {
+		if err := bnc.addPolicyPortBatch(np, portsToAdd, podPortsToRecord); err != nil {
+			return err
+		}
 	}
+	return utilerrors.Join(resolutionErrors...)
+}
 
+func (bnc *BaseNetworkController) addPolicyPortBatch(np *networkPolicy, portsToAdd map[string]string,
+	podPortsToRecord []bootstrapLocalPolicyPodPorts) error {
 	start := time.Now()
 	klog.Infof("Processing NetworkPolicy %s/%s to bootstrap %d ports for %d local pods...",
 		np.namespace, np.name, len(portsToAdd), len(podPortsToRecord))
@@ -1210,7 +1249,7 @@ func (bnc *BaseNetworkController) bootstrapLocalPodsForNetworkPolicy(np *network
 		metrics.RecordNetpolLocalPodEvent("add", time.Since(start))
 	}
 
-	return utilerrors.Join(resolutionErrors...)
+	return nil
 }
 
 func (bnc *BaseNetworkController) getNetworkPolicyPortGroupDbIDs(namespace, name string) *libovsdbops.DbObjectIDs {

@@ -323,7 +323,7 @@ func (oc *DefaultNetworkController) addLogicalPort(ctx context.Context, pod *cor
 	ops = append(ops, recordOps...)
 
 	transactStart := time.Now()
-	policyReconciled, err = oc.transactPodLogicalPort(pod, nadKey, switchName, lsp, podAnnotation, ops)
+	policyReconciled, err = oc.transactPodLogicalPort(ctx, pod, nadKey, switchName, lsp, podAnnotation, ops)
 	libovsdbExecuteTime = time.Since(transactStart)
 	if err != nil {
 		return false, err

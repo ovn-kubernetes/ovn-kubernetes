@@ -42,6 +42,24 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
+type failSecondPolicyBatchClient struct {
+	libovsdbclient.Client
+	batches int
+}
+
+func (c *failSecondPolicyBatchClient) Transact(ctx context.Context, ops ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	for _, op := range ops {
+		if op.Table == nbdb.PortGroupTable && op.Op == ovsdb.OperationMutate {
+			c.batches++
+			if c.batches == 2 {
+				return nil, fmt.Errorf("injected second policy batch failure")
+			}
+			break
+		}
+	}
+	return c.Client.Transact(ctx, ops...)
+}
+
 func getFakeController(controllerName string) *DefaultNetworkController {
 	controller := &DefaultNetworkController{
 		BaseNetworkController: BaseNetworkController{
@@ -1446,7 +1464,7 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 					context.Background(), pod, types.DefaultNetworkName, nil, nil)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "build pod port operations before aborting the combined transaction")
 				failedOps := append(append([]ovsdb.Operation{}, ops...), ovsdb.Operation{Op: ovsdb.OperationAbort})
-				_, err = fakeOvn.controller.transactPodLogicalPort(pod, types.DefaultNetworkName, pod.Spec.NodeName, lsp, annotation, failedOps)
+				_, err = fakeOvn.controller.transactPodLogicalPort(context.Background(), pod, types.DefaultNetworkName, pod.Spec.NodeName, lsp, annotation, failedOps)
 				gomega.Expect(err).To(gomega.HaveOccurred(), "the server must abort the combined transaction")
 				_, err = libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient, &nbdb.LogicalSwitchPort{Name: nPodTest.portName})
 				gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound), "an aborted combined transaction must not leave pod port %s in NBDB", nPodTest.portName)
@@ -1460,7 +1478,7 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 				gomega.Expect(sharedPGs.ingressPortToAssertedUUID).To(gomega.BeEmpty(), "an aborted transaction must not record an asserted ingress UUID")
 				gomega.Expect(sharedPGs.egressPortToAssertedUUID).To(gomega.BeEmpty(), "an aborted transaction must not record an asserted egress UUID")
 
-				complete, err := fakeOvn.controller.transactPodLogicalPort(pod, types.DefaultNetworkName,
+				complete, err := fakeOvn.controller.transactPodLogicalPort(context.Background(), pod, types.DefaultNetworkName,
 					pod.Spec.NodeName, lsp, annotation, ops)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "retry the combined port-and-policy transaction after abort")
 				gomega.Expect(complete).To(gomega.BeTrue())
@@ -1684,6 +1702,42 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 			gomega.Expect(app.Run([]string{app.Name})).To(gomega.Succeed(), "run the policy membership reconciliation scenario")
 		})
 
+		ginkgo.DescribeTable("cancels pod policy membership transactions", func(deleting bool) {
+			app.Action = func(*cli.Context) error {
+				pod, nPodTest, _, np, _ := setupPolicyPod()
+				err := fakeOvn.controller.ReconcilePod(context.Background(), nil, pod, nil, false)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				before := np.getLocalPortsForPod(pod)
+				gomega.Expect(before).To(gomega.HaveKey(nPodTest.portName))
+				changed := pod.DeepCopy()
+				changed.Labels = nil
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				reconcile := func(ctx context.Context) error {
+					if deleting {
+						return fakeOvn.controller.deletePodNetworkPolicyMembership(ctx, pod)
+					}
+					return fakeOvn.controller.reconcileNetworkPolicyPortGroups(ctx, changed)
+				}
+				gomega.Expect(reconcile(ctx)).To(gomega.MatchError(gomega.ContainSubstring(context.Canceled.Error())))
+				gomega.Expect(np.getLocalPortsForPod(pod)).To(gomega.Equal(before), "cancelled transactions must preserve policy state")
+				for _, name := range []string{np.portGroupName,
+					fakeOvn.controller.defaultDenyPortGroupName(pod.Namespace, libovsdbutil.ACLIngress),
+					fakeOvn.controller.defaultDenyPortGroupName(pod.Namespace, libovsdbutil.ACLEgress)} {
+					pg, err := libovsdbops.GetPortGroup(fakeOvn.nbClient, &nbdb.PortGroup{Name: name})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred(), "read port group %s after cancellation", name)
+					gomega.Expect(pg.Ports).To(gomega.ContainElement(before[nPodTest.portName]), "cancelled transaction must retain NBDB membership in %s", name)
+				}
+				gomega.Expect(reconcile(context.Background())).To(gomega.Succeed())
+				gomega.Expect(np.getLocalPortsForPod(pod)).To(gomega.BeEmpty(), "retry must retire the membership")
+				return nil
+			}
+			gomega.Expect(app.Run([]string{app.Name})).To(gomega.Succeed())
+		},
+			ginkgo.Entry("during a membership-only update", false),
+			ginkgo.Entry("during membership deletion", true),
+		)
+
 		ginkgo.It("pod policy membership cleanup succeeds after logical port delete", func() {
 			app.Action = func(*cli.Context) error {
 				pod, nPodTest, networkPolicy, np, pgDbIDs := setupPolicyPod()
@@ -1696,7 +1750,7 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 				_, loaded = np.localPods.Load(nPodTest.portName)
 				gomega.Expect(loaded).To(gomega.BeTrue())
 
-				gomega.Expect(fakeOvn.controller.deletePodNetworkPolicyMembership(pod)).To(gomega.Succeed())
+				gomega.Expect(fakeOvn.controller.deletePodNetworkPolicyMembership(context.Background(), pod)).To(gomega.Succeed())
 				_, loaded = np.localPods.Load(nPodTest.portName)
 				gomega.Expect(loaded).To(gomega.BeFalse())
 
@@ -1726,7 +1780,7 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 				// Cache expiration is a retryable observation, not evidence that this
 				// selected pod should be removed from policy port groups.
 				fakeOvn.controller.logicalPortCache.remove(pod, types.DefaultNetworkName, types.DefaultNetworkName)
-				err = fakeOvn.controller.reconcileNetworkPolicyPortGroups(pod)
+				err = fakeOvn.controller.reconcileNetworkPolicyPortGroups(context.Background(), pod)
 				gomega.Expect(err).To(gomega.HaveOccurred(), "retry policy reconciliation while the applied port cache entry is unavailable")
 				gomega.Expect(err.Error()).To(gomega.ContainSubstring("scheduled for removal"), "policy reconciliation must report that the cache entry is pending removal")
 				gomega.Expect(np.getLocalPortsForPod(pod)).To(gomega.Equal(expectedMembership), "a transient cache gap must preserve recorded policy membership")
@@ -1820,6 +1874,66 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 			gomega.Expect(app.Run([]string{app.Name})).To(gomega.Succeed(), "run policy cleanup after the pod moves to a remote zone")
 		})
 
+		ginkgo.It("rebuilds partial policy membership after a port changes between batches", func() {
+			app.Action = func(*cli.Context) error {
+				pod, _, policy, np, _ := setupPolicyPod()
+				oc := fakeOvn.controller
+				pods := make([]*corev1.Pod, policyBootstrapBatchSize+1)
+				ports := make([]*nbdb.LogicalSwitchPort, len(pods))
+				pods[0] = pod
+				store := oc.watchFactory.PodCoreInformer().Informer().GetStore()
+				for i := 1; i < len(pods); i++ {
+					pods[i] = ovntest.NewPod(pod.Namespace, fmt.Sprintf("batch-%d", i), nodeName, "")
+					pods[i].Labels = pod.Labels
+					gomega.Expect(store.Add(pods[i])).To(gomega.Succeed(), "publish selected pod %d", i)
+				}
+				for i := range pods {
+					ports[i] = &nbdb.LogicalSwitchPort{Name: util.GetLogicalPortName(pod.Namespace, pods[i].Name)}
+				}
+				gomega.Expect(libovsdbops.CreateOrUpdateLogicalSwitchPortsOnSwitch(oc.nbClient,
+					&nbdb.LogicalSwitch{Name: nodeName}, ports...)).To(gomega.Succeed(), "create the selected pod ports")
+				for i, port := range ports {
+					oc.logicalPortCache.Add(pods[i], nodeName, types.DefaultNetworkName, types.DefaultNetworkName, port.UUID, nil, nil)
+				}
+
+				oc.nbClient = &failSecondPolicyBatchClient{Client: fakeOvn.nbClient}
+				err := oc.networkPolicies.DoWithLock(np.getKey(), func(string) error {
+					return oc.bootstrapLocalPodsForNetworkPolicy(np, pods)
+				})
+				gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("injected second policy batch failure")))
+				last := len(pods) - 1
+				gomega.Expect(np.getLocalPortsForPod(pods[0])).To(gomega.HaveKeyWithValue(ports[0].Name, ports[0].UUID))
+				gomega.Expect(np.getLocalPortsForPod(pods[last])).To(gomega.BeEmpty(), "failed batch must stay eligible for retry")
+				checkGroups := func(count int) {
+					ginkgo.GinkgoHelper()
+					for _, name := range []string{np.portGroupName, oc.defaultDenyPortGroupName(pod.Namespace, libovsdbutil.ACLIngress),
+						oc.defaultDenyPortGroupName(pod.Namespace, libovsdbutil.ACLEgress)} {
+						pg, err := libovsdbops.GetPortGroup(fakeOvn.nbClient, &nbdb.PortGroup{Name: name})
+						gomega.Expect(err).NotTo(gomega.HaveOccurred(), "read group %s", name)
+						gomega.Expect(pg.Ports).To(gomega.HaveLen(count), "committed ports in group %s", name)
+						gomega.Expect(pg.Ports).To(gomega.ContainElement(ports[0].UUID), "current port in group %s", name)
+					}
+				}
+				checkGroups(last)
+				oc.nbClient = fakeOvn.nbClient
+				sw := &nbdb.LogicalSwitch{Name: nodeName}
+				gomega.Expect(libovsdbops.DeleteLogicalSwitchPorts(oc.nbClient, sw, ports[0])).To(gomega.Succeed())
+				previous := ports[0].UUID
+				ports[0] = &nbdb.LogicalSwitchPort{Name: ports[0].Name}
+				gomega.Expect(libovsdbops.CreateOrUpdateLogicalSwitchPortsOnSwitch(oc.nbClient, sw, ports[0])).To(gomega.Succeed())
+				gomega.Expect(ports[0].UUID).NotTo(gomega.Equal(previous), "recreate a port from the committed batch")
+				oc.logicalPortCache.Add(pod, nodeName, types.DefaultNetworkName, types.DefaultNetworkName, ports[0].UUID, nil, nil)
+				gomega.Expect(oc.addNetworkPolicy(policy)).To(gomega.Succeed(), "retry policy creation with the new port")
+				np, loaded := oc.networkPolicies.Load(getPolicyKey(policy))
+				gomega.Expect(loaded).To(gomega.BeTrue())
+				gomega.Expect(np.getLocalPortsForPod(pod)).To(gomega.HaveKeyWithValue(ports[0].Name, ports[0].UUID))
+				gomega.Expect(np.getLocalPortsForPod(pods[last])).To(gomega.HaveKeyWithValue(ports[last].Name, ports[last].UUID))
+				checkGroups(len(pods))
+				return nil
+			}
+			gomega.Expect(app.Run([]string{app.Name})).To(gomega.Succeed(), "run policy bootstrap batch recovery")
+		})
+
 		ginkgo.It("policy bootstrap serializes a concurrent label update behind its bulk snapshot", func() {
 			app.Action = func(*cli.Context) error {
 				namespace1 := *ovntest.NewNamespace(namespaceName1)
@@ -1858,7 +1972,7 @@ var _ = ginkgo.Describe("OVN NetworkPolicy Operations", func() {
 				reconcileDone := make(chan error, 1)
 				go func() {
 					close(reconcileStarted)
-					reconcileDone <- fakeOvn.controller.reconcileNetworkPolicyPortGroups(latestPod)
+					reconcileDone <- fakeOvn.controller.reconcileNetworkPolicyPortGroups(context.Background(), latestPod)
 				}()
 				<-reconcileStarted
 				gomega.Consistently(reconcileDone, 50*time.Millisecond).ShouldNot(gomega.Receive())

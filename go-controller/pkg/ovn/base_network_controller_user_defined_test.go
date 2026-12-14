@@ -722,7 +722,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		Expect(controller.bnc.shouldEnsurePodForUserDefinedNetwork(currentPod)).To(BeTrue(), "expiring the stale cache entry must allow replacement port setup")
 		if withPolicy {
 			// Normal replacement setup must still retry until its port is available.
-			Expect(controller.bnc.reconcileNetworkPolicyPortGroups(currentPod)).NotTo(Succeed(), "reject policy reconciliation until the pending port is restored")
+			Expect(controller.bnc.reconcileNetworkPolicyPortGroups(context.Background(), currentPod)).NotTo(Succeed(), "reject policy reconciliation until the pending port is restored")
 		}
 	},
 		Entry("without a selecting policy", false),

@@ -628,7 +628,7 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 				shrunkPod := pod.DeepCopy()
 				shrunkPod.Annotations[nettypes.NetworkAttachmentAnnot] = nadNamespacedName
 				udnController.logicalPortCache.remove(shrunkPod, nadNamespacedName, udnController.GetNetworkName())
-				err = udnController.reconcileNetworkPolicyPortGroups(shrunkPod)
+				err = udnController.reconcileNetworkPolicyPortGroups(context.Background(), shrunkPod)
 				gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("scheduled for removal")), "policy reconciliation must retry while the selected attachment is pending cache removal")
 				expectMembership(appliedMembership)
 				udnController.logicalPortCache.add(shrunkPod, firstAppliedPort.logicalSwitch, nadNamespacedName,
