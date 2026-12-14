@@ -1099,7 +1099,20 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 					if selectedNetworks.networkInfo[name].TopologyType() != types.Layer2Topology {
 						continue
 					}
-					l2Prefixes, err := c.l2PodPrefixesForBGPNodeSelector(name, raSelectedNodes)
+					var (
+						l2Prefixes []string
+						err        error
+					)
+					ipv4Len, ipv6Len := selectedNetworks.networkInfo[name].L2BGPNodeBlockLengths()
+					if ipv4Len > 0 || ipv6Len > 0 {
+						// BGP node blocks configured: advertise per-node contiguous blocks
+						// from the node-subnets annotation. Migrated VMs retain their
+						// original IP (outside the destination node's block) and still
+						// get a /32 to override the block-level route.
+						l2Prefixes, err = c.l2NodeBlockPrefixesForBGPNodeSelector(name, raSelectedNodeSlice, raSelectedNodes)
+					} else {
+						l2Prefixes, err = c.l2PodPrefixesForBGPNodeSelector(name, raSelectedNodes)
+					}
 					if err != nil {
 						subnetErr = errors.Join(subnetErr, fmt.Errorf("network %q: %w", name, err))
 					} else {
@@ -1281,6 +1294,88 @@ func (c *Controller) l2PodPrefixesForBGPNodeSelector(networkName string, raSelec
 		}
 	}
 	return prefixes, nil
+}
+
+// l2NodeBlockPrefixesForBGPNodeSelector returns BGP prefixes for a Layer2 network
+// with per-node block allocation enabled. For each RA-selected node it emits the
+// per-node block CIDR read from the node-subnets annotation (e.g. 10.244.1.0/24).
+// Additionally, any pod running on a selected node whose IP falls outside that
+// node's allocated block gets a per-pod /32 (or /128) route. This covers VMs
+// that have live-migrated to a different node: the VM retains its original IP
+// (which was drawn from the source node's block), so a more-specific /32 is
+// required to override the block-level advertisement and direct traffic to the
+// node where the VM is currently running.
+func (c *Controller) l2NodeBlockPrefixesForBGPNodeSelector(networkName string, selectedNodes []*corev1.Node, raSelectedNodes sets.Set[string]) ([]string, error) {
+	nadKeys := c.nm.GetNADKeysForNetwork(networkName)
+	if len(nadKeys) == 0 {
+		return nil, fmt.Errorf("%w: no NAD keys found for network %q", errConfig, networkName)
+	}
+
+	// Build a node→block map and collect the block prefixes to advertise.
+	nodeBlocks := make(map[string][]*net.IPNet, len(selectedNodes))
+	var prefixes []string
+	var errs []error
+	for _, node := range selectedNodes {
+		blocks, err := util.ParseNodeHostSubnetAnnotation(node, networkName)
+		if err != nil {
+			if util.IsAnnotationNotSetError(err) {
+				errs = append(errs, fmt.Errorf("%w: waiting for node-subnets annotation on node %q for network %q",
+					errNodeNotReady, node.Name, networkName))
+				continue
+			}
+			errs = append(errs, fmt.Errorf("failed to parse node-subnets annotation on node %q for network %q: %w",
+				node.Name, networkName, err))
+			continue
+		}
+		nodeBlocks[node.Name] = blocks
+		for _, block := range blocks {
+			prefixes = append(prefixes, block.String())
+		}
+	}
+
+	// Scan pods for IPs that fall outside their node's block. Only a VM that
+	// migrated from another node can have an IP outside its current node's block,
+	// since regular pod IPs are always drawn from the local node's allocation.
+	for _, nadKey := range nadKeys {
+		ns, _, err := cache.SplitMetaNamespaceKey(nadKey)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid NAD key %q: %w", nadKey, err))
+			continue
+		}
+		pods, err := c.podLister.Pods(ns).List(labels.Everything())
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, pod := range pods {
+			if pod.Status.Phase != corev1.PodRunning || pod.Spec.HostNetwork {
+				continue
+			}
+			if !raSelectedNodes.Has(pod.Spec.NodeName) {
+				continue
+			}
+			blocks := nodeBlocks[pod.Spec.NodeName]
+			if len(blocks) == 0 {
+				// Block not yet annotated for this node; skip.
+				continue
+			}
+			podIPs := util.GetPodCIDRsWithFullMaskOfNetwork(pod, nadKey)
+			for _, ipNet := range podIPs {
+				inBlock := false
+				for _, block := range blocks {
+					if block.Contains(ipNet.IP) {
+						inBlock = true
+						break
+					}
+				}
+				if !inBlock {
+					prefixes = append(prefixes, ipNet.String())
+				}
+			}
+		}
+	}
+
+	return prefixes, errors.Join(errs...)
 }
 
 // vtepClaimsByRA collects claims only from nodes selected by an EVPN RA with
