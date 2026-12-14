@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -25,6 +26,49 @@ import (
 	. "github.com/onsi/gomega"
 )
 
+func TestOnDeleteQueuesAfterNotifyingObserver(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "namespace1", Name: "pod1"}}
+	for _, tc := range []struct {
+		name  string
+		event interface{}
+	}{
+		{name: "plain pod", event: pod},
+		{name: "tombstone", event: cache.DeletedFinalStateUnknown{Key: "namespace1/pod1", Obj: pod}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var deletedPod *corev1.Pod
+			reconcileCounter := &atomic.Uint64{}
+			config := getDefaultConfig[corev1.Pod](reconcileCounter)
+			var c *controller[corev1.Pod]
+			config.OnDelete = func(pod *corev1.Pod) {
+				if c.queue.Len() != 0 {
+					t.Error("delete key was queued before OnDelete recorded the object")
+				}
+				deletedPod = pod
+			}
+			c = NewController("pod-delete-test", config).(*controller[corev1.Pod])
+			defer c.stop()
+
+			c.onDelete(tc.event)
+
+			if deletedPod != pod {
+				t.Fatalf("expected OnDelete to receive deleted pod %p, got %p", pod, deletedPod)
+			}
+			if c.queue.Len() != 1 {
+				t.Fatalf("expected one queued delete key, got %d", c.queue.Len())
+			}
+			key, shutdown := c.queue.Get()
+			if shutdown {
+				t.Fatal("queue unexpectedly shut down before delete key was read")
+			}
+			c.queue.Done(key)
+			if key != "namespace1/pod1" {
+				t.Fatalf("expected queued delete key %q, got %q", "namespace1/pod1", key)
+			}
+		})
+	}
+}
+
 func getDefaultConfig[T any](reconcileCounter *atomic.Uint64) *ControllerConfig[T] {
 	return &ControllerConfig[T]{
 		ObjNeedsUpdate: func(oldObj, newObj *T) bool {
@@ -38,6 +82,40 @@ func getDefaultConfig[T any](reconcileCounter *atomic.Uint64) *ControllerConfig[
 			return nil
 		},
 		Threadiness: 1,
+	}
+}
+
+func TestDeferredReconcilePreservesRetryBackoff(t *testing.T) {
+	config := getDefaultConfig[corev1.Pod](&atomic.Uint64{})
+	limiter := workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Hour, 8*time.Hour)
+	config.RateLimiter = limiter
+	result := fmt.Errorf("temporary failure")
+	config.Reconcile = func(context.Context, string) error { return result }
+	c := NewController("deferred-reconcile", config).(*controller[corev1.Pod])
+	defer c.stop()
+	const key = "namespace/pod"
+	for _, step := range []struct {
+		name     string
+		err      error
+		failures int
+	}{
+		{"first failure", result, 1},
+		{"second failure", result, 2},
+		{"parked retry", ErrReconcileDeferred, 2},
+		{"failed replay", result, 3},
+		{"successful replay", nil, 0},
+	} {
+		result = step.err
+		c.queue.Add(key)
+		if !c.processNextQueueItem() {
+			t.Fatalf("queue stopped during %s", step.name)
+		}
+		if got := limiter.NumRequeues(key); got != step.failures {
+			t.Fatalf("%s: got %d failures, want %d", step.name, got, step.failures)
+		}
+		if c.queue.Len() != 0 {
+			t.Fatalf("%s immediately requeued the key", step.name)
+		}
 	}
 }
 
@@ -226,6 +304,33 @@ var _ = Describe("Level-driven controller", func() {
 			})
 			return keys
 		}).Should(BeEquivalentTo(sets.New(pod1Key, pod2Key)))
+	})
+
+	It("passes the terminal pod phase to OnDelete", func() {
+		namespace := util.NewNamespace(namespace1Name)
+		pod := &corev1.Pod{
+			ObjectMeta: util.NewObjectMeta("pod1", namespace.Name),
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+			},
+		}
+		deletedPods := make(chan *corev1.Pod, 1)
+		config := getDefaultConfig()
+		config.OnDelete = func(pod *corev1.Pod) {
+			deletedPods <- pod.DeepCopy()
+		}
+		startController(config, nil, namespace, pod)
+
+		pod.Status.Phase = corev1.PodSucceeded
+		_, err := fakeClient.KubeClient.CoreV1().Pods(namespace.Name).UpdateStatus(context.TODO(), pod, metav1.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred(), "set the pod's terminal phase before deletion")
+		err = fakeClient.KubeClient.CoreV1().Pods(namespace.Name).Delete(context.TODO(), pod.Name, metav1.DeleteOptions{})
+		Expect(err).NotTo(HaveOccurred(), "delete the completed pod before checking its callback")
+
+		var deletedPod *corev1.Pod
+		Eventually(deletedPods).Should(Receive(&deletedPod), "wait for the delete callback")
+		Expect(deletedPod.Name).To(Equal(pod.Name), "identify the deleted pod")
+		Expect(deletedPod.Status.Phase).To(Equal(corev1.PodSucceeded), "preserve the final status update")
 	})
 	It("invokes OnDelete with the deleted object", func() {
 		namespace := util.NewNamespace(namespace1Name)
