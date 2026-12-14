@@ -396,6 +396,7 @@ jobs:
         gateway-mode: [local, shared]
     env:
       JOB_NAME: "Upgrade-Tests-${{ matrix.gateway-mode }}-dualstack"
+      # Both stages split the default-network tests by the Serial label.
       # Limit the focus to features affected by version skew to keep each
       # stage around 40 minutes.
       CDN_SKEW_TESTS: "\
@@ -571,6 +572,12 @@ jobs:
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/control-plane-skew" \
           WHAT="$CDN_SKEW_TESTS"
 
+    - name: Run serial E2E control-plane skew tests after nodes-first
+      run: |
+        PARALLEL=false JOB_NAME="${JOB_NAME}-nodes-first-serial" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/serial" \
+          WHAT="Serial $CDN_SKEW_TESTS"
+
     - name: ovn upgrade stage 2 (control-plane-last)
       run: |
         export OVN_IMAGE="ovn-daemonset-fedora:pr"
@@ -592,6 +599,12 @@ jobs:
         JOB_NAME="${JOB_NAME}-control-plane-last-cp" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/control-plane-skew" \
           WHAT="$CDN_SKEW_TESTS"
+
+    - name: Run serial E2E control-plane skew tests after control-plane-last
+      run: |
+        PARALLEL=false JOB_NAME="${JOB_NAME}-control-plane-last-serial" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/serial" \
+          WHAT="Serial $CDN_SKEW_TESTS"
 
     - name: Upload E2E JUnit reports
       if: always()
