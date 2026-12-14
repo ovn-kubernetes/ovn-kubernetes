@@ -271,10 +271,10 @@ func (bnc *BaseNetworkController) deletePodLogicalPort(ctx context.Context, pod 
 	return &pInfo, nil
 }
 
-// findPodWithIPAddresses finds any pods with the same IPs in a running state on the cluster
-// If nodeName is provided, pods only belonging to the same node will be checked, unless this pod has
-// potentially live migrated.
-func findPodWithIPAddresses(watchFactory *factory.WatchFactory, netInfo util.NetInfo, needleIPs []net.IP, nodeName string, getNetworkNameForNADKey func(nadKey string) string) (*corev1.Pod, error) {
+// findPodWithIPAddresses returns a running pod using any of the IPs.
+// A failed migration target can share the IP with its source. Skip that
+// owner so it cannot hide another pod that has since claimed the address.
+func findPodWithIPAddresses(watchFactory *factory.WatchFactory, netInfo util.NetInfo, needleIPs []net.IP, exceptOwner string, getNetworkNameForNADKey func(nadKey string) string) (*corev1.Pod, error) {
 	allPods, err := watchFactory.GetAllPods()
 	if err != nil {
 		return nil, fmt.Errorf("unable to get pods: %w", err)
@@ -286,16 +286,6 @@ func findPodWithIPAddresses(watchFactory *factory.WatchFactory, netInfo util.Net
 			continue
 		}
 
-		// If the network type is Layer 3, then IP allocation is per node, so we can filter pods by node name.
-		// If pod is not applicable to live migration, restrict the search to only pods on the filtered node
-		// This specifically speeds up a case where a pod may have been annotated by ovnkube-controller, but has not yet
-		// returned from CNI ADD. In that case the GetPodIPsOfNetwork would unmarshal the annotation and take a perf
-		// hit for no reason (since the IP cannot be in the same subnet as what we are looking for).
-		if netInfo.TopologyType() == ovntypes.Layer3Topology && !kubevirt.IsPodLiveMigratable(p) && len(nodeName) > 0 && nodeName != p.Spec.NodeName {
-			continue
-		}
-
-		// check if the pod addresses match in the OVN annotation
 		haystackPodAddrs, err := util.GetPodIPsOfNetwork(p, netInfo, getNetworkNameForNADKey)
 		if err != nil {
 			continue
@@ -303,7 +293,7 @@ func findPodWithIPAddresses(watchFactory *factory.WatchFactory, netInfo util.Net
 
 		for _, haystackPodAddr := range haystackPodAddrs {
 			for _, needleIP := range needleIPs {
-				if haystackPodAddr.Equal(needleIP) {
+				if haystackPodAddr.Equal(needleIP) && (exceptOwner == "" || podIPOwner(p, ovntypes.DefaultNetworkName, netInfo) != exceptOwner) {
 					return p, nil
 				}
 			}
@@ -314,7 +304,11 @@ func findPodWithIPAddresses(watchFactory *factory.WatchFactory, netInfo util.Net
 }
 
 func (bnc *BaseNetworkController) podIPOwner(pod *corev1.Pod, nadKey string) string {
-	if kubevirt.IsPodLiveMigratable(pod) || kubevirt.IsPodAllowedForMigration(pod, bnc.GetNetInfo()) {
+	return podIPOwner(pod, nadKey, bnc.GetNetInfo())
+}
+
+func podIPOwner(pod *corev1.Pod, nadKey string, netInfo util.NetInfo) string {
+	if kubevirt.IsPodLiveMigratable(pod) || kubevirt.IsPodAllowedForMigration(pod, netInfo) {
 		if vm, err := kubevirt.NewVMDescriptionFromPod(pod); err == nil && vm != nil {
 			return "vm/" + vm.Key().String() + "/" + nadKey
 		}

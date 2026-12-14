@@ -6,6 +6,8 @@
 package mocks
 
 import (
+	context "context"
+
 	ovsdb "github.com/ovn-kubernetes/libovsdb/ovsdb"
 	mock "github.com/stretchr/testify/mock"
 )
@@ -111,6 +113,24 @@ func (_m *AddressSet) DeleteAddressesReturnOps(addresses []string) ([]ovsdb.Oper
 	return r0, r1
 }
 
+// DeleteAddressesWithContext provides a mock function with given fields: ctx, addresses
+func (_m *AddressSet) DeleteAddressesWithContext(ctx context.Context, addresses []string) error {
+	ret := _m.Called(ctx, addresses)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DeleteAddressesWithContext")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, []string) error); ok {
+		r0 = rf(ctx, addresses)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
 // Destroy provides a mock function with no fields
 func (_m *AddressSet) Destroy() error {
 	ret := _m.Called()
@@ -122,6 +142,24 @@ func (_m *AddressSet) Destroy() error {
 	var r0 error
 	if rf, ok := ret.Get(0).(func() error); ok {
 		r0 = rf()
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DestroyWithContext provides a mock function with given fields: ctx
+func (_m *AddressSet) DestroyWithContext(ctx context.Context) error {
+	ret := _m.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DestroyWithContext")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context) error); ok {
+		r0 = rf(ctx)
 	} else {
 		r0 = ret.Error(0)
 	}
@@ -215,6 +253,45 @@ func (_m *AddressSet) GetAddresses() ([]string, []string) {
 	}
 
 	return r0, r1
+}
+
+// GetAddressesWithContext provides a mock function with given fields: ctx
+func (_m *AddressSet) GetAddressesWithContext(ctx context.Context) ([]string, []string, error) {
+	ret := _m.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetAddressesWithContext")
+	}
+
+	var r0 []string
+	var r1 []string
+	var r2 error
+	if rf, ok := ret.Get(0).(func(context.Context) ([]string, []string, error)); ok {
+		return rf(ctx)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context) []string); ok {
+		r0 = rf(ctx)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]string)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context) []string); ok {
+		r1 = rf(ctx)
+	} else {
+		if ret.Get(1) != nil {
+			r1 = ret.Get(1).([]string)
+		}
+	}
+
+	if rf, ok := ret.Get(2).(func(context.Context) error); ok {
+		r2 = rf(ctx)
+	} else {
+		r2 = ret.Error(2)
+	}
+
+	return r0, r1, r2
 }
 
 // GetName provides a mock function with no fields

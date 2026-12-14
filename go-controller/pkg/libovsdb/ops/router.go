@@ -982,7 +982,7 @@ func CreateOrUpdateBFDOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation,
 }
 
 // DeleteBFDs deletes the provided BFDs
-func DeleteBFDs(nbClient libovsdbclient.Client, bfds ...*nbdb.BFD) error {
+func DeleteBFDs(ctx context.Context, nbClient libovsdbclient.Client, bfds ...*nbdb.BFD) error {
 	opModels := make([]operationModel, 0, len(bfds))
 	for i := range bfds {
 		bfd := bfds[i]
@@ -995,7 +995,7 @@ func DeleteBFDs(nbClient libovsdbclient.Client, bfds ...*nbdb.BFD) error {
 	}
 
 	m := newModelClient(nbClient)
-	return m.Delete(opModels...)
+	return m.DeleteWithContext(ctx, opModels...)
 }
 
 func LookupBFD(nbClient libovsdbclient.Client, bfd *nbdb.BFD) (*nbdb.BFD, error) {

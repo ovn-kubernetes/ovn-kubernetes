@@ -39,6 +39,7 @@ type Allocator interface {
 	GetSubnets(name string) ([]*net.IPNet, error)
 	AllocateUntilFull(name string) error
 	OwnsIPs(name, owner string, ips []*net.IPNet) bool
+	TransferIP(name, from, to string, ip net.IP)
 	GetSubnetName(subnets []*net.IPNet) (string, bool)
 }
 
@@ -505,6 +506,18 @@ func (allocator *allocator) ReleaseIPs(name, owner string, ips []*net.IPNet) err
 		}
 	}
 	return nil
+}
+
+// TransferIP changes the owner of a reservation without making the address
+// available to other callers. A stale transfer leaves the current owner alone.
+func (allocator *allocator) TransferIP(name, from, to string, ip net.IP) {
+	allocator.Lock()
+	defer allocator.Unlock()
+	owners := allocator.cache[name].owners
+	key := ip.String()
+	if owner, ok := owners[key]; ok && owner == from {
+		owners[key] = to
+	}
 }
 
 // OwnsIPs reports whether owner holds every requested address.

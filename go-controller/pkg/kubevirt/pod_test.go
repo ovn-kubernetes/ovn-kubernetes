@@ -497,6 +497,18 @@ var _ = Describe("Kubevirt Pod", func() {
 			Expect(inherited).To(Equal(expected))
 		})
 
+		It("does not inherit a completed launcher's released address", func() {
+			previous := completedKubevirtPod(t0)
+			previous.Annotations[ovntypes.OvnPodAnnotationName] = `{"default":{"ip_addresses":["10.128.1.3/24"],"mac_address":"0a:58:0a:80:01:03"}}`
+			current := runningKubevirtPod(t1)
+			wf, shutdown := initWatchFactory([]corev1.Pod{previous, current})
+			defer shutdown()
+
+			annotation, err := findPodAnnotation(wf, &current, ovntypes.DefaultNetworkName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(annotation).To(BeNil(), "the new launcher must allocate its own address")
+		})
+
 		It("allows the oldest VM pod to allocate when no related pod is annotated", func() {
 			sourcePod := runningKvSourcePod
 			targetPod := duringMigrationKvTargetPod

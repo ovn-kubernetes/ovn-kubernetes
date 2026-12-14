@@ -139,6 +139,10 @@ func (a *ipAllocatorStub) OwnsIPs(string, string, []*net.IPNet) bool {
 	panic("not implemented")
 }
 
+func (a *ipAllocatorStub) TransferIP(string, string, string, net.IP) {
+	panic("not implemented")
+}
+
 type idAllocatorStub struct {
 	released bool
 }

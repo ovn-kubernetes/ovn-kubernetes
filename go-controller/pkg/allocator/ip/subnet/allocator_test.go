@@ -448,6 +448,19 @@ func TestIPOwnershipReleaseAndReacquisition(t *testing.T) {
 	g.Expect(allocator.cache["node"].owners).To(gomega.BeEmpty())
 }
 
+func TestTransferIP(t *testing.T) {
+	g := gomega.NewWithT(t)
+	allocator, ips := newOwnershipTest(t)
+	g.Expect(allocator.AllocateIPs("node", "cleanup", ips)).To(gomega.Succeed(), "reserve both addresses for cleanup")
+	allocator.TransferIP("node", "cleanup", "vm", ips[0].IP)
+	allocator.TransferIP("node", "cleanup", "other", ips[0].IP)
+	g.Expect(allocator.OwnsIPs("node", "vm", ips[:1])).To(gomega.BeTrue(), "transfer the first address to the VM and ignore a stale transfer")
+	g.Expect(allocator.OwnsIPs("node", "cleanup", ips[1:])).To(gomega.BeTrue(), "keep the other address reserved for cleanup")
+	g.Expect(allocator.ReleaseIPs("node", "cleanup", ips)).To(gomega.Succeed(), "release only the remaining cleanup reservation")
+	g.Expect(allocator.AllocateIPs("node", "other", ips[:1])).To(gomega.MatchError(ipam.ErrAllocatedByOther), "prevent reuse of the VM's inherited address")
+	g.Expect(allocator.AllocateIPs("node", "other", ips[1:])).To(gomega.Succeed(), "allow reuse of the address released by cleanup")
+}
+
 func TestIPOwnershipIsolation(t *testing.T) {
 	g := gomega.NewWithT(t)
 	allocator, ips := newOwnershipTest(t)
