@@ -63,6 +63,14 @@ type Layer2ConfigApplyConfiguration struct {
 	IPAM *IPAMConfigApplyConfiguration `json:"ipam,omitempty"`
 	// macSecurity configures MAC spoof protection on the network's logical switch ports.
 	MACSecurity *MACSecurityConfigApplyConfiguration `json:"macSecurity,omitempty"`
+	// BGPNodeBlocks optionally enables scalable BGP advertisement for L2 networks
+	// by assigning a contiguous address block to each node instead of advertising
+	// per-pod /32 routes. When set, the RouteAdvertisements controller allocates a
+	// block of the specified prefix length from the L2 subnet for each node and
+	// advertises it via BGP. This is not a dataplane construct — no per-node L3
+	// subnets are created; the L2 network remains flat.
+	// Requires subnets to be set.
+	BGPNodeBlocks *Layer2BGPNodeBlocksApplyConfiguration `json:"bgpNodeBlocks,omitempty"`
 }
 
 // Layer2ConfigApplyConfiguration constructs a declarative configuration of the Layer2Config type for use with
@@ -144,5 +152,13 @@ func (b *Layer2ConfigApplyConfiguration) WithIPAM(value *IPAMConfigApplyConfigur
 // If called multiple times, the MACSecurity field is set to the value of the last call.
 func (b *Layer2ConfigApplyConfiguration) WithMACSecurity(value *MACSecurityConfigApplyConfiguration) *Layer2ConfigApplyConfiguration {
 	b.MACSecurity = value
+	return b
+}
+
+// WithBGPNodeBlocks sets the BGPNodeBlocks field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BGPNodeBlocks field is set to the value of the last call.
+func (b *Layer2ConfigApplyConfiguration) WithBGPNodeBlocks(value *Layer2BGPNodeBlocksApplyConfiguration) *Layer2ConfigApplyConfiguration {
+	b.BGPNodeBlocks = value
 	return b
 }

@@ -122,6 +122,9 @@ type Layer3Subnet struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.reservedSubnets) || self.reservedSubnets.all(s, isCIDR(s) && cidr(s) == cidr(s).masked())", message="reservedSubnets must be a masked network address (no host bits set)"
 // +kubebuilder:validation:XValidation:rule="!has(self.macSecurity) || self.macSecurity.mode != 'Disabled' || self.role == 'Secondary'", message="macSecurity.mode Disabled is only supported for Secondary networks"
 // +kubebuilder:validation:XValidation:rule="!has(self.macSecurity) || self.macSecurity.mode != 'Disabled' || (has(self.ipam) && has(self.ipam.mode) && self.ipam.mode == 'Disabled')", message="macSecurity.mode Disabled requires ipam.mode to be Disabled"
+// +kubebuilder:validation:XValidation:rule="!has(self.bgpNodeBlocks) || has(self.subnets)", message="bgpNodeBlocks requires subnets to be set"
+// +kubebuilder:validation:XValidation:rule="!has(self.bgpNodeBlocks) || !has(self.bgpNodeBlocks.ipv4) || !self.subnets.exists(s, isCIDR(s) && cidr(s).ip().family() == 4) || self.subnets.exists(s, isCIDR(s) && cidr(s).ip().family() == 4 && self.bgpNodeBlocks.ipv4 > cidr(s).prefixLength())", message="bgpNodeBlocks.ipv4 must be greater than the IPv4 subnet prefix length"
+// +kubebuilder:validation:XValidation:rule="!has(self.bgpNodeBlocks) || !has(self.bgpNodeBlocks.ipv6) || !self.subnets.exists(s, isCIDR(s) && cidr(s).ip().family() == 6) || self.subnets.exists(s, isCIDR(s) && cidr(s).ip().family() == 6 && self.bgpNodeBlocks.ipv6 > cidr(s).prefixLength())", message="bgpNodeBlocks.ipv6 must be greater than the IPv6 subnet prefix length"
 type Layer2Config struct {
 	// Role describes the network role in the pod.
 	//
@@ -207,6 +210,42 @@ type Layer2Config struct {
 	//
 	// +optional
 	MACSecurity *MACSecurityConfig `json:"macSecurity,omitempty"`
+
+	// BGPNodeBlocks optionally enables scalable BGP advertisement for L2 networks
+	// by assigning a contiguous address block to each node instead of advertising
+	// per-pod /32 routes. When set, the RouteAdvertisements controller allocates a
+	// block of the specified prefix length from the L2 subnet for each node and
+	// advertises it via BGP. This is not a dataplane construct — no per-node L3
+	// subnets are created; the L2 network remains flat.
+	// Requires subnets to be set.
+	//
+	// +optional
+	BGPNodeBlocks *Layer2BGPNodeBlocks `json:"bgpNodeBlocks,omitempty"`
+}
+
+// Layer2BGPNodeBlocks defines per-node BGP advertisement block prefix lengths
+// for each IP family in an L2 network. Each node is assigned a contiguous
+// address block of the given prefix length from the corresponding L2 subnet.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.ipv4) || has(self.ipv6)", message="At least one of ipv4 or ipv6 must be set"
+type Layer2BGPNodeBlocks struct {
+	// IPv4 specifies the prefix length for per-node BGP advertisement blocks
+	// carved from the IPv4 L2 subnet. Must be greater than the IPv4 subnet's
+	// own prefix length and less than 32.
+	//
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=31
+	// +optional
+	IPv4 *int32 `json:"ipv4,omitempty"`
+
+	// IPv6 specifies the prefix length for per-node BGP advertisement blocks
+	// carved from the IPv6 L2 subnet. Must be greater than the IPv6 subnet's
+	// own prefix length and less than 128.
+	//
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=127
+	// +optional
+	IPv6 *int32 `json:"ipv6,omitempty"`
 }
 
 // +kubebuilder:validation:XValidation:rule="!has(self.lifecycle) || self.lifecycle != 'Persistent' || !has(self.mode) || self.mode == 'Enabled'", message="lifecycle Persistent is only supported when ipam.mode is Enabled"

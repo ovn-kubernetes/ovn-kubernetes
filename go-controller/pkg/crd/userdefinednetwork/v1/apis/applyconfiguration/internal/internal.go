@@ -107,9 +107,21 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: mode
       type:
         scalar: string
+- name: com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.Layer2BGPNodeBlocks
+  map:
+    fields:
+    - name: ipv4
+      type:
+        scalar: numeric
+    - name: ipv6
+      type:
+        scalar: numeric
 - name: com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.Layer2Config
   map:
     fields:
+    - name: bgpNodeBlocks
+      type:
+        namedType: com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.Layer2BGPNodeBlocks
     - name: defaultGatewayIPs
       type:
         list:
