@@ -1,0 +1,10 @@
+cluster:
+  gateway-mode: shared
+  ip-family: ipv4
+  disable-forwarding: true
+  empty-lb-events: true
+  hybrid-overlay: true
+  metallb: true
+  multicast: true
+  network-qos: true
+split: control-plane

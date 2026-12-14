@@ -1,0 +1,10 @@
+cluster:
+  gateway-mode: local
+  ip-family: dualstack
+  disable-snat-multiple-gws: true
+  multi-network: true
+  no-overlay: true
+  no-overlay-managed-routing: true
+  no-overlay-outbound-snat: true
+  route-advertisements: true
+suites: [upstream-conformance, network-policy-conformance]

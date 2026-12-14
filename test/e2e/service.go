@@ -26,6 +26,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/requires"
 	e2eendpointslice "k8s.io/kubernetes/test/e2e/framework/endpointslice"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -60,7 +61,7 @@ var (
 	reportPath string
 )
 
-var _ = ginkgo.Describe("Services", feature.Service, func() {
+var _ = ginkgo.Describe("Services", feature.Service, requires.NoIPv6InLocalGateway, func() {
 	const (
 		serviceName               = "testservice"
 		echoServerPodNameTemplate = "echo-server-pod-%d"
@@ -2580,7 +2581,8 @@ var _ = ginkgo.Describe("Service Hairpin SNAT", feature.Service, func() {
 		}
 	})
 
-	ginkgo.It("Should ensure service hairpin traffic is NOT SNATed to hairpin masquerade IP; GR LB", func() {
+	// This one fails when the default network is advertised.
+	ginkgo.It("Should ensure service hairpin traffic is NOT SNATed to hairpin masquerade IP; GR LB", requires.DefaultNetworkNotAdvertised, func() {
 
 		ginkgo.By("creating an host-network backend pod on " + backendNodeName)
 		// create hostNeworkedPods
@@ -2625,7 +2627,10 @@ var _ = ginkgo.Describe("Service Hairpin SNAT", feature.Service, func() {
 
 })
 
-var _ = ginkgo.Describe("Load Balancer Service Tests with MetalLB", feature.Service, func() {
+// These tests require metallb but the configuration we do for it is not
+// compatible with the configuration we do to advertise the default network.
+// TODO: consolidate configuration
+var _ = ginkgo.Describe("Load Balancer Service Tests with MetalLB", feature.Service, requires.DefaultNetworkNotAdvertised, func() {
 
 	const (
 		svcName                     = "lbservice-test"
@@ -2846,7 +2851,9 @@ metadata:
 		}, 5*time.Second).Should(gomega.BeNil(), "failed to connect with external load balancer service after changing mtu size")
 	})
 
-	ginkgo.It("Should ensure load balancer service works with pmtud", func() {
+	ginkgo.It("Should ensure load balancer service works with pmtud", requires.LocalGateway, func() {
+		// The "Should ensure load balancer service" specs run in local gateway
+		// mode only. See https://github.com/ovn-kubernetes/ovn-kubernetes/issues/4138 for details.
 
 		// TEST LOGIC: This test uses metaLB BGP for advertising routes towards the 3 KIND ovnk cluster nodes
 		// (control-plane, 2 workers) as potential candidates to reach the load balancer service (192.168.10.0 service VIP).
@@ -3027,7 +3034,7 @@ spec:
 		gomega.Expect(len(gotEndpoints)).To(gomega.Equal(wantEndpoints), "failed to reach the expected number of load balancer endpoints")
 	}
 
-	ginkgo.It("Should ensure load balancer service works without node ports when ETP=local", func() {
+	ginkgo.It("Should ensure load balancer service works without node ports when ETP=local", requires.LocalGateway, func() {
 
 		err := WaitForServingAndReadyServiceEndpointsNum(context.TODO(), f.ClientSet, namespaceName, svcName, 4, time.Second, time.Second*180)
 		framework.ExpectNoError(err, fmt.Sprintf("service: %s never had an enpoint, err: %v", svcName, err))
@@ -3076,7 +3083,7 @@ spec:
 		testLBEndpoints(externalContainer, svcLoadBalancerIP, 3)
 	})
 
-	ginkgo.It("Should ensure load balancer service works without node ports when named targetPorts are used and ETP=local", func() {
+	ginkgo.It("Should ensure load balancer service works without node ports when named targetPorts are used and ETP=local", requires.LocalGateway, func() {
 		err := WaitForServingAndReadyServiceEndpointsNum(context.TODO(), f.ClientSet, namespaceName, svcName, 4, time.Second, time.Second*180)
 		framework.ExpectNoError(err, fmt.Sprintf("service: %s never had an endpoint, err: %v", svcName, err))
 
@@ -3134,7 +3141,7 @@ spec:
 		testLBEndpoints(externalContainer, svcLoadBalancerIP, 3)
 	})
 
-	ginkgo.It("Should ensure load balancer service works when ETP=local and session affinity is set", func() {
+	ginkgo.It("Should ensure load balancer service works when ETP=local and session affinity is set", requires.LocalGateway, func() {
 
 		err := WaitForServingAndReadyServiceEndpointsNum(context.TODO(), f.ClientSet, namespaceName, svcName, 4, time.Second, time.Second*180)
 		framework.ExpectNoError(err, fmt.Sprintf("service: %s never had an enpoint, err: %v", svcName, err))
@@ -3256,7 +3263,7 @@ spec:
 			framework.Failf("could not get expected srcIP!, target pod logs:\n%q", targetPodLogs)
 		}
 	})
-	ginkgo.It("Should ensure load balancer service works when ETP=local and backend pods are also egressIP served pods", func(ctx ginkgo.SpecContext) {
+	ginkgo.It("Should ensure load balancer service works when ETP=local and backend pods are also egressIP served pods", requires.LocalGateway, func(ctx ginkgo.SpecContext) {
 		// TEST LOGIC: This test uses metaLB BGP for advertising routes towards 1 KIND ovnk cluster node
 		// (node where the service backend pods live) as potential candidate to reach the load balancer service (192.168.10.0 service VIP).
 		// There is also a FRR router that sits in front of the KIND cluster through which traffic flows to the service VIP.

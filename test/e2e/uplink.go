@@ -29,6 +29,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/requires"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1760,11 +1761,7 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 		testSuffix = framework.RandomSuffix()
 	})
 
-	ginkgo.It("allows node-disjoint Dynamic CUDNs to share a targetVRF auto Uplink and rejects overlap", func(ctx ginkgo.SpecContext) {
-		if !isDynamicUDNEnabled() {
-			e2eskipper.Skipf("test requires Dynamic UDN allocation")
-		}
-
+	ginkgo.It("allows node-disjoint Dynamic CUDNs to share a targetVRF auto Uplink and rejects overlap", requires.DynamicUDNAllocation, func(ctx ginkgo.SpecContext) {
 		nodes := twoDynamicUplinkNodes(ctx, f)
 		uplinkName, bridgeName, frrNeighborIPsByNode := provisionDynamicUplink(ctx, f, ictx, ipFamilySet, "updyn"+testSuffix, nodes)
 
@@ -1896,10 +1893,7 @@ var _ = ginkgo.Describe("Uplink route advertisements with Dynamic UDN allocation
 	// manager and keeps the old subnets on the Uplink bridge after the network
 	// is reallocated and reactivated. The CUDN is advertised because only
 	// advertised networks get per-subnet Uplink bridge flows.
-	ginkgo.It("rebuilds the CUDN gateway with the reallocated node subnets after an inactive interval", func(ctx ginkgo.SpecContext) {
-		if !isDynamicUDNEnabled() {
-			e2eskipper.Skipf("test requires Dynamic UDN allocation")
-		}
+	ginkgo.It("rebuilds the CUDN gateway with the reallocated node subnets after an inactive interval", requires.DynamicUDNAllocation, func(ctx ginkgo.SpecContext) {
 		nodes := twoDynamicUplinkNodes(ctx, f)
 		uplinkName, bridgeName, frrNeighborIPsByNode := provisionDynamicUplink(ctx, f, ictx, ipFamilySet, "upreact"+testSuffix, nodes)
 

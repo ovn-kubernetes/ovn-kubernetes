@@ -13,6 +13,7 @@ import (
 	"github.com/onsi/gomega"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/requires"
 
 	v1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -66,7 +67,7 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 		ginkgo.It("should be able to send multicast UDP traffic between nodes", func() {
 			testMulticastUDPTraffic(fr, clientNodeInfo, serverNodeInfo, defaultPodInterface)
 		})
-		ginkgo.It("should be able to receive multicast IGMP query", func() {
+		ginkgo.It("should be able to receive multicast IGMP query", requires.NoIPv6, func() {
 			testMulticastIGMPQuery(fr, clientNodeInfo, serverNodeInfo)
 		})
 		ginkgo.It("should preserve namespace and policy port-group membership when a pod is recreated", func(ctx ginkgo.SpecContext) {

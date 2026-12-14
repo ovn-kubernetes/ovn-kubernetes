@@ -1,0 +1,12 @@
+cluster:
+  gateway-mode: local
+  ip-family: dualstack
+  advertise-default-network: true
+  disable-snat-multiple-gws: true
+  evpn: true
+  multi-network: true
+  network-segmentation: true
+  preconfigured-udn-addresses: true
+  route-advertisements: true
+  uplink: true
+split: evpn

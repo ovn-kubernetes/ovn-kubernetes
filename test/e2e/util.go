@@ -26,6 +26,7 @@ import (
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
+	deploymentconfigapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig/api"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
@@ -1317,8 +1318,7 @@ func getSupportedIPFamiliesSlice(cs kubernetes.Interface) []utilnet.IPFamily {
 }
 
 func isDynamicUDNEnabled() bool {
-	val, present := os.LookupEnv("DYNAMIC_UDN_ALLOCATION")
-	return present && val == "true"
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.DynamicUDNAllocation)
 }
 
 func isNetworkSegmentationEnabled() bool {
@@ -1470,8 +1470,7 @@ func CaptureContainerOutput(ctx context.Context, c kubernetes.Interface, namespa
 
 // It checks whether config.DisablePacketMTUCheck is set or not
 func isDisablePacketMTUCheckEnabled() bool {
-	val, present := os.LookupEnv("OVN_DISABLE_PKT_MTU_CHECK")
-	return present && val == "true"
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.PacketMTUCheckDisabled)
 }
 
 // getGatewayMTUSupport returns true if gateway-mtu-support annotataion
@@ -1669,6 +1668,32 @@ func executeFileTemplate(templates *template.Template, directory, name string, d
 func isDNSNameResolverEnabled() bool {
 	val, present := os.LookupEnv("OVN_ENABLE_DNSNAMERESOLVER")
 	return present && val == "true"
+}
+
+// isPlatformIPv6Enabled reports whether the platform has IPv6 enabled, alone or
+// in dual-stack. Unlike IsIPv6Cluster, which reads the primary family of the
+// kubernetes service, it is true on dual-stack.
+func isPlatformIPv6Enabled() bool {
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.PlatformIPv6)
+}
+
+// isPlatformIPv4OnlyEnabled reports whether the platform declares IPv4 and not
+// IPv6. When it declares neither, as in a local run against an existing
+// cluster, it is false.
+func isPlatformIPv4OnlyEnabled() bool {
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.PlatformIPv4) && !isPlatformIPv6Enabled()
+}
+
+// isNoOverlayEnabled reports whether the default network runs without an
+// overlay.
+func isNoOverlayEnabled() bool {
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.NoOverlay)
+}
+
+// isAdvertiseDefaultNetworkEnabled reports whether the default network is
+// advertised over BGP.
+func isAdvertiseDefaultNetworkEnabled() bool {
+	return deploymentconfig.Get().IsConfigurationEnabled(deploymentconfigapi.DefaultNetworkAdvertised)
 }
 
 // Given a node name, returns the host subnets (IPv4/IPv6) of the node primary interface

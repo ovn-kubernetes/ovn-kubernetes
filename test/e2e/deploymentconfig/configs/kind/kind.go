@@ -111,6 +111,26 @@ func (k *kind) IsConfigurationEnabled(config api.Config) bool {
 		return os.Getenv("OVN_OBSERV_ENABLE") == "true"
 	case api.NetworkSegmentationConfig:
 		return os.Getenv("ENABLE_NETWORK_SEGMENTATION") == "true"
+	case api.SNATMultipleGWsDisabled:
+		return os.Getenv("OVN_DISABLE_SNAT_MULTIPLE_GWS") == "true"
+	case api.PlatformIPv6:
+		return os.Getenv("PLATFORM_IPV6_SUPPORT") == "true"
+	case api.PlatformIPv4:
+		return os.Getenv("PLATFORM_IPV4_SUPPORT") == "true"
+	case api.NoOverlay:
+		return os.Getenv("ENABLE_NO_OVERLAY") == "true"
+	case api.DefaultNetworkAdvertised:
+		return os.Getenv("ADVERTISE_DEFAULT_NETWORK") == "true"
+	case api.AdvertisedUDNIsolationLoose:
+		return os.Getenv("ADVERTISED_UDN_ISOLATION_MODE") == "loose"
+	case api.DynamicUDNAllocation:
+		return os.Getenv("DYNAMIC_UDN_ALLOCATION") == "true"
+	case api.HybridOverlay:
+		return os.Getenv("OVN_HYBRID_OVERLAY_ENABLE") == "true"
+	case api.NetworkQoS:
+		return os.Getenv("OVN_NETWORK_QOS_ENABLE") == "true"
+	case api.PacketMTUCheckDisabled:
+		return os.Getenv("OVN_DISABLE_PKT_MTU_CHECK") == "true"
 	default:
 		return false
 	}

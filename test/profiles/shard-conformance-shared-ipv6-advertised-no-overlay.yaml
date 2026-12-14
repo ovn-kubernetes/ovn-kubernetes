@@ -1,0 +1,9 @@
+cluster:
+  gateway-mode: shared
+  ip-family: ipv6
+  advertise-default-network: true
+  disable-snat-multiple-gws: true
+  multi-network: true
+  no-overlay: true
+  route-advertisements: true
+suites: [upstream-conformance]

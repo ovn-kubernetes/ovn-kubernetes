@@ -1,0 +1,9 @@
+# The cluster before its conversion to dual-stack, by
+# contrib/kind-dual-stack-conversion.sh.
+ci-job: dualstack-conversion
+cluster:
+  gateway-mode: shared
+  ip-family: ipv4
+  dualstack-conversion: true
+  multi-pod-subnet: false
+suites: [upstream-dualstack-conversion, dualstack-conversion]

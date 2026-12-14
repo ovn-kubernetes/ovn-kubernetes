@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/onsi/ginkgo/v2"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -27,6 +28,12 @@ func initSubnetSpecs() {
 }
 
 func infrastructureNetworkExclusions() (ipv4, ipv6 []string) {
+	// Some specs pick their subnets while Ginkgo builds the spec tree. A dry
+	// run builds that tree without a cluster and runs no spec, so the subnets
+	// are never programmed and the cluster lookups below are skipped.
+	if suiteConfig, _ := ginkgo.GinkgoConfiguration(); suiteConfig.DryRun {
+		return nil, nil
+	}
 	v4, v6, err := getMachineNetworkSubnets()
 	if err != nil {
 		panic(fmt.Errorf("failed to get machine network subnets for exclusion: %v", err))

@@ -1,0 +1,12 @@
+cluster:
+  gateway-mode: shared
+  ip-family: ipv6
+  disable-snat-multiple-gws: true
+  metallb: true
+  multi-network: true
+  multicast: true
+  network-connect: true
+  network-segmentation: true
+  preconfigured-udn-addresses: true
+  uplink: true
+split: network-segmentation

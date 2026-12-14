@@ -1,0 +1,13 @@
+cluster:
+  gateway-mode: shared
+  ip-family: dualstack
+  advertised-udn-isolation-mode: loose
+  advertise-default-network: true
+  empty-lb-events: true
+  multi-network: true
+  multicast: true
+  network-segmentation: true
+  preconfigured-udn-addresses: true
+  route-advertisements: true
+  uplink: true
+split: bgp

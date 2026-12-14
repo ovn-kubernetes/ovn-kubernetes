@@ -6,7 +6,6 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"hash/fnv"
 	"net"
 	"strings"
 	"time"
@@ -39,6 +38,8 @@ var _ = ginkgo.Describe("No-Overlay: Default network is enabled with no-overlay"
 		serverPodName  = "server-pod-no-overlay"
 		clientPodName  = "client-pod-no-overlay"
 	)
+	// managedBGPLabel is managedNetworkLabel of go-controller/pkg/clustermanager/managedbgp.
+	const managedBGPLabel = "k8s.ovn.org/managed-bgp"
 	var clientPod, serverPod, tcpdumpPod *corev1.Pod
 	var serverService *corev1.Service
 	var nodes *corev1.NodeList
@@ -206,7 +207,7 @@ var _ = ginkgo.Describe("No-Overlay: Default network is enabled with no-overlay"
 			framework.ExpectNoError(err, "Failed to create RouteAdvertisements client")
 
 			ginkgo.By("Verifying auto-created RA exists before deletion")
-			raName := managedRouteAdvertisementName(types.DefaultNetworkName)
+			raName := types.ManagedBGPConfigurationName + "-default"
 			ra, err := raClient.K8sV1().RouteAdvertisements().Get(context.TODO(), raName, metav1.GetOptions{})
 			framework.ExpectNoError(err, "Failed to get RouteAdvertisement")
 			gomega.Expect(ra).NotTo(gomega.BeNil(), "RouteAdvertisement should exist")
@@ -236,13 +237,8 @@ var _ = ginkgo.Describe("No-Overlay: Default network is enabled with no-overlay"
 				return acceptedCond != nil && acceptedCond.Status == metav1.ConditionTrue
 			}, 30*time.Second, 1*time.Second).Should(gomega.BeTrue(), "RouteAdvertisement should be Accepted within 30 seconds")
 
-			ginkgo.By("Verifying RA has the expected label")
-			expectedLabel := "k8s.ovn.org/managed-network"
-			gomega.Expect(ra.Labels[expectedLabel]).To(gomega.Equal(types.DefaultNetworkName))
-
 			ginkgo.By("Verifying RA selects managed FRRConfigurations")
-			expectedFRRLabel := "k8s.ovn.org/managed-internal-fabric"
-			gomega.Expect(ra.Spec.FRRConfigurationSelector.MatchLabels[expectedFRRLabel]).To(gomega.Equal("bgp"))
+			gomega.Expect(ra.Spec.FRRConfigurationSelector.MatchLabels).To(gomega.HaveKeyWithValue(managedBGPLabel, ""), "RouteAdvertisement should select the managed FRRConfiguration")
 			ginkgo.By("Verifying it selects the default network")
 			gomega.Expect(ra.Spec.NetworkSelectors).To(gomega.ContainElement(apitypes.NetworkSelector{NetworkSelectionType: apitypes.DefaultNetwork}))
 
@@ -254,7 +250,7 @@ var _ = ginkgo.Describe("No-Overlay: Default network is enabled with no-overlay"
 			frrNamespace := deploymentconfig.Get().FRRK8sNamespace()
 
 			ginkgo.By("Getting FRRConfigurations managed by the system")
-			labelSelector := "k8s.ovn.org/managed-internal-fabric=bgp"
+			labelSelector := managedBGPLabel + "="
 			getFRRCmd := []string{"get", "frrconfigurations", "-n", frrNamespace, "-l", labelSelector, "-o", "jsonpath={.items[0].metadata.name}"}
 			frrName := e2ekubectl.RunKubectlOrDie(frrNamespace, getFRRCmd...)
 			gomega.Expect(frrName).NotTo(gomega.BeEmpty(), "Should find at least one managed FRRConfiguration")
@@ -384,13 +380,4 @@ func isManagedRoutingEnabled() bool {
 		return true
 	}
 	return false
-}
-
-// managedRouteAdvertisementName matches clustermanager/managedbgp.ManagedRouteAdvertisementName
-// ("ovnk-managed-" + hex(fnv64a(networkName)))
-func managedRouteAdvertisementName(networkName string) string {
-	const prefix = "ovnk-managed-"
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(networkName))
-	return fmt.Sprintf("%s%x", prefix, h.Sum64())
 }

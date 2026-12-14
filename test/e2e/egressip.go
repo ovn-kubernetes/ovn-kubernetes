@@ -31,6 +31,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/requires"
 
 	nadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -916,6 +917,25 @@ var _ = ginkgo.Describe("e2e egress IP validation", feature.EgressIP, func() {
 			return true
 		}
 
+		// skipIfNodeSNATExpectedOnAdvertisedDefaultNetwork skips specs that expect
+		// egress traffic to be SNATed to the node IP: an advertised cluster default
+		// network keeps the pod IP instead.
+		// TODO: expect the pod IP where it makes sense
+		skipIfNodeSNATExpectedOnAdvertisedDefaultNetwork := func() {
+			if isAdvertiseDefaultNetworkEnabled() && !isUserDefinedNetwork(netConfigParams) {
+				ginkgo.Skip("Expects node SNAT, not the pod IP, when the default network is advertised")
+			}
+		}
+
+		// skipSecondaryHostEIPOnAdvertisedDefaultNetwork skips the secondary host
+		// network egress IP specs on an advertised cluster default network, which
+		// does not support them: https://github.com/ovn-kubernetes/ovn-kubernetes/issues/7471
+		skipSecondaryHostEIPOnAdvertisedDefaultNetwork := func() {
+			if isAdvertiseDefaultNetworkEnabled() && !isUserDefinedNetwork(netConfigParams) {
+				ginkgo.Skip("Secondary host egress IPs are not supported when the default network is advertised")
+			}
+		}
+
 		isClusterDefaultNetwork := func(netParams networkAttachmentConfigParams) bool {
 			if netParams.networkName == types.DefaultNetworkName {
 				return true
@@ -1110,12 +1130,18 @@ var _ = ginkgo.Describe("e2e egress IP validation", feature.EgressIP, func() {
 		*/
 		ginkgo.Describe("[OVN network] Using different methods to disable a node's availability for egress", func() {
 			ginkgo.AfterEach(func() {
+				// A spec that skips itself before choosing a handler has nothing to restore.
+				if usedEgressNodeAvailabilityHandler == nil {
+					return
+				}
 				usedEgressNodeAvailabilityHandler.Restore(egress1Node.name)
 				usedEgressNodeAvailabilityHandler.Restore(egress2Node.name)
+				usedEgressNodeAvailabilityHandler = nil
 			})
 
 			ginkgo.DescribeTable("Should validate the egress IP functionality against remote hosts",
 				func(egressNodeAvailabilityHandler egressNodeAvailabilityHandler) {
+					skipIfNodeSNATExpectedOnAdvertisedDefaultNetwork()
 					// set the egressNodeAvailabilityHandler that we are using so that
 					// we can restore in AfterEach
 					usedEgressNodeAvailabilityHandler = egressNodeAvailabilityHandler
@@ -1307,7 +1333,10 @@ spec:
 				},
 				ginkgo.Entry("disabling egress nodes with egress-assignable label", &egressNodeAvailabilityHandlerViaLabel{f}),
 				ginkgo.Entry("disabling egress nodes impeding GRCP health check", &egressNodeAvailabilityHandlerViaHealthCheck{F: f, Legacy: false}),
-				ginkgo.Entry("disabling egress nodes impeding Legacy health check", &egressNodeAvailabilityHandlerViaHealthCheck{F: f, Legacy: true}),
+				// Slow: the legacy health check needs two sequenced rollouts of the
+				// OVN-Kubernetes control plane components, which take too long for
+				// CI. e2e-cp.sh skips the Slow label; a direct ginkgo run can focus it.
+				ginkgo.Entry("disabling egress nodes impeding Legacy health check", ginkgo.Label("Slow"), &egressNodeAvailabilityHandlerViaHealthCheck{F: f, Legacy: true}),
 			)
 		})
 
@@ -1341,6 +1370,7 @@ spec:
 		   20. Check connectivity from second pod to another node (egress2Node) secondary IP and verify that the srcIP is the expected nodeIP (this verifies SNAT's towards nodeIP are not deleted for pods unless pod is on its own egressNode)
 		*/
 		ginkgo.It("[OVN network] Should validate the egress IP SNAT functionality against host-networked pods", func() {
+			skipIfNodeSNATExpectedOnAdvertisedDefaultNetwork()
 			ginkgo.By("0. Add the \"k8s.ovn.org/egress-assignable\" label to egress1Node node")
 			e2enode.AddOrUpdateLabelOnNode(f.ClientSet, egress1Node.name, "k8s.ovn.org/egress-assignable", "dummy")
 			framework.Logf("Added egress-assignable label to node %s", egress1Node.name)
@@ -1658,6 +1688,7 @@ spec:
 		   20. Check connectivity from pod to an external container and verify that the srcIP is the expected nodeIP
 		*/
 		ginkgo.It("Should validate egress IP logic when one pod is managed by more than one egressIP object", func() {
+			skipIfNodeSNATExpectedOnAdvertisedDefaultNetwork()
 			if isUserDefinedNetwork(netConfigParams) {
 				ginkgo.Skip("Unsupported for UDNs")
 			}
@@ -1995,6 +2026,7 @@ spec:
 		   27. Check connectivity from pod to an external "node" and verify that the IP is the egress IP
 		*/
 		ginkgo.It("Should re-assign egress IPs when node readiness / reachability goes down/up", func() {
+			skipIfNodeSNATExpectedOnAdvertisedDefaultNetwork()
 
 			ginkgo.By("0. Add the \"k8s.ovn.org/egress-assignable\" label to two nodes")
 			e2enode.AddOrUpdateLabelOnNode(f.ClientSet, egress1Node.name, "k8s.ovn.org/egress-assignable", "dummy")
@@ -2310,7 +2342,7 @@ spec:
 		// traffic that requires fragmentation to the host kernel and this test
 		// verifies it.
 		// This test is specific to IPv4 LGW mode.
-		ginkgo.It("of replies to egress IP packets that require fragmentation [LGW][IPv4]", func() {
+		ginkgo.It("of replies to egress IP packets that require fragmentation [LGW][IPv4]", requires.LocalGateway, func() {
 			if isIPv6TestRun {
 				ginkgo.Skip("IPv4 only")
 			}
@@ -2474,6 +2506,7 @@ spec:
 		   26. Check connectivity from the other pod to an external "node" on the secondary host network and verify the expected src IPs
 		*/
 		table.DescribeTable("[secondary-host-eip] Using different methods to disable a node or pod availability for egress", func(egressIPIP1, egressIPIP2 string) {
+			skipSecondaryHostEIPOnAdvertisedDefaultNetwork()
 			if isUserDefinedNetwork(netConfigParams) {
 				ginkgo.Skip("Unsupported for UDNs")
 			}
@@ -2722,6 +2755,7 @@ spec:
 		   28. Check connectivity both pods to an external "node" on the secondary host network and verify the src IP is the expected egressIP
 		*/
 		ginkgo.It("[secondary-host-eip] Using different methods to disable a node or pod availability for egress", func() {
+			skipSecondaryHostEIPOnAdvertisedDefaultNetwork()
 			if isUserDefinedNetwork(netConfigParams) {
 				ginkgo.Skip("Unsupported for UDNs")
 			}
@@ -2979,6 +3013,7 @@ spec:
 		// 6. Check connectivity to the host on the secondary host network from the pod selected by the other EgressIP
 		// 7. Check connectivity to the host on the OVN network from the pod not selected by EgressIP
 		ginkgo.It("[secondary-host-eip] Multiple EgressIP objects and their Egress IP hosted on the same interface", func() {
+			skipSecondaryHostEIPOnAdvertisedDefaultNetwork()
 			if isUserDefinedNetwork(netConfigParams) {
 				ginkgo.Skip("Unsupported for UDNs")
 			}
@@ -3095,6 +3130,7 @@ spec:
 		// 4. Create a pod matching the EgressIP
 		// 5. Check connectivity from a pod to an external "node" hosted on a secondary host network and verify the expected IP
 		ginkgo.It("[secondary-host-eip] uses VRF routing table if EIP assigned interface is VRF slave", func() {
+			skipSecondaryHostEIPOnAdvertisedDefaultNetwork()
 			if !isKernelModuleLoaded(egress1Node.name, "vrf") {
 				ginkgo.Skip("Node doesn't have VRF kernel module loaded")
 			}
@@ -3211,6 +3247,7 @@ spec:
 		})
 
 		ginkgo.It("[secondary-host-eip] should send address advertisements for EgressIP", func() {
+			skipSecondaryHostEIPOnAdvertisedDefaultNetwork()
 			if isUserDefinedNetwork(netConfigParams) {
 				ginkgo.Skip("Unsupported for UDNs")
 			}
@@ -3321,6 +3358,10 @@ spec:
 		})
 
 		var _ = ginkgo.Describe("[secondary-host-eip] Egress IP Traffic Leak Prevention with Packet Mark Validation", func() {
+			ginkgo.BeforeEach(func() {
+				skipSecondaryHostEIPOnAdvertisedDefaultNetwork()
+			})
+
 			const (
 				egressIPName   = "egressip-pktmark-validation-test"
 				egressIPYaml   = "/tmp/egressip-pktmark-validation.yaml"
@@ -3729,6 +3770,7 @@ spec:
 			22. Verify source IP is NOT the node IP
 		*/
 		ginkgo.It("Should handle EIP reassignment correctly on namespace and pod label updates, and EIP object updates", func() {
+			skipIfNodeSNATExpectedOnAdvertisedDefaultNetwork()
 			if isUserDefinedNetwork(netConfigParams) {
 				ginkgo.Skip("Unsupported for UDNs")
 			}

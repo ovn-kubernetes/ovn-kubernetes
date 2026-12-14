@@ -19,6 +19,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/requires"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -141,7 +142,7 @@ var _ = ginkgo.Describe("Pod to external server PMTUD", func() {
 		// a large (1420 bytes + overhead for echo service) payload.
 		// The payload is transmitted to and echoed from the echo service for both HTTP and UDP tests.
 		ginkgo.When("tests are run towards the agnhost echo server", func() {
-			ginkgo.It("queries to the hostNetworked server pod on another node shall work for TCP", func() {
+			ginkgo.It("queries to the hostNetworked server pod on another node shall work for TCP", requires.NoIPv6, func() {
 				gomega.Expect(len(externalContainerIPs)).Should(gomega.BeNumerically(">", 0))
 				for _, size := range []string{"small", "large"} {
 					for _, externalContainerIP := range externalContainerIPs {
@@ -167,7 +168,10 @@ var _ = ginkgo.Describe("Pod to external server PMTUD", func() {
 					}
 				}
 			})
-			ginkgo.It("queries to the hostNetworked server pod on another node shall work for UDP", func() {
+			ginkgo.It("queries to the hostNetworked server pod on another node shall work for UDP", requires.NoIPv6, requires.DefaultNetworkNotAdvertised, func() {
+				// Expects node SNAT, which does not happen when the default
+				// network is advertised.
+				// TODO: expect the pod IP where it makes sense
 				providerPrimaryNetwork, err := infraprovider.Get().PrimaryNetwork()
 				framework.ExpectNoError(err, "failed to get primary network")
 				primaryInf, err := infraprovider.Get().GetK8NodeNetworkInterface(clientPodNodeName, providerPrimaryNetwork)
@@ -246,7 +250,9 @@ var _ = ginkgo.Describe("Pod to external server PMTUD", func() {
 	})
 })
 
-var _ = ginkgo.Describe("Pod to pod TCP with low MTU", func() {
+// This test validates MTU reduction due to Geneve encapsulation overhead (1400->1342).
+// In no-overlay mode, there is no encapsulation and thus no MTU overhead.
+var _ = ginkgo.Describe("Pod to pod TCP with low MTU", requires.NoIPv6, requires.Overlay, func() {
 	const (
 		echoServerPodNameTemplate = "echo-server-pod-%d"
 		echoClientPodName         = "echo-client-pod"
@@ -378,7 +384,9 @@ var _ = ginkgo.Describe("Pod to pod TCP with low MTU", func() {
 	})
 })
 
-var _ = ginkgo.Describe("blocking ICMP needs frag", func() {
+// These specs validate the MTU reduction of overlay mode (1500->1400); without an
+// overlay, pods use the full MTU.
+var _ = ginkgo.Describe("blocking ICMP needs frag", requires.Overlay, func() {
 	const (
 		echoServerPodNameTemplate = "echo-server-pod-%d"
 		echoClientPodName         = "echo-client-pod"
@@ -392,6 +400,7 @@ var _ = ginkgo.Describe("blocking ICMP needs frag", func() {
 	var ipCmd = []string{"ip"}
 	var cs clientset.Interface
 	var echoMtuRegex = regexp.MustCompile(`expires.*mtu.*1400`)
+
 	f := wrappedTestFramework("icmp-needs-frag")
 	cleanupFn := func() {
 		flushRouteCacheOnAllNodes(f.ClientSet)

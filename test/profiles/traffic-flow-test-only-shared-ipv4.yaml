@@ -1,0 +1,9 @@
+cluster:
+  gateway-mode: shared
+  ip-family: ipv4
+  disable-snat-multiple-gws: true
+  multi-network: true
+  network-segmentation: true
+  preconfigured-udn-addresses: true
+  uplink: true
+suites: [traffic-flow]

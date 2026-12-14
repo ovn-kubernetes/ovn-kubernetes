@@ -1,0 +1,6 @@
+cluster:
+  gateway-mode: shared
+  ip-family: ipv4
+  disable-snat-multiple-gws: true
+  second-bridge: true
+suites: [external-gateway]

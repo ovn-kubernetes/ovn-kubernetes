@@ -1,0 +1,11 @@
+cluster:
+  gateway-mode: shared
+  ip-family: ipv4
+  dns-name-resolver: true
+  empty-lb-events: true
+  hybrid-overlay: true
+  metallb: true
+  multicast: true
+  network-qos: true
+  observability: true
+split: control-plane

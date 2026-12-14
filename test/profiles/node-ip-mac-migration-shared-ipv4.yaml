@@ -1,0 +1,4 @@
+cluster:
+  gateway-mode: shared
+  ip-family: ipv4
+suites: [node-ip-mac-migration]

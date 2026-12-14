@@ -1,0 +1,14 @@
+cluster:
+  gateway-mode: shared
+  ip-family: dualstack
+  advertise-default-network: true
+  disable-snat-multiple-gws: true
+  dns-name-resolver: true
+  empty-lb-events: true
+  multi-network: true
+  multicast: true
+  network-segmentation: true
+  preconfigured-udn-addresses: true
+  route-advertisements: true
+  uplink: true
+split: bgp
