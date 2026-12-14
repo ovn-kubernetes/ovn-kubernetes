@@ -357,17 +357,29 @@ func (zic *ZoneInterconnectHandler) CleanupStaleNodes(objs []interface{}) error 
 		}
 	}
 
+	desiredPrefixesByNode := make(map[string]sets.Set[string], len(objs))
 	for _, obj := range objs {
 		node, ok := obj.(*corev1.Node)
 		if !ok || util.NoHostSubnet(node) {
 			continue
 		}
-		if err := zic.reconcileRemoteNodeStaticRoutes(node); err != nil {
+		desiredPrefixes, err := zic.remoteNodeDesiredStaticRoutePrefixes(node)
+		if err != nil {
 			if util.IsAnnotationNotSetError(err) {
 				klog.V(5).Infof("Skipping stale interconnect route cleanup for node %s on network %s: %v", node.Name, zic.GetNetworkName(), err)
 				continue
 			}
-			klog.Errorf("Failed to remove stale interconnect static routes for node %s on network %s: %v", node.Name, zic.GetNetworkName(), err)
+			klog.Errorf("Failed to determine desired interconnect static routes for node %s on network %s: %v", node.Name, zic.GetNetworkName(), err)
+			continue
+		}
+		if desiredPrefixes.Len() > 0 {
+			desiredPrefixesByNode[node.Name] = desiredPrefixes
+		}
+	}
+
+	if len(desiredPrefixesByNode) > 0 {
+		if err := zic.deleteStaleRemoteNodesStaticRoutes(desiredPrefixesByNode); err != nil {
+			klog.Errorf("Failed to remove stale interconnect static routes on network %s: %v", zic.GetNetworkName(), err)
 		}
 	}
 
@@ -694,19 +706,19 @@ func (zic *ZoneInterconnectHandler) addRemoteNodeStaticRoutes(node *corev1.Node,
 	return nil
 }
 
-// reconcileRemoteNodeStaticRoutes drops interconnect routes for node whose prefix
-// is not one of its current subnets or gateway-router addresses.
-func (zic *ZoneInterconnectHandler) reconcileRemoteNodeStaticRoutes(node *corev1.Node) error {
+// remoteNodeDesiredStaticRoutePrefixes returns the interconnect route prefixes
+// currently owned by node based on its subnet and gateway-router annotations.
+func (zic *ZoneInterconnectHandler) remoteNodeDesiredStaticRoutePrefixes(node *corev1.Node) (sets.Set[string], error) {
 	nodeSubnets, err := util.ParseNodeHostSubnetAnnotation(node, zic.GetNetworkName())
 	if err != nil {
-		return fmt.Errorf("failed to parse node %s subnets annotation: %w", node.Name, err)
+		return nil, fmt.Errorf("failed to parse node %s subnets annotation: %w", node.Name, err)
 	}
 	nodeTransitSwitchPortIPs, err := util.ParseNodeTransitSwitchPortAddrs(node)
 	if err != nil || len(nodeTransitSwitchPortIPs) == 0 {
 		if err == nil {
 			err = fmt.Errorf("node %s has no transit switch port addresses", node.Name)
 		}
-		return fmt.Errorf("failed to get the node transit switch port IP addresses: %w", err)
+		return nil, fmt.Errorf("failed to get the node transit switch port IP addresses: %w", err)
 	}
 
 	var nodeGRPIPs []*net.IPNet
@@ -714,11 +726,46 @@ func (zic *ZoneInterconnectHandler) reconcileRemoteNodeStaticRoutes(node *corev1
 	if !zic.IsUserDefinedNetwork() || (util.IsNetworkSegmentationSupportEnabled() && zic.IsPrimaryNetwork()) {
 		nodeGRPIPs, err = udn.GetGWRouterIPs(node, zic.GetNetInfo())
 		if err != nil {
-			return fmt.Errorf("failed to get the gateway router port IP addresses for node %s: %w", node.Name, err)
+			return nil, fmt.Errorf("failed to get the gateway router port IP addresses for node %s: %w", node.Name, err)
 		}
 	}
 
-	return zic.deleteStaleRemoteNodeStaticRoutes(node.Name, ownedRemoteNodeStaticRoutePrefixes(nodeSubnets, nodeGRPIPs))
+	return ownedRemoteNodeStaticRoutePrefixes(nodeSubnets, nodeGRPIPs), nil
+}
+
+// reconcileRemoteNodeStaticRoutes drops interconnect routes for node whose prefix
+// is not one of its current subnets or gateway-router addresses.
+func (zic *ZoneInterconnectHandler) reconcileRemoteNodeStaticRoutes(node *corev1.Node) error {
+	desiredPrefixes, err := zic.remoteNodeDesiredStaticRoutePrefixes(node)
+	if err != nil {
+		return err
+	}
+	return zic.deleteStaleRemoteNodeStaticRoutes(node.Name, desiredPrefixes)
+}
+
+// deleteStaleRemoteNodesStaticRoutes removes stale interconnect routes across
+// multiple nodes in a single pass over the cluster router's static routes.
+func (zic *ZoneInterconnectHandler) deleteStaleRemoteNodesStaticRoutes(desiredPrefixesByNode map[string]sets.Set[string]) error {
+	if len(desiredPrefixesByNode) == 0 {
+		return nil
+	}
+	p := func(lrsr *nbdb.LogicalRouterStaticRoute) bool {
+		if lrsr.ExternalIDs == nil {
+			return false
+		}
+		desiredPrefixes, ok := desiredPrefixesByNode[lrsr.ExternalIDs["ic-node"]]
+		if !ok || desiredPrefixes.Len() == 0 {
+			return false
+		}
+		if networkName := lrsr.ExternalIDs[types.NetworkExternalID]; networkName != "" && networkName != zic.GetNetworkName() {
+			return false
+		}
+		return !desiredPrefixes.Has(lrsr.IPPrefix)
+	}
+	if err := libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicate(zic.nbClient, zic.networkClusterRouterName, p); err != nil {
+		return fmt.Errorf("failed to delete stale static routes: %w", err)
+	}
+	return nil
 }
 
 // deleteStaleRemoteNodeStaticRoutes removes this node's interconnect routes on
