@@ -22,6 +22,7 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
+	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 
 	mnpapi "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/apis/k8s.cni.cncf.io/v1beta1"
 	mnpclient "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1beta1"
@@ -747,6 +748,48 @@ var _ = Describe("Multi Homing", feature.MultiHoming, func() {
 			clientIP        = "192.168.200.10/24"
 			staticServerIP  = "192.168.200.20/24"
 		)
+
+		It("keeps default and secondary connectivity after replacing a pod with the same name", func(ctx SpecContext) {
+			ns := f.Namespace.Name
+			network := newNetworkAttachmentConfig(networkAttachmentConfigParams{
+				name:      secondaryNetworkName,
+				namespace: ns,
+				topology:  "layer2",
+				cidr:      strings.Join([]string{secondaryFlatL2NetworkCIDR, secondaryIPv6CIDR}, ","),
+			})
+			_, err := nadClient.NetworkAttachmentDefinitions(ns).Create(ctx, generateNAD(network, cs), metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "create the secondary network")
+
+			pods := e2epod.NewPodClient(f)
+			attachments := []nadapi.NetworkSelectionElement{{Name: secondaryNetworkName}}
+			server := pods.CreateSync(ctx, generatePodSpec(podConfiguration{
+				name: podName, namespace: ns, attachments: attachments, containerCmd: httpServerContainerCmd(port),
+			}))
+			client := podConfiguration{name: clientPodName, namespace: ns, attachments: attachments}
+			old := pods.CreateSync(ctx, generatePodSpec(client))
+			secondaryIPs, err := podIPsForAttachment(cs, ns, server.Name, secondaryNetworkName)
+			Expect(err).NotTo(HaveOccurred(), "read the server's secondary addresses")
+			Expect(server.Status.PodIPs).NotTo(BeEmpty(), "the server needs a default network address")
+			Expect(secondaryIPs).To(HaveLen(len(server.Status.PodIPs)), "both networks should cover the cluster's address families")
+			checkConnectivity := func(g Gomega) {
+				for _, ip := range server.Status.PodIPs {
+					g.Expect(connectToServer(client, ip.IP, port)).To(Succeed(), "default network IP %s", ip.IP)
+				}
+				for _, ip := range secondaryIPs {
+					g.Expect(connectToServer(client, ip, port)).To(Succeed(), "secondary network IP %s", ip)
+				}
+			}
+			Eventually(ctx, checkConnectivity, 2*time.Minute, time.Second).Should(Succeed())
+
+			By("reusing both logical port names on the same node")
+			Expect(deletePodWithWait(ctx, cs, old)).To(Succeed(), "delete the original client")
+			spec := generatePodSpec(client)
+			spec.Spec.NodeName = old.Spec.NodeName
+			replacement := pods.CreateSync(ctx, spec)
+			Expect(replacement.UID).NotTo(Equal(old.UID))
+			Eventually(ctx, checkConnectivity, 2*time.Minute, time.Second).Should(Succeed())
+			Consistently(ctx, checkConnectivity, 10*time.Second, time.Second).Should(Succeed())
+		})
 
 		It("eventually configures pods that were added to an already existing network before the nad", func() {
 			netConfig := newNetworkAttachmentConfig(networkAttachmentConfigParams{

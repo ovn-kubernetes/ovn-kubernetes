@@ -46,10 +46,13 @@ func (oc *DefaultNetworkController) syncPods(ctx context.Context, pods []interfa
 	vms := make(map[ktypes.NamespacedName]bool)
 	switchesNotFound := make(map[string]bool)
 	for _, pod := range orderedPods {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		expectedLogicalPortName := ""
 		var annotations *util.PodAnnotation
 		if kubevirt.IsPodLiveMigratable(pod) {
-			vms, expectedLogicalPortName, annotations, err = oc.allocateSyncMigratablePodIPsOnZone(vms, pod)
+			vms, expectedLogicalPortName, annotations, err = oc.allocateSyncMigratablePodIPsOnZone(ctx, vms, pod)
 			if err != nil {
 				return err
 			}
@@ -58,7 +61,7 @@ func (oc *DefaultNetworkController) syncPods(ctx context.Context, pods []interfa
 				klog.Warningf("Cannot allocate IPs for %s/%s, node was not found after 30 seconds", pod.Namespace, pod.Name)
 				continue
 			}
-			expectedLogicalPortName, annotations, err = oc.allocateSyncPodsIPs(pod)
+			expectedLogicalPortName, annotations, err = oc.allocateSyncPodsIPs(ctx, pod)
 
 			if errors.Is(err, errNodeNotFound) {
 				klog.Warningf("Cannot allocate IPs for %s/%s, node was not found after 30 seconds", pod.Namespace, pod.Name)
@@ -118,6 +121,9 @@ func (oc *DefaultNetworkController) syncPods(ctx context.Context, pods []interfa
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// all pods present before ovn-kube startup have been processed
 	atomic.StoreUint32(&oc.allInitialPodsProcessed, 1)
 
@@ -141,10 +147,13 @@ func (oc *DefaultNetworkController) syncPods(ctx context.Context, pods []interfa
 		return fmt.Errorf("failed syncing running virtual machines: %v", err)
 	}
 
-	return oc.deleteStaleLogicalSwitchPorts(expectedLogicalPorts)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return oc.deleteStaleLogicalSwitchPorts(ctx, expectedLogicalPorts)
 }
 
-func (oc *DefaultNetworkController) deleteLogicalPort(pod *corev1.Pod, portInfo *lpInfo) (err error) {
+func (oc *DefaultNetworkController) deleteLogicalPort(ctx context.Context, pod *corev1.Pod, portInfo *lpInfo) error {
 	podDesc := pod.Namespace + "/" + pod.Name
 	klog.Infof("Deleting pod: %s", podDesc)
 
@@ -152,7 +161,7 @@ func (oc *DefaultNetworkController) deleteLogicalPort(pod *corev1.Pod, portInfo 
 		return nil
 	}
 
-	pInfo, err := oc.deletePodLogicalPort(pod, portInfo, types.DefaultNetworkName)
+	pInfo, err := oc.deletePodLogicalPort(ctx, pod, portInfo, types.DefaultNetworkName)
 	if err != nil {
 		return err
 	}
@@ -340,7 +349,7 @@ func (oc *DefaultNetworkController) addLogicalPort(ctx context.Context, pod *cor
 	}
 
 	if kubevirt.IsPodLiveMigratable(pod) {
-		if err := oc.ensureDHCP(pod, podAnnotation, lsp); err != nil {
+		if err := oc.ensureDHCP(ctx, pod, podAnnotation, lsp); err != nil {
 			return false, fmt.Errorf("failed configuring DHCP for default network at pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
 	}
@@ -352,20 +361,23 @@ func (oc *DefaultNetworkController) addLogicalPort(ctx context.Context, pod *cor
 	return policyReconciled, nil
 }
 
-func (oc *DefaultNetworkController) allocateSyncPodsIPs(pod *corev1.Pod) (string, *util.PodAnnotation, error) {
+func (oc *DefaultNetworkController) allocateSyncPodsIPs(ctx context.Context, pod *corev1.Pod) (string, *util.PodAnnotation, error) {
 	annotations, err := util.UnmarshalPodAnnotation(pod.Annotations, types.DefaultNetworkName)
 	if err != nil {
 		return "", nil, nil
 	}
-	expectedLogicalPortName, err := oc.allocatePodIPsOnSwitch(pod, annotations.IPs, oc.GetNetworkName(), oc.GetNetworkScopedSwitchName(pod.Spec.NodeName))
+	expectedLogicalPortName, err := oc.allocatePodIPsOnSwitch(ctx, pod, annotations.IPs, oc.GetNetworkName(), oc.GetNetworkScopedSwitchName(pod.Spec.NodeName))
 	if err != nil {
 		return "", nil, err
 	}
 	return expectedLogicalPortName, annotations, nil
 }
 
-func (oc *DefaultNetworkController) allocateSyncMigratablePodIPsOnZone(vms map[ktypes.NamespacedName]bool, pod *corev1.Pod) (map[ktypes.NamespacedName]bool, string, *util.PodAnnotation, error) {
-	vmKey, expectedLogicalPortName, podAnnotation, err := kubevirt.AllocateSyncMigratablePodIPsOnZone(oc.watchFactory, oc.lsManager, oc.GetNetworkName(), pod, oc.allocatePodIPsOnSwitch)
+func (oc *DefaultNetworkController) allocateSyncMigratablePodIPsOnZone(ctx context.Context, vms map[ktypes.NamespacedName]bool, pod *corev1.Pod) (map[ktypes.NamespacedName]bool, string, *util.PodAnnotation, error) {
+	vmKey, expectedLogicalPortName, podAnnotation, err := kubevirt.AllocateSyncMigratablePodIPsOnZone(oc.watchFactory, oc.lsManager, oc.GetNetworkName(), pod,
+		func(pod *corev1.Pod, ips []*net.IPNet, nadKey, switchName string) (string, error) {
+			return oc.allocatePodIPsOnSwitch(ctx, pod, ips, nadKey, switchName)
+		})
 	if err != nil {
 		return nil, "", nil, err
 	}

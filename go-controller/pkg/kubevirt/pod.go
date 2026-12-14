@@ -22,7 +22,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	listersv1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
@@ -156,7 +155,7 @@ func EnsurePodAnnotationForVM(ctx context.Context, watchFactory *factory.WatchFa
 	}
 
 	var podAnnotation *util.PodAnnotation
-	err := WithLiveMigrationVMLock(pod, func() error {
+	err := WithLiveMigrationVMLock(ctx, pod, func() error {
 		var err error
 		podAnnotation, err = ensurePodAnnotationForVMLocked(ctx, watchFactory, kube, pod, nadKey)
 		return err
@@ -165,44 +164,32 @@ func EnsurePodAnnotationForVM(ctx context.Context, watchFactory *factory.WatchFa
 }
 
 func ensurePodAnnotationForVMLocked(ctx context.Context, watchFactory *factory.WatchFactory, kube *kube.KubeOVN, pod *corev1.Pod, nadKey string) (*util.PodAnnotation, error) {
-	if podAnnotation, err := util.UnmarshalPodAnnotation(pod.Annotations, nadKey); err == nil {
-		return podAnnotation, nil
+	var annotation *util.PodAnnotation
+	// The launcher can be replaced while waiting for the VM lock. Check its
+	// UID and recompute the annotation on each patch attempt.
+	update := func(current *corev1.Pod) (*corev1.Pod, func(), error) {
+		var err error
+		annotation, err = util.UnmarshalPodAnnotation(current.Annotations, nadKey)
+		if err == nil {
+			return nil, nil, nil
+		}
+		annotation, err = findPodAnnotation(watchFactory, current, nadKey)
+		if err != nil || annotation == nil {
+			return nil, nil, err
+		}
+		current.Annotations, err = util.MarshalPodAnnotation(current.Annotations, annotation, nadKey)
+		return current, nil, err
 	}
-
-	podAnnotation, err := findPodAnnotation(watchFactory, pod, nadKey)
+	err := util.UpdatePodWithRetryOrRollback(ctx, watchFactory.PodCoreInformer().Lister(), kube, pod, update)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to ensure VM annotation for pod %s/%s: %w", pod.Namespace, pod.Name, err)
 	}
-	if podAnnotation == nil {
-		return nil, nil
-	}
-
-	var modifiedPod *corev1.Pod
-	resultErr := retry.OnError(util.OvnConflictBackoff, util.IsPodAnnotationUpdateRetryable, func() error {
-		// Informer cache should not be mutated, so get a copy of the object
-		pod, err := watchFactory.GetPod(pod.Namespace, pod.Name)
-		if err != nil {
-			return err
-		}
-		// Informer cache should not be mutated, so get a copy of the object
-		modifiedPod = pod.DeepCopy()
-		if podAnnotation != nil {
-			modifiedPod.Annotations, err = util.MarshalPodAnnotation(modifiedPod.Annotations, podAnnotation, nadKey)
-			if err != nil {
-				return err
-			}
-		}
-		return kube.PatchPodStatusAnnotations(ctx, pod, modifiedPod)
-	})
-	if resultErr != nil {
-		return nil, fmt.Errorf("failed to update labels and annotations on pod %s/%s: %v", pod.Namespace, pod.Name, resultErr)
-	}
-	return podAnnotation, nil
+	return annotation, nil
 }
 
 // WithLiveMigrationVMLock serializes changes to state shared by a VM's launcher
 // pods. Non-migratable pods run fn without taking a VM lock.
-func WithLiveMigrationVMLock(pod *corev1.Pod, fn func() error) error {
+func WithLiveMigrationVMLock(ctx context.Context, pod *corev1.Pod, fn func() error) error {
 	if !IsPodLiveMigratable(pod) {
 		return fn()
 	}
@@ -214,10 +201,9 @@ func WithLiveMigrationVMLock(pod *corev1.Pod, fn func() error) error {
 		return fn()
 	}
 
-	key := vmDescription.Key().String()
-	liveMigrationVMLocks.LockKey(key)
-	defer liveMigrationVMLocks.UnlockKey(key)
-	return fn()
+	return liveMigrationVMLocks.DoWithLockContext(ctx, vmDescription.Key().String(), func(_ string) error {
+		return fn()
+	})
 }
 
 // AllVMPodsAreCompleted returns true if all VM pods are completed.
@@ -400,12 +386,12 @@ func NewVMDescriptionFromPod(pod *corev1.Pod) (*VMDescription, error) {
 
 // CleanUpLiveMigratablePod removes routing and OVN DHCP resources
 // when all the pods for the same VM as `pod` argument are completed.
-func CleanUpLiveMigratablePod(nbClient libovsdbclient.Client, watchFactory *factory.WatchFactory, pod *corev1.Pod) error {
+func CleanUpLiveMigratablePod(ctx context.Context, nbClient libovsdbclient.Client, watchFactory *factory.WatchFactory, pod *corev1.Pod) error {
 	if !IsPodLiveMigratable(pod) {
 		return nil
 	}
 
-	return WithLiveMigrationVMLock(pod, func() error {
+	return WithLiveMigrationVMLock(ctx, pod, func() error {
 		// A new launcher may have configured shared VM state while this
 		// cleanup waited for the lock. Check its ownership under the lock.
 		allVMPodsCompleted, err := AllVMPodsAreCompleted(watchFactory.PodCoreInformer().Lister(), pod)
@@ -415,8 +401,8 @@ func CleanUpLiveMigratablePod(nbClient libovsdbclient.Client, watchFactory *fact
 		if !allVMPodsCompleted {
 			return nil
 		}
-		dhcpErr := DeleteDHCPOptions(nbClient, pod)
-		routingErr := DeleteRoutingForMigratedPod(nbClient, pod)
+		dhcpErr := DeleteDHCPOptions(ctx, nbClient, pod)
+		routingErr := DeleteRoutingForMigratedPod(ctx, nbClient, pod)
 		return errors.Join(dhcpErr, routingErr)
 	})
 }
@@ -492,7 +478,7 @@ func failedTargetCleanup(podLister listersv1.PodLister, pod *corev1.Pod, forRout
 // failed live-migration target, including retries after a later migration.
 // Only routes pointing at the failed target's node are removed; the active
 // launcher's routes must survive even when the original source is gone.
-func CleanUpFailedLiveMigrationTargetPod(nbClient libovsdbclient.Client, watchFactory *factory.WatchFactory, pod *corev1.Pod, zone string) error {
+func CleanUpFailedLiveMigrationTargetPod(ctx context.Context, nbClient libovsdbclient.Client, watchFactory *factory.WatchFactory, pod *corev1.Pod, zone string) error {
 	if !IsPodLiveMigratable(pod) {
 		return nil
 	}
@@ -505,7 +491,7 @@ func CleanUpFailedLiveMigrationTargetPod(nbClient libovsdbclient.Client, watchFa
 		return nil
 	}
 
-	return WithLiveMigrationVMLock(pod, func() error {
+	return WithLiveMigrationVMLock(ctx, pod, func() error {
 		// A newer migration may have reused this node while cleanup waited
 		// for route setup to release the VM lock.
 		failedTarget, sharedIPs, err := failedTargetCleanup(watchFactory.PodCoreInformer().Lister(), pod, true)
@@ -515,7 +501,7 @@ func CleanUpFailedLiveMigrationTargetPod(nbClient libovsdbclient.Client, watchFa
 		if !failedTarget {
 			return nil
 		}
-		routes, err := libovsdbops.FindLogicalRouterStaticRoutesWithPredicate(nbClient, func(item *nbdb.LogicalRouterStaticRoute) bool {
+		routes, err := libovsdbops.FindLogicalRouterStaticRoutesWithContext(ctx, nbClient, func(item *nbdb.LogicalRouterStaticRoute) bool {
 			return item.ExternalIDs[OvnZoneExternalIDKey] == zone &&
 				externalIDsContainsVM(item.ExternalIDs, ptr.To(vmDescription.Key()))
 		})
@@ -547,7 +533,7 @@ func CleanUpFailedLiveMigrationTargetPod(nbClient libovsdbclient.Client, watchFa
 		}
 		var deleteErr error
 		if len(targetRoutes) != 0 {
-			if err := libovsdbops.DeleteLogicalRouterStaticRoutes(nbClient, ovntypes.OVNClusterRouter, targetRoutes...); err != nil {
+			if err := libovsdbops.DeleteLogicalRouterStaticRoutesWithContext(ctx, nbClient, ovntypes.OVNClusterRouter, targetRoutes...); err != nil {
 				deleteErr = fmt.Errorf("failed deleting migration target routes for pod %s/%s: %w", pod.Namespace, pod.Name, err)
 			}
 		}
@@ -645,7 +631,7 @@ func SyncVirtualMachines(nbClient libovsdbclient.Client, vms map[ktypes.Namespac
 	}); err != nil {
 		return fmt.Errorf("failed deleting stale vm policies: %v", err)
 	}
-	if err := libovsdbops.DeleteDHCPOptionsWithPredicate(nbClient, func(item *nbdb.DHCPOptions) bool {
+	if err := libovsdbops.DeleteDHCPOptionsWithPredicate(context.Background(), nbClient, func(item *nbdb.DHCPOptions) bool {
 		return ownsItAndIsOrphanOrWrongZone(item.ExternalIDs, vms, controllerName)
 	}); err != nil {
 		return fmt.Errorf("failed deleting stale dhcp options: %v", err)

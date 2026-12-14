@@ -12,8 +12,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/kubernetes/scheme"
-	ref "k8s.io/client-go/tools/reference"
+	apitypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
@@ -88,15 +88,9 @@ func (oc *DefaultNetworkController) getPortInfo(pod *corev1.Pod) *lpInfo {
 	return portInfo
 }
 
-func (oc *DefaultNetworkController) recordPodEvent(reason string, addErr error, pod *corev1.Pod) {
-	podRef, err := ref.GetReference(scheme.Scheme, pod)
-	if err != nil {
-		klog.Errorf("Couldn't get a reference to pod %s/%s to post an event: '%v'",
-			pod.Namespace, pod.Name, err)
-	} else {
-		klog.V(5).Infof("Posting a %s event for Pod %s/%s", corev1.EventTypeWarning, pod.Namespace, pod.Name)
-		oc.recorder.Eventf(podRef, corev1.EventTypeWarning, reason, "%s", addErr.Error())
-	}
+// SyncPods reserves pod addresses before removing stale ports.
+func (oc *DefaultNetworkController) SyncPods(ctx context.Context, pods []*corev1.Pod) (sets.Set[apitypes.UID], error) {
+	return nil, oc.syncPods(ctx, podsToInterfaces(pods))
 }
 
 // GetPodState returns the retained applied state used to reconcile pod.
@@ -108,37 +102,54 @@ func (oc *DefaultNetworkController) GetPodState(pod *corev1.Pod) interface{} {
 	return nil
 }
 
+// PodExpectedOnNetwork includes pods without a local port because policy
+// and VM cleanup can still depend on them.
+func (oc *DefaultNetworkController) PodExpectedOnNetwork(pod *corev1.Pod) (bool, error) {
+	return util.PodScheduled(pod) && !util.PodCompleted(pod), nil
+}
+
 // ReconcilePod makes the pod's network state match its current desired state.
-// oldPod must be provided for deletion (newPod == nil).
-func (oc *DefaultNetworkController) ReconcilePod(ctx context.Context, oldPod, newPod *corev1.Pod, cachedState interface{}, forceAdd bool) (err error) {
+func (oc *DefaultNetworkController) ReconcilePod(ctx context.Context, oldPod, newPod *corev1.Pod, lastState interface{}) (state interface{}, err error) {
 	if newPod == nil {
 		var portInfo *lpInfo
-		if cachedState != nil {
+		if lastState != nil {
 			var ok bool
-			portInfo, ok = cachedState.(*lpInfo)
+			portInfo, ok = lastState.(*lpInfo)
 			if !ok {
-				return fmt.Errorf("pod delete reconcile for network %s expected *lpInfo cache state but got %T", oc.GetNetworkName(), cachedState)
+				return nil, fmt.Errorf("pod delete reconcile for network %s expected *lpInfo cache state but got %T", oc.GetNetworkName(), lastState)
 			}
 		}
 		if err := oc.removePod(ctx, oldPod, portInfo); err != nil {
-			return fmt.Errorf("failed to tear down pod %s/%s on network %s: %w",
+			return nil, fmt.Errorf("failed to tear down pod %s/%s on network %s: %w",
 				oldPod.Namespace, oldPod.Name, oc.GetNetworkName(), err)
 		}
-		return nil
+		return nil, nil
 	}
-	addPort := forceAdd || oc.shouldEnsurePodLogicalPort(newPod, ovntypes.DefaultNetworkName)
+	// Retry full setup until the shared controller records a successful reconcile.
+	addPort := oldPod == nil || oc.shouldEnsurePodLogicalPort(newPod, ovntypes.DefaultNetworkName)
 	policyReconciled, err := oc.ensurePod(ctx, newPod, addPort)
 	if err != nil {
-		return fmt.Errorf("failed to ensure pod %s/%s on network %s: %w",
+		err = fmt.Errorf("failed to ensure pod %s/%s on network %s: %w",
 			newPod.Namespace, newPod.Name, oc.GetNetworkName(), err)
-	}
-	if !policyReconciled {
-		if err := oc.reconcileNetworkPolicyPortGroups(ctx, newPod); err != nil {
-			return fmt.Errorf("failed to reconcile policy membership for pod %s/%s on network %s: %w",
+	} else if !policyReconciled {
+		if err = oc.reconcileNetworkPolicyPortGroups(ctx, newPod); err != nil {
+			err = fmt.Errorf("failed to reconcile policy membership for pod %s/%s on network %s: %w",
 				newPod.Namespace, newPod.Name, oc.GetNetworkName(), err)
 		}
 	}
-	return nil
+	if err != nil {
+		if addPort {
+			oc.logicalPortCache.markPodForReconcile(newPod, ovntypes.DefaultNetworkName)
+		}
+		return nil, err
+	}
+	// Retire the cached port after remote setup succeeds. If the pod
+	// becomes local again, its port must be recreated.
+	if !oc.isPodScheduledOnLocalNode(newPod) || !oc.podExpectedInLogicalCache(newPod) {
+		oc.logicalPortCache.remove(newPod, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName)
+		return nil, nil
+	}
+	return oc.GetPodState(newPod), nil
 }
 
 // ensurePod sets up the pod and reports whether setup reconciled its policy membership.
@@ -201,7 +212,7 @@ func (oc *DefaultNetworkController) ensureLocalZonePod(ctx context.Context, pod 
 
 	if kubevirt.IsPodLiveMigratable(pod) {
 		v4Subnets, v6Subnets := util.GetClusterSubnetsWithHostPrefix()
-		return policyReconciled, kubevirt.EnsureDefaultNetworkForLocalMigratablePod(oc.watchFactory, oc.nbClient, oc.lsManager, pod, nil, append(v4Subnets, v6Subnets...))
+		return policyReconciled, kubevirt.EnsureDefaultNetworkForLocalMigratablePod(ctx, oc.watchFactory, oc.nbClient, oc.lsManager, pod, nil, append(v4Subnets, v6Subnets...))
 	}
 
 	return policyReconciled, nil
@@ -211,9 +222,9 @@ func (oc *DefaultNetworkController) ensureLocalZonePod(ctx context.Context, pod 
 //   - For live-migratable VMs, ensures remote-zone pod-to-node routes
 //
 // It returns nil on success and error on failure; failure indicates the pod set up should be retried later.
-func (oc *DefaultNetworkController) ensureRemoteZonePod(_ context.Context, pod *corev1.Pod) error {
+func (oc *DefaultNetworkController) ensureRemoteZonePod(ctx context.Context, pod *corev1.Pod) error {
 	if kubevirt.IsPodLiveMigratable(pod) {
-		return kubevirt.EnsureRemoteZonePodAddressesToNodeRoute(oc.watchFactory, oc.nbClient, pod, oc.nodeName)
+		return kubevirt.EnsureRemoteZonePodAddressesToNodeRoute(ctx, oc.watchFactory, oc.nbClient, pod, oc.nodeName)
 	}
 	return nil
 }
@@ -221,34 +232,48 @@ func (oc *DefaultNetworkController) ensureRemoteZonePod(_ context.Context, pod *
 // removePod tries to tear down a pod. It returns nil on success and error on failure;
 // failure indicates the pod tear down should be retried later.
 func (oc *DefaultNetworkController) removePod(ctx context.Context, pod *corev1.Pod, portInfo *lpInfo) error {
-	// Clear applied state regardless of which zone handles the delete.
-	defer oc.logicalPortCache.remove(pod, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName)
+	// Port setup can commit before a later step fails. That cache entry is
+	// newer than the last successful reconcile, and may be the only record
+	// of the port when the delete tombstone has no network annotation.
+	if cached, err := oc.logicalPortCache.get(pod, ovntypes.DefaultNetworkName); err == nil && cached.podUID == pod.UID {
+		portInfo = cached
+	}
 
-	if err := kubevirt.CleanUpLiveMigratablePod(oc.nbClient, oc.watchFactory, pod); err != nil {
+	if err := kubevirt.CleanUpLiveMigratablePod(ctx, oc.nbClient, oc.watchFactory, pod); err != nil {
 		return err
 	}
 
-	if oc.isPodScheduledOnLocalNode(pod) {
-		if err := oc.removeLocalZonePod(ctx, pod, portInfo); err != nil {
-			return err
-		}
-	} else {
-		if err := oc.removeRemoteZonePod(ctx, pod); err != nil {
-			return err
-		}
+	// A failed target can leave a route to an IP that the source no
+	// longer uses. Remove that route before either zone releases the IP.
+	local := oc.isPodScheduledOnLocalNode(pod)
+	routeZone := kubevirt.OvnRemoteZone
+	if local {
+		routeZone = kubevirt.OvnLocalZone
+	}
+	if err := kubevirt.CleanUpFailedLiveMigrationTargetPod(ctx, oc.nbClient, oc.watchFactory, pod, routeZone); err != nil {
+		return fmt.Errorf("failed to clean up migration target %s/%s: %w", pod.Namespace, pod.Name, err)
 	}
 
-	// A failed port deletion must not remove policy protection from a live LSP.
+	if local {
+		if err := oc.removeLocalZonePod(ctx, pod, portInfo); err != nil {
+			return fmt.Errorf("failed to remove local-node pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+	} else if err := oc.removeRemoteZonePod(ctx, pod); err != nil {
+		return fmt.Errorf("failed to remove remote-node pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+	// Keep policy protection until port teardown succeeds.
 	if err := oc.deletePodNetworkPolicyMembership(ctx, pod); err != nil {
 		return fmt.Errorf("failed to delete network policy membership for pod %s/%s: %w", pod.Namespace, pod.Name, err)
 	}
 
+	// Keep partial setup state available for retries until teardown succeeds.
+	oc.logicalPortCache.remove(pod, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName)
 	return nil
 }
 
 // removeLocalZonePod tries to tear down a local zone pod. It returns nil on success and error on failure;
 // failure indicates the pod tear down should be retried later.
-func (oc *DefaultNetworkController) removeLocalZonePod(_ context.Context, pod *corev1.Pod, portInfo *lpInfo) error {
+func (oc *DefaultNetworkController) removeLocalZonePod(ctx context.Context, pod *corev1.Pod, portInfo *lpInfo) error {
 	if config.Metrics.EnableScaleMetrics {
 		start := time.Now()
 		defer func() {
@@ -260,7 +285,7 @@ func (oc *DefaultNetworkController) removeLocalZonePod(_ context.Context, pod *c
 		return nil
 	}
 
-	if err := oc.deleteLogicalPort(pod, portInfo); err != nil {
+	if err := oc.deleteLogicalPort(ctx, pod, portInfo); err != nil {
 		return fmt.Errorf("deleteLogicalPort failed for pod %s: %w",
 			getPodNamespacedName(pod), err)
 	}
@@ -268,36 +293,28 @@ func (oc *DefaultNetworkController) removeLocalZonePod(_ context.Context, pod *c
 	return nil
 }
 
-// removeRemoteZonePod tries to tear down a remote zone pod bits. It returns nil on success and error on failure;
-// failure indicates the pod tear down should be retried later.
-// It removes the remote pod ips from the namespace address set.
-func (oc *DefaultNetworkController) removeRemoteZonePod(_ context.Context, pod *corev1.Pod) error {
-	// FIXME: there are other things we are probably leaving behind and should
-	// be removed for completed VMs, like per-pod SNAT. Also
-	// removeRemoteZonePodFromNamespaceAddressSet above should probably not be
-	// called for migrations.
-	// https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5627
-	if kubevirt.IsPodLiveMigratable(pod) {
-		allVMPodsAreCompleted, err := kubevirt.AllVMPodsAreCompleted(oc.watchFactory.PodCoreInformer().Lister(), pod)
-		if err != nil {
+// removeRemoteZonePod releases local addresses after the last VM launcher exits.
+func (oc *DefaultNetworkController) removeRemoteZonePod(ctx context.Context, pod *corev1.Pod) error {
+	if !kubevirt.IsPodLiveMigratable(pod) {
+		return nil
+	}
+	// All launchers share the same IP owner. A new launcher must not reserve
+	// these addresses between the completion check and the release.
+	return kubevirt.WithLiveMigrationVMLock(ctx, pod, func() error {
+		completed, err := kubevirt.AllVMPodsAreCompleted(oc.watchFactory.PodCoreInformer().Lister(), pod)
+		if err != nil || !completed {
 			return err
 		}
-
-		if allVMPodsAreCompleted {
-			ips, err := util.GetPodCIDRsWithFullMask(pod, oc.GetNetInfo(), nil)
-			if err != nil && !errors.Is(err, util.ErrNoPodIPFound) {
-				return fmt.Errorf("failed to get pod ips for the pod %s/%s: %w", pod.Namespace, pod.Name, err)
-			}
-			switchName, zoneContainsPodSubnet := kubevirt.ZoneContainsPodSubnet(oc.lsManager, ips)
-			if zoneContainsPodSubnet {
-				if err := oc.releasePodIPs(pod, ovntypes.DefaultNetworkName, &lpInfo{logicalSwitch: switchName, ips: ips}); err != nil {
-					return err
-				}
-			}
+		ips, err := util.GetPodCIDRsWithFullMask(pod, oc.GetNetInfo(), nil)
+		if err != nil && !errors.Is(err, util.ErrNoPodIPFound) {
+			return fmt.Errorf("failed to get pod ips for the pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
-	}
-
-	return nil
+		switchName, local := kubevirt.ZoneContainsPodSubnet(oc.lsManager, ips)
+		if !local {
+			return nil
+		}
+		return oc.releasePodIPs(pod, ovntypes.DefaultNetworkName, &lpInfo{logicalSwitch: switchName, ips: ips})
+	})
 }
 
 // WatchEgressNodes starts the watching of egress assignable nodes and calls

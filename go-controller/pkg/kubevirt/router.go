@@ -4,6 +4,8 @@
 package kubevirt
 
 import (
+	"context"
+	"errors"
 	"fmt"
 
 	kubevirtv1 "kubevirt.io/api/core/v1"
@@ -28,7 +30,7 @@ import (
 )
 
 // DeleteRoutingForMigratedPodWithZone deletes migrated-pod routes and policies for the specified OVN zone.
-func DeleteRoutingForMigratedPodWithZone(nbClient libovsdbclient.Client, pod *corev1.Pod, zone string) error {
+func DeleteRoutingForMigratedPodWithZone(ctx context.Context, nbClient libovsdbclient.Client, pod *corev1.Pod, zone string) error {
 	vmDescription, err := NewVMDescriptionFromPod(pod)
 	if err != nil {
 		return err
@@ -43,34 +45,44 @@ func DeleteRoutingForMigratedPodWithZone(nbClient libovsdbclient.Client, pod *co
 		}
 		return containsZone && externalIDsContainsVM(itemExternalIDs, ptr.To(vmDescription.Key()))
 	}
-	routePredicate := func(item *nbdb.LogicalRouterStaticRoute) bool {
-		return predicate(item.ExternalIDs)
+	return deleteVMRouting(ctx, nbClient, predicate)
+}
+
+// A failed route deletion must not prevent cleanup of independent policies.
+func deleteVMRouting(ctx context.Context, nbClient libovsdbclient.Client, matches func(map[string]string) bool) error {
+	routeErr := libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicateAndContext(ctx, nbClient, types.OVNClusterRouter,
+		func(route *nbdb.LogicalRouterStaticRoute) bool { return matches(route.ExternalIDs) })
+	if routeErr != nil {
+		routeErr = fmt.Errorf("failed to delete migration routes: %w", routeErr)
 	}
-	if err := libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicate(nbClient, types.OVNClusterRouter, routePredicate); err != nil {
-		return fmt.Errorf("failed deleting pod routing when deleting the LR static routes: %v", err)
+	if err := ctx.Err(); err != nil {
+		return errors.Join(routeErr, err)
 	}
-	policyPredicate := func(item *nbdb.LogicalRouterPolicy) bool {
-		return predicate(item.ExternalIDs)
+
+	policyErr := libovsdbops.DeleteLogicalRouterPoliciesWithContext(ctx, nbClient, types.OVNClusterRouter,
+		func(policy *nbdb.LogicalRouterPolicy) bool { return matches(policy.ExternalIDs) })
+	if policyErr != nil {
+		policyErr = fmt.Errorf("failed to delete migration policies: %w", policyErr)
 	}
-	if err := libovsdbops.DeleteLogicalRouterPoliciesWithPredicate(nbClient, types.OVNClusterRouter, policyPredicate); err != nil {
-		return fmt.Errorf("failed deleting pod routing when deleting the LR policies: %v", err)
-	}
-	return nil
+	return errors.Join(routeErr, policyErr)
 }
 
 // DeleteRoutingForMigratedPod deletes migrated-pod routes and policies across all OVN zones.
-func DeleteRoutingForMigratedPod(nbClient libovsdbclient.Client, pod *corev1.Pod) error {
-	return DeleteRoutingForMigratedPodWithZone(nbClient, pod, "")
+func DeleteRoutingForMigratedPod(ctx context.Context, nbClient libovsdbclient.Client, pod *corev1.Pod) error {
+	return DeleteRoutingForMigratedPodWithZone(ctx, nbClient, pod, "")
 }
 
 // EnsureDefaultNetworkForLocalMigratablePod reconciles default-network routing
 // for a local live-migratable pod and refreshes its IPv4 gateway neighbor entry
 // when the migration target is ready.
-func EnsureDefaultNetworkForLocalMigratablePod(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client,
+func EnsureDefaultNetworkForLocalMigratablePod(ctx context.Context, watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client,
 	lsManager *logicalswitchmanager.LogicalSwitchManager, pod *corev1.Pod, podAnnotation *util.PodAnnotation, clusterSubnets []config.CIDRNetworkEntry) error {
-	return WithLiveMigrationVMLock(pod, func() error {
-		if err := ensureLocalZonePodAddressesToNodeRoute(watchFactory, nbClient, lsManager, pod, podAnnotation, types.DefaultNetworkName, clusterSubnets); err != nil {
+	return WithLiveMigrationVMLock(ctx, pod, func() error {
+		if err := ensureLocalZonePodAddressesToNodeRoute(ctx, watchFactory, nbClient, lsManager, pod, podAnnotation, types.DefaultNetworkName, clusterSubnets); err != nil {
 			return fmt.Errorf("failed ensuring local-zone migration routes for pod %s/%s: %w", pod.Namespace, pod.Name, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if config.IPv4Mode {
 			return reconcileIPv4GatewayForMigratablePod(watchFactory, pod)
@@ -87,7 +99,7 @@ func EnsureDefaultNetworkForLocalMigratablePod(watchFactory *factory.WatchFactor
 //   - static route with cluster wide CIDR as src-ip prefix and nexthop GR; it has less
 //     priority than route to use overlay in case of pod to pod communication
 //   - static route with VM ip as dst-ip prefix and output port the LRP pointing to the VM's node switch
-func ensureLocalZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client,
+func ensureLocalZonePodAddressesToNodeRoute(ctx context.Context, watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client,
 	lsManager *logicalswitchmanager.LogicalSwitchManager, pod *corev1.Pod, podAnnotation *util.PodAnnotation, nadKey string, clusterSubnets []config.CIDRNetworkEntry) error {
 	current, err := virtualMachinePodReadyForRouting(watchFactory.PodCoreInformer().Lister(), pod)
 	if err != nil {
@@ -109,8 +121,8 @@ func ensureLocalZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory, 
 	if vmRunningAtNodeOwningSubnet {
 		// Point to point routing is no longer needed if vm
 		// is running at the node that owns the subnet
-		if err := DeleteRoutingForMigratedPod(nbClient, pod); err != nil {
-			return fmt.Errorf("failed configuring pod routing when deleting stale static routes or policies for pod %s/%s: %v", pod.Namespace, pod.Name, err)
+		if err := DeleteRoutingForMigratedPod(ctx, nbClient, pod); err != nil {
+			return fmt.Errorf("failed configuring pod routing when deleting stale static routes or policies for pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
 		return nil
 	}
@@ -125,7 +137,7 @@ func ensureLocalZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory, 
 	if err != nil {
 		return fmt.Errorf("failed to get default network gateway router join IPs for node %q: %w", node.Name, err)
 	}
-	if err := libovsdbutil.CreateDefaultRouteToExternal(nbClient, types.OVNClusterRouter,
+	if err := libovsdbutil.CreateDefaultRouteToExternalWithContext(ctx, nbClient, types.OVNClusterRouter,
 		types.GWRouterPrefix+pod.Spec.NodeName, clusterSubnets, gatewayIPs); err != nil {
 		return err
 	}
@@ -156,11 +168,11 @@ func ensureLocalZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory, 
 				types.NodeExternalID:         pod.Spec.NodeName,
 			},
 		}
-		if err := libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicate(nbClient, types.OVNClusterRouter, &ingressRoute, func(item *nbdb.LogicalRouterStaticRoute) bool {
+		if err := libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithContext(ctx, nbClient, types.OVNClusterRouter, &ingressRoute, func(item *nbdb.LogicalRouterStaticRoute) bool {
 			matches := item.IPPrefix == ingressRoute.IPPrefix && item.Policy != nil && *item.Policy == *ingressRoute.Policy
 			return matches
 		}); err != nil {
-			return fmt.Errorf("failed adding static route: %v", err)
+			return fmt.Errorf("failed adding static route: %w", err)
 		}
 	}
 	return nil
@@ -186,13 +198,13 @@ func reconcileIPv4GatewayForMigratablePod(watchFactory *factory.WatchFactory, po
 // port of the node where the pod is running:
 //   - A dst-ip with live migrated pod ip as prefix and nexthop the pod's
 //     current node transit switch port.
-func EnsureRemoteZonePodAddressesToNodeRoute(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod, localNodeName string) error {
-	return WithLiveMigrationVMLock(pod, func() error {
-		return ensureRemoteZonePodAddressesToNodeRouteLocked(watchFactory, nbClient, pod, localNodeName)
+func EnsureRemoteZonePodAddressesToNodeRoute(ctx context.Context, watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod, localNodeName string) error {
+	return WithLiveMigrationVMLock(ctx, pod, func() error {
+		return ensureRemoteZonePodAddressesToNodeRouteLocked(ctx, watchFactory, nbClient, pod, localNodeName)
 	})
 }
 
-func ensureRemoteZonePodAddressesToNodeRouteLocked(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod, localNodeName string) error {
+func ensureRemoteZonePodAddressesToNodeRouteLocked(ctx context.Context, watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod, localNodeName string) error {
 	current, err := virtualMachinePodReadyForRouting(watchFactory.PodCoreInformer().Lister(), pod)
 	if err != nil {
 		return err
@@ -207,7 +219,7 @@ func ensureRemoteZonePodAddressesToNodeRouteLocked(watchFactory *factory.WatchFa
 	}
 	// The source may resume routing while a replacement is preparing locally.
 	// Preserve DHCP used by live launchers even if migration status changed.
-	if err := deleteUnusedDefaultNetworkDHCPOptions(watchFactory, nbClient, pod, localNodeName); err != nil {
+	if err := deleteUnusedDefaultNetworkDHCPOptions(ctx, watchFactory, nbClient, pod, localNodeName); err != nil {
 		return err
 	}
 
@@ -218,14 +230,14 @@ func ensureRemoteZonePodAddressesToNodeRouteLocked(watchFactory *factory.WatchFa
 	if vmRunningAtNodeOwningSubnet {
 		// Point to point routing is no longer needed if vm
 		// is running at the node with VM's subnet
-		if err := DeleteRoutingForMigratedPod(nbClient, pod); err != nil {
+		if err := DeleteRoutingForMigratedPod(ctx, nbClient, pod); err != nil {
 			return err
 		}
 		return nil
 	} else {
 		// Since we are at remote zone we should not have local zone point to
 		// to point routing
-		if err := DeleteRoutingForMigratedPodWithZone(nbClient, pod, OvnLocalZone); err != nil {
+		if err := DeleteRoutingForMigratedPodWithZone(ctx, nbClient, pod, OvnLocalZone); err != nil {
 			return err
 		}
 	}
@@ -262,11 +274,11 @@ func ensureRemoteZonePodAddressesToNodeRouteLocked(watchFactory *factory.WatchFa
 				types.NodeExternalID:         pod.Spec.NodeName,
 			},
 		}
-		if err := libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicate(nbClient, types.OVNClusterRouter, &route, func(item *nbdb.LogicalRouterStaticRoute) bool {
+		if err := libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithContext(ctx, nbClient, types.OVNClusterRouter, &route, func(item *nbdb.LogicalRouterStaticRoute) bool {
 			matches := item.IPPrefix == route.IPPrefix && item.Policy != nil && *item.Policy == *route.Policy
 			return matches
 		}); err != nil {
-			return fmt.Errorf("failed adding static route to remote pod: %v", err)
+			return fmt.Errorf("failed adding static route to remote pod: %w", err)
 		}
 	}
 	return nil

@@ -206,6 +206,63 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 		),
 	)
 
+	It("reapplies L2 interconnect transit-port config when the local node is replayed", func() {
+		netInfo := dummySecondaryLayer2UserDefinedNetwork("100.200.0.0/16")
+		testConfig := icClusterTestConfiguration()
+		setupConfig(netInfo, testConfig, config.GatewayModeShared)
+
+		app.Action = func(*cli.Context) error {
+			podInfo := dummyL2TestPod(ns, netInfo, 0, 0)
+			pod := newMultiHomedPod(podInfo, netInfo)
+			testNode, err := newNodeWithUserDefinedNetworks(nodeName, "192.168.126.202/24")
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(setupFakeOvnForLayer2Topology(fakeOvn, initialDB, netInfo,
+				[]corev1.Node{*testNode}, podInfo, pod)).To(Succeed())
+			defer fakeOvn.networkManager.Stop()
+
+			udnController, ok := fakeOvn.userDefinedNetworkControllers[netInfo.netName]
+			Expect(ok).To(BeTrue())
+			portInfo := podInfo.getNetworkPortInfo(netInfo.netName, netInfo.nadName)
+			Expect(portInfo).NotTo(BeNil())
+			Eventually(func(g Gomega) {
+				lsp, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient,
+					&nbdb.LogicalSwitchPort{Name: portInfo.portName})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(lsp.Type).To(BeEmpty())
+				g.Expect(lsp.Options[libovsdbops.RequestedTnlKey]).To(Equal("1"))
+			}).WithTimeout(5 * time.Second).Should(Succeed())
+
+			lsp, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient,
+				&nbdb.LogicalSwitchPort{Name: portInfo.portName})
+			Expect(err).NotTo(HaveOccurred())
+			delete(lsp.Options, libovsdbops.RequestedTnlKey)
+			Expect(libovsdbops.CreateOrUpdateLogicalSwitchPortsOnSwitch(fakeOvn.nbClient,
+				&nbdb.LogicalSwitch{Name: udnController.bnc.GetNetworkScopedSwitchName(nodeName)}, lsp)).To(Succeed())
+			Eventually(func(g Gomega) {
+				current, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient,
+					&nbdb.LogicalSwitchPort{Name: portInfo.portName})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(current.Options).NotTo(HaveKey(libovsdbops.RequestedTnlKey))
+			}).Should(Succeed(), "observe the missing tunnel key before replay")
+
+			// The pod object is unchanged. The node handler's replay must
+			// invalidate the applied LSP observation so the pod reconcile re-runs
+			// AddTransitPortConfig and restores the requested tunnel key.
+			Expect(udnController.bnc.addAllPodsOnNode(nodeName)).To(BeEmpty())
+			Eventually(func(g Gomega) {
+				lsp, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient,
+					&nbdb.LogicalSwitchPort{Name: portInfo.portName})
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(lsp.Type).To(BeEmpty())
+				g.Expect(lsp.Options[libovsdbops.RequestedTnlKey]).To(Equal("1"))
+			}).WithTimeout(5 * time.Second).Should(Succeed())
+			return nil
+		}
+
+		Expect(app.Run([]string{app.Name})).To(Succeed())
+	})
+
 	DescribeTable(
 		"reconciles a new kubevirt-related pod during its live-migration phases",
 		func(netInfo userDefinedNetInfo, testConfig testConfiguration, migrationInfo *liveMigrationInfo) {
@@ -419,7 +476,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 				podInfo.populateUserDefinedNetworkLogicalSwitchCache(udnNetController)
 				Expect(fakeOvn.registerUDNNodeHandler(userDefinedNetworkName)).To(Succeed())
 				Expect(udnNetController.bnc.WatchNamespaces()).To(Succeed())
-				Expect(udnNetController.bnc.WatchPods()).To(Succeed())
+				Expect(udnNetController.bnc.WatchPods(context.Background())).To(Succeed())
 
 				// Deregister active node handler before cleanup to avoid concurrent
 				// node reconciliation re-creating entities while pod/NAD deletes and
@@ -487,7 +544,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 			Expect(fakeOvn.networkManager.Start()).To(Succeed())
 			defer fakeOvn.networkManager.Stop()
 			Expect(fakeOvn.controller.WatchNamespaces()).To(Succeed())
-			Expect(fakeOvn.controller.WatchPods()).To(Succeed())
+			Expect(fakeOvn.controller.WatchPods(context.Background())).To(Succeed())
 
 			// Run init() to create cluster-level entities, then watchers so node sync creates per-node entities.
 			l2Controller, ok := fakeOvn.fullL2UDNControllers[userDefinedNetworkName]
@@ -498,7 +555,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 			udnNetController.bnc.ovnClusterLRPToJoinIfAddrs = dummyJoinIPs()
 			Expect(l2Controller.RegisterNodeHandler()).To(Succeed())
 			Expect(l2Controller.WatchNamespaces()).To(Succeed())
-			Expect(l2Controller.WatchPods()).To(Succeed())
+			Expect(l2Controller.WatchPods(context.Background())).To(Succeed())
 			Expect(l2Controller.WatchNetworkPolicy()).To(Succeed())
 
 			// Wait for the controller to create the Layer2 switch.
@@ -532,6 +589,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 				NewPortCache(ctx.Done()),
 				nil,
 				fakeOvn.addressSetManager,
+				nil,
 				nil,
 				nil,
 			)
@@ -649,7 +707,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 			Expect(fakeOvn.networkManager.Start()).To(Succeed())
 			defer fakeOvn.networkManager.Stop()
 			Expect(fakeOvn.controller.WatchNamespaces()).To(Succeed())
-			Expect(fakeOvn.controller.WatchPods()).To(Succeed())
+			Expect(fakeOvn.controller.WatchPods(context.Background())).To(Succeed())
 
 			l2Controller, ok := fakeOvn.fullL2UDNControllers[userDefinedNetworkName]
 			Expect(ok).To(BeTrue())
@@ -658,7 +716,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 			Expect(ok).To(BeTrue())
 			udnNetController.bnc.ovnClusterLRPToJoinIfAddrs = dummyJoinIPs()
 			Expect(l2Controller.WatchNamespaces()).To(Succeed())
-			Expect(l2Controller.WatchPods()).To(Succeed())
+			Expect(l2Controller.WatchPods(context.Background())).To(Succeed())
 			Expect(l2Controller.WatchNetworkPolicy()).To(Succeed())
 
 			// Wait for netpols to appear
@@ -673,6 +731,9 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(acls).NotTo(BeEmpty(), "ACL referencing the address set should exist")
 			}).WithTimeout(5 * time.Second).Should(Succeed())
+			// Stop pod reconciliation before cleanup so the recreated
+			// controller can register a handler for the same network.
+			l2Controller.DeregisterPodHandler()
 			Expect(l2Controller.Cleanup(context.Background())).To(Succeed())
 
 			// Verify address set was cleaned from the NB DB
@@ -696,12 +757,13 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 				nil,
 				fakeOvn.addressSetManager,
 				nil,
+				fakeOvn.udnPodController,
 				fakeOvn.controller.ServiceController(),
 			)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(l2ControllerNew.init(context.Background())).To(Succeed())
 			Expect(l2ControllerNew.WatchNamespaces()).To(Succeed())
-			Expect(l2ControllerNew.WatchPods()).To(Succeed())
+			Expect(l2ControllerNew.WatchPods(context.Background())).To(Succeed())
 			Expect(l2ControllerNew.WatchNetworkPolicy()).To(Succeed())
 
 			// The address set must be recreated
@@ -1407,7 +1469,7 @@ func setupFakeOvnForLayer2Topology(fakeOvn *FakeOVN, initialDB libovsdbtest.Test
 	if err = userDefinedNetController.bnc.WatchNamespaces(); err != nil {
 		return err
 	}
-	if err = userDefinedNetController.bnc.WatchPods(); err != nil {
+	if err = userDefinedNetController.bnc.WatchPods(context.Background()); err != nil {
 		return err
 	}
 

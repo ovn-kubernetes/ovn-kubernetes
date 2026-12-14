@@ -15,6 +15,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	k8sretry "k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
@@ -26,6 +27,7 @@ import (
 	subnetipallocator "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/ip/subnet"
 	podallocator "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/pod"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	podcontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/pod"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kubevirt"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
@@ -35,20 +37,20 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
-func (bnc *BaseNetworkController) allocatePodIPs(pod *corev1.Pod,
+func (bnc *BaseNetworkController) allocatePodIPs(ctx context.Context, pod *corev1.Pod,
 	annotations *util.PodAnnotation, nadKey string) (expectedLogicalPortName string, err error) {
 	switchName, err := bnc.getExpectedSwitchName(pod)
 	if err != nil {
 		return "", err
 	}
-	return bnc.allocatePodIPsOnSwitch(pod, annotations.IPs, nadKey, switchName)
+	return bnc.allocatePodIPsOnSwitch(ctx, pod, annotations.IPs, nadKey, switchName)
 }
 
 var errNodeNotFound = errors.New("node not found")
 
 // allocatePodIPsOnSwitch reserves the IPs on a switch, which can differ from
 // the pod's node switch after live migration.
-func (bnc *BaseNetworkController) allocatePodIPsOnSwitch(pod *corev1.Pod,
+func (bnc *BaseNetworkController) allocatePodIPsOnSwitch(ctx context.Context, pod *corev1.Pod,
 	ips []*net.IPNet, nadKey string, switchName string) (expectedLogicalPortName string, err error) {
 
 	// Startup processes live pods before completed pods so stale annotations
@@ -86,7 +88,7 @@ func (bnc *BaseNetworkController) allocatePodIPsOnSwitch(pod *corev1.Pod,
 				"condition. Pod: %s/%s, node: %s", pod.Namespace, pod.Name, pod.Spec.NodeName)
 		}
 	}
-	if err := bnc.waitForNodeLogicalSwitchSubnetsInCache(switchName); err != nil {
+	if err := bnc.waitForNodeLogicalSwitchSubnetsInCache(ctx, switchName); err != nil {
 		return expectedLogicalPortName, err
 	}
 	if err = bnc.lsManager.AllocateIPs(switchName, bnc.podIPOwner(pod, nadKey), ips); err != nil {
@@ -104,7 +106,7 @@ func (bnc *BaseNetworkController) allocatePodIPsOnSwitch(pod *corev1.Pod,
 	return expectedLogicalPortName, nil
 }
 
-func (bnc *BaseNetworkController) deleteStaleLogicalSwitchPorts(expectedLogicalPorts map[string]bool) error {
+func (bnc *BaseNetworkController) deleteStaleLogicalSwitchPorts(ctx context.Context, expectedLogicalPorts map[string]bool) error {
 	var switchName string
 
 	// Get the switch that Pod logical ports reside on.
@@ -128,10 +130,10 @@ func (bnc *BaseNetworkController) deleteStaleLogicalSwitchPorts(expectedLogicalP
 		return fmt.Errorf("topology type %s not supported", topoType)
 	}
 
-	return bnc.deleteStaleLogicalSwitchPortsOnSwitch(switchName, expectedLogicalPorts)
+	return bnc.deleteStaleLogicalSwitchPortsOnSwitch(ctx, switchName, expectedLogicalPorts)
 }
 
-func (bnc *BaseNetworkController) deleteStaleLogicalSwitchPortsOnSwitch(switchName string,
+func (bnc *BaseNetworkController) deleteStaleLogicalSwitchPortsOnSwitch(ctx context.Context, switchName string,
 	expectedLogicalPorts map[string]bool) error {
 	p := func(item *nbdb.LogicalSwitchPort) bool {
 		return item.ExternalIDs["pod"] == "true" && !expectedLogicalPorts[item.Name]
@@ -145,9 +147,9 @@ func (bnc *BaseNetworkController) deleteStaleLogicalSwitchPortsOnSwitch(switchNa
 		return fmt.Errorf("could not generate ops to delete stale ports from logical switch %s (%+v)", switchName, err)
 	}
 
-	_, err = libovsdbops.TransactAndCheck(bnc.nbClient, ops)
+	_, err = libovsdbops.TransactAndCheckWithContext(ctx, bnc.nbClient, ops)
 	if err != nil {
-		return fmt.Errorf("could not remove stale logicalPorts from switch %s for network %s (%+v)", switchName, bnc.GetNetworkName(), err)
+		return fmt.Errorf("could not remove stale logical ports from switch %s for network %s: %w", switchName, bnc.GetNetworkName(), err)
 	}
 	return nil
 }
@@ -178,8 +180,11 @@ func (bnc *BaseNetworkController) lookupPortUUIDAndSwitchName(logicalPort string
 	return lsp.UUID, nodeSwitches[0].Name, nil
 }
 
-func (bnc *BaseNetworkController) deletePodLogicalPort(pod *corev1.Pod, portInfo *lpInfo,
+func (bnc *BaseNetworkController) deletePodLogicalPort(ctx context.Context, pod *corev1.Pod, portInfo *lpInfo,
 	nadKey string) (*lpInfo, error) {
+	if portInfo != nil && portInfo.ipamOnly {
+		return portInfo, nil
+	}
 	var portUUID, switchName, logicalPort string
 	var podIfAddrs []*net.IPNet
 
@@ -251,9 +256,9 @@ func (bnc *BaseNetworkController) deletePodLogicalPort(pod *corev1.Pod, portInfo
 	}
 	allOps = append(allOps, recordOps...)
 
-	_, err = libovsdbops.TransactAndCheck(bnc.nbClient, allOps)
+	_, err = libovsdbops.TransactAndCheckWithContext(ctx, bnc.nbClient, allOps)
 	if err != nil {
-		return nil, fmt.Errorf("cannot delete logical switch port %s, %v", logicalPort, err)
+		return nil, fmt.Errorf("cannot delete logical switch port %s: %w", logicalPort, err)
 	}
 	txOkCallBack()
 
@@ -324,6 +329,10 @@ func (bnc *BaseNetworkController) releasePodIPs(pod *corev1.Pod, nadKey string, 
 	return nil
 }
 
+func podReconcileKey(pod *corev1.Pod) string {
+	return pod.Namespace + "/" + pod.Name + "/" + string(pod.UID)
+}
+
 func (bnc *BaseNetworkController) waitForNodeLogicalSwitch(ctx context.Context, switchName string) (*nbdb.LogicalSwitch, error) {
 	// Wait for the node logical switch to be created by the ClusterController and be present
 	// in libovsdb's cache. The node switch will be created when the node's logical network infrastructure
@@ -342,16 +351,19 @@ func (bnc *BaseNetworkController) waitForNodeLogicalSwitch(ctx context.Context, 
 	return ls, nil
 }
 
-func (bnc *BaseNetworkController) waitForNodeLogicalSwitchSubnetsInCache(switchName string) error {
+func (bnc *BaseNetworkController) waitForNodeLogicalSwitchSubnetsInCache(ctx context.Context, switchName string) error {
 	// Wait for the node logical switch with IPAM to be created by the ClusterController
 	// The node switch will be created when the node's logical network infrastructure
 	// is created by the node watch.
 	// This function is only invoked when IPAM is required.
 	var subnets []*net.IPNet
-	if err := wait.PollUntilContextTimeout(context.Background(), 30*time.Millisecond, 30*time.Second, true, func(_ context.Context) (bool, error) {
+	if err := wait.PollUntilContextTimeout(ctx, 30*time.Millisecond, 30*time.Second, true, func(_ context.Context) (bool, error) {
 		subnets = bnc.lsManager.GetSwitchSubnets(switchName)
 		return subnets != nil, nil
 	}); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("waiting for logical switch %q subnet: %w", switchName, ctx.Err())
+		}
 		return fmt.Errorf("timed out waiting for logical switch %q subnet: %w", switchName, errNodeNotFound)
 	}
 	return nil
@@ -375,7 +387,38 @@ func (bnc *BaseNetworkController) shouldEnsurePodLogicalPort(pod *corev1.Pod, na
 		return false
 	}
 	portInfo, err := bnc.logicalPortCache.get(pod, nadKey)
-	return err != nil || !portInfo.expires.IsZero()
+	if err != nil || !portInfo.expires.IsZero() || portInfo.needsReconcile {
+		return true
+	}
+	var podIPs []*net.IPNet
+	if nadKey == ovntypes.DefaultNetworkName {
+		podIPs, err = util.GetPodCIDRsWithFullMask(pod, bnc.GetNetInfo(), bnc.getNetworkNameForNADKeyFunc())
+		if err != nil {
+			return false
+		}
+	} else {
+		podIPs = util.GetPodCIDRsWithFullMaskOfNetwork(pod, nadKey)
+	}
+	if len(podIPs) == 0 {
+		return false
+	}
+	return !sameIPSet(portInfo.ips, podIPs)
+}
+
+// sameIPSet compares addresses, ignoring masks, duplicate entries, and nil IPNets.
+func sameIPSet(a, b []*net.IPNet) bool {
+	aIPs, bIPs := sets.New[string](), sets.New[string]()
+	for _, ipNet := range a {
+		if ipNet != nil {
+			aIPs.Insert(ipNet.IP.String())
+		}
+	}
+	for _, ipNet := range b {
+		if ipNet != nil {
+			bIPs.Insert(ipNet.IP.String())
+		}
+	}
+	return aIPs.Equal(bIPs)
 }
 
 func (bnc *BaseNetworkController) getExpectedSwitchName(pod *corev1.Pod) (string, error) {
@@ -683,9 +726,11 @@ func (bnc *BaseNetworkController) delLSPOps(logicalPort, switchName,
 	lsw := nbdb.LogicalSwitch{
 		Name: switchName,
 	}
-	lsp := nbdb.LogicalSwitchPort{
-		UUID: lspUUID,
-		Name: logicalPort,
+	// A retained UUID identifies the port being torn down. Falling back to
+	// its name after deletion could remove a new port for the same pod/NAD.
+	lsp := nbdb.LogicalSwitchPort{UUID: lspUUID}
+	if lspUUID == "" {
+		lsp.Name = logicalPort
 	}
 	ops, err := libovsdbops.DeleteLogicalSwitchPortsOps(bnc.nbClient, nil, &lsw, &lsp)
 	if err != nil {
@@ -739,16 +784,45 @@ func (bnc *BaseNetworkController) isPodScheduledOnLocalNode(pod *corev1.Pod) boo
 }
 
 // WatchPods starts the watching of the Pod resource and calls back the appropriate handler logic
-func (bnc *BaseNetworkController) WatchPods() error {
-	if bnc.podHandler != nil {
+func (bnc *BaseNetworkController) WatchPods(ctx context.Context) error {
+	if bnc.podHandlerRegistered {
 		return nil
 	}
-
-	handler, err := bnc.retryPods.WatchResource()
-	if err == nil {
-		bnc.podHandler = handler
+	if bnc.podReconciler == nil {
+		return fmt.Errorf("shared pod reconciler is required for network %s", bnc.GetNetworkName())
 	}
-	return err
+	if bnc.podHandler == nil {
+		return fmt.Errorf("pod handler is required for network %s", bnc.GetNetworkName())
+	}
+	if err := bnc.podReconciler.Start(); err != nil {
+		return err
+	}
+	registration, err := bnc.podReconciler.RegisterNetworkController(ctx, bnc.podHandler)
+	if err != nil {
+		return err
+	}
+	bnc.podHandlerRegistered = true
+	// Dependent controllers need an initial attempt for each relevant pod.
+	// Failed attempts stay on the queue for retry.
+	if err := registration.Wait(ctx); err != nil {
+		bnc.podReconciler.DeregisterNetworkController(bnc.GetNetworkName())
+		bnc.podHandlerRegistered = false
+		return fmt.Errorf("initial pod reconciliation for network %s interrupted: %w", bnc.GetNetworkName(), err)
+	}
+	return nil
+}
+
+func podsToInterfaces(pods []*corev1.Pod) []interface{} {
+	objs := make([]interface{}, 0, len(pods))
+	for _, pod := range pods {
+		objs = append(objs, pod)
+	}
+	return objs
+}
+
+// RelatedPodKeys returns pod keys that should be requeued with this pod.
+func (bnc *BaseNetworkController) RelatedPodKeys(pod *corev1.Pod) ([]string, error) {
+	return kubevirt.RelatedPodKeys(bnc.watchFactory.PodCoreInformer().Lister(), pod)
 }
 
 func calculateStaticIPs(podDesc string, ips []string) ([]*net.IPNet, error) {
@@ -791,7 +865,7 @@ func (bnc *BaseNetworkController) allocatePodAnnotation(ctx context.Context, pod
 
 	podAnnotation, err := bnc.ensurePodAnnotation(ctx, pod, nadKey)
 	if err != nil {
-		return nil, false, fmt.Errorf("unable to ensure pod annotation: %v", err)
+		return nil, false, fmt.Errorf("unable to ensure pod annotation: %w", err)
 	}
 
 	// Only roll back reservations acquired by this attempt; existing reservations
@@ -936,21 +1010,12 @@ func (bnc *BaseNetworkController) allocatePodAnnotationForUserDefinedNetwork(ctx
 		return nil, false, err
 	}
 
-	// In certain configurations, pod IP allocation is handled from cluster
-	// manager so wait for it to allocate the IPs
 	if !bnc.allocatesPodAnnotation() {
-		podAnnotation, _ := util.UnmarshalPodAnnotation(pod.Annotations, nadKey)
-		if !util.IsValidPodAnnotation(podAnnotation) {
-			allocator := "cluster manager"
-			if bnc.IPAMType() == ovntypes.IPAMTypeDHCP {
-				allocator = "the CNI"
-			}
-			return nil, false, ovntypes.NewSuppressedError(fmt.Errorf(
-				"failed to get PodAnnotation for %s/%s/%s, %s might have not allocated it yet",
-				nadKey, pod.Namespace, pod.Name, allocator))
+		podAnnotation, err := util.UnmarshalPodAnnotation(pod.Annotations, nadKey)
+		if util.IsAnnotationNotSetError(err) {
+			return nil, false, podcontroller.ErrPodAnnotationPending
 		}
-
-		return podAnnotation, false, nil
+		return podAnnotation, false, err
 	}
 
 	if network == nil {

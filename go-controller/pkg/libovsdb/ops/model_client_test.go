@@ -4,6 +4,8 @@
 package ops
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -1466,6 +1468,72 @@ func TestLookup(t *testing.T) {
 	}
 }
 
+// libovsdb can finish a cache read successfully after the caller cancels.
+type cancelCacheReadClient struct {
+	client.Client
+	t      *testing.T
+	cancel context.CancelFunc
+}
+
+func (c *cancelCacheReadClient) read(ctx context.Context) error {
+	c.t.Helper()
+	if _, ok := ctx.Deadline(); !ok {
+		c.t.Error("cache read has no timeout")
+	}
+	c.cancel()
+	if ctx.Err() == nil {
+		c.t.Error("cache read did not inherit cancellation")
+	}
+	return nil
+}
+
+func (c *cancelCacheReadClient) Get(ctx context.Context, _ model.Model) error {
+	return c.read(ctx)
+}
+
+type cancelCacheQuery struct {
+	client.ConditionalAPI
+	reader *cancelCacheReadClient
+}
+
+func (q cancelCacheQuery) List(ctx context.Context, _ any) error {
+	return q.reader.read(ctx)
+}
+
+func (c *cancelCacheReadClient) Where(...model.Model) client.ConditionalAPI {
+	return cancelCacheQuery{reader: c}
+}
+
+func (c *cancelCacheReadClient) WhereCache(any) client.ConditionalAPI {
+	return cancelCacheQuery{reader: c}
+}
+
+func TestCanceledCacheRead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   operationModel
+	}{
+		{"indexed lookup", operationModel{Model: &nbdb.LogicalRouter{Name: "router"}}},
+		{"predicate lookup", operationModel{Model: &nbdb.DHCPOptions{}, ModelPredicate: func(*nbdb.DHCPOptions) bool { return true }}},
+		{"port lookup", operationModel{Model: &nbdb.LogicalSwitchPort{Name: "port"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := newModelClient(&cancelCacheReadClient{t: t, cancel: cancel})
+			if err := m.DeleteWithContext(ctx, tc.op); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected cancellation during delete, got %v", err)
+			}
+			ctx, cancel = context.WithCancel(context.Background())
+			defer cancel()
+			m = newModelClient(&cancelCacheReadClient{t: t, cancel: cancel})
+			if err := m.lookupWithContext(ctx, tc.op); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected cancellation before using the cache result, got %v", err)
+			}
+		})
+	}
+}
+
 func TestLookupLogicalSwitchPort(t *testing.T) {
 	port := &nbdb.LogicalSwitchPort{
 		UUID:      "00000000-0000-0000-0000-000000000001",
@@ -1492,7 +1560,7 @@ func TestLookupLogicalSwitchPort(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			query := &nbdb.LogicalSwitchPort{Name: port.Name, Addresses: []string{"desired"}}
 			op := operationModel{Model: query, ExistingResult: tc.result, ErrNotFound: true}
-			if err := m.lookup(&op); err != nil {
+			if err := m.lookup(context.Background(), &op); err != nil {
 				t.Fatalf("look up logical switch port: %v", err)
 			}
 			if query.UUID != port.UUID || !reflect.DeepEqual(query.Addresses, []string{"desired"}) {

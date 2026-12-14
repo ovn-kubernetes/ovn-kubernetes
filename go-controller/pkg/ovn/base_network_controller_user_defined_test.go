@@ -19,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
 
@@ -28,6 +29,7 @@ import (
 	ipallocator "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/ip"
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	podcontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/pod"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
@@ -37,7 +39,6 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/addresssetmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/controller/udnenabledsvc"
 	logicalswitchmanager "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/logical_switch_manager"
-	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -50,6 +51,23 @@ import (
 type failSecondPodPortDeleteClient struct {
 	libovsdbclient.Client
 	portDeletes int
+	cancel      context.CancelFunc
+}
+
+type observedUserDefinedPodHandler struct {
+	*BaseUserDefinedNetworkController
+	reconciled chan error
+}
+
+func (h *observedUserDefinedPodHandler) ReconcilePod(ctx context.Context, oldPod, newPod *corev1.Pod, lastState interface{}) (interface{}, error) {
+	state, err := h.BaseUserDefinedNetworkController.ReconcilePod(ctx, oldPod, newPod, lastState)
+	if newPod != nil {
+		select {
+		case h.reconciled <- err:
+		default:
+		}
+	}
+	return state, err
 }
 
 type failSecondPodPortCreateClient struct {
@@ -88,6 +106,9 @@ func (c *failSecondPodPortDeleteClient) Transact(ctx context.Context, ops ...ovs
 	results, err := c.Client.Transact(ctx, ops...)
 	if err == nil && deletesPort {
 		c.portDeletes++
+		if c.cancel != nil {
+			c.cancel()
+		}
 	}
 	return results, err
 }
@@ -111,25 +132,40 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		deleteTestNADKey       = deleteTestNADNamespace + "/" + deleteTestNADName
 	)
 
-	setSecondaryPodNetworkWithIP := func(pod *corev1.Pod, podIP string) {
-		pod.Annotations = map[string]string{nettypes.NetworkAttachmentAnnot: deleteTestNADKey}
+	addSecondaryPodNetworkAnnotationForNADWithIP := func(pod *corev1.Pod, nadKey, podIP string) {
+		if pod.Annotations == nil {
+			pod.Annotations = map[string]string{}
+		}
 		mac, err := net.ParseMAC("0a:58:64:80:00:03")
 		Expect(err).NotTo(HaveOccurred(), "parse the secondary pod MAC address")
 		ip, ipNet, err := net.ParseCIDR(podIP)
 		Expect(err).NotTo(HaveOccurred(), "parse the secondary pod CIDR")
 		ipNet.IP = ip
 		pod.Annotations, err = util.MarshalPodAnnotation(pod.Annotations, &util.PodAnnotation{
-			MAC:  mac,
-			IPs:  []*net.IPNet{ipNet},
-			Role: types.NetworkRoleSecondary,
-		}, deleteTestNADKey)
-		Expect(err).NotTo(HaveOccurred(), "marshal the secondary pod network annotation")
+			MAC:      mac,
+			IPs:      []*net.IPNet{ipNet},
+			Role:     types.NetworkRoleSecondary,
+			TunnelID: int(ip[len(ip)-1]),
+		}, nadKey)
+		Expect(err).NotTo(HaveOccurred())
+	}
+	setSecondaryPodNetworkForNADWithIP := func(pod *corev1.Pod, nadKey, podIP string) {
+		pod.Annotations = map[string]string{nettypes.NetworkAttachmentAnnot: nadKey}
+		addSecondaryPodNetworkAnnotationForNADWithIP(pod, nadKey, podIP)
+	}
+	setSecondaryPodNetworkWithIP := func(pod *corev1.Pod, podIP string) {
+		setSecondaryPodNetworkForNADWithIP(pod, deleteTestNADKey, podIP)
 	}
 	setSecondaryPodNetwork := func(pod *corev1.Pod) {
 		setSecondaryPodNetworkWithIP(pod, "100.128.0.3/16")
 	}
 	newDeleteTestNode := func() *corev1.Node {
-		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: deleteTestNodeName}}
+		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name: deleteTestNodeName,
+			Annotations: map[string]string{
+				util.OvnNodeChassisID: chassisIDForNode(deleteTestNodeName),
+			},
+		}}
 	}
 
 	newDeleteTestPodLSP := func(pod *corev1.Pod, nadKey, topology, address string) *nbdb.LogicalSwitchPort {
@@ -167,16 +203,421 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		return fakeOVN, fakeOVN.userDefinedNetworkControllers[deleteTestNetworkName]
 	}
 
-	It("allows the retry framework to process unscheduled UDN pods", func() {
-		pod := ovntest.NewPod(deleteTestNADNamespace, deleteTestPodName, "", "")
-		retryEligibilityChecks := map[string]func(interface{}) bool{
-			"layer3":   (&Layer3UserDefinedNetworkControllerEventHandler{objType: factory.PodType}).IsResourceScheduled,
-			"layer2":   (&layer2UserDefinedNetworkControllerEventHandler{objType: factory.PodType}).IsResourceScheduled,
-			"localnet": (&LocalnetUserDefinedNetworkControllerEventHandler{objType: factory.PodType}).IsResourceScheduled,
+	seedPodPolicy := func(bnc *BaseUserDefinedNetworkController, pod *corev1.Pod, ports map[string]string) *networkPolicy {
+		GinkgoHelper()
+		policy := getPortNetworkPolicy("cleanup-policy", pod.Namespace, "role", "selected", 80)
+		np := NewNetworkPolicy(policy)
+		selector, err := metav1.LabelSelectorAsSelector(&policy.Spec.PodSelector)
+		Expect(err).NotTo(HaveOccurred(), "parse the pod selector")
+		np.localPodSelector = selector
+		np.portGroupName = bnc.getNetworkPolicyPGName(np.namespace, np.name)
+		Expect(bnc.addPolicyToDefaultPortGroups(np, &libovsdbutil.ACLLoggingLevels{})).To(Succeed(), "prepare default-deny groups")
+		Expect(libovsdbops.CreateOrUpdatePortGroups(bnc.nbClient, &nbdb.PortGroup{Name: np.portGroupName, Ports: portGroupPortUUIDs(ports)})).To(Succeed(), "seed policy membership")
+		Expect(bnc.denyPGAddPorts(np, ports, nil)).To(Succeed(), "seed default-deny membership")
+		np.setLocalPortsForPod(pod, ports)
+		bnc.networkPolicies.Store(np.getKey(), np)
+		bnc.addNetworkPolicyToNamespaceIndex(np)
+		return np
+	}
+
+	It("reconciles a remote Layer3 pod before its zone publishes the network annotation", func() {
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		primary := ovntest.GenerateNAD(deleteTestNetworkName, deleteTestNADName, deleteTestNADNamespace,
+			types.Layer3Topology, "100.128.0.0/16", types.NetworkRolePrimary)
+		ovntest.AnnotateNADWithNetworkID("3", primary)
+		pod := ovntest.NewPod(deleteTestNADNamespace, deleteTestPodName, "node-remote", "")
+		pod.Labels["role"] = "selected"
+		stale := newDeleteTestPodLSP(pod, deleteTestNADKey, types.Layer3Topology, "0a:58:64:80:00:03 100.128.0.3")
+		stale.Options = map[string]string{"iface-id-ver": "old-uid"}
+		sw := newDeleteTestSwitch(util.GetUserDefinedNetworkPrefix(deleteTestNetworkName)+deleteTestNodeName, stale)
+		_, controller := startDeleteTestController(primary, libovsdbtest.TestSetup{
+			NBData: []libovsdbtest.TestData{sw, stale},
+		}, pod, newDeleteTestNode(),
+			newUDNNamespace(pod.Namespace), &nettypes.NetworkAttachmentDefinitionList{Items: []nettypes.NetworkAttachmentDefinition{*primary}})
+		bnc := controller.bnc
+		port, err := libovsdbops.GetLogicalSwitchPort(bnc.nbClient, &nbdb.LogicalSwitchPort{Name: stale.Name})
+		Expect(err).NotTo(HaveOccurred(), "read the previous pod's local port")
+		np := seedPodPolicy(bnc, pod, map[string]string{port.Name: port.UUID})
+		expected, err := bnc.PodExpectedOnNetwork(pod)
+		Expect(err).NotTo(HaveOccurred(), "resolve the primary network")
+		Expect(expected).To(BeTrue(), "the remote pod belongs to this network")
+		state, err := bnc.ReconcilePod(context.Background(), nil, pod, nil)
+		Expect(err).NotTo(HaveOccurred(), "remote Layer3 policy work does not need a local port")
+		Expect(state).To(BeNil(), "the remote zone owns the port")
+		Expect(np.getLocalPortsForPod(pod)).To(BeEmpty(), "retire the old local policy entry")
+		pg, err := libovsdbops.GetPortGroup(bnc.nbClient, &nbdb.PortGroup{Name: np.portGroupName})
+		Expect(err).NotTo(HaveOccurred(), "read the reconciled policy port group")
+		Expect(pg.Ports).To(BeEmpty(), "the remote pod must not inherit local membership")
+	})
+
+	startLayer2Controller := func(pod *corev1.Pod) (*FakeOVN, *BaseUserDefinedNetworkController) {
+		GinkgoHelper()
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		nad := ovntest.GenerateNAD(deleteTestNetworkName, deleteTestNADName, deleteTestNADNamespace,
+			types.Layer2Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
+		ovntest.AnnotateNADWithNetworkID("3", nad)
+		switchName := util.GetUserDefinedNetworkPrefix(deleteTestNetworkName) + types.OVNLayer2Switch
+		fakeOVN, controller := startDeleteTestController(nad,
+			libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{newDeleteTestSwitch(switchName)}},
+			pod, newDeleteTestNode(), &nettypes.NetworkAttachmentDefinitionList{Items: []nettypes.NetworkAttachmentDefinition{*nad}})
+		bnc := controller.bnc
+		Expect(bnc.lsManager.AddOrUpdateSwitch(switchName, ovntest.MustParseIPNets("100.128.0.0/16"), nil, nil)).To(Succeed())
+		return fakeOVN, bnc
+	}
+
+	It("retries a malformed annotation while waiting for another attachment", func() {
+		pod := ovntest.NewPod(deleteTestNADNamespace, deleteTestPodName, deleteTestNodeName, "")
+		pod.Annotations = map[string]string{
+			nettypes.NetworkAttachmentAnnot: deleteTestNADKey + "," + deleteTestNADKey,
+			types.OvnPodAnnotationName:      fmt.Sprintf(`{"%s":{"mac_address":"invalid"}}`, deleteTestNADKey),
 		}
-		for topology, isResourceScheduled := range retryEligibilityChecks {
-			Expect(isResourceScheduled(pod)).To(BeTrue(), "%s UDN handler must allow retry processing for unscheduled pods", topology)
+		_, bnc := startLayer2Controller(pod)
+		_, err := bnc.ReconcilePod(context.Background(), nil, pod, nil)
+		Expect(err).To(MatchError(ContainSubstring("failed to parse pod MAC")))
+		Expect(errors.Is(err, podcontroller.ErrPodAnnotationPending)).To(BeFalse(), "the second attachment must not mask the failure")
+	})
+
+	It("sets up a Layer2 port when the cluster manager publishes the pod annotation", func() {
+		pod := ovntest.NewPod(deleteTestNADNamespace, deleteTestPodName, deleteTestNodeName, "")
+		pod.Annotations = map[string]string{nettypes.NetworkAttachmentAnnot: deleteTestNADKey}
+		fakeOVN, bnc := startLayer2Controller(pod)
+		Expect(bnc.WatchPods(context.Background())).To(Succeed(), "registration waits for the first attempt")
+		port := &nbdb.LogicalSwitchPort{Name: bnc.GetLogicalPortName(pod, deleteTestNADKey)}
+		_, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, port)
+		Expect(err).To(MatchError(libovsdbclient.ErrNotFound))
+
+		updated := pod.DeepCopy()
+		updated.ResourceVersion = "2"
+		setSecondaryPodNetwork(updated)
+		_, err = fakeOVN.fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).Update(context.Background(), updated, metav1.UpdateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() error {
+			_, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, port)
+			return err
+		}).Should(Succeed(), "the pod update must wake the waiting network")
+	})
+
+	It("only reports bootstrap pods without retained network state as empty", func() {
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		nad := ovntest.GenerateNAD(deleteTestNetworkName, deleteTestNADName, deleteTestNADNamespace,
+			types.Layer3Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
+		otherNAD := ovntest.GenerateNAD("othernet", "othernad", deleteTestNADNamespace,
+			types.Layer3Topology, "10.50.0.0/16", types.NetworkRoleSecondary)
+		ovntest.AnnotateNADWithNetworkID("3", nad)
+		ovntest.AnnotateNADWithNetworkID("4", otherNAD)
+		unrelated := ovntest.NewPod("unrelated-ns", "unrelated", deleteTestNodeName, "")
+		otherNetwork := ovntest.NewPod(deleteTestNADNamespace, "other-network", deleteTestNodeName, "")
+		setSecondaryPodNetworkForNADWithIP(otherNetwork, deleteTestNADNamespace+"/othernad", "10.50.0.3/16")
+		reserved := ovntest.NewPod(deleteTestNADNamespace, "reserved", deleteTestNodeName, "")
+		setSecondaryPodNetwork(reserved)
+		detached := ovntest.NewPod(deleteTestNADNamespace, "detached", deleteTestNodeName, "")
+		addSecondaryPodNetworkAnnotationForNADWithIP(detached, deleteTestNADKey, "100.128.0.4/16")
+		malformed := ovntest.NewPod(deleteTestNADNamespace, "malformed", deleteTestNodeName, "")
+		malformed.Annotations = map[string]string{types.OvnPodAnnotationName: "invalid"}
+		unknownNAD := ovntest.NewPod(deleteTestNADNamespace, "unknown-nad", deleteTestNodeName, "")
+		addSecondaryPodNetworkAnnotationForNADWithIP(unknownNAD, "ns/gone", "100.128.0.5/16")
+		partial := ovntest.NewPod(deleteTestNADNamespace, "partial", deleteTestNodeName, "")
+		portOnly := ovntest.NewPod("orphan-ns", "port-only", deleteTestNodeName, "")
+		named := ovntest.NewPod(deleteTestNADNamespace, "named", deleteTestNodeName, "")
+		unattached := ovntest.NewPod(deleteTestNADNamespace, "unattached", deleteTestNodeName, "")
+		pods := []*corev1.Pod{unrelated, otherNetwork, reserved, detached, malformed, unknownNAD, partial, portOnly, named, unattached}
+		objects := []runtime.Object{newDeleteTestNode(),
+			&nettypes.NetworkAttachmentDefinitionList{Items: []nettypes.NetworkAttachmentDefinition{*nad, *otherNAD}}}
+		for _, pod := range pods {
+			pod.UID = k8stypes.UID(pod.Name)
+			objects = append(objects, pod)
 		}
+		// The startup sweep skips other switches. Cleanup still needs to
+		// find a previous pod's port when its replacement has no annotation.
+		oldPort := newDeleteTestPodLSP(portOnly, deleteTestNADKey, types.Layer3Topology, "0a:58:64:80:00:06 100.128.0.6")
+		oldPort.Options = map[string]string{"iface-id-ver": "previous-uid"}
+		namedPort := newDeleteTestPodLSP(named, deleteTestNADKey, types.Layer3Topology, "0a:58:64:80:00:07 100.128.0.7")
+		namedPort.Options = map[string]string{"iface-id-ver": string(named.UID)}
+		switchName := util.GetUserDefinedNetworkPrefix(deleteTestNetworkName) + deleteTestNodeName
+		fakeOVN := NewFakeOVN(false, deleteTestNodeName)
+		fakeOVN.startWithDBSetup(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{
+			&nbdb.LogicalSwitch{Name: switchName},
+			&nbdb.LogicalSwitch{Name: "other-switch", Ports: []string{oldPort.UUID, namedPort.UUID}}, oldPort, namedPort,
+		}}, objects...)
+		DeferCleanup(fakeOVN.shutdown)
+		Expect(fakeOVN.NewUserDefinedNetworkController(nad)).To(Succeed())
+		bnc := fakeOVN.userDefinedNetworkControllers[deleteTestNetworkName].bnc
+		Eventually(func() string {
+			return bnc.networkManager.GetNetworkNameForNADKey(deleteTestNADNamespace + "/othernad")
+		}).Should(Equal("othernet"))
+		Expect(bnc.lsManager.AddOrUpdateSwitch(switchName, ovntest.MustParseIPNets("100.128.0.0/16"), nil, nil)).To(Succeed())
+		bnc.rememberIncompletePodPorts(partial, map[string]*lpInfo{
+			deleteTestNADKey: {podUID: partial.UID, appliedNetworkName: deleteTestNetworkName},
+		})
+
+		originalPort, err := libovsdbops.GetLogicalSwitchPort(bnc.nbClient, &nbdb.LogicalSwitchPort{Name: oldPort.Name})
+		Expect(err).NotTo(HaveOccurred())
+		emptyPods, err := bnc.SyncPods(context.Background(), pods)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(emptyPods.UnsortedList()).To(ConsistOf(unrelated.UID, otherNetwork.UID, unattached.UID))
+		preservedPort, err := libovsdbops.GetLogicalSwitchPort(bnc.nbClient, &nbdb.LogicalSwitchPort{Name: oldPort.Name})
+		Expect(err).NotTo(HaveOccurred(), "bootstrap must preserve the port on another switch")
+		Expect(preservedPort.UUID).To(Equal(originalPort.UUID))
+		otherSwitch, err := libovsdbops.GetLogicalSwitch(bnc.nbClient, &nbdb.LogicalSwitch{Name: "other-switch"})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(otherSwitch.Ports).To(ContainElement(originalPort.UUID))
+		Expect(bnc.lsManager.OwnsIPs(switchName, bnc.podIPOwner(reserved, deleteTestNADKey),
+			ovntest.MustParseIPNets("100.128.0.3/16"))).To(BeTrue(), "an annotation can restore IPAM without an LSP")
+	})
+
+	testDesiredNADPortReconcile := func(preserveDesiredPort bool) {
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		alternateNADName := "blue-nad"
+		alternateNADKey := deleteTestNADNamespace + "/" + alternateNADName
+		nadA := ovntest.GenerateNAD(deleteTestNetworkName, deleteTestNADName, deleteTestNADNamespace,
+			types.Layer2Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
+		nadB := ovntest.GenerateNAD(deleteTestNetworkName, alternateNADName, deleteTestNADNamespace,
+			types.Layer2Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
+		ovntest.AnnotateNADWithNetworkID("3", nadA)
+		ovntest.AnnotateNADWithNetworkID("3", nadB)
+
+		oldPod := ovntest.NewPod(deleteTestNADNamespace, deleteTestPodName, deleteTestNodeName, "100.128.0.3")
+		oldPod.UID = "stable-pod-uid"
+		setSecondaryPodNetworkForNADWithIP(oldPod, deleteTestNADKey, "100.128.0.3/16")
+		if preserveDesiredPort {
+			oldPod.Annotations[nettypes.NetworkAttachmentAnnot] = deleteTestNADKey + "," + alternateNADKey
+			addSecondaryPodNetworkAnnotationForNADWithIP(oldPod, alternateNADKey, "100.128.0.4/16")
+		}
+		newPod := oldPod.DeepCopy()
+		setSecondaryPodNetworkForNADWithIP(newPod, alternateNADKey, "100.128.0.4/16")
+
+		oldPortName := util.GetUserDefinedNetworkLogicalPortName(oldPod.Namespace, oldPod.Name, deleteTestNADKey)
+		newPortName := util.GetUserDefinedNetworkLogicalPortName(newPod.Namespace, newPod.Name, alternateNADKey)
+		oldLSP := &nbdb.LogicalSwitchPort{
+			UUID:      oldPortName + "-UUID",
+			Name:      oldPortName,
+			Addresses: []string{"0a:58:64:80:00:03 100.128.0.3"},
+			Options:   map[string]string{"iface-id-ver": string(oldPod.UID)},
+			ExternalIDs: map[string]string{
+				"pod":                    "true",
+				"namespace":              oldPod.Namespace,
+				types.NetworkExternalID:  deleteTestNetworkName,
+				types.NADExternalID:      deleteTestNADKey,
+				types.TopologyExternalID: types.Layer2Topology,
+			},
+		}
+		switchName := util.GetUserDefinedNetworkPrefix(deleteTestNetworkName) + types.OVNLayer2Switch
+		logicalSwitch := &nbdb.LogicalSwitch{
+			UUID: switchName + "-UUID", Name: switchName, Ports: []string{oldLSP.UUID},
+		}
+		nbData := []libovsdbtest.TestData{logicalSwitch, oldLSP}
+		if preserveDesiredPort {
+			desiredLSP := &nbdb.LogicalSwitchPort{
+				UUID:      newPortName + "-preserved-UUID",
+				Name:      newPortName,
+				Addresses: []string{"0a:58:64:80:00:03 100.128.0.4"},
+				Options:   map[string]string{"iface-id-ver": string(oldPod.UID)},
+				ExternalIDs: map[string]string{
+					"pod":                    "true",
+					"namespace":              oldPod.Namespace,
+					types.NetworkExternalID:  deleteTestNetworkName,
+					types.NADExternalID:      alternateNADKey,
+					types.TopologyExternalID: types.Layer2Topology,
+				},
+			}
+			logicalSwitch.Ports = append(logicalSwitch.Ports, desiredLSP.UUID)
+			nbData = append(nbData, desiredLSP)
+		}
+
+		fakeOVN := NewFakeOVN(false, deleteTestNodeName)
+		fakeOVN.startWithDBSetup(
+			libovsdbtest.TestSetup{NBData: nbData},
+			newPod,
+			newDeleteTestNode(),
+			&nettypes.NetworkAttachmentDefinitionList{Items: []nettypes.NetworkAttachmentDefinition{*nadA, *nadB}},
+		)
+		DeferCleanup(fakeOVN.shutdown)
+		Expect(fakeOVN.NewUserDefinedNetworkController(nadA)).To(Succeed())
+		controller := fakeOVN.userDefinedNetworkControllers[deleteTestNetworkName]
+		Expect(controller.bnc.lsManager.AddOrUpdateSwitch(switchName,
+			ovntest.MustParseIPNets("100.128.0.0/16"), nil, nil)).To(Succeed())
+
+		persistedOldLSP, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: oldPortName})
+		Expect(err).NotTo(HaveOccurred())
+		appliedPortInfo := controller.bnc.logicalPortCache.add(oldPod, switchName, deleteTestNADKey,
+			deleteTestNetworkName, persistedOldLSP.UUID, ovntest.MustParseMAC("0a:58:64:80:00:03"),
+			ovntest.MustParseIPNets("100.128.0.3/16"))
+		appliedState := map[string]*lpInfo{deleteTestNADKey: appliedPortInfo}
+		var preservedDesiredUUID string
+		if preserveDesiredPort {
+			persistedDesiredLSP, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient,
+				&nbdb.LogicalSwitchPort{Name: newPortName})
+			Expect(err).NotTo(HaveOccurred())
+			appliedState[alternateNADKey] = controller.bnc.logicalPortCache.add(oldPod, switchName, alternateNADKey,
+				deleteTestNetworkName, persistedDesiredLSP.UUID, ovntest.MustParseMAC("0a:58:64:80:00:03"),
+				ovntest.MustParseIPNets("100.128.0.4/16"))
+			preservedDesiredUUID = persistedDesiredLSP.UUID
+		}
+
+		// Both malformed and valid selection edits must preserve an applied
+		// attachment while its logical port still exists.
+		rejectedPod := newPod.DeepCopy()
+		rejectedPod.Annotations[nettypes.NetworkAttachmentAnnot] = "["
+		expected, err := controller.bnc.PodExpectedOnNetwork(rejectedPod)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(expected).To(BeTrue(), "invalid selection must reach reconciliation instead of triggering teardown")
+		_, err = controller.bnc.ReconcilePod(context.Background(), oldPod, rejectedPod, appliedState)
+		var configErr *podcontroller.PodConfigurationError
+		Expect(errors.As(err, &configErr)).To(BeTrue(), "report rejection without claiming the observation was applied")
+		preservedLSP, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: oldPortName})
+		Expect(err).NotTo(HaveOccurred(), "rejected selection must preserve the old attachment")
+		Expect(preservedLSP.UUID).To(Equal(appliedState[deleteTestNADKey].uuid))
+
+		expected, err = controller.bnc.PodExpectedOnNetwork(newPod)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(expected).To(BeTrue())
+		state, err := controller.bnc.ReconcilePod(context.Background(), oldPod, newPod, appliedState)
+		Expect(err).NotTo(HaveOccurred())
+
+		preservedLSP, err = libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: oldPortName})
+		Expect(err).NotTo(HaveOccurred(), "selection changes must preserve an applied port")
+		Expect(preservedLSP.UUID).To(Equal(persistedOldLSP.UUID))
+		persistedDesiredLSP, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: newPortName})
+		Expect(err).NotTo(HaveOccurred())
+		stateMap, ok := state.(map[string]*lpInfo)
+		Expect(ok).To(BeTrue())
+		Expect(stateMap).To(HaveKey(alternateNADKey))
+		Expect(stateMap).To(HaveKey(deleteTestNADKey), "keep teardown state for the live attachment")
+		if preserveDesiredPort {
+			Expect(persistedDesiredLSP.UUID).To(Equal(preservedDesiredUUID))
+			Expect(stateMap[alternateNADKey].uuid).To(Equal(persistedDesiredLSP.UUID))
+		}
+
+		Expect(libovsdbops.DeleteLogicalSwitchPorts(fakeOVN.nbClient, &nbdb.LogicalSwitch{Name: switchName}, preservedLSP)).To(Succeed())
+		Eventually(func() error {
+			_, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{UUID: preservedLSP.UUID})
+			return err
+		}).Should(MatchError(libovsdbclient.ErrNotFound), "observe port removal before retiring its state")
+		state, err = controller.bnc.ReconcilePod(context.Background(), newPod, newPod, state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(state.(map[string]*lpInfo)).To(HaveLen(1))
+		Expect(state.(map[string]*lpInfo)).To(HaveKey(alternateNADKey))
+	}
+
+	It("preserves an applied NAD port while adding a newly selected port", func() {
+		testDesiredNADPortReconcile(false)
+	})
+
+	It("preserves both applied NAD ports after one is deselected", func() {
+		testDesiredNADPortReconcile(true)
+	})
+
+	DescribeTable("retains ports from an unsuccessful reconcile until deletion", func(hadAppliedState, invalidateCache, deletePod bool) {
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		nadBKey := deleteTestNADNamespace + "/blue-nad"
+		nadCKey := deleteTestNADNamespace + "/pending-nad"
+		var nads []nettypes.NetworkAttachmentDefinition
+		for _, name := range []string{deleteTestNADName, "blue-nad", "pending-nad"} {
+			nad := ovntest.GenerateNAD(deleteTestNetworkName, name, deleteTestNADNamespace,
+				types.Layer2Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
+			ovntest.AnnotateNADWithNetworkID("3", nad)
+			nads = append(nads, *nad)
+		}
+		pod := ovntest.NewPod(deleteTestNADNamespace, deleteTestPodName, deleteTestNodeName, "100.128.0.4")
+		pod.UID = "stable-pod-uid"
+		setSecondaryPodNetworkForNADWithIP(pod, nadBKey, "100.128.0.4/16")
+		switchName := util.GetUserDefinedNetworkPrefix(deleteTestNetworkName) + types.OVNLayer2Switch
+		fakeOVN := NewFakeOVN(false, deleteTestNodeName)
+		fakeOVN.startWithDBSetup(
+			libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{&nbdb.LogicalSwitch{Name: switchName}}},
+			pod, newDeleteTestNode(), &nettypes.NetworkAttachmentDefinitionList{Items: nads},
+		)
+		DeferCleanup(fakeOVN.shutdown)
+		Expect(fakeOVN.NewUserDefinedNetworkController(&nads[0])).To(Succeed())
+		controller := fakeOVN.userDefinedNetworkControllers[deleteTestNetworkName].bnc
+		Expect(controller.lsManager.AddOrUpdateSwitch(switchName,
+			ovntest.MustParseIPNets("100.128.0.0/16"), nil, nil)).To(Succeed())
+
+		var appliedPod *corev1.Pod
+		var state interface{}
+		var err error
+		if hadAppliedState {
+			state, err = controller.ReconcilePod(context.Background(), nil, pod, nil)
+			Expect(err).NotTo(HaveOccurred())
+			appliedPod = pod
+		}
+		failedPod := pod.DeepCopy()
+		failedPod.Annotations[nettypes.NetworkAttachmentAnnot] = deleteTestNADKey + "," + nadBKey + "," + nadCKey
+		addSecondaryPodNetworkAnnotationForNADWithIP(failedPod, deleteTestNADKey, "100.128.0.3/16")
+		// A and B commit, but C has no cluster-manager IP annotation yet.
+		_, err = controller.ReconcilePod(context.Background(), appliedPod, failedPod, state)
+		Expect(err).To(MatchError(podcontroller.ErrPodAnnotationPending))
+		portA := util.GetUserDefinedNetworkLogicalPortName(pod.Namespace, pod.Name, deleteTestNADKey)
+		portB := util.GetUserDefinedNetworkLogicalPortName(pod.Namespace, pod.Name, nadBKey)
+		previousA, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: portA})
+		Expect(err).NotTo(HaveOccurred(), "the failed reconcile actually committed A")
+		previousB, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: portB})
+		Expect(err).NotTo(HaveOccurred())
+		if invalidateCache {
+			controller.logicalPortCache.removeAllForNetwork(deleteTestNetworkName)
+			Expect(controller.logicalPortCache.activePortUUIDs(pod, deleteTestNetworkName)).To(BeEmpty())
+		}
+
+		if deletePod {
+			// Neither this annotation nor the successful snapshot includes A.
+			_, err = controller.ReconcilePod(context.Background(), pod, nil, state)
+		} else {
+			state, err = controller.ReconcilePod(context.Background(), appliedPod, pod, state)
+		}
+		Expect(err).NotTo(HaveOccurred())
+		if !deletePod {
+			currentA, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: portA})
+			Expect(err).NotTo(HaveOccurred(), "a selection edit must preserve the partially applied port")
+			Expect(currentA.UUID).To(Equal(previousA.UUID))
+			currentB, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: portB})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(currentB.UUID).To(Equal(previousB.UUID), "a still-desired port must be preserved")
+			Expect(state.(map[string]*lpInfo)).To(HaveLen(2), "successful state must retain both committed ports")
+			_, pending := controller.incompletePodPorts.Load(podReconcileKey(pod))
+			Expect(pending).To(BeFalse(), "successful reconciliation moves partial state into the applied snapshot")
+			_, err = controller.ReconcilePod(context.Background(), pod, nil, state)
+			Expect(err).NotTo(HaveOccurred(), "delete ports omitted from the latest annotation too")
+		}
+		for _, portName := range []string{portA, portB} {
+			Eventually(func() error {
+				_, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: portName})
+				return err
+			}).Should(MatchError(libovsdbclient.ErrNotFound), "delete committed attachment %s", portName)
+		}
+		_, pending := controller.incompletePodPorts.Load(podReconcileKey(pod))
+		Expect(pending).To(BeFalse(), "successful reconciliation retires partial-state tracking")
+	},
+		Entry("after a failed first add", false, false, false),
+		Entry("after a failed update", true, false, false),
+		Entry("after cache invalidation", false, true, false),
+		Entry("after a failed update and cache invalidation", true, true, false),
+		Entry("on deletion after a failed first add", false, false, true),
+		Entry("on deletion after a failed update", true, false, true),
+		Entry("on deletion after cache invalidation", false, true, true),
+		Entry("on deletion after a failed update and cache invalidation", true, true, true),
+	)
+
+	It("does not merge another UID or network's cached ports into partial reconciliation", func() {
+		fakeOVN := NewFakeOVN(false, deleteTestNodeName)
+		fakeOVN.startWithDBSetup(libovsdbtest.TestSetup{})
+		DeferCleanup(fakeOVN.shutdown)
+		Expect(fakeOVN.NewUserDefinedNetworkController(nad)).To(Succeed())
+		controller := fakeOVN.userDefinedNetworkControllers[deleteTestNetworkName].bnc
+		pod := ovntest.NewPod(deleteTestNADNamespace, deleteTestPodName, deleteTestNodeName, "")
+		pod.UID = "old-uid"
+		replacement := pod.DeepCopy()
+		replacement.UID = "replacement-uid"
+		controller.logicalPortCache.add(pod, "switch", "old-nad", deleteTestNetworkName, "old-port", nil, nil)
+		controller.logicalPortCache.add(replacement, "switch", "new-nad", deleteTestNetworkName, "new-port", nil, nil)
+		controller.logicalPortCache.add(pod, "switch", "other-nad", "other-network", "other-port", nil, nil)
+		oldPorts := controller.podPortsForReconcile(pod, nil)
+		Expect(oldPorts).To(HaveLen(1))
+		Expect(oldPorts).To(HaveKey("old-nad"))
+		controller.incompletePodPorts.Store(podReconcileKey(pod), oldPorts)
+		newPorts := controller.podPortsForReconcile(replacement, nil)
+		Expect(newPorts).To(HaveLen(1))
+		Expect(newPorts).To(HaveKey("new-nad"))
 	})
 
 	It("uses a valid pod annotation directly when the applied cache is empty", func() {
@@ -336,10 +777,35 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		lsp.Options = map[string]string{"iface-id-ver": string(deletedPod.UID)}
 		lspName := lsp.Name
 		switchName := util.GetUserDefinedNetworkPrefix(deleteTestNetworkName) + deleteTestNodeName
-		logicalSwitch := newDeleteTestSwitch(switchName, lsp)
+		logicalSwitch := &nbdb.LogicalSwitch{UUID: switchName + "-UUID", Name: switchName, Ports: []string{lsp.UUID}}
+		// The indexed bucket can also contain other pods and non-pod ports.
+		// Neither those nor rows in another namespace/network belong to this delete.
+		var unrelatedPorts []*nbdb.LogicalSwitchPort
+		for _, kind := range []string{"other-pod", "non-pod", "other-namespace", "other-network"} {
+			unrelated := lsp.DeepCopy()
+			unrelated.UUID = kind + "-UUID"
+			unrelated.Name = kind + "_" + util.GetLogicalPortName(deletedPod.Namespace, deletedPod.Name)
+			delete(unrelated.ExternalIDs, types.NADExternalID)
+			switch kind {
+			case "other-pod":
+				unrelated.Name += "-other"
+			case "non-pod":
+				unrelated.ExternalIDs["pod"] = "false"
+			case "other-namespace":
+				unrelated.ExternalIDs["namespace"] = "other-namespace"
+			case "other-network":
+				unrelated.ExternalIDs[types.NetworkExternalID] = "other-network"
+			}
+			unrelatedPorts = append(unrelatedPorts, unrelated)
+			logicalSwitch.Ports = append(logicalSwitch.Ports, unrelated.UUID)
+		}
+		data := []libovsdbtest.TestData{logicalSwitch, lsp}
+		for _, port := range unrelatedPorts {
+			data = append(data, port)
+		}
 
 		fakeOVN, controller := startDeleteTestController(nad,
-			libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{logicalSwitch, lsp}},
+			libovsdbtest.TestSetup{NBData: data},
 			newDeleteTestNode(),
 			&nettypes.NetworkAttachmentDefinitionList{Items: []nettypes.NetworkAttachmentDefinition{*nad}},
 		)
@@ -347,7 +813,11 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 
 		Expect(controller.bnc.removePodForUserDefinedNetwork(context.Background(), deletedPod, nil)).To(Succeed(), "delete the discovered Layer3 port after its switch allocator disappears")
 		_, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: lspName})
-		Expect(errors.Is(err, libovsdbclient.ErrNotFound)).To(BeTrue(), "cleanup must remove port %s after its allocator disappears: %v", lspName, err)
+		Expect(errors.Is(err, libovsdbclient.ErrNotFound)).To(BeTrue())
+		for _, port := range unrelatedPorts {
+			_, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: port.Name})
+			Expect(err).NotTo(HaveOccurred(), port.Name)
+		}
 	})
 
 	It("deletes a valid discovered port while retaining a retry for a malformed LSP", func() {
@@ -489,7 +959,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			Expect(controller.bnc.lsManager.AddOrUpdateSwitch(switchName, ovntest.MustParseIPNets("100.128.0.0/16"), nil, nil)).To(Succeed(), "initialize the logical switch IP allocator")
 
 			Expect(controller.bnc.removePodForUserDefinedNetwork(context.Background(), deletedPod, map[string]*lpInfo{
-				deleteTestNADKey: {uuid: "stale-cache-UUID", logicalSwitch: switchName, appliedNetworkName: deleteTestNetworkName},
+				deleteTestNADKey: {podUID: deletedPod.UID, uuid: "stale-cache-UUID", logicalSwitch: switchName, appliedNetworkName: deleteTestNetworkName},
 			})).To(Succeed(), "finish cleanup using port ownership without resolving replacement attachments")
 
 			_, err := libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: lspName})
@@ -526,8 +996,8 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			NBData: []libovsdbtest.TestData{oldSwitch, newSwitch, oldPort, newPort},
 		}, replacement, newDeleteTestNode(), &nettypes.NetworkAttachmentDefinitionList{Items: []nettypes.NetworkAttachmentDefinition{*nad}})
 		Expect(controller.bnc.lsManager.AddOrUpdateSwitch(oldSwitch.Name, ovntest.MustParseIPNets("100.128.0.0/24"), nil, nil)).To(Succeed())
-		stale, protected, err := controller.bnc.getPodPortInfoFromNBDB(deletedPod, replacement, nil)
-		Expect(err).NotTo(HaveOccurred())
+		stale, protected, err := controller.bnc.getPodPortInfoFromNBDB(context.Background(), deletedPod, replacement, nil)
+		Expect(err).NotTo(HaveOccurred(), "discover ports on both the original and replacement switches")
 		Expect(stale).To(HaveLen(1))
 		Expect(stale[deleteTestNADKey].logicalSwitch).To(Equal(oldSwitch.Name))
 		Expect(protected).To(HaveLen(1))
@@ -591,7 +1061,8 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			}
 		}
 		bnc.nbClient = &failSecondPodPortCreateClient{Client: fakeOVN.nbClient}
-		Expect(bnc.ReconcilePod(context.Background(), nil, pod, nil, true)).To(MatchError(ContainSubstring("injected second NAD setup failure")))
+		_, err = bnc.ReconcilePod(context.Background(), nil, pod, nil)
+		Expect(err).To(MatchError(ContainSubstring("injected second NAD setup failure")))
 		ports, err := bnc.logicalPortCache.getAll(pod)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ports).To(HaveLen(1))
@@ -619,7 +1090,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		}
 	})
 
-	It("retains policy protection after partial multi-NAD teardown", func() {
+	DescribeTable("retains policy protection after partial multi-NAD teardown", func(cancelAfterFirst bool) {
 		config.OVNKubernetesFeature.EnableMultiNetwork = true
 		nad := ovntest.GenerateNAD(deleteTestNetworkName, deleteTestNADName, deleteTestNADNamespace,
 			types.Layer2Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
@@ -644,17 +1115,21 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 				stored.UUID, mac, ovntest.MustParseIPNets(ips[0].String()+"/16"))
 			ports[stored.Name] = stored.UUID
 		}
-		np := NewNetworkPolicy(getPortNetworkPolicy("cleanup-policy", pod.Namespace, "role", "selected", 80))
-		np.portGroupName = bnc.getNetworkPolicyPGName(np.namespace, np.name)
-		Expect(bnc.addPolicyToDefaultPortGroups(np, &libovsdbutil.ACLLoggingLevels{})).To(Succeed())
-		Expect(libovsdbops.CreateOrUpdatePortGroups(fakeOVN.nbClient, &nbdb.PortGroup{Name: np.portGroupName, Ports: portGroupPortUUIDs(ports)})).To(Succeed())
-		Expect(bnc.denyPGAddPorts(np, ports, nil)).To(Succeed())
-		np.setLocalPortsForPod(pod, ports)
-		bnc.networkPolicies.Store(np.getKey(), np)
-		bnc.addNetworkPolicyToNamespaceIndex(np)
+		np := seedPodPolicy(bnc, pod, ports)
 		state := bnc.GetPodState(pod)
-		bnc.nbClient = &failSecondPodPortDeleteClient{Client: fakeOVN.nbClient}
-		Expect(bnc.ReconcilePod(context.Background(), pod, nil, state, false)).To(MatchError(ContainSubstring("injected second NAD cleanup failure")))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		client := &failSecondPodPortDeleteClient{Client: fakeOVN.nbClient}
+		if cancelAfterFirst {
+			client.cancel = cancel
+		}
+		bnc.nbClient = client
+		_, err := bnc.ReconcilePod(ctx, pod, nil, state)
+		if cancelAfterFirst {
+			Expect(err).To(MatchError(context.Canceled), "stop before attempting the second NAD")
+		} else {
+			Expect(err).To(MatchError(ContainSubstring("injected second NAD cleanup failure")))
+		}
 		remaining, err := libovsdbops.FindLogicalSwitchPortWithPredicate(fakeOVN.nbClient, func(lsp *nbdb.LogicalSwitchPort) bool { return lsp.ExternalIDs["pod"] == "true" })
 		Expect(err).NotTo(HaveOccurred())
 		Expect(remaining).To(HaveLen(1))
@@ -666,14 +1141,18 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		}
 		Expect(np.getLocalPortsForPod(pod)).To(Equal(ports))
 		bnc.nbClient = fakeOVN.nbClient
-		Expect(bnc.ReconcilePod(context.Background(), pod, nil, state, false)).To(Succeed())
+		_, err = bnc.ReconcilePod(context.Background(), pod, nil, state)
+		Expect(err).To(Succeed())
 		Expect(np.getLocalPortsForPod(pod)).To(BeEmpty())
 		for _, group := range groups {
 			pg, err := libovsdbops.GetPortGroup(fakeOVN.nbClient, &nbdb.PortGroup{Name: group})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(pg.Ports).To(BeEmpty())
 		}
-	})
+	},
+		Entry("when the second delete fails", false),
+		Entry("when the worker is canceled after the first delete", true),
+	)
 
 	DescribeTable("expires cache-only applied state when a same-name replacement has no LSP", func(withPolicy bool) {
 		config.OVNKubernetesFeature.EnableMultiNetwork = true
@@ -729,7 +1208,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		Entry("with a selecting policy", true),
 	)
 
-	It("preserves a newer cache entry when a stale delete snapshot has no LSP", func() {
+	DescribeTable("preserves a newer cache entry when a stale delete snapshot has no LSP", func(stalePortUUID string) {
 		config.OVNKubernetesFeature.EnableMultiNetwork = true
 		nad := ovntest.GenerateNAD(deleteTestNetworkName, deleteTestNADName, deleteTestNADNamespace,
 			types.Layer2Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
@@ -754,7 +1233,8 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			deleteTestNetworkName, "current-port-UUID", ovntest.MustParseMAC("0a:58:64:80:00:03"),
 			ovntest.MustParseIPNets("100.128.0.3/16"))
 		stalePortInfo := &lpInfo{
-			uuid:               "deleted-port-UUID",
+			podUID:             deletedPod.UID,
+			uuid:               stalePortUUID,
 			logicalSwitch:      switchName,
 			appliedNetworkName: deleteTestNetworkName,
 			mac:                ovntest.MustParseMAC("0a:58:64:80:00:03"),
@@ -770,7 +1250,10 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		Expect(cachedPortInfo.uuid).To(Equal(currentPortInfo.uuid), "a stale delete snapshot must preserve the newer cached port UUID")
 		Expect(cachedPortInfo.expires.IsZero()).To(BeTrue(), "a stale delete snapshot must not expire the newer cache entry")
 		Expect(controller.bnc.shouldEnsurePodForUserDefinedNetwork(currentPod)).To(BeFalse(), "a preserved replacement cache entry must not trigger redundant port setup")
-	})
+	},
+		Entry("with a different port UUID", "deleted-port-UUID"),
+		Entry("with a reused port UUID", "current-port-UUID"),
+	)
 
 	DescribeTable("releases cache-only Layer3 IPAM state only when a replacement does not use the IP",
 		func(replacementIP string, expectReleased bool) {
@@ -864,6 +1347,15 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 				return lsp.Options["iface-id-ver"] == string(pod.UID)
 			})
 		}
+		deletePod := func(pod *corev1.Pod, state map[string]*lpInfo) error {
+			Expect(fakeOVN.fakeClient.KubeClient.CoreV1().Pods(namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{})).To(Succeed())
+			Eventually(func() error {
+				_, err := fakeOVN.watcher.GetPod(namespace, pod.Name)
+				return err
+			}).Should(MatchError(apierrors.IsNotFound, "IsNotFound"))
+			_, err := bnc.ReconcilePod(context.Background(), pod, nil, state)
+			return err
+		}
 
 		By("programming both of pod A's attachments through the controller")
 		_, err = bnc.ensurePodForUserDefinedNetwork(context.Background(), podA, true)
@@ -921,23 +1413,23 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 
 		if reattach {
 			By("keeping pod B's reservation until its cleanup completes")
-			Expect(bnc.ReconcilePod(context.Background(), podB, nil, nil, false)).To(Succeed(), "remove pod B so pod A can reacquire the released IPs")
+			Expect(deletePod(podB, nil)).To(Succeed())
 			By("reattaching pod A only after it can reacquire the IPs")
 			_, err = bnc.ensurePodForUserDefinedNetwork(context.Background(), podA, true)
 			Expect(err).NotTo(HaveOccurred())
 			Eventually(func() ([]*nbdb.LogicalSwitchPort, error) { return podPorts(podA) }).Should(HaveLen(2))
 			portInfoMap, err = bnc.logicalPortCache.getAll(podA)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(bnc.ReconcilePod(context.Background(), podA, nil, portInfoMap, false)).To(Succeed(), "remove the original pod using its retained state")
+			Expect(deletePod(podA, portInfoMap)).To(Succeed())
 		} else {
 			By("retrying pod A's cleanup without releasing pod B's reservation")
-			Expect(bnc.ReconcilePod(context.Background(), podA, nil, portInfoMap, false)).To(Succeed(), "retry original pod cleanup idempotently")
+			Expect(deletePod(podA, portInfoMap)).To(Succeed())
 			for _, ip := range annotationB.IPs {
 				Expect(ipallocator.IsErrAllocated(bnc.lsManager.AllocateIPs(switchName, "test-owner", []*net.IPNet{ip}))).To(
 					BeTrue(), "pod A's cleanup retry must preserve pod B's reservation for %s", ip)
 			}
 			Expect(podPorts(podB)).To(Equal(ownerPorts))
-			Expect(bnc.ReconcilePod(context.Background(), podB, nil, nil, false)).To(Succeed(), "remove pod B after verifying its reservation survived pod A cleanup")
+			Expect(deletePod(podB, nil)).To(Succeed())
 		}
 
 		Eventually(func() ([]*nbdb.LogicalSwitchPort, error) { return podPorts(podA) }).Should(BeEmpty())
@@ -1071,6 +1563,146 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		Entry("UDN, completed owner, owner first", false, true, true),
 	)
 
+	DescribeTable("protects reused IPs after an attachment port is removed", func(deletePod bool) {
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		alternateNADName := "blue-nad"
+		alternateNADKey := deleteTestNADNamespace + "/" + alternateNADName
+		nadA := ovntest.GenerateNAD(deleteTestNetworkName, deleteTestNADName, deleteTestNADNamespace,
+			types.Layer3Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
+		nadB := ovntest.GenerateNAD(deleteTestNetworkName, alternateNADName, deleteTestNADNamespace,
+			types.Layer3Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
+		ovntest.AnnotateNADWithNetworkID("3", nadA)
+		ovntest.AnnotateNADWithNetworkID("3", nadB)
+
+		pod := ovntest.NewPod(deleteTestNADNamespace, deleteTestPodName, deleteTestNodeName, "100.128.0.3")
+		pod.UID = "pod-uid"
+		setSecondaryPodNetworkForNADWithIP(pod, deleteTestNADKey, "100.128.0.3/16")
+		pod.Annotations[nettypes.NetworkAttachmentAnnot] = deleteTestNADKey + "," + alternateNADKey
+		addSecondaryPodNetworkAnnotationForNADWithIP(pod, alternateNADKey, "100.128.0.4/16")
+
+		detachedPod := pod.DeepCopy()
+		detachedPod.Annotations[nettypes.NetworkAttachmentAnnot] = alternateNADKey
+
+		otherPod := ovntest.NewPod(deleteTestNADNamespace, "pod-b", deleteTestNodeName, "100.128.0.3")
+		otherPod.UID = "other-pod-uid"
+		setSecondaryPodNetworkForNADWithIP(otherPod, deleteTestNADKey, "100.128.0.3/16")
+
+		switchName := util.GetUserDefinedNetworkPrefix(deleteTestNetworkName) + deleteTestNodeName
+		fakeOVN := NewFakeOVN(false, deleteTestNodeName)
+		fakeOVN.startWithDBSetup(
+			libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{&nbdb.LogicalSwitch{Name: switchName}}},
+			pod,
+			otherPod,
+			newDeleteTestNode(),
+			&nettypes.NetworkAttachmentDefinitionList{Items: []nettypes.NetworkAttachmentDefinition{*nadA, *nadB}},
+		)
+		DeferCleanup(fakeOVN.shutdown)
+		Expect(fakeOVN.NewUserDefinedNetworkController(nadA)).To(Succeed())
+		bnc := fakeOVN.userDefinedNetworkControllers[deleteTestNetworkName].bnc
+		Expect(bnc.lsManager.AddOrUpdateSwitch(switchName,
+			ovntest.MustParseIPNets("100.128.0.0/16"), nil, nil)).To(Succeed())
+
+		state, err := bnc.ReconcilePod(context.Background(), nil, pod, nil)
+		Expect(err).NotTo(HaveOccurred())
+		By("retaining the live port after a selection-only update")
+		state, err = bnc.ReconcilePod(context.Background(), pod, detachedPod, state)
+		Expect(err).NotTo(HaveOccurred(), "selection changes must retain applied attachments")
+		port, err := libovsdbops.GetLogicalSwitchPort(bnc.nbClient, &nbdb.LogicalSwitchPort{Name: bnc.GetLogicalPortName(pod, deleteTestNADKey)})
+		Expect(err).NotTo(HaveOccurred(), "the omitted attachment must remain connected")
+		Expect(bnc.lsManager.OwnsIPs(switchName, bnc.podIPOwner(pod, deleteTestNADKey), ovntest.MustParseIPNets("100.128.0.3/16"))).To(BeTrue(), "retain its reservation while the port exists")
+		By("observing actual port removal before releasing its reservation")
+		Expect(libovsdbops.DeleteLogicalSwitchPorts(bnc.nbClient, &nbdb.LogicalSwitch{Name: switchName}, port)).To(Succeed(), "remove the attachment port")
+		Eventually(func() error {
+			_, err := libovsdbops.GetLogicalSwitchPort(bnc.nbClient, &nbdb.LogicalSwitchPort{UUID: port.UUID})
+			return err
+		}).Should(MatchError(libovsdbclient.ErrNotFound), "observe attachment removal")
+		state, err = bnc.ReconcilePod(context.Background(), pod, detachedPod, state)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(bnc.lsManager.OwnsIPs(switchName, bnc.podIPOwner(pod, deleteTestNADKey),
+			ovntest.MustParseIPNets("100.128.0.3/16"))).To(BeFalse())
+
+		_, err = bnc.ReconcilePod(context.Background(), nil, otherPod, nil)
+		Expect(err).NotTo(HaveOccurred(), "another pod should be able to reserve the released IP")
+
+		if deletePod {
+			_, err = bnc.ReconcilePod(context.Background(), detachedPod, nil, state)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(bnc.lsManager.OwnsIPs(switchName, bnc.podIPOwner(otherPod, deleteTestNADKey),
+				ovntest.MustParseIPNets("100.128.0.3/16"))).To(BeTrue(),
+				"deleting the original pod must not release the other pod's allocation")
+			return
+		}
+
+		_, err = bnc.ReconcilePod(context.Background(), detachedPod, pod, state)
+		Expect(err).To(HaveOccurred())
+		Expect(ipallocator.IsErrAllocated(err)).To(BeTrue())
+		_, err = libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{
+			Name: bnc.GetLogicalPortName(pod, deleteTestNADKey),
+		})
+		Expect(errors.Is(err, libovsdbclient.ErrNotFound)).To(BeTrue(),
+			"reattachment must not create a second LSP with the other pod's IP")
+		Expect(bnc.lsManager.OwnsIPs(switchName, bnc.podIPOwner(otherPod, deleteTestNADKey),
+			ovntest.MustParseIPNets("100.128.0.3/16"))).To(BeTrue())
+	},
+		Entry("when the detached NAD is selected again", false),
+		Entry("when the original pod is deleted", true),
+	)
+
+	It("does not allocate or annotate across a same-name pod replacement", func() {
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		nad := ovntest.GenerateNAD(deleteTestNetworkName, deleteTestNADName, deleteTestNADNamespace,
+			types.Layer3Topology, "100.128.0.0/16", types.NetworkRoleSecondary)
+		ovntest.AnnotateNADWithNetworkID("3", nad)
+
+		oldPod := ovntest.NewPod(deleteTestNADNamespace, deleteTestPodName, deleteTestNodeName, "")
+		oldPod.UID = "old-pod-uid"
+		oldPod.Annotations = map[string]string{nettypes.NetworkAttachmentAnnot: deleteTestNADKey}
+		replacementPod := oldPod.DeepCopy()
+		replacementPod.UID = "replacement-pod-uid"
+
+		switchName := util.GetUserDefinedNetworkPrefix(deleteTestNetworkName) + deleteTestNodeName
+		fakeOVN := NewFakeOVN(false, deleteTestNodeName)
+		fakeOVN.startWithDBSetup(
+			libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{&nbdb.LogicalSwitch{Name: switchName}}},
+			replacementPod,
+			newDeleteTestNode(),
+			&nettypes.NetworkAttachmentDefinitionList{Items: []nettypes.NetworkAttachmentDefinition{*nad}},
+		)
+		DeferCleanup(fakeOVN.shutdown)
+		Expect(fakeOVN.NewUserDefinedNetworkController(nad)).To(Succeed())
+		bnc := fakeOVN.userDefinedNetworkControllers[deleteTestNetworkName].bnc
+		Expect(bnc.lsManager.AddOrUpdateSwitch(switchName,
+			ovntest.MustParseIPNets("100.128.0.0/16"), nil, nil)).To(Succeed())
+
+		// The pod can be replaced after a worker captured the old object but
+		// before the annotation allocator reads the lister. That stale attempt
+		// must abort instead of allocating for, and patching, the new UID.
+		_, err := bnc.ReconcilePod(context.Background(), nil, oldPod, nil)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		currentPod, err := fakeOVN.fakeClient.KubeClient.CoreV1().Pods(replacementPod.Namespace).Get(
+			context.Background(), replacementPod.Name, metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(currentPod.Annotations).NotTo(HaveKey(types.OvnPodAnnotationName))
+		for _, pod := range []*corev1.Pod{oldPod, replacementPod} {
+			Expect(bnc.lsManager.OwnsIPs(switchName, bnc.podIPOwner(pod, deleteTestNADKey),
+				ovntest.MustParseIPNets("100.128.0.3/16"))).To(BeFalse(), "stale setup must not reserve IPs for either UID")
+		}
+
+		_, err = bnc.ReconcilePod(context.Background(), nil, replacementPod, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() bool {
+			pod, err := bnc.watchFactory.GetPod(replacementPod.Namespace, replacementPod.Name)
+			if err != nil || pod.UID != replacementPod.UID {
+				return false
+			}
+			_, err = util.UnmarshalPodAnnotation(pod.Annotations, deleteTestNADKey)
+			return err == nil
+		}).Should(BeTrue())
+
+		allocatedIPs := ovntest.MustParseIPNets("100.128.0.3/16")
+		Expect(bnc.lsManager.OwnsIPs(switchName, bnc.podIPOwner(replacementPod, deleteTestNADKey), allocatedIPs)).To(BeTrue())
+	})
+
 	DescribeTable("releases stale Layer3 IPAM state without deleting a replacement-owned LSP",
 		func(replacementIP string, expectReleased bool) {
 			config.OVNKubernetesFeature.EnableMultiNetwork = true
@@ -1115,6 +1747,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			currentPortInfo := controller.bnc.logicalPortCache.add(currentPod, switchName, deleteTestNADKey,
 				deleteTestNetworkName, persistedCurrentLSP.UUID, ovntest.MustParseMAC("0a:58:64:80:00:04"), currentIPs)
 			stalePortInfo := &lpInfo{
+				podUID:             deletedPod.UID,
 				name:               lspName,
 				uuid:               "deleted-port-UUID",
 				logicalSwitch:      switchName,
@@ -1264,7 +1897,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		controller.bnc.addNetworkPolicyToNamespaceIndex(np)
 
 		Expect(controller.bnc.removePodForUserDefinedNetwork(context.Background(), deletedPod, map[string]*lpInfo{
-			deleteTestNADKey: {uuid: "stale-cache-UUID", logicalSwitch: switchName, appliedNetworkName: deleteTestNetworkName},
+			deleteTestNADKey: {podUID: deletedPod.UID, uuid: "stale-cache-UUID", logicalSwitch: switchName, appliedNetworkName: deleteTestNetworkName},
 		})).To(Succeed(), "process the stale delete snapshot without clearing replacement cache or policy membership")
 
 		_, err = libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: lspName})
@@ -1430,7 +2063,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		podAnnotation := &util.PodAnnotation{
 			IPs: ips,
 		}
-		Expect(controller.bnc.ensureDHCP(pod, podAnnotation, lsp)).To(Succeed())
+		Expect(controller.bnc.ensureDHCP(context.Background(), pod, podAnnotation, lsp)).To(Succeed())
 		expectedDB := []libovsdbtest.TestData{}
 
 		By("asserting the OVN entities provisioned in the NBDB are the expected ones")
@@ -1622,7 +2255,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			bnc := setupController(sourcePod, targetPod)
 
 			// Call with empty IPs (IPAM-less localnet) — this would fail without the locality guard
-			err := bnc.enableSourceLSPFailedLiveMigration(targetPod, nadKey, "", nil)
+			err := bnc.enableSourceLSPFailedLiveMigration(context.Background(), targetPod, nadKey, "", nil)
 			Expect(err).NotTo(HaveOccurred(), "should not error when source pod is on a remote node")
 		})
 
@@ -1636,7 +2269,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 
 			bnc := setupController(sourcePod, targetPod)
 
-			err := bnc.enableSourceLSPFailedLiveMigration(targetPod, nadKey, "", nil)
+			err := bnc.enableSourceLSPFailedLiveMigration(context.Background(), targetPod, nadKey, "", nil)
 			Expect(err).NotTo(HaveOccurred(), "should not error when source pod LSP is not local")
 		})
 
@@ -1676,7 +2309,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 
 			mac := "0a:58:0a:80:00:05"
 			ips := []string{"10.128.0.5/24"}
-			err := bnc.enableSourceLSPFailedLiveMigration(targetPod, nadKey, mac, ips)
+			err := bnc.enableSourceLSPFailedLiveMigration(context.Background(), targetPod, nadKey, mac, ips)
 			Expect(err).NotTo(HaveOccurred(), "should re-enable source LSP without error")
 
 			// Verify the LSP was updated: Enabled=true and addresses set
@@ -1768,6 +2401,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 				Namespace: "test-namespace",
 				Name:      "test-pod",
 			},
+			Spec: corev1.PodSpec{NodeName: "worker1"},
 		}
 
 		var initialPodList []interface{}
@@ -1776,6 +2410,62 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 		// Should skip pod without error when GetActiveNetworkForNamespace returns InvalidPrimaryNetworkError
 		err = controller.bnc.syncPodsForUserDefinedNetwork(context.Background(), initialPodList)
 		Expect(err).NotTo(HaveOccurred())
+		expected, err := controller.bnc.PodExpectedOnNetwork(podInLabeledNamespace)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(expected).To(BeTrue(), "an unresolved primary network must not tear down retained state")
+		_, err = controller.bnc.ReconcilePod(context.Background(), nil, podInLabeledNamespace, nil)
+		var configErr *podcontroller.PodConfigurationError
+		Expect(errors.As(err, &configErr)).To(BeTrue(), "wait for NAD reconciliation instead of retrying on every network")
+		Expect(err).To(MatchError(util.IsInvalidPrimaryNetworkError, "IsInvalidPrimaryNetworkError"))
+	})
+
+	It("replays a running local pod when its primary NAD becomes ready", func() {
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		const localNode = "node-local"
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Namespace: nad.Namespace, Name: "local-running", UID: "local-running"},
+			Spec:       corev1.PodSpec{NodeName: localNode},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		manager := &networkmanager.FakeNetworkManager{
+			PrimaryNetworks: map[string]util.NetInfo{nad.Namespace: nil},
+			NADNetworks:     map[string]util.NetInfo{},
+		}
+		fakeOVN := NewFakeOVN(false, localNode)
+		fakeOVN.networkManager = manager
+		switchName := util.GetUserDefinedNetworkPrefix("bluenet") + localNode
+		fakeOVN.startWithDBSetup(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{
+			&nbdb.LogicalSwitch{Name: switchName},
+		}}, newNode(localNode, "192.168.126.202/24"), newUDNNamespace(nad.Namespace))
+		DeferCleanup(fakeOVN.shutdown)
+		Expect(fakeOVN.NewUserDefinedNetworkController(nad)).To(Succeed())
+		bnc := fakeOVN.userDefinedNetworkControllers["bluenet"].bnc
+		Expect(bnc.lsManager.AddOrUpdateSwitch(switchName, ovntest.MustParseIPNets("100.128.0.0/16"), nil, nil)).To(Succeed())
+		nadKey := util.GetNADName(nad.Namespace, nad.Name)
+		addSecondaryPodNetworkAnnotationForNADWithIP(pod, nadKey, "100.128.0.3/16")
+		Expect(bnc.reconcile(context.Background(), bnc.GetNetInfo(), func(string) {})).To(Succeed())
+		Expect(bnc.WatchPods(context.Background())).To(Succeed())
+		_, err := fakeOVN.fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(fakeOVN.fakeRecorder.Events).Should(Receive(ContainSubstring("invalid primary network state")),
+			"wait until initial reconciliation rejects the unresolved NAD")
+
+		// The namespace already belongs to NetInfo, so namespace-add replay
+		// cannot recover this pod. The new canonical NAD mapping must do it.
+		netInfo := util.NewMutableNetInfo(bnc.GetNetInfo())
+		manager.Lock()
+		manager.PrimaryNetworks[nad.Namespace] = netInfo
+		manager.NADNetworks[util.GetNADName(nad.Namespace, nad.Name)] = netInfo
+		manager.Unlock()
+		Expect(bnc.reconcile(context.Background(), netInfo, func(string) {})).To(Succeed())
+		Eventually(func() (string, error) {
+			port, err := libovsdbops.GetLogicalSwitchPort(bnc.nbClient, &nbdb.LogicalSwitchPort{Name: bnc.GetLogicalPortName(pod, nadKey)})
+			if err != nil {
+				return "", err
+			}
+			return port.Options["iface-id-ver"], nil
+		}, 5*time.Second).Should(Equal(string(pod.UID)), "NAD readiness must create the running pod's port")
 	})
 
 	It("picks up an already-running remote pod when its namespace newly joins a running primary UDN", func() {
@@ -1791,29 +2481,44 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			types.Layer3Topology, "100.128.0.0/16", types.NetworkRolePrimary)
 
 		remotePod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: newNamespace, Name: "remote-running"},
+			ObjectMeta: metav1.ObjectMeta{Namespace: newNamespace, Name: "remote-running", UID: "remote-running"},
 			Spec:       corev1.PodSpec{NodeName: "node-remote"},
 			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 		namespaceObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: newNamespace}}
 
 		fakeOVN := NewFakeOVN(false, localNode)
-		fakeOVN.start(namespaceObj, remotePod)
+		fakeOVN.start(newNode(localNode, "192.168.126.202/24"), namespaceObj, remotePod)
 		DeferCleanup(fakeOVN.shutdown)
 
 		Expect(fakeOVN.NewUserDefinedNetworkController(initialNad)).To(Succeed())
 		controller, ok := fakeOVN.userDefinedNetworkControllers["bluenet"]
 		Expect(ok).To(BeTrue())
 		bnc := controller.bnc
+		newKey := util.GetNADName(newNamespace, "rednad")
+		// Keep the NAD keys stable so only namespace replay can enqueue the pod.
+		manager := &networkmanager.FakeNetworkManager{
+			PrimaryNetworks: map[string]util.NetInfo{initialNad.Namespace: bnc.GetNetInfo()},
+			NADNetworks: map[string]util.NetInfo{
+				util.GetNADName(initialNad.Namespace, initialNad.Name): bnc.GetNetInfo(),
+				newKey: bnc.GetNetInfo(),
+			},
+		}
+		bnc.networkManager = manager.Interface()
+		reconciled := make(chan error, 1)
+		bnc.podHandler = &observedUserDefinedPodHandler{BaseUserDefinedNetworkController: bnc, reconciled: reconciled}
+		Expect(bnc.reconcile(context.Background(), bnc.GetNetInfo(), func(string) {})).To(Succeed())
+		Expect(bnc.WatchPods(context.Background())).To(Succeed())
+		Expect(reconciled).NotTo(Receive(), "the pod is outside this network at bootstrap")
 
-		// bluenet now also picks up greenamespace, where remotePod is already Running
 		afterInfo := util.NewMutableNetInfo(bnc.GetNetInfo())
-		afterInfo.AddNADs(util.GetNADName(newNamespace, "rednad"))
+		afterInfo.AddNADs(newKey)
+		manager.Lock()
+		manager.PrimaryNetworks[newNamespace] = afterInfo
+		manager.NADNetworks[newKey] = afterInfo
+		manager.Unlock()
 		Expect(bnc.reconcile(context.Background(), afterInfo, func(string) {})).To(Succeed())
-
-		key, err := retry.GetResourceKey(remotePod)
-		Expect(err).NotTo(HaveOccurred())
-		retry.CheckRetryObjectEventually(key, true, bnc.retryPods)
+		Eventually(reconciled).Should(Receive(Succeed()), "namespace replay must apply the running remote pod")
 	})
 
 	Context("when shouldFilterNamespace does not filter a pod because the namespace is missing from the informer", func() {
@@ -2086,6 +2791,11 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			NADNetworks:     map[string]util.NetInfo{},
 		}).Interface()
 
+		lsp, err = libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: lspName})
+		Expect(err).NotTo(HaveOccurred())
+		foreignLSP, err = libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: foreignLSPName})
+		Expect(err).NotTo(HaveOccurred())
+		foreignLogicalSwitch.Ports = []string{foreignLSP.UUID}
 		fakeOVN.portCache.add(
 			pod, switchName, nadKey, netInfo.GetNetworkName(), lsp.UUID, podMAC, podIPs)
 		fakeOVN.portCache.add(
@@ -2155,7 +2865,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			NADNetworks:     map[string]util.NetInfo{},
 		}
 		controller.bnc.networkManager = fakeNetworkManager.Interface()
-		Expect(controller.bnc.WatchPods()).To(Succeed())
+		Expect(controller.bnc.WatchPods(context.Background())).To(Succeed())
 
 		_, err = fakeOVN.fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).
 			Create(context.Background(), pod, metav1.CreateOptions{})
@@ -2167,10 +2877,20 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 
 		Expect(libovsdbops.CreateOrUpdateLogicalSwitchPortsOnSwitch(
 			fakeOVN.nbClient, &nbdb.LogicalSwitch{Name: switchName}, lsp)).To(Succeed(), "create the old pod port before testing invalid replacement configuration")
+		lsp, err = libovsdbops.GetLogicalSwitchPort(fakeOVN.nbClient, &nbdb.LogicalSwitchPort{Name: lspName})
+		Expect(err).NotTo(HaveOccurred())
 		fakeOVN.portCache.add(pod, switchName, nadKey, netInfo.GetNetworkName(), lsp.UUID, podMAC, podIPs)
 		_, err = fakeNetworkManager.GetPrimaryNADForNamespace(pod.Namespace)
 		Expect(err).To(MatchError(util.IsInvalidPrimaryNetworkError, "IsInvalidPrimaryNetworkError"))
 		Expect(controller.bnc.FilterOutResource(factory.PodType, pod)).To(BeTrue())
+		_, err = controller.bnc.ReconcilePod(context.Background(), pod, pod, controller.bnc.GetPodState(pod))
+		var configErr *podcontroller.PodConfigurationError
+		Expect(errors.As(err, &configErr)).To(BeTrue())
+		_, err = fakeOVN.portCache.get(pod, nadKey)
+		Expect(err).NotTo(HaveOccurred(), "missing NAD must retain the port for cleanup")
+		expectedSwitch := logicalSwitch.DeepCopy()
+		expectedSwitch.Ports = []string{lsp.UUID}
+		Eventually(fakeOVN.nbClient).Should(libovsdbtest.HaveData(expectedSwitch, lsp))
 
 		Expect(fakeOVN.fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).
 			Delete(context.Background(), pod.Name, metav1.DeleteOptions{})).To(Succeed())
@@ -2575,7 +3295,7 @@ var _ = Describe("localnet DHCP IPAM pod lifecycle", func() {
 
 		Expect(bnc.lsManager.AddOrUpdateSwitch(switchName, nil, nil, nil)).To(Succeed())
 
-		Expect(bnc.WatchPods()).To(Succeed())
+		Expect(bnc.WatchPods(context.Background())).To(Succeed())
 
 		portName := util.GetUserDefinedNetworkLogicalPortName(namespaceName, podName, nadKey)
 		newExpectedLSP := func(addresses string) *nbdb.LogicalSwitchPort {

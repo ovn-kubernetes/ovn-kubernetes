@@ -4,6 +4,7 @@
 package kubevirt
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -82,7 +83,7 @@ func WithIPv6DNSServer(dnsServer string) func(*dhcpConfigs) {
 }
 
 // EnsureDHCPOptionsForLSP creates or updates DHCP options for a VM logical switch port.
-func EnsureDHCPOptionsForLSP(controllerName string, nbClient libovsdbclient.Client, pod *corev1.Pod, ips []*net.IPNet, lsp *nbdb.LogicalSwitchPort, opts ...DHCPConfigsOpt) error {
+func EnsureDHCPOptionsForLSP(ctx context.Context, controllerName string, nbClient libovsdbclient.Client, pod *corev1.Pod, ips []*net.IPNet, lsp *nbdb.LogicalSwitchPort, opts ...DHCPConfigsOpt) error {
 	vmDescription, err := NewVMDescriptionFromPod(pod)
 	if err != nil {
 		return fmt.Errorf("failed discovering vm description at pod %s/%s:%w", pod.Namespace, pod.Name, err)
@@ -94,9 +95,12 @@ func EnsureDHCPOptionsForLSP(controllerName string, nbClient libovsdbclient.Clie
 	if err != nil {
 		return fmt.Errorf("failed composing DHCP options: %v", err)
 	}
-	return WithLiveMigrationVMLock(pod, func() error {
-		if err := libovsdbops.CreateOrUpdateDhcpOptions(nbClient, lsp, dhcpConfigs.V4, dhcpConfigs.V6); err != nil {
-			return fmt.Errorf("failed creation or updating OVN operations to add DHCP options: %v", err)
+	return WithLiveMigrationVMLock(ctx, pod, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := libovsdbops.CreateOrUpdateDhcpOptions(ctx, nbClient, lsp, dhcpConfigs.V4, dhcpConfigs.V6); err != nil {
+			return fmt.Errorf("failed to configure DHCP options: %w", err)
 		}
 		return nil
 	})
@@ -105,7 +109,7 @@ func EnsureDHCPOptionsForLSP(controllerName string, nbClient libovsdbclient.Clie
 // deleteUnusedDefaultNetworkDHCPOptions preserves options referenced by live VM launchers.
 // The caller must hold the VM lock shared with DHCP setup: a replacement that
 // appears after this lookup can install its options only after cleanup finishes.
-func deleteUnusedDefaultNetworkDHCPOptions(watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod, localNodeName string) error {
+func deleteUnusedDefaultNetworkDHCPOptions(ctx context.Context, watchFactory *factory.WatchFactory, nbClient libovsdbclient.Client, pod *corev1.Pod, localNodeName string) error {
 	vmDescription, err := NewVMDescriptionFromPod(pod)
 	if err != nil {
 		return err
@@ -122,12 +126,13 @@ func deleteUnusedDefaultNetworkDHCPOptions(watchFactory *factory.WatchFactory, n
 		if util.PodCompleted(vmPod) || vmPod.Spec.NodeName != localNodeName {
 			continue
 		}
-		port, err := libovsdbops.GetLogicalSwitchPort(nbClient, &nbdb.LogicalSwitchPort{Name: util.GetLogicalPortName(vmPod.Namespace, vmPod.Name)})
+		name := util.GetLogicalPortName(vmPod.Namespace, vmPod.Name)
+		port, err := libovsdbops.GetLogicalSwitchPortWithContext(ctx, nbClient, &nbdb.LogicalSwitchPort{Name: name})
 		if errors.Is(err, libovsdbclient.ErrNotFound) {
 			continue
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("failed to read VM port %s for DHCP cleanup: %w", name, err)
 		}
 		if port.Dhcpv4Options != nil {
 			used.Insert(*port.Dhcpv4Options)
@@ -136,7 +141,7 @@ func deleteUnusedDefaultNetworkDHCPOptions(watchFactory *factory.WatchFactory, n
 			used.Insert(*port.Dhcpv6Options)
 		}
 	}
-	return libovsdbops.DeleteDHCPOptionsWithPredicate(nbClient, func(item *nbdb.DHCPOptions) bool {
+	return libovsdbops.DeleteDHCPOptionsWithPredicate(ctx, nbClient, func(item *nbdb.DHCPOptions) bool {
 		owner := item.ExternalIDs[string(libovsdbops.OwnerControllerKey)]
 		return (owner == "" || owner == types.DefaultNetworkControllerName) &&
 			item.ExternalIDs[string(libovsdbops.ObjectNameKey)] == vmDescription.Key().String() && !used.Has(item.UUID)
@@ -227,13 +232,13 @@ func composeDHCPOptions(controllerName string, vmKey ktypes.NamespacedName, dhcp
 }
 
 // DeleteDHCPOptions deletes OVN DHCP options owned by the VM associated with pod.
-func DeleteDHCPOptions(nbClient libovsdbclient.Client, pod *corev1.Pod) error {
-	return DeleteDHCPOptionsWithZone(nbClient, pod, "")
+func DeleteDHCPOptions(ctx context.Context, nbClient libovsdbclient.Client, pod *corev1.Pod) error {
+	return DeleteDHCPOptionsWithZone(ctx, nbClient, pod, "")
 }
 
 // DeleteDHCPOptionsWithZone deletes OVN DHCP options owned by the VM associated
 // with pod for the specified OVN zone. If zone is empty, all zones are deleted.
-func DeleteDHCPOptionsWithZone(nbClient libovsdbclient.Client, pod *corev1.Pod, zone string) error {
+func DeleteDHCPOptionsWithZone(ctx context.Context, nbClient libovsdbclient.Client, pod *corev1.Pod, zone string) error {
 	vmDescription, err := NewVMDescriptionFromPod(pod)
 	if err != nil {
 		return fmt.Errorf("failed discovering vm description at pod %s/%s:%w", pod.Namespace, pod.Name, err)
@@ -241,7 +246,7 @@ func DeleteDHCPOptionsWithZone(nbClient libovsdbclient.Client, pod *corev1.Pod, 
 	if vmDescription == nil {
 		return nil
 	}
-	if err := libovsdbops.DeleteDHCPOptionsWithPredicate(nbClient, func(item *nbdb.DHCPOptions) bool {
+	if err := libovsdbops.DeleteDHCPOptionsWithPredicate(ctx, nbClient, func(item *nbdb.DHCPOptions) bool {
 		if item.ExternalIDs[string(libovsdbops.ObjectNameKey)] != vmDescription.Key().String() {
 			return false
 		}

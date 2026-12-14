@@ -573,6 +573,64 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 		fakeOvn.shutdown()
 	})
 
+	failedMigrationTargetCase := func(ready bool) testData {
+		t := testData{
+			ipv4:          true,
+			ipv6:          true,
+			lrpNetworks:   []string{nodeByName[node2].lrpNetworkIPv4, nodeByName[node2].lrpNetworkIPv6},
+			dnsServiceIPs: []string{dnsServiceIPv4, dnsServiceIPv6},
+			testVirtLauncherPod: testVirtLauncherPod{
+				suffix: "1",
+				testPod: testPod{
+					nodeName: node2,
+				},
+				vmName:             vm1,
+				skipPodAnnotations: false, /* add ovn pod annotation */
+			},
+			migrationTarget: testMigrationTarget{
+				lrpNetworks: []string{nodeByName[node1].lrpNetworkIPv4, nodeByName[node1].lrpNetworkIPv6},
+				testVirtLauncherPod: testVirtLauncherPod{
+					suffix:             "2",
+					testPod:            testPod{nodeName: node1},
+					vmName:             vm1,
+					skipPodAnnotations: true,
+					extraLabels:        map[string]string{kubevirtv1.NodeNameLabel: node2},
+					updatePhase:        phasePointer(corev1.PodFailed),
+				},
+			},
+			expectedStaticRoutes: []testStaticRoute{
+				{
+					prefix:  vmByName[vm1].addressIPv4,
+					nexthop: strings.Split(nodeByName[node2].transitSwitchPortIPv4, "/")[0],
+					zone:    kubevirt.OvnRemoteZone,
+				},
+				{
+					prefix:  vmByName[vm1].addressIPv6,
+					nexthop: strings.Split(nodeByName[node2].transitSwitchPortIPv6, "/")[0],
+					zone:    kubevirt.OvnRemoteZone,
+				},
+			},
+		}
+		if ready {
+			// The VM address belongs to node1. Moving between node2 and node3
+			// therefore requires explicit VM routes on both sides of cutover.
+			t.localNode = node3
+			t.migrationTarget.nodeName = node3
+			t.migrationTarget.lrpNetworks = []string{nodeByName[node3].lrpNetworkIPv4, nodeByName[node3].lrpNetworkIPv6}
+			t.migrationTarget.extraLabels[kubevirtv1.NodeNameLabel] = node3
+			t.expectedStaticRoutes = append(t.expectedStaticRoutes,
+				testStaticRoute{prefix: clusterCIDRIPv4, nexthop: strings.Split(nodeByName[node3].lrpNetworkIPv4, "/")[0],
+					policy: &nbdb.LogicalRouterStaticRoutePolicySrcIP, externalIDs: map[string]string{}},
+				testStaticRoute{prefix: clusterCIDRIPv6, nexthop: strings.Split(nodeByName[node3].lrpNetworkIPv6, "/")[0],
+					policy: &nbdb.LogicalRouterStaticRoutePolicySrcIP, externalIDs: map[string]string{}},
+			)
+			t.migrationTarget.extraAnnotations = map[string]string{
+				kubevirtv1.MigrationTargetReadyTimestamp: time.Now().Format(time.RFC3339Nano),
+			}
+		}
+		return t
+	}
+
 	Context("during execution", func() {
 		DescribeTable("reconcile migratable vm pods", func(t testData) {
 			var (
@@ -790,7 +848,7 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 				fakeOvn.controller.nodeName = localNode(t)
 
 				Expect(fakeOvn.controller.WatchNamespaces()).ToNot(HaveOccurred())
-				Expect(fakeOvn.controller.WatchPods()).ToNot(HaveOccurred())
+				Expect(fakeOvn.controller.WatchPods(context.Background())).ToNot(HaveOccurred())
 
 				virtLauncherPodToCreate := sourceVirtLauncherPod
 				podToCreate := sourcePod
@@ -820,6 +878,56 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 					// UpdateStatus avoids overwriting controller annotations
 					// (the fake client's UpdateStatus replaces the entire object).
 					if virtLauncherPodToCreate.updatePhase != nil {
+						// A level-driven reconciler may coalesce the add and status
+						// update. Wait until the running target has actually been
+						// applied so this test exercises cleanup of failed migration
+						// state rather than skipping the transient state entirely.
+						Eventually(func() error {
+							updatedPod, err := fakeOvn.controller.watchFactory.GetPod(podToCreate.Namespace, podToCreate.Name)
+							if err != nil {
+								return err
+							}
+							_, err = util.UnmarshalPodAnnotation(updatedPod.Annotations, ovntypes.DefaultNetworkName)
+							return err
+						}).
+							WithTimeout(time.Minute).
+							WithPolling(time.Second).
+							Should(Succeed(), "should apply the running migration target before completing it")
+						Eventually(func() (int, error) {
+							var dhcpOptions []nbdb.DHCPOptions
+							if err := fakeOvn.nbClient.List(context.TODO(), &dhcpOptions); err != nil {
+								return 0, err
+							}
+							return len(dhcpOptions), nil
+						}).
+							WithTimeout(time.Minute).
+							WithPolling(time.Second).
+							Should(Equal(2), "should configure DHCP before cleaning up the failed target")
+
+						ready := podToCreate.Annotations[kubevirtv1.MigrationTargetReadyTimestamp] != ""
+						routeNode, zone := t.nodeName, kubevirt.OvnRemoteZone
+						if ready {
+							routeNode, zone = podToCreate.Spec.NodeName, kubevirt.OvnLocalZone
+						}
+						var expectedRoutes []interface{}
+						for i, prefix := range []string{vmByName[t.vmName].addressIPv4, vmByName[t.vmName].addressIPv6} {
+							transit := []string{nodeByName[routeNode].transitSwitchPortIPv4, nodeByName[routeNode].transitSwitchPortIPv6}[i]
+							path := HaveField("Nexthop", strings.Split(transit, "/")[0])
+							if ready {
+								path = SatisfyAll(HaveField("Nexthop", prefix), HaveField("OutputPort", Equal(ptr.To(ovntypes.RouterToSwitchPrefix+routeNode))))
+							}
+							expectedRoutes = append(expectedRoutes, SatisfyAll(HaveField("IPPrefix", prefix), path,
+								HaveField("ExternalIDs", SatisfyAll(HaveKeyWithValue(kubevirt.OvnZoneExternalIDKey, zone),
+									HaveKeyWithValue(ovntypes.NodeExternalID, routeNode)))))
+						}
+						Eventually(func() ([]*nbdb.LogicalRouterStaticRoute, error) {
+							return libovsdbops.FindLogicalRouterStaticRoutesWithPredicate(fakeOvn.nbClient, func(route *nbdb.LogicalRouterStaticRoute) bool {
+								return route.ExternalIDs[kubevirt.VirtualMachineExternalIDsKey] == t.vmName &&
+									route.ExternalIDs[kubevirt.NamespaceExternalIDsKey] == t.namespace
+							})
+						}).WithTimeout(time.Minute).Should(ConsistOf(expectedRoutes...),
+							"both VM routes must belong to the eligible launcher before the target fails")
+
 						patch := []byte(fmt.Sprintf(`{"status":{"phase":%q}}`, *virtLauncherPodToCreate.updatePhase))
 						_, err = fakeOvn.fakeClient.KubeClient.CoreV1().
 							Pods(t.namespace).
@@ -889,6 +997,16 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 						uuid = r.uuid
 					}
 					expectedStaticRoute := composeStaticRoute(uuid, r, t)
+					if vmName := expectedStaticRoute.ExternalIDs[kubevirt.VirtualMachineExternalIDsKey]; vmName != "" && vmName == t.vmName {
+						for nodeName, node := range nodeByName {
+							localRoute := r.outputPort == ovntypes.RouterToSwitchPrefix+nodeName
+							remoteRoute := r.zone == kubevirt.OvnRemoteZone &&
+								(r.nexthop == strings.Split(node.transitSwitchPortIPv4, "/")[0] || r.nexthop == strings.Split(node.transitSwitchPortIPv6, "/")[0])
+							if localRoute || remoteRoute {
+								expectedStaticRoute.ExternalIDs[ovntypes.NodeExternalID] = nodeName
+							}
+						}
+					}
 					expectedStaticRoutes = append(expectedStaticRoutes, expectedStaticRoute)
 					expectedOVNClusterRouter.StaticRoutes = append(expectedOVNClusterRouter.StaticRoutes, expectedStaticRoute.UUID)
 					expectedOVN = append(expectedOVN, expectedStaticRoute)
@@ -922,7 +1040,7 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 				}
 
 				for router, testpod := range map[*nbdb.LogicalRouter]testVirtLauncherPod{expectedGWRouter: t.testVirtLauncherPod, expectedMigrationTargetGWRouter: t.migrationTarget.testVirtLauncherPod} {
-					if testpod.nodeName == fakeOvn.controller.nodeName && router != nil && testpod.podName != "" {
+					if testpod.nodeName == fakeOvn.controller.nodeName && router != nil && testpod.podName != "" && !virtLauncherCompleted(testpod) {
 						natIDs, nats := composeNats(testpod)
 						router.Nat = append(router.Nat, natIDs...)
 						for _, nat := range nats {
@@ -1038,7 +1156,7 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 				// it happen?
 				// https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5627
 				expectedNATs := map[string][]*nbdb.NAT{}
-				if deleteFirst.nodeName == fakeOvn.controller.nodeName {
+				if deleteFirst.nodeName == fakeOvn.controller.nodeName && !virtLauncherCompleted(deleteFirst) {
 					_, nats := composeNats(deleteFirst)
 					expectedNATs[deleteFirstRouter.Name] = nats
 				}
@@ -1462,16 +1580,6 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 						updatePhase:        phasePointer(corev1.PodSucceeded),
 					},
 				},
-				expectedDhcpv4: []testDHCPOptions{{
-					cidr:     nodeByName[node1].subnetIPv4,
-					dns:      dnsServiceIPv4,
-					hostname: vm1,
-				}},
-				expectedDhcpv6: []testDHCPOptions{{
-					cidr:     nodeByName[node1].subnetIPv6,
-					dns:      dnsServiceIPv6,
-					hostname: vm1,
-				}},
 				expectedStaticRoutes: []testStaticRoute{
 					{
 						prefix:  vmByName[vm1].addressIPv4,
@@ -1485,53 +1593,8 @@ var _ = Describe("OVN Kubevirt Operations", func() {
 					},
 				},
 			}),
-			Entry("for failing target virt-launcher after live migration", testData{
-				ipv4:          true,
-				ipv6:          true,
-				lrpNetworks:   []string{nodeByName[node2].lrpNetworkIPv4, nodeByName[node2].lrpNetworkIPv6},
-				dnsServiceIPs: []string{dnsServiceIPv4, dnsServiceIPv6},
-				testVirtLauncherPod: testVirtLauncherPod{
-					suffix: "1",
-					testPod: testPod{
-						nodeName: node2,
-					},
-					vmName:             vm1,
-					skipPodAnnotations: false, /* add ovn pod annotation */
-				},
-				migrationTarget: testMigrationTarget{
-					lrpNetworks: []string{nodeByName[node1].lrpNetworkIPv4, nodeByName[node1].lrpNetworkIPv6},
-					testVirtLauncherPod: testVirtLauncherPod{
-						suffix:             "2",
-						testPod:            testPod{nodeName: node1},
-						vmName:             vm1,
-						skipPodAnnotations: true,
-						extraLabels:        map[string]string{kubevirtv1.NodeNameLabel: node2},
-						updatePhase:        phasePointer(corev1.PodFailed),
-					},
-				},
-				expectedDhcpv4: []testDHCPOptions{{
-					cidr:     nodeByName[node1].subnetIPv4,
-					dns:      dnsServiceIPv4,
-					hostname: vm1,
-				}},
-				expectedDhcpv6: []testDHCPOptions{{
-					cidr:     nodeByName[node1].subnetIPv6,
-					dns:      dnsServiceIPv6,
-					hostname: vm1,
-				}},
-				expectedStaticRoutes: []testStaticRoute{
-					{
-						prefix:  vmByName[vm1].addressIPv4,
-						nexthop: strings.Split(nodeByName[node2].transitSwitchPortIPv4, "/")[0],
-						zone:    kubevirt.OvnRemoteZone,
-					},
-					{
-						prefix:  vmByName[vm1].addressIPv6,
-						nexthop: strings.Split(nodeByName[node2].transitSwitchPortIPv6, "/")[0],
-						zone:    kubevirt.OvnRemoteZone,
-					},
-				},
-			}),
+			Entry("for failing target virt-launcher before route cutover", failedMigrationTargetCase(false)),
+			Entry("for failing target virt-launcher after route cutover", failedMigrationTargetCase(true)),
 			Entry("should remove orphan routes and policies and keep not kubevirt related on startup", testData{
 				ipv4: true,
 				policies: []testPolicy{
