@@ -396,6 +396,7 @@ jobs:
         gateway-mode: [local, shared]
     env:
       JOB_NAME: "Upgrade-Tests-${{ matrix.gateway-mode }}-dualstack"
+      MONITOR_BIN: "${{ github.workspace }}/test/_artifacts/bin/e2e-monitor"
       # Both stages split the default-network tests by the Serial label.
       # Limit the focus to features affected by version skew to keep each
       # stage around 40 minutes.
@@ -545,11 +546,20 @@ jobs:
       run: |
         docker load --input ${CI_IMAGE_PR_TAR} && rm -rf ${CI_IMAGE_PR_TAR}
 
+    - name: Build E2E monitor
+      run: go -C test/e2e build -o "$MONITOR_BIN" ./monitor
+
     # Stage 1 rolls every ovnkube-node but one to the PR image while the
     # cluster-manager stays on the base image, so e2e covers both skews the
     # supported order produces: new nodes with an old control plane, and new
     # nodes with an old node. Stage 2 rolls the last node, resumes the control
     # plane, and e2e runs again on the fully upgraded cluster.
+    - name: Start E2E monitors before nodes-first
+      id: start_nodes_first
+      run: |
+        "$MONITOR_BIN" start --kubeconfig "${KUBECONFIG:-$HOME/ovn.conf}" \
+          --report-dir "${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/monitors"
+
     - name: ovn upgrade stage 1 (nodes-first)
       run: |
         export OVN_IMAGE="ovn-daemonset-fedora:pr"
@@ -572,11 +582,22 @@ jobs:
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/control-plane-skew" \
           WHAT="$CDN_SKEW_TESTS"
 
+    - name: Stop E2E monitors and validate nodes-first
+      if: always() && steps.start_nodes_first.outcome == 'success'
+      run: |
+        "$MONITOR_BIN" stop --report-dir "${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/monitors"
+
     - name: Run serial E2E control-plane skew tests after nodes-first
       run: |
         PARALLEL=false JOB_NAME="${JOB_NAME}-nodes-first-serial" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/serial" \
           WHAT="Serial $CDN_SKEW_TESTS"
+
+    - name: Start E2E monitors before control-plane-last
+      id: start_control_plane_last
+      run: |
+        "$MONITOR_BIN" start --kubeconfig "${KUBECONFIG:-$HOME/ovn.conf}" \
+          --report-dir "${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/monitors"
 
     - name: ovn upgrade stage 2 (control-plane-last)
       run: |
@@ -600,11 +621,27 @@ jobs:
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/control-plane-skew" \
           WHAT="$CDN_SKEW_TESTS"
 
+    - name: Stop E2E monitors and validate control-plane-last
+      if: always() && steps.start_control_plane_last.outcome == 'success'
+      run: |
+        "$MONITOR_BIN" stop --report-dir "${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/monitors"
+
     - name: Run serial E2E control-plane skew tests after control-plane-last
       run: |
         PARALLEL=false JOB_NAME="${JOB_NAME}-control-plane-last-serial" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/serial" \
           WHAT="Serial $CDN_SKEW_TESTS"
+
+    - name: Upload E2E monitor diagnostics
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: monitors-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+        path: |
+          test/_artifacts/junit/*/monitors/monitor.log
+          test/_artifacts/junit/*/monitors/intervals.json
+        if-no-files-found: ignore
 
     - name: Upload E2E JUnit reports
       if: always()
