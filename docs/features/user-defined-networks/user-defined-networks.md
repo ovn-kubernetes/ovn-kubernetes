@@ -145,8 +145,9 @@ foreign nodes. See [Live Migration](../live-migration.md) for that behavior.
 ## Allocation annotations
 
 Cluster manager owns the network ID and tunnel key annotations on
-NetworkAttachmentDefinitions. Configure networks through the UDN/CUDN API or
-NAD network configuration; do not assign these allocation annotations manually.
+NetworkAttachmentDefinitions. Configure networks through the UDN/CUDN API or,
+for hand-written secondary networks, through the NAD's CNI configuration.
+Let cluster manager assign the allocation annotations.
 
 An admission policy permits only cluster manager to add, change, or remove
 `k8s.ovn.org/network-name`, `k8s.ovn.org/network-id` and
@@ -160,6 +161,15 @@ configuration changes. A failed annotation update does not release the
 network's existing tunnel keys.
 
 ## Manually created NetworkAttachmentDefinitions
+
+Use a `UserDefinedNetwork` or `ClusterUserDefinedNetwork` to create a primary
+OVN-Kubernetes network. Creating a primary NAD directly is unsupported.
+Features that rely on a UDN or CUDN resource can be unavailable even when
+workloads attach successfully to a hand-written primary NAD. For example,
+standalone NADs are treated as present on every node by
+[Dynamic UDN Node Allocation](dynamic-udn.md). To advertise a user-defined
+network via BGP, use a CUDN with
+[RouteAdvertisements](../bgp-integration/route-advertisements.md).
 
 OVN-Kubernetes identifies a network by the `name` in the NAD's CNI
 configuration, not by the NAD object. NADs that carry the same network name
@@ -996,28 +1006,24 @@ and annotations (Label values have a length limit of 63 characters):
 - `k8s.ovn.org/source-endpointslice:<default-endpointslice>` -  The name of the
   default EndpointSlice that was the source of the mirrored EndpointSlice.
 
-Example:
-
-With the following NetworkAttachmentDefinition:
+Create the `udn-l3` namespace with the
+`k8s.ovn.org/primary-user-defined-network` label, then apply this
+`UserDefinedNetwork`.
 
 ```yaml
-apiVersion: k8s.cni.cncf.io/v1
-kind: NetworkAttachmentDefinition
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
 metadata:
   name: l3-network
-  namespace: nad-l3
+  namespace: udn-l3
 spec:
-  config: |2
-    {
-            "cniVersion": "1.0.0",
-            "name": "l3-network",
-            "type": "ovn-k8s-cni-overlay",
-            "topology":"layer3",
-            "subnets": "10.128.0.0/16/24",
-            "mtu": 1300,
-            "netAttachDefName": "nad-l3/l3-network",
-            "role": "primary"
-    }
+  topology: Layer3
+  layer3:
+    role: Primary
+    mtu: 1300
+    subnets:
+    - cidr: 10.128.0.0/16
+      hostSubnet: 24
 ```
 
 We can observe the following EndpointSlices created for a one-replica deployment
@@ -1041,8 +1047,7 @@ metadata:
     app: l3pod
     endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
     kubernetes.io/service-name: sample-deployment
-  name: sample-deployment-rkk4n
-  namespace: nad-l3
+  namespace: udn-l3
   resourceVersion: "31533"
 addressType: IPv4
 endpoints:
@@ -1056,7 +1061,7 @@ endpoints:
   targetRef:
     kind: Pod
     name: sample-deployment-6b64bd4868-7ftt6
-    namespace: nad-l3
+    namespace: udn-l3
     uid: 6eb5d05c-cff4-467d-bc1b-890443750463
 ports:
 - name: ""
@@ -1071,16 +1076,16 @@ ports:
 kind: EndpointSlice
 apiVersion: discovery.k8s.io/v1
 metadata:
-  name: l3-network-sample-deployment-hgkmw
-  generateName: l3-network-sample-deployment-
+  name: sample-deployment-hgkmw
+  generateName: sample-deployment-
   labels:
     endpointslice.kubernetes.io/managed-by: endpointslice-mirror-controller.k8s.ovn.org
     k8s.ovn.org/service-name: sample-deployment
     k8s.ovn.org/source-endpointslice-version: "31533"
   annotations:
-    k8s.ovn.org/endpointslice-network: l3-network
+    k8s.ovn.org/endpointslice-network: udn-l3_l3-network
     k8s.ovn.org/source-endpointslice: sample-deployment-rkk4n
-  namespace: nad-l3
+  namespace: udn-l3
   resourceVersion: "31535"
 addressType: IPv4
 endpoints:
@@ -1094,7 +1099,7 @@ endpoints:
   targetRef:
     kind: Pod
     name: sample-deployment-6b64bd4868-7ftt6
-    namespace: nad-l3
+    namespace: udn-l3
     uid: 6eb5d05c-cff4-467d-bc1b-890443750463
 ports:
 - name: ""
