@@ -138,6 +138,7 @@ func TestCNIServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create watch factory: %v", err)
 	}
+	t.Cleanup(wf.Shutdown)
 	if err := wf.Start(); err != nil {
 		t.Fatalf("failed to start watch factory: %v", err)
 	}
@@ -463,6 +464,7 @@ func TestCNIServerStatusNotReady(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create watch factory: %v", err)
 	}
+	t.Cleanup(wf.Shutdown)
 	if err := wf.Start(); err != nil {
 		t.Fatalf("failed to start watch factory: %v", err)
 	}
@@ -552,6 +554,7 @@ func TestNewCNIServerRequiresOVSClientInPrivilegedMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create watch factory: %v", err)
 	}
+	t.Cleanup(wf.Shutdown)
 
 	tests := []struct {
 		name             string
