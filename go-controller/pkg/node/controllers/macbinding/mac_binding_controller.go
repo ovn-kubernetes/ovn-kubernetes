@@ -33,9 +33,7 @@
 //   - From SBDB: mac binding updates
 //   - From the node informer: node IP or gateway MAC changes, or node deletions
 //
-// The controller requires the SBDB MAC binding table to be monitored and
-// secondary indexes on logical_port for the SBDB MAC_Binding and NBDB
-// Static_MAC_Binding tables.
+// The controller requires the SBDB MAC binding table to be monitored.
 package macbinding
 
 import (

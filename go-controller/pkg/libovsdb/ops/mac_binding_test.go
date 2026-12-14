@@ -4,6 +4,7 @@
 package ops
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/onsi/gomega"
@@ -69,4 +70,50 @@ func TestCreateOrUpdateStaticMacBinding(t *testing.T) {
 	g.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(
 		&nbdb.StaticMACBinding{LogicalPort: gwPort, IP: masqIP, MAC: "0a:00:00:00:00:02", OverrideDynamicMAC: true},
 	))
+}
+
+// TestStaticMACBindingOperationsOnPopulatedPort checks that missing gateway
+// bindings do not match node-IP bindings sharing their logical port.
+func TestStaticMACBindingOperationsOnPopulatedPort(t *testing.T) {
+	for _, count := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d node bindings", count), func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			previous := config.Gateway.DisableUDNARPNDPFlood
+			t.Cleanup(func() { config.Gateway.DisableUDNARPNDPFlood = previous })
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			// Keep enabled to catch regressions if flag-gated port indexes return.
+			config.Gateway.DisableUDNARPNDPFlood = true
+
+			port := types.GWRouterToExtSwitchPrefix + "GR_udnA_node1"
+			ip := config.Gateway.MasqueradeIPs.V4DummyNextHopMasqueradeIP.String()
+			initial := []libovsdbtest.TestData{
+				&nbdb.StaticMACBinding{LogicalPort: port + "_other", IP: ip, MAC: "0a:00:00:00:00:01"},
+			}
+			for i := range count {
+				initial = append(initial, &nbdb.StaticMACBinding{
+					LogicalPort: port, IP: fmt.Sprintf("192.0.2.%d", i+1), MAC: "0a:00:00:00:00:02", OverrideDynamicMAC: true,
+				})
+			}
+			nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: initial}, nil)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			t.Cleanup(cleanup.Cleanup)
+
+			// Deleting an absent pair must preserve every existing binding.
+			g.Expect(DeleteStaticMacBindings(nbClient, &nbdb.StaticMACBinding{LogicalPort: port, IP: ip})).To(gomega.Succeed())
+			g.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(initial))
+
+			binding := &nbdb.StaticMACBinding{LogicalPort: port, IP: ip, MAC: "0a:00:00:00:00:03", OverrideDynamicMAC: true}
+			g.Expect(CreateOrUpdateStaticMacBinding(nbClient, binding)).To(gomega.Succeed())
+			expected := append(append([]libovsdbtest.TestData{}, initial...), binding.DeepCopy())
+			g.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(expected))
+
+			binding.MAC = "0a:00:00:00:00:04"
+			g.Expect(CreateOrUpdateStaticMacBinding(nbClient, binding)).To(gomega.Succeed())
+			expected[len(initial)] = binding.DeepCopy()
+			g.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(expected))
+
+			g.Expect(DeleteStaticMacBindings(nbClient, &nbdb.StaticMACBinding{LogicalPort: port, IP: ip})).To(gomega.Succeed())
+			g.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(initial))
+		})
+	}
 }
