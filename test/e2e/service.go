@@ -323,6 +323,20 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 							}
 							serverPod.Spec.HostNetwork = hostNetwork
 							serverPod.Spec.NodeName = serverPodNodeName
+							if hostNetwork {
+								// Another process on the node may accept TCP connections on this port.
+								// netexec's /readyz also checks that its UDP listener is ready.
+								serverPod.Spec.Containers[0].ReadinessProbe = &v1.Probe{
+									ProbeHandler: v1.ProbeHandler{
+										HTTPGet: &v1.HTTPGetAction{
+											Path: "/readyz",
+											Port: intstr.FromInt(int(serverPodPortTCP)),
+										},
+									},
+									PeriodSeconds:    1,
+									SuccessThreshold: 2,
+								}
+							}
 							if namedPort {
 								serverPod.Spec.Containers[0].Ports = []v1.ContainerPort{
 									{
