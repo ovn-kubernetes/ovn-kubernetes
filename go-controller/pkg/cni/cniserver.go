@@ -525,6 +525,8 @@ func (s *Server) checkDPUHealth(cmd command) error {
 		msg = fmt.Sprintf("%s: %s", msg, reason)
 	}
 	if cmd == CNIStatus {
+		// WARNING: Update checkCNIReadiness when adding expected STATUS not-ready
+		// error codes so a responding CNI server still passes readiness.
 		return &cnitypes.Error{Code: 50, Msg: msg}
 	}
 	return fmt.Errorf("%s", msg)
