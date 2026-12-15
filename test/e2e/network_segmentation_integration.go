@@ -200,6 +200,62 @@ var _ = Describe("Network Segmentation: integration", feature.NetworkSegmentatio
 		By("restarting each ovnkube pod and ensuring all pods recover without crash loops")
 		Expect(restartAllOVNKubePodsAndAssertHealthy(f)).To(Succeed())
 	})
+
+	It("should preserve dynamic UDN connectivity across ovnkube restarts", Serial, func(ctx SpecContext) {
+		if !isDynamicUDNEnabled() {
+			Skip("requires dynamic UDN allocation")
+		}
+		const (
+			udnName = "restart-udn"
+			port    = 9000
+		)
+		nodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, cs, 2)
+		Expect(err).NotTo(HaveOccurred(), "list schedulable nodes for UDN pods")
+		if len(nodes.Items) < 2 {
+			Skip("requires two schedulable nodes")
+		}
+		namespace := f.Namespace.Name
+		cleanup, err := createManifest(namespace, newPrimaryUserDefinedNetworkManifest(cs, udnName))
+		Expect(err).NotTo(HaveOccurred(), "create primary UDN %s/%s", namespace, udnName)
+		DeferCleanup(cleanup)
+		Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, namespace, udnName), 30*time.Second, time.Second).Should(Succeed(), "primary UDN %s/%s is not ready", namespace, udnName)
+
+		By("creating UDN pods on separate nodes")
+		serverHost := nodes.Items[0].Labels[v1.LabelHostname]
+		clientHost := nodes.Items[1].Labels[v1.LabelHostname]
+		Expect(serverHost).NotTo(BeEmpty(), "node %s has no hostname label", nodes.Items[0].Name)
+		Expect(clientHost).NotTo(BeEmpty(), "node %s has no hostname label", nodes.Items[1].Name)
+		Expect(clientHost).NotTo(Equal(serverHost), "selected nodes share a hostname label")
+		server := *podConfig("server", withCommand(func() []string { return httpServerContainerCmd(port) }),
+			withNodeSelector(map[string]string{v1.LabelHostname: serverHost}))
+		client := *podConfig("client", withNodeSelector(map[string]string{v1.LabelHostname: clientHost}))
+		server.namespace, client.namespace = namespace, namespace
+		serverPod := runUDNPod(cs, namespace, server, nil)
+		clientPod := runUDNPod(cs, namespace, client, nil)
+		attachment, err := getPodAnnotationForAttachment(serverPod, namespacedName(namespace, udnName))
+		Expect(err).NotTo(HaveOccurred(), "get UDN addresses for server pod %s/%s", namespace, server.name)
+		serverIPs := attachment.IPs
+		Expect(serverIPs).NotTo(BeEmpty(), "server pod %s/%s has no UDN addresses", namespace, server.name)
+		checkConnectivity := func(phase string, timeout time.Duration) {
+			for _, serverIP := range serverIPs {
+				ip := serverIP.IP.String()
+				Eventually(ctx, func() error {
+					return connectToServer(client, ip, port, "--max-time", "5")
+				}, timeout, time.Second).Should(Succeed(), "client cannot reach server at %s %s", ip, phase)
+			}
+		}
+		By("checking connectivity between the existing UDN pods")
+		checkConnectivity("before restart", 30*time.Second)
+
+		By("restarting ovnkube components and checking the same pods remain connected")
+		Expect(restartAllOVNKubePodsAndAssertHealthy(f)).To(Succeed(), "restart ovnkube pods and wait for health")
+		for _, pod := range []*v1.Pod{serverPod, clientPod} {
+			current, err := cs.CoreV1().Pods(namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "get UDN pod %s/%s after restart", namespace, pod.Name)
+			Expect(current.UID).To(Equal(pod.UID), "UDN pod %s was replaced", pod.Name)
+		}
+		checkConnectivity("after restart", 60*time.Second)
+	})
 })
 
 func restartAllOVNKubePodsAndAssertHealthy(f *framework.Framework) error {
