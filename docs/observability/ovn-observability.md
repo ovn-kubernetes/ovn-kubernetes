@@ -56,7 +56,7 @@ Usage of ovnkube-observ:
   -output-file string
     	Output file to write the samples to.
   -print-full-packet
-    	Print full received packet. When false, only src and dst ips are printed with every sample.
+    	Print full received packet. When false, only src and dst ips are printed with every sample, or "non-IP packet" when it has none.
 ```
 
 This feature requires OVS 3.4 and linux kernel 6.11.
@@ -71,6 +71,9 @@ This feature requires OVS 3.4 and linux kernel 6.11.
 OVN-K message: Allowed by default allow from local node policy, direction ingress
 src=10.129.2.2, dst=10.129.2.5
 ```
+
+A sampled packet that is not IPv4 or IPv6 (for example ARP) is displayed as `non-IP packet`, unless
+`-print-full-packet` is set. Such packets never match `-filter-src-ip` or `-filter-dst-ip`.
 
 ## Support in observability tools
 
