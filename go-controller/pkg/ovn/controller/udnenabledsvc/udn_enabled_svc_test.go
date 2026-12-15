@@ -20,6 +20,7 @@ import (
 
 	"github.com/ovn-kubernetes/libovsdb/client"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
@@ -183,6 +184,99 @@ func TestUDNEnabledServices(t *testing.T) {
 				}
 				return clusterIPs.Len()
 			}).WithTimeout(10 * time.Second).Should(gomega.BeZero())
+		})
+	}
+}
+
+// TestServiceChangeAfterFullResync covers a service that is picked up by the
+// startup resync and changes before any add or update event for it is
+// processed: the first sync must remove the cluster IPs that the resync
+// recorded and the service no longer has.
+func TestServiceChangeAfterFullResync(t *testing.T) {
+	const (
+		namespace = "default"
+		name      = "kubernetes"
+		key       = namespace + "/" + name
+		v4IP      = "10.96.0.1"
+		v6IP      = "fd00:96::1"
+	)
+
+	tests := []struct {
+		name               string
+		updatedService     *corev1.Service // nil deletes the service
+		expectedClusterIPs []string
+	}{
+		{
+			name: "service is deleted",
+		},
+		{
+			name:               "service drops a cluster IP",
+			updatedService:     getService(namespace, name, v4IP),
+			expectedClusterIPs: []string{v4IP},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+
+			// fullResync selects services from the configured allow list.
+			allowedServices := config.Default.UDNAllowedDefaultServices
+			config.Default.UDNAllowedDefaultServices = []string{key}
+			t.Cleanup(func() { config.Default.UDNAllowedDefaultServices = allowedServices })
+
+			nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{}, nil)
+			if err != nil {
+				t.Fatalf("failed to create new NB test harness: %v", err)
+			}
+			t.Cleanup(cleanup.Cleanup)
+			ovnClient := util.GetOVNClientset(getService(namespace, name, v4IP, v6IP)).GetOVNKubeControllerClientset()
+			watchFactory, err := factory.NewOVNKubeControllerWatchFactory(ovnClient, "test-node")
+			if err != nil {
+				t.Fatalf("failed to create new OVN kube controller watch factory: %v", err)
+			}
+			if err = watchFactory.Start(); err != nil {
+				t.Fatalf("failed to start watch factory: %v", err)
+			}
+			t.Cleanup(watchFactory.Shutdown)
+
+			// The worker is not started, so the test decides which sync runs when.
+			c := NewController(nbClient, addressset.NewOvnAddressSetFactory(nbClient, true, true),
+				watchFactory.ServiceCoreInformer(), []string{key})
+			t.Cleanup(c.queue.ShutDown)
+			g.Expect(c.ensureAddressSet()).To(gomega.Succeed(), "failed to ensure the address set")
+			g.Expect(c.fullResync()).To(gomega.Succeed(), "failed to run the full resync")
+
+			asName1, asName2 := c.getAddressSetHashNames()
+			clusterIPs, err := getAllAddressesFromAddressSets(nbClient, asName1, asName2)
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read the address sets after the resync")
+			g.Expect(clusterIPs.UnsortedList()).To(gomega.ConsistOf(v4IP, v6IP),
+				"the resync should add the service cluster IPs to the address sets")
+
+			services := ovnClient.KubeClient.CoreV1().Services(namespace)
+			if tt.updatedService == nil {
+				err = services.Delete(context.Background(), name, metav1.DeleteOptions{})
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to delete service %s", key)
+			} else {
+				_, err = services.Update(context.Background(), tt.updatedService, metav1.UpdateOptions{})
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to update service %s", key)
+			}
+			g.Eventually(func() []string {
+				service, getErr := c.serviceInformer.Lister().Services(namespace).Get(name)
+				if getErr != nil {
+					return nil
+				}
+				return service.Spec.ClusterIPs
+			}).WithTimeout(10*time.Second).Should(gomega.Equal(tt.expectedClusterIPs),
+				"the change to service %s should reach the informer cache", key)
+
+			g.Expect(c.syncService(key)).To(gomega.Succeed(), "failed to sync service %s", key)
+			clusterIPs, err = getAllAddressesFromAddressSets(nbClient, asName1, asName2)
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read the address sets after the sync")
+			g.Expect(clusterIPs.UnsortedList()).To(gomega.ConsistOf(tt.expectedClusterIPs),
+				"only the current cluster IPs of the service should stay in the address sets")
+			g.Expect(c.cache[key]).To(gomega.Equal(tt.expectedClusterIPs),
+				"the cache should hold the current cluster IPs of the service")
 		})
 	}
 }
