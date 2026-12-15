@@ -287,12 +287,13 @@ func (b *BridgeConfiguration) flowsForDefaultBridge(extraIPs []net.IP) ([]string
 				svcCIDR, config.Default.HostMasqConntrackZone, masqIP))
 
 		if util.IsNetworkSegmentationSupportEnabled() {
-			// table 0, Host (UDNs) -> OVN towards SVC, SNAT to special IP.
-			// For packets originating from UDN, commit without NATing, those
-			// have already been SNATed to the masq IP of the UDN.
+			// Keep the UDN masquerade IP and let conntrack remap the source port
+			// if the reply tuple is already in use. Host-generated ICMP errors can
+			// also use a source in this subnet. Apply the existing NAT mapping to
+			// the packet they quote so OVN can match the Service connection.
 			dftFlows = append(dftFlows,
 				fmt.Sprintf("cookie=%s, priority=550, in_port=%s, %s, %s_src=%s, %s_dst=%s, "+
-					"actions=ct(commit,zone=%d,table=2)",
+					"actions=ct(commit,zone=%d,nat(src),table=2)",
 					nodetypes.DefaultOpenFlowCookie, ofPortHost, protoPrefix, protoPrefix,
 					masqSubnet, protoPrefix, svcCIDR, config.Default.HostMasqConntrackZone))
 			if util.IsRouteAdvertisementsEnabled() {

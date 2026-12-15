@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	nadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
@@ -27,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/test/e2e/framework"
+	e2eendpointslice "k8s.io/kubernetes/test/e2e/framework/endpointslice"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
@@ -397,6 +400,128 @@ ips=$(ip -o addr show dev $iface| grep global |awk '{print $4}' | cut -d/ -f1 | 
 
 	})
 
+})
+
+// client netns -- veth --> host veth IP:NodePort -- Linux DNAT --> ClusterIP -- OVN --> backend
+//
+// On the return path, the ingress node's route to the client has MTU 1280.
+// Its ICMP error must reach the backend, which can be on either node.
+var _ = Describe("Service host-generated PMTUD", feature.Service, feature.NetworkSegmentation, func() {
+	f := wrappedTestFramework("service-pmtud")
+	const backendPort = 8443
+	const responseBytes = 64 * 1024
+
+	for _, family := range []v1.IPFamily{v1.IPv4Protocol, v1.IPv6Protocol} {
+		familyFlag, subnetPrefix, hostPrefix := "-4", "/30", "/32"
+		addrPrefix, counter := "192.168.231.", "IcmpInDestUnreachs"
+		if family == v1.IPv6Protocol {
+			familyFlag, subnetPrefix, hostPrefix = "-6", "/126", "/128"
+			addrPrefix, counter = "fd00:1319:3655::", "Icmp6InPktTooBigs"
+		}
+		DescribeTable(fmt.Sprintf("delivers related ICMP errors to the TCP backend [%s]", family), func(ctx SpecContext, remoteBackend bool, hostVethIP, clientIP string) {
+			if !isNetworkSegmentationEnabled() {
+				Skip("requires network segmentation")
+			}
+			if family == v1.IPv4Protocol && !isIPv4Supported(f.ClientSet) || family == v1.IPv6Protocol && !isIPv6Supported(f.ClientSet) {
+				Skip(fmt.Sprintf("requires %s", family))
+			}
+			nodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, f.ClientSet, 2)
+			framework.ExpectNoError(err)
+			ingressNode := nodes.Items[0].Name
+			backendNode := ingressNode
+			if remoteBackend {
+				if len(nodes.Items) < 2 {
+					Skip("cross-node backend requires two ready, schedulable nodes")
+				}
+				backendNode = nodes.Items[1].Name
+			}
+			provider := infraprovider.Get()
+			run := func(args ...string) string {
+				GinkgoHelper()
+				out, err := provider.ExecK8NodeCommand(ingressNode, args)
+				framework.ExpectNoError(err, "running %v on %s", args, ingressNode)
+				return strings.TrimSpace(out)
+			}
+
+			if family == v1.IPv4Protocol && run("sysctl", "-n", "net.ipv4.icmp_errors_use_inbound_ifaddr") != "0" {
+				Skip("requires route-based ICMP source selection to exercise the host masquerade flow")
+			}
+
+			By("connecting a client namespace directly to the ingress node")
+			clientNS := f.Namespace.Name
+			hostIf := fmt.Sprintf("pmtud-%.8s", f.Namespace.UID)
+			run("ip", "netns", "add", clientNS)
+			DeferCleanup(func() { run("ip", "netns", "del", clientNS) })
+			run("ip", "link", "add", hostIf, "type", "veth", "peer", "name", "eth0", "netns", clientNS)
+			// Remove the host route immediately, even if a socket still holds the namespace.
+			DeferCleanup(func() { run("ip", "link", "del", hostIf) })
+			run("ip", "link", "set", hostIf, "up")
+			run("ip", "-n", clientNS, "link", "set", "eth0", "up")
+			run("ip", familyFlag, "addr", "add", hostVethIP+subnetPrefix, "dev", hostIf)
+			run("ip", "-n", clientNS, familyFlag, "addr", "add", clientIP+subnetPrefix, "dev", "eth0")
+			// Keep the advertised MSS above the bottleneck even after lowering the host route MTU.
+			run("ip", "-n", clientNS, familyFlag, "route", "add", hostVethIP+hostPrefix, "dev", "eth0", "advmss", "1360")
+			if family == v1.IPv4Protocol {
+				run("sysctl", "-w", "net.ipv4.conf."+hostIf+".forwarding=1")
+			} else {
+				run("sysctl", "-w", "net.ipv6.conf."+hostIf+".forwarding=1")
+				run("sh", "-ec", `if [ -f "/proc/sys/net/ipv6/conf/$1/force_forwarding" ]; then sysctl -w "net.ipv6.conf.$1.force_forwarding=1"; fi`, "sh", hostIf)
+			}
+
+			By("serving a 64 KiB file through NodePort")
+			backend := e2epod.NewAgnhostPod(f.Namespace.Name, "backend", nil, nil, nil, "-ec",
+				fmt.Sprintf("dd if=/dev/zero of=/tmp/payload bs=%d count=1 && exec /agnhost test-webserver --port=%d", responseBytes, backendPort))
+			backend.Spec.Containers[0].Command = []string{"/bin/sh"}
+			backend.Spec.NodeName = backendNode
+			backend.Labels = map[string]string{"app": "pmtud-backend"}
+			backend = e2epod.NewPodClient(f).CreateSync(ctx, backend)
+			probing, err := e2ekubectl.RunKubectl(f.Namespace.Name, "exec", backend.Name, "--", "sysctl", "-n", "net.ipv4.tcp_mtu_probing")
+			framework.ExpectNoError(err)
+			Expect(strings.TrimSpace(probing)).To(Equal("0"), "TCP black-hole probing must not mask a lost ICMP error")
+			service, err := f.ClientSet.CoreV1().Services(f.Namespace.Name).Create(ctx, &v1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "pmtud"},
+				Spec: v1.ServiceSpec{
+					Type:       v1.ServiceTypeNodePort,
+					IPFamilies: []v1.IPFamily{family},
+					Selector:   backend.Labels,
+					Ports:      []v1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(backendPort)}},
+				},
+			}, metav1.CreateOptions{})
+			framework.ExpectNoError(err)
+			framework.ExpectNoError(e2eendpointslice.WaitForEndpointCount(ctx, f.ClientSet, f.Namespace.Name, service.Name, 1))
+			url := "http://" + net.JoinHostPort(hostVethIP, strconv.Itoa(int(service.Spec.Ports[0].NodePort))) + "/tmp/payload"
+			download := func() (string, error) {
+				out, err := provider.ExecK8NodeCommand(ingressNode, []string{"ip", "netns", "exec", clientNS,
+					"curl", "-q", "--noproxy", "*", "--fail", "--silent", "--show-error", "--max-time", "20",
+					"--output", "/dev/null", "--write-out", "%{size_download}", url})
+				return strings.TrimSpace(out), err
+			}
+			By("downloading the full response before lowering the return-route MTU")
+			Eventually(download, time.Minute, time.Second).Should(Equal(strconv.Itoa(responseBytes)))
+
+			// A transfer can succeed if its segments already fit. Check for feedback in this backend's network namespace.
+			pmtudErrors := func() uint64 {
+				GinkgoHelper()
+				var stats struct{ Kernel map[string]uint64 }
+				out, err := e2ekubectl.RunKubectl(f.Namespace.Name, "exec", backend.Name, "--", "nstat", "-aszj", counter)
+				framework.ExpectNoError(err)
+				framework.ExpectNoError(json.Unmarshal([]byte(out), &stats))
+				Expect(stats.Kernel).To(HaveKey(counter))
+				return stats.Kernel[counter]
+			}
+			By("downloading the same response with a 1280-byte return-route MTU")
+			run("ip", familyFlag, "route", "add", clientIP+hostPrefix, "dev", hostIf, "mtu", "1280")
+			before := pmtudErrors()
+			size, err := download()
+			framework.ExpectNoError(err)
+			Expect(size).To(Equal(strconv.Itoa(responseBytes)))
+			Expect(pmtudErrors()).To(BeNumerically(">", before), "the backend must receive an ICMP error")
+		},
+			// Use separate connected subnets so both entries can run on the same ingress node.
+			Entry("with a backend on the ingress node", false, addrPrefix+"1", addrPrefix+"2"),
+			Entry("with a backend on another node", true, addrPrefix+"5", addrPrefix+"6"),
+		)
+	}
 })
 
 // TODO Once https://github.com/ovn-kubernetes/ovn-kubernetes/pull/4567 merges, use the vendored *TestJig.Run(), which tests
