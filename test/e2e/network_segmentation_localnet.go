@@ -22,6 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/rand"
 	utilnet "k8s.io/utils/net"
 
+	mnpapi "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/apis/k8s.cni.cncf.io/v1beta1"
+	mnpclient "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1beta1"
 	nadapi "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	nadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 
@@ -733,6 +735,461 @@ var _ = Describe("Network Segmentation: Localnet", feature.NetworkSegmentation, 
 				assertIsolated(server30, dnClient, dnNAD, server30IPs)
 				assertIsolated(server40, dnClient, dnNAD, server40IPs)
 			})
+		})
+	})
+
+	// Secondary localnet ClusterUserDefinedNetwork tests across two namespaces (a1,
+	// a2). The KinD node has a single secondary NIC, which can be a port on only one
+	// OVS bridge, and SetupUnderlay deletes its bridge (orphaning that NIC) on
+	// cleanup. So the whole group shares ONE underlay set up and torn down once in a
+	// single BeforeEach; each It then creates only the CUDN(s), pods and policies it
+	// needs on that shared physical network. This also keeps these CUDN-specific
+	// specs from re-proving policy semantics already covered for NAD localnets in
+	// multihoming.go.
+	When("on a shared secondary localnet underlay", func() {
+		const (
+			underlayNetworkName = "underlay"
+			ovsBrName           = "ovsbr-cudn-localnet"
+		)
+
+		var (
+			nsA, nsB     string
+			nodeA, nodeB string
+			physNet      string
+			mnpClient    mnpclient.K8sCniCncfIoV1beta1Interface
+		)
+
+		// createLocalnetCUDN creates a localnet CUDN on the shared physical network
+		// selecting both namespaces and waits for it to become ready. Pass an empty
+		// cidr for an IPAM-disabled network.
+		createLocalnetCUDN := func(ctx SpecContext, name string, vlan int, cidr string) {
+			netConf := networkAttachmentConfigParams{
+				name:                name,
+				physicalNetworkName: physNet,
+				vlanID:              vlan,
+				cidr:                cidr,
+			}
+			var cudnYAML string
+			if cidr == "" {
+				cudnYAML = newLocalnetIPAMLessCUDNYaml(netConf, nsA, nsB)
+			} else {
+				cudnYAML = newLocalnetCUDNYaml(netConf, nsA, nsB)
+			}
+			DeferCleanup(func() {
+				By(fmt.Sprintf("cleaning up CUDN CR %q", name))
+				var cleanupErrs []error
+				for _, ns := range []string{nsA, nsB} {
+					if err := f.ClientSet.CoreV1().Pods(ns).DeleteCollection(context.Background(), metav1.DeleteOptions{}, metav1.ListOptions{}); err != nil {
+						cleanupErrs = append(cleanupErrs, fmt.Errorf("failed to delete pods in namespace %q: %w", ns, err))
+					}
+				}
+				if _, err := e2ekubectl.RunKubectl("", "delete", "clusteruserdefinednetwork", name, "--ignore-not-found", "--wait", fmt.Sprintf("--timeout=%ds", 120)); err != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("failed to delete clusteruserdefinednetwork %q: %w", name, err))
+				}
+				Expect(cleanupErrs).To(BeEmpty())
+			})
+			cleanup, err := createManifest("", cudnYAML)
+			if cleanup != nil {
+				DeferCleanup(cleanup)
+			}
+			Expect(err).NotTo(HaveOccurred(), "failed to create CUDN manifest for %s", name)
+			Eventually(ctx, clusterUserDefinedNetworkReadyFunc(ctx, f.DynamicClient, name)).WithTimeout(30*time.Second).WithPolling(time.Second).
+				Should(Succeed(), "CUDN CR %q is not ready", name)
+		}
+
+		// startPods creates every pod and waits for it to be running.
+		startPods := func(pods ...podConfiguration) {
+			for _, cfg := range pods {
+				_, err := f.ClientSet.CoreV1().Pods(cfg.namespace).Create(context.Background(), generatePodSpec(cfg), metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred(), "failed to create pod %s/%s", cfg.namespace, cfg.name)
+			}
+			for _, cfg := range pods {
+				Expect(e2epod.WaitForPodNameRunningInNamespace(context.Background(), f.ClientSet, cfg.name, cfg.namespace)).To(Succeed(),
+					"pod %s/%s did not become running", cfg.namespace, cfg.name)
+			}
+		}
+
+		// resolveIface returns the localnet interface name for a pod's attachment.
+		resolveIface := func(cfg podConfiguration, cudnName string) string {
+			pod, err := f.ClientSet.CoreV1().Pods(cfg.namespace).Get(context.Background(), cfg.name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to get pod %s/%s", cfg.namespace, cfg.name)
+			iface, err := getNetworkInterfaceName(pod, cfg, cudnName)
+			Expect(err).NotTo(HaveOccurred(), "failed to resolve localnet interface for pod %s/%s", cfg.namespace, cfg.name)
+			return iface
+		}
+
+		BeforeEach(func(ctx SpecContext) {
+			if isIPv6Supported(f.ClientSet) && !isIPv4Supported(f.ClientSet) {
+				e2eskipper.Skipf("these IPv4-addressed localnet specs require an IPv4-capable cluster")
+			}
+
+			var err error
+			mnpClient, err = mnpclient.NewForConfig(f.ClientConfig())
+			Expect(err).NotTo(HaveOccurred(), "failed to build MultiNetworkPolicy client")
+
+			By("getting two schedulable nodes to exercise same-node and different-node paths")
+			nodes, err := e2enode.GetBoundedReadySchedulableNodes(ctx, f.ClientSet, 2)
+			Expect(err).NotTo(HaveOccurred(), "failed to list schedulable nodes")
+			if len(nodes.Items) < 2 {
+				e2eskipper.Skipf("this test requires at least 2 schedulable nodes, found %d", len(nodes.Items))
+			}
+			nodeA = nodes.Items[0].GetName()
+			nodeB = nodes.Items[1].GetName()
+
+			// use unique names to avoid conflicts with tests running in parallel
+			nsA = uniqueMetaName("a1")
+			nsB = uniqueMetaName("a2")
+			physNet = uniqueMetaName("mylocalnet")
+
+			By("setting up the shared localnet underlay once for the whole group")
+			Expect(providerCtx.SetupUnderlay(f, infraapi.Underlay{
+				PhysicalNetworkName: underlayNetworkName,
+				BridgeName:          ovsBrName,
+				LogicalNetworkName:  physNet,
+			})).To(Succeed())
+
+			By("creating the two test namespaces")
+			for _, ns := range []string{nsA, nsB} {
+				_, err := f.ClientSet.CoreV1().Namespaces().Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred(), "failed to create namespace %s", ns)
+				ns := ns
+				DeferCleanup(func() {
+					By(fmt.Sprintf("cleaning up test namespace %q", ns))
+					Expect(f.ClientSet.CoreV1().Namespaces().Delete(context.Background(), ns, metav1.DeleteOptions{})).To(Succeed())
+				})
+			}
+		})
+
+		// An IPAM-disabled (ipam.mode=Disabled) secondary localnet CUDN hands address
+		// management to the user: pods request a static IP and MAC through the
+		// k8s.v1.cni.cncf.io/networks attachment (IPRequest/MacRequest), rather than
+		// having OVN allocate them. This It covers that user-managed-addressing path on
+		// a localnet CUDN and asserts full same-namespace, cross-namespace, same-node,
+		// different-node connectivity plus egress to an external server on the same
+		// localnet subnet.
+		It("assigns static IP and MAC on an IPAM-disabled CUDN with full connectivity and egress", func(ctx SpecContext) {
+			const (
+				testPort   = 9000
+				egressPort = 9095
+				vlan       = 50
+
+				subnetMask = "/24"
+				serverIP   = "192.100.2.10"
+				serverMAC  = "02:03:04:05:06:10"
+				client1IP  = "192.100.2.20"
+				client1MAC = "02:03:04:05:06:20"
+				client2IP  = "192.100.2.30"
+				client2MAC = "02:03:04:05:06:30"
+				client3IP  = "192.100.2.40"
+				client3MAC = "02:03:04:05:06:40"
+				echoIP     = "192.100.2.1"
+			)
+			cudnName := uniqueMetaName("sec-localnet-ipamless")
+
+			By("creating the IPAM-disabled localnet CUDN")
+			createLocalnetCUDN(ctx, cudnName, vlan, "")
+
+			staticPod := func(name, namespace, node, ipStr, mac string, server bool) podConfiguration {
+				cfg := podConfiguration{
+					name:      name,
+					namespace: namespace,
+					attachments: []nadapi.NetworkSelectionElement{{
+						Name:       cudnName,
+						IPRequest:  []string{ipStr + subnetMask},
+						MacRequest: mac,
+					}},
+					nodeSelector: map[string]string{"kubernetes.io/hostname": node},
+				}
+				if server {
+					cfg.containerCmd = httpServerContainerCmd(testPort)
+				}
+				return cfg
+			}
+
+			By("creating the server and client pods with static IP and MAC")
+			server := staticPod("static-server", nsA, nodeA, serverIP, serverMAC, true)
+			client1 := staticPod("static-client-samenode", nsA, nodeA, client1IP, client1MAC, false) // same ns, same node
+			client2 := staticPod("static-client-diffnode", nsA, nodeB, client2IP, client2MAC, false) // same ns, diff node
+			client3 := staticPod("static-client-diffns", nsB, nodeB, client3IP, client3MAC, false)   // diff ns, diff node
+			clients := []podConfiguration{client1, client2, client3}
+			startPods(append([]podConfiguration{server}, clients...)...)
+
+			By("asserting the pods were assigned exactly the requested static IP")
+			for _, tc := range []struct {
+				cfg    podConfiguration
+				wantIP string
+			}{{server, serverIP}, {client1, client1IP}, {client2, client2IP}, {client3, client3IP}} {
+				ips, err := podIPsForAttachment(f.ClientSet, tc.cfg.namespace, tc.cfg.name, cudnName)
+				Expect(err).NotTo(HaveOccurred(), "failed to list IPs for %s", tc.cfg.name)
+				Expect(ips).To(ConsistOf(tc.wantIP), "pod %s/%s did not get its requested static IP", tc.cfg.namespace, tc.cfg.name)
+			}
+
+			By("asserting pods communicate within and across namespaces and nodes")
+			for _, client := range clients {
+				c := client
+				Eventually(func() error {
+					return reachServerPodFromClient(f.ClientSet, server, c, serverIP, testPort)
+				}).WithTimeout(2*time.Minute).WithPolling(6*time.Second).Should(Succeed(),
+					"%s/%s could not reach the server", c.namespace, c.name)
+			}
+
+			By("starting an external echo server on the localnet subnet")
+			Expect(createLocalnetVLANEchoServer(providerCtx, underlayNetworkName, uniqueMetaName("echo-ipamless"), vlan, []string{echoIP + subnetMask}, egressPort)).To(Succeed())
+
+			By("asserting egress to the external server on the localnet subnet")
+			for _, client := range clients {
+				c := client
+				iface := resolveIface(c, cudnName)
+				Eventually(func() error {
+					return connectToServer(c, echoIP, egressPort, "--interface", iface)
+				}).WithTimeout(2*time.Minute).WithPolling(6*time.Second).Should(Succeed(),
+					"%s/%s could not reach the external server", c.namespace, c.name)
+			}
+		})
+
+		// MultiNetworkPolicy ipBlock rules on a secondary localnet CUDN gate
+		// pod-to-pod traffic by the peer's localnet IP. A /29 subnet keeps the whole
+		// range inside a single policy. We confirm full connectivity, apply an ingress
+		// ipBlock /30 (only lower addresses reachable), confirm the split, remove it,
+		// then apply an egress ipBlock /30 and confirm the mirrored split. This
+		// exercises MultiNetworkPolicy on a CUDN localnet across namespaces, which the
+		// NAD-based policy specs in multihoming.go do not cover.
+		It("gates pod-to-pod traffic by ipBlock on a MultiNetworkPolicy", func(ctx SpecContext) {
+			const (
+				testPort     = 8080
+				vlan         = 60
+				subnet       = "192.168.100.0/29"
+				allowedBlock = "192.168.100.0/30" // lower half of the /29
+			)
+			cudnName := uniqueMetaName("sec-localnet-ipblock")
+
+			By("creating the secondary localnet CUDN with a /29 subnet")
+			createLocalnetCUDN(ctx, cudnName, vlan, subnet)
+
+			By("creating three http server pods in each namespace")
+			placements := []struct{ ns, node string }{
+				{nsA, nodeA}, {nsA, nodeB}, {nsA, nodeA},
+				{nsB, nodeB}, {nsB, nodeA}, {nsB, nodeB},
+			}
+			var pods []podConfiguration
+			for i, p := range placements {
+				pods = append(pods, podConfiguration{
+					name:         fmt.Sprintf("hello-%d", i),
+					namespace:    p.ns,
+					attachments:  []nadapi.NetworkSelectionElement{{Name: cudnName}},
+					containerCmd: httpServerContainerCmd(testPort),
+					nodeSelector: map[string]string{"kubernetes.io/hostname": p.node},
+				})
+			}
+			startPods(pods...)
+
+			By("collecting each pod's localnet IP and partitioning by the allowed ipBlock")
+			podIPs := make([]string, len(pods))
+			var lowIdx, highIdx []int
+			for i, cfg := range pods {
+				ips, err := podIPsForAttachment(f.ClientSet, cfg.namespace, cfg.name, cudnName)
+				Expect(err).NotTo(HaveOccurred(), "failed to list IPs for %s/%s", cfg.namespace, cfg.name)
+				Expect(ips).To(HaveLen(1), "expected a single localnet IP for %s/%s", cfg.namespace, cfg.name)
+				podIPs[i] = ips[0]
+				// inRange returns nil when the IP is inside the allowed /30 (low half).
+				if inRange(allowedBlock, podIPs[i]) == nil {
+					lowIdx = append(lowIdx, i)
+				} else {
+					highIdx = append(highIdx, i)
+				}
+			}
+			Expect(lowIdx).NotTo(BeEmpty(), "expected at least one pod in the allowed ipBlock, got IPs %v", podIPs)
+			Expect(highIdx).NotTo(BeEmpty(), "expected at least one pod outside the allowed ipBlock, got IPs %v", podIPs)
+
+			reach := func(src, dst int) {
+				By(fmt.Sprintf("asserting %s/%s can reach %s (%s)", pods[src].namespace, pods[src].name, podIPs[dst], pods[dst].name))
+				Eventually(func() error {
+					return reachServerPodFromClient(f.ClientSet, pods[dst], pods[src], podIPs[dst], testPort)
+				}).WithTimeout(2 * time.Minute).WithPolling(6 * time.Second).Should(Succeed())
+			}
+			blocked := func(src, dst int) {
+				By(fmt.Sprintf("asserting %s/%s CANNOT reach %s (%s)", pods[src].namespace, pods[src].name, podIPs[dst], pods[dst].name))
+				Consistently(func() error {
+					return connectToServer(pods[src], podIPs[dst], testPort)
+				}).WithTimeout(30 * time.Second).WithPolling(6 * time.Second).
+					Should(MatchError(ContainSubstring("exit code 28")))
+			}
+
+			By("verifying full connectivity before any policy is created")
+			reach(lowIdx[0], highIdx[0])
+			reach(highIdx[0], lowIdx[0])
+
+			By("creating an ingress ipBlock policy in both namespaces so a server admits only low-IP clients")
+			const ingressPolicyName = "allow-ports-ip-block" // name set by the helper
+			for _, ns := range []string{nsA, nsB} {
+				Expect(createMultiNetworkPolicy(mnpClient, ns, multiNetIngressLimitingIPBlockPolicy(
+					cudnName,
+					metav1.LabelSelector{},
+					mnpapi.IPBlock{CIDR: allowedBlock},
+				))).To(Succeed())
+			}
+
+			// Ingress ipBlock gates by the SOURCE (client) IP: a low-IP client is
+			// admitted, a high-IP client is dropped.
+			By("asserting a low-IP client is admitted but a high-IP client is dropped")
+			reach(lowIdx[0], highIdx[0])
+			blocked(highIdx[0], lowIdx[0])
+
+			By("deleting the ingress policy in both namespaces and confirming full connectivity returns")
+			for _, ns := range []string{nsA, nsB} {
+				Expect(mnpClient.MultiNetworkPolicies(ns).Delete(context.Background(), ingressPolicyName, metav1.DeleteOptions{})).To(Succeed())
+			}
+			reach(lowIdx[0], highIdx[0])
+			reach(highIdx[0], lowIdx[0])
+
+			By("creating an egress ipBlock policy in both namespaces so pods can reach only low-IP peers")
+			const egressPolicyName = "egress-ipblock"
+			for _, ns := range []string{nsA, nsB} {
+				Expect(createMultiNetworkPolicy(mnpClient, ns, multiNetEgressLimitingIPBlockPolicy(
+					egressPolicyName,
+					cudnName,
+					metav1.LabelSelector{},
+					mnpapi.IPBlock{CIDR: allowedBlock},
+				))).To(Succeed())
+			}
+
+			// Egress ipBlock gates by the DESTINATION IP: a low-IP peer is reachable,
+			// a high-IP peer is not.
+			By("asserting pods can reach a low-IP peer but not a high-IP peer")
+			reach(highIdx[0], lowIdx[0])
+			blocked(lowIdx[0], highIdx[0])
+		})
+
+		// MultiNetworkPolicy pod/namespace selectors on a secondary localnet CUDN gate
+		// pod-to-pod traffic by Kubernetes labels. A default-deny-ingress drops
+		// everything; an allow rule keyed on namespaceSelector(team=operation)+
+		// podSelector(team=team1) admits only the matching cross-namespace peer;
+		// labeling a1 too extends the allow to the in-namespace peer; a
+		// default-deny-egress plus an allow-egress to the labeled namespace then shows
+		// egress is gated by the same selectors.
+		It("gates pod-to-pod traffic by pod and namespace selectors on a MultiNetworkPolicy", func(ctx SpecContext) {
+			const (
+				testPort = 8080
+				vlan     = 70
+				subnet   = "192.168.100.0/24"
+
+				teamLabelKey  = "team"
+				teamValue     = "team1"
+				nsTeamValue   = "operation"
+				defaultDenyIn = "default-deny-ingress"
+				allowInPodNs  = "allow-ingress-pod-ns"
+				defaultDenyEg = "default-deny-egress"
+				allowEgPodNs  = "allow-egress-pod-ns"
+			)
+			cudnName := uniqueMetaName("sec-localnet-selector")
+
+			By("creating the secondary localnet CUDN")
+			createLocalnetCUDN(ctx, cudnName, vlan, subnet)
+
+			mkPod := func(name, ns, node string, team1 bool) podConfiguration {
+				cfg := podConfiguration{
+					name:         name,
+					namespace:    ns,
+					attachments:  []nadapi.NetworkSelectionElement{{Name: cudnName}},
+					containerCmd: httpServerContainerCmd(testPort),
+					nodeSelector: map[string]string{"kubernetes.io/hostname": node},
+				}
+				if team1 {
+					cfg.labels = map[string]string{teamLabelKey: teamValue}
+				}
+				return cfg
+			}
+
+			By("creating the server and client pods")
+			a1Target := mkPod("a1-target", nsA, nodeA, true)    // team1, ingress target
+			a1Client := mkPod("a1-client", nsA, nodeA, true)    // team1, same-ns client
+			a1NoLabel := mkPod("a1-nolabel", nsA, nodeB, false) // unlabeled negative client
+			a2Client := mkPod("a2-client", nsB, nodeB, true)    // team1, cross-ns client
+			startPods(a1Target, a1Client, a1NoLabel, a2Client)
+
+			ips, err := podIPsForAttachment(f.ClientSet, a1Target.namespace, a1Target.name, cudnName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ips).To(HaveLen(1))
+			a1TargetIP := ips[0]
+			ips, err = podIPsForAttachment(f.ClientSet, a2Client.namespace, a2Client.name, cudnName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ips).To(HaveLen(1))
+			a2TargetIP := ips[0]
+
+			labelNamespace := func(ns string) {
+				_, err := e2ekubectl.RunKubectl("", "label", "namespace", ns, teamLabelKey+"="+nsTeamValue, "--overwrite")
+				Expect(err).NotTo(HaveOccurred(), "failed to label namespace %s", ns)
+			}
+			reach := func(src podConfiguration, dstIP, dstName string) {
+				By(fmt.Sprintf("asserting %s/%s can reach %s (%s)", src.namespace, src.name, dstIP, dstName))
+				Eventually(func() error {
+					return connectToServer(src, dstIP, testPort)
+				}).WithTimeout(2 * time.Minute).WithPolling(6 * time.Second).Should(Succeed())
+			}
+			blocked := func(src podConfiguration, dstIP, dstName string) {
+				By(fmt.Sprintf("asserting %s/%s CANNOT reach %s (%s)", src.namespace, src.name, dstIP, dstName))
+				Consistently(func() error {
+					return connectToServer(src, dstIP, testPort)
+				}).WithTimeout(30 * time.Second).WithPolling(6 * time.Second).
+					Should(MatchError(ContainSubstring("exit code 28")))
+			}
+
+			By("verifying the labeled cross-namespace client can reach the target before any policy")
+			reach(a2Client, a1TargetIP, a1Target.name)
+
+			By("creating a default-deny-ingress policy in namespace a1")
+			Expect(createMultiNetworkPolicy(mnpClient, nsA, multiNetPolicy(
+				defaultDenyIn, cudnName, metav1.LabelSelector{},
+				[]mnpapi.MultiPolicyType{mnpapi.PolicyTypeIngress}, nil, nil,
+			))).To(Succeed())
+
+			By("asserting all ingress to the a1 target is dropped (same namespace and cross namespace)")
+			blocked(a1Client, a1TargetIP, a1Target.name)
+			blocked(a2Client, a1TargetIP, a1Target.name)
+
+			By("labeling namespace a2 and creating an allow-ingress policy keyed on namespace and pod selectors")
+			labelNamespace(nsB)
+			Expect(createMultiNetworkPolicy(mnpClient, nsA, multiNetPolicy(
+				allowInPodNs, cudnName,
+				metav1.LabelSelector{MatchLabels: map[string]string{teamLabelKey: teamValue}},
+				[]mnpapi.MultiPolicyType{mnpapi.PolicyTypeIngress},
+				[]mnpapi.MultiNetworkPolicyIngressRule{{
+					From: []mnpapi.MultiNetworkPolicyPeer{{
+						NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{teamLabelKey: nsTeamValue}},
+						PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{teamLabelKey: teamValue}},
+					}},
+				}},
+				nil,
+			))).To(Succeed())
+
+			By("asserting ingress from the labeled a2 pod is allowed but the same-namespace a1 pod is still denied")
+			reach(a2Client, a1TargetIP, a1Target.name)
+			blocked(a1Client, a1TargetIP, a1Target.name)
+
+			By("labeling namespace a1 too, so the same-namespace labeled a1 pod now matches the allow rule")
+			labelNamespace(nsA)
+			reach(a1Client, a1TargetIP, a1Target.name)
+
+			By("creating a default-deny-egress plus an allow-egress to the labeled namespaces")
+			Expect(createMultiNetworkPolicy(mnpClient, nsA, multiNetPolicy(
+				defaultDenyEg, cudnName, metav1.LabelSelector{},
+				[]mnpapi.MultiPolicyType{mnpapi.PolicyTypeEgress}, nil, nil,
+			))).To(Succeed())
+			Expect(createMultiNetworkPolicy(mnpClient, nsA, multiNetPolicy(
+				allowEgPodNs, cudnName,
+				metav1.LabelSelector{MatchLabels: map[string]string{teamLabelKey: teamValue}},
+				[]mnpapi.MultiPolicyType{mnpapi.PolicyTypeEgress},
+				nil,
+				[]mnpapi.MultiNetworkPolicyEgressRule{{
+					To: []mnpapi.MultiNetworkPolicyPeer{{
+						NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{teamLabelKey: nsTeamValue}},
+					}},
+				}},
+			))).To(Succeed())
+
+			By("asserting egress from a labeled a1 pod to a2 is allowed but egress from an unlabeled a1 pod is denied")
+			reach(a1Target, a2TargetIP, a2Client.name)
+			blocked(a1NoLabel, a2TargetIP, a2Client.name)
 		})
 	})
 })
