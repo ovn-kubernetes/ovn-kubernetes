@@ -131,13 +131,15 @@ func (c *MACBindingController) deleteStaticMacBindingsForFollower(follower strin
 // the lack of externalIDs column in the StaticMACBinding table.
 func (c *MACBindingController) reapStaticMacBindings(port string, owned map[string]string) error {
 	start := time.Now()
-	// fetch all static MAC bindings on the port via the logical_port secondary
-	// index, then keep only those the controller neither owns nor left to the
-	// gateway.
 	smbs := []*nbdb.StaticMACBinding{}
 	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
 	defer cancel()
-	if err := c.nbClient.Where(&nbdb.StaticMACBinding{LogicalPort: port}).List(ctx, &smbs); err != nil {
+	// Must stay a predicate scan: with a logical_port client index, Where()
+	// falls back to it and matches unrelated bindings when the
+	// (logical_port, ip) key is absent.
+	if err := c.nbClient.WhereCache(func(smb *nbdb.StaticMACBinding) bool {
+		return smb.LogicalPort == port
+	}).List(ctx, &smbs); err != nil {
 		return fmt.Errorf("failed to list static MAC bindings on port %s: %w", port, err)
 	}
 	stale := smbs[:0]

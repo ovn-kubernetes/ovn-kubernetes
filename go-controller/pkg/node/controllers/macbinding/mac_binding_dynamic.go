@@ -107,11 +107,14 @@ func (c *MACBindingController) syncDynamicMacBindingsToFollower(follower string)
 // there.
 func (c *MACBindingController) syncDynamicMacBindingsFromSourceToFollower(source, follower string) error {
 	start := time.Now()
-	// find all mac bindings for the source port
-	mb := &sbdb.MACBinding{LogicalPort: source}
 	mbs := []*sbdb.MACBinding{}
 	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
-	err := c.sbClient.Where(mb).List(ctx, &mbs)
+	// Must stay a predicate scan: with a logical_port client index, Where()
+	// falls back to it and matches unrelated bindings when the
+	// (logical_port, ip) key is absent.
+	err := c.sbClient.WhereCache(func(mb *sbdb.MACBinding) bool {
+		return mb.LogicalPort == source
+	}).List(ctx, &mbs)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("failed to list MAC_Bindings for port %q: %w", source, err)

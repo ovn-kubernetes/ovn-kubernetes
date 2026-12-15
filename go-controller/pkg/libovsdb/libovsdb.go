@@ -117,13 +117,6 @@ func NewSBClientWithEndpoint(endpoint string, promRegistry prometheus.Registerer
 	enableMetricsOption := client.WithMetricsRegistryNamespaceSubsystem(promRegistry,
 		"ovnkube", "master_libovsdb")
 
-	if config.Gateway.DisableUDNARPNDPFlood {
-		// used by the MAC binding controller
-		dbModel.SetIndexes(map[string][]model.ClientIndex{
-			sbdb.MACBindingTable: {{Columns: []model.ColumnKey{{Column: "logical_port"}}}},
-		})
-	}
-
 	c, err := newClient(endpoint, dbModel, enableMetricsOption)
 	if err != nil {
 		return nil, err
@@ -194,10 +187,6 @@ func NewNBClientWithEndpoint(endpoint string, promRegistry prometheus.Registerer
 		nbdb.LogicalSwitchTable: {{Columns: []model.ColumnKey{{Column: "name"}}}},
 		nbdb.LogicalRouterTable: {{Columns: []model.ColumnKey{{Column: "name"}}}},
 		nbdb.QoSTable:           {{Columns: []model.ColumnKey{{Column: "external_ids", Key: types.PrimaryIDKey}}}},
-	}
-	if config.Gateway.DisableUDNARPNDPFlood {
-		// used by the MAC binding controller
-		indexes[nbdb.StaticMACBindingTable] = []model.ClientIndex{{Columns: []model.ColumnKey{{Column: "logical_port"}}}}
 	}
 	dbModel.SetIndexes(indexes)
 
