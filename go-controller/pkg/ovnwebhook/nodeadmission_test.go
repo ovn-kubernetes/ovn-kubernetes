@@ -16,6 +16,8 @@ import (
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	listers "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	hotypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/hybrid-overlay/pkg/types"
@@ -49,7 +51,7 @@ func TestNewNodeAdmissionWebhook(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := NewNodeAdmissionWebhook(tt.enableHybridOverlay); !got.annotationKeys.HasAll(tt.expectedKeys...) {
+			if got := NewNodeAdmissionWebhook(listers.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})), tt.enableHybridOverlay); !got.annotationKeys.HasAll(tt.expectedKeys...) {
 				t.Errorf("NewNodeAdmissionWebhook() = %v, want %v", got.annotationKeys, tt.expectedKeys)
 			}
 		})
@@ -62,7 +64,7 @@ var additionalNamePrefix = "system:foobar"
 var additionalUserName = fmt.Sprintf("%s:%s", additionalNamePrefix, nodeName)
 
 func TestNodeAdmission_ValidateUpdate(t *testing.T) {
-	adm := NewNodeAdmissionWebhook(false)
+	adm := NewNodeAdmissionWebhook(listers.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})), false)
 	tests := []struct {
 		name        string
 		ctx         context.Context
@@ -431,7 +433,7 @@ func TestNodeAdmission_ValidateUpdate(t *testing.T) {
 
 func TestNodeAdmission_ValidateRemoteZoneMigrated(t *testing.T) {
 	const annotation = "k8s.ovn.org/remote-zone-migrated"
-	adm := NewNodeAdmissionWebhook(false)
+	adm := NewNodeAdmissionWebhook(listers.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})), false)
 	ctx := admission.NewContextWithRequest(t.Context(), admission.Request{
 		AdmissionRequest: v1.AdmissionRequest{
 			Operation:   v1.Update,
@@ -485,7 +487,7 @@ func TestNodeAdmission_ValidateRemoteZoneMigrated(t *testing.T) {
 }
 
 func TestNodeAdmission_ValidateUpdateHybridOverlay(t *testing.T) {
-	adm := NewNodeAdmissionWebhook(true)
+	adm := NewNodeAdmissionWebhook(listers.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})), true)
 	tests := []struct {
 		name        string
 		ctx         context.Context
@@ -545,7 +547,7 @@ func TestNodeAdmission_ValidateUpdateHybridOverlay(t *testing.T) {
 
 func TestNodeAdmission_ControllerAllocationsAreNotNodeWritable(t *testing.T) {
 	const clusterManagerUser = "system:serviceaccount:ovn-kubernetes:ovnkube-cluster-manager"
-	adm := NewNodeAdmissionWebhook(false, clusterManagerUser, userName)
+	adm := NewNodeAdmissionWebhook(listers.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})), false, clusterManagerUser, userName)
 	users := []struct {
 		name         string
 		username     string
@@ -610,7 +612,7 @@ func TestNodeAdmission_ControllerAllocationsAreNotNodeWritable(t *testing.T) {
 }
 
 func TestNodeAdmission_UnchangedAllocations(t *testing.T) {
-	adm := NewNodeAdmissionWebhook(false)
+	adm := NewNodeAdmissionWebhook(listers.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})), false)
 	for _, username := range []string{"system:node:" + nodeName, "alice", userName} {
 		t.Run(username, func(t *testing.T) {
 			oldNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
@@ -640,7 +642,7 @@ func TestNodeAdmission_UnchangedAllocations(t *testing.T) {
 
 func TestNodeAdmission_ValidateCreate(t *testing.T) {
 	const trustedUser = "system:serviceaccount:ovn-kubernetes:ovnkube-cluster-manager"
-	adm := NewNodeAdmissionWebhook(false, trustedUser, userName)
+	adm := NewNodeAdmissionWebhook(listers.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})), false, trustedUser, userName)
 	for _, key := range []string{util.OvnNodeID, types.UDNLayer2NodeGRLRPTunnelIDAnnotation, util.OVNNodeHostCIDRs} {
 		for _, tc := range []struct {
 			username   string
@@ -701,7 +703,7 @@ func TestNodeAdmission_ValidateCreate(t *testing.T) {
 }
 
 func TestNodeAdmissionRejectsUnrelatedNodeCredentialWrites(t *testing.T) {
-	adm := NewNodeAdmissionWebhook(false)
+	adm := NewNodeAdmissionWebhook(listers.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})), false)
 	changes := map[string]func(*corev1.Node){
 		"labels": func(node *corev1.Node) { node.Labels = map[string]string{"example.com/label": "value"} },
 		"status": func(node *corev1.Node) {
@@ -724,6 +726,50 @@ func TestNodeAdmissionRejectsUnrelatedNodeCredentialWrites(t *testing.T) {
 			})
 			if _, err := adm.ValidateUpdate(ctx, oldNode, newNode); err == nil {
 				t.Fatalf("node credentials were allowed to modify %s without changing OVN annotations", name)
+			}
+		})
+	}
+}
+
+func TestNodeAdmissionChassisIDUniqueness(t *testing.T) {
+	const trustedUser = "system:serviceaccount:ovn-kubernetes:ovnkube-cluster-manager"
+	for _, tt := range []struct {
+		name         string
+		chassisID    string
+		otherNode    string
+		mainResource bool
+		wantError    bool
+	}{
+		{name: "unique", chassisID: "new-chassis", otherNode: "other"},
+		{name: "duplicate", chassisID: "claimed-chassis", otherNode: "other", wantError: true},
+		{name: "trusted user update on nodes", chassisID: "claimed-chassis", otherNode: "other", mainResource: true},
+		{name: "same node in cache", chassisID: "claimed-chassis", otherNode: nodeName},
+		{name: "empty", otherNode: "other", wantError: true},
+		{name: "whitespace", chassisID: " ", otherNode: "other", wantError: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			err := indexer.Add(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: tt.otherNode, Annotations: map[string]string{util.OvnNodeChassisID: "claimed-chassis"}}})
+			if err != nil {
+				t.Fatalf("add Node %q to the admission cache: %v", tt.otherNode, err)
+			}
+			adm := NewNodeAdmissionWebhook(listers.NewNodeLister(indexer), false, trustedUser)
+			oldNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
+			newNode := oldNode.DeepCopy()
+			newNode.Annotations = map[string]string{util.OvnNodeChassisID: tt.chassisID}
+			req := v1.AdmissionRequest{
+				Operation:   v1.Update,
+				SubResource: "status",
+				UserInfo:    authenticationv1.UserInfo{Username: userName},
+			}
+			if tt.mainResource {
+				req.SubResource = ""
+				req.UserInfo.Username = trustedUser
+			}
+			ctx := admission.NewContextWithRequest(t.Context(), admission.Request{AdmissionRequest: req})
+			_, err = adm.ValidateUpdate(ctx, oldNode, newNode)
+			if (err != nil) != tt.wantError {
+				t.Fatalf("ValidateUpdate error = %v, wantError %t", err, tt.wantError)
 			}
 		})
 	}

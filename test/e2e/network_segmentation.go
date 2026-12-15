@@ -2608,7 +2608,9 @@ spec:
 					events, err := cs.CoreV1().Events(udnPod.Namespace).List(context.Background(), metav1.ListOptions{})
 					g.Expect(err).NotTo(HaveOccurred(), "failed to list events")
 					g.Expect(events.Items).To(ContainElement(And(
-						HaveField("Reason", "ErrorUpdatingResource"),
+						HaveField("InvolvedObject.UID", udnPod.UID),
+						HaveField("Type", v1.EventTypeWarning),
+						HaveField("Reason", "ErrorReconcilingPod"),
 						HaveField("Message", ContainSubstring(invalid.errSubstr)),
 					)), "should have found an event for %s", invalid.desc)
 				}, 30*time.Second, time.Second).Should(Succeed())

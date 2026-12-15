@@ -221,7 +221,7 @@ func (m *modelClient) CreateOrUpdateOps(ops []ovsdb.Operation, opModels ...opera
 	return ops, err
 }
 
-func (m *modelClient) createOrUpdateOps(ops []ovsdb.Operation, opModels ...operationModel) (interface{}, []ovsdb.Operation, error) {
+func (m *modelClient) createOrUpdateOps(ops []ovsdb.Operation, opModels ...operationModel) ([]interface{}, []ovsdb.Operation, error) {
 	hasGuardOp := len(ops) > 0 && isGuardOp(&ops[0])
 	guardOp := []ovsdb.Operation{}
 	doWhenFound := func(model interface{}, opModel *operationModel) (o []ovsdb.Operation, err error) {
@@ -298,7 +298,7 @@ func (m *modelClient) DeleteOps(ops []ovsdb.Operation, opModels ...operationMode
 
 type opModelToOpMapper func(model interface{}, opModel *operationModel) (o []ovsdb.Operation, err error)
 
-func (m *modelClient) buildOps(ops []ovsdb.Operation, doWhenFound opModelToOpMapper, doWhenNotFound opModelToOpMapper, opModels ...operationModel) (interface{}, []ovsdb.Operation, error) {
+func (m *modelClient) buildOps(ops []ovsdb.Operation, doWhenFound opModelToOpMapper, doWhenNotFound opModelToOpMapper, opModels ...operationModel) ([]interface{}, []ovsdb.Operation, error) {
 	if ops == nil {
 		ops = []ovsdb.Operation{}
 	}

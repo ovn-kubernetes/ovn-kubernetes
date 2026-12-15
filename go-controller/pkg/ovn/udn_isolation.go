@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	utilnet "k8s.io/utils/net"
@@ -202,8 +203,8 @@ func getPortsMatches(podAnnotations map[string]string, lspName string) (string, 
 
 // setUDNPodOpenPorts should be called after the pod's lsp is created to add ACLs that allow ingress on required ports.
 // When lspName="", ACLs are removed. If annotation can't be parsed correctly, ACLs will be deleted.
-func (oc *DefaultNetworkController) setUDNPodOpenPorts(podNamespacedName string, podAnnotations map[string]string, lspName string) error {
-	ops, parseErr, err := oc.setUDNPodOpenPortsOps(podNamespacedName, podAnnotations, lspName, nil)
+func (oc *DefaultNetworkController) setUDNPodOpenPorts(pod *corev1.Pod, lspName string) error {
+	ops, parseErr, err := oc.setUDNPodOpenPortsOps(pod.Namespace+"/"+pod.Name, pod.Annotations, lspName, nil)
 	if err != nil {
 		return errors.Join(parseErr, err)
 	}
@@ -211,7 +212,20 @@ func (oc *DefaultNetworkController) setUDNPodOpenPorts(podNamespacedName string,
 	if err != nil {
 		return utilerrors.Join(parseErr, fmt.Errorf("failed to transact open ports UDN ACLs: %v", err))
 	}
-	return parseErr
+	if lspName != "" {
+		annotation := pod.Annotations[util.UDNOpenPortsAnnotationName]
+		// Invalid input commits ACL removal. Remember it too, so unrelated
+		// updates do not repeat that work and corrected input restores the ACLs.
+		if err := oc.logicalPortCache.updateUDNOpenPorts(pod, annotation); err != nil {
+			return errors.Join(parseErr, err)
+		}
+	}
+	if parseErr != nil {
+		// ACL removal succeeded. Invalid input needs correction, not a
+		// setup retry that would block the rest of pod reconciliation.
+		oc.recordPodErrorEvent(pod, parseErr)
+	}
+	return nil
 }
 
 // setUDNPodOpenPortsOps returns the operations to add or remove ACLs that allow ingress on required ports.

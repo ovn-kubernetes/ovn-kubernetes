@@ -90,6 +90,19 @@ for any errors with the OVN database and northd setup.
 
 ## Runtime issues
 
+### Stale local chassis ownership after a Node rename
+
+In Interconnect mode, a host can rejoin under a new Kubernetes Node name while
+keeping its OVS system ID and local Southbound database (SBDB). If the local
+chassis row still records the old Node name, the controller updates the owner
+after verifying the local OVS system ID and confirming through the Kubernetes
+API that the old Node no longer exists.
+
+If the controller reports that the chassis belongs to another Node, check
+whether the old Node is still registered and whether the affected host kept
+the same OVS system ID and local SBDB. If the Kubernetes API cannot confirm
+that the old Node is gone, the controller leaves the recorded owner in place.
+
 ### Check the watcher's log file.
 
 On the master, check whether ovnkube is running by:
@@ -111,6 +124,26 @@ mac address for that pod.  This information is logged in the OVN CNI log
 file on each node if you have specified a log file via
 "/etc/openvswitch/ovn_k8s.conf". You can read how to provide a logfile
 by reading 'man ovn_k8s.conf.5'.
+
+### Check ovnkube-node Pod readiness.
+
+The single-node-zone chart uses the `ovnkube-node` readiness probe.
+The probe reads `/etc/cni/net.d/10-ovn-kubernetes.conf` and runs the OVN
+CNI plugin's `STATUS` command with a five-second timeout. The file can
+survive a container restart, so the probe also requires a response over the
+local CNI socket. A missing or unreadable file, a plugin or connection error,
+or a timeout keeps the Pod unready. This checks local CNI availability. Other
+OVN-Kubernetes roles can still be initializing.
+
+The same check runs on DPU hosts. A `DPU is not ready` response (CNI error
+code 50) also passes: it confirms the CNI server is running, allowing the host
+cluster to finish deploying before the DPU starts renewing its lease. The
+CNI STATUS response to the container runtime is unchanged.
+
+Use `kubectl describe pod` to check the readiness events. If the config is
+readable but `STATUS` fails, check the node container logs for CNI server
+startup errors and check the socket at
+`/var/run/ovn-kubernetes/cni/ovn-cni-server.sock`.
 
 ### Check the kubelet's log file.
 

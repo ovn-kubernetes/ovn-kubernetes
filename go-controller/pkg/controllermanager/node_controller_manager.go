@@ -398,7 +398,10 @@ func (ncm *NodeControllerManager) initDefaultNodeNetworkController(ctx context.C
 			config.OvnKubeNode.MgmtPortNetdev, ncm.deviceAllocator.ResourceName())
 	}
 
-	defaultNodeNetworkController, err := node.NewDefaultNodeNetworkController(ncm.newCommonNetworkControllerInfo(ncm.watchFactory), ncm.networkManager.Interface(), ncm.ovsClient)
+	// Keep the constructor's nftables setup independent of startup cancellation.
+	nftSetupCtx := context.Background()
+	defaultNodeNetworkController, err := node.NewDefaultNodeNetworkController(
+		nftSetupCtx, ncm.newCommonNetworkControllerInfo(ncm.watchFactory), ncm.networkManager.Interface(), ncm.ovsClient)
 	if err != nil {
 		return err
 	}
@@ -423,7 +426,8 @@ func (ncm *NodeControllerManager) Start(ctx context.Context, isOVNKubeController
 	defer func() {
 		if err != nil {
 			klog.Errorf("Stopping node network controller manager, err=%v", err)
-			ncm.Stop(isOVNKubeControllerSyncd)
+			stopCtx := context.Background()
+			ncm.Stop(stopCtx, isOVNKubeControllerSyncd)
 		}
 	}()
 
@@ -528,7 +532,8 @@ func (ncm *NodeControllerManager) Start(ctx context.Context, isOVNKubeController
 			return fmt.Errorf("failed to create EVPN controller: %w", err)
 		}
 
-		if err := ncm.evpnController.Start(); err != nil {
+		evpnStartupCtx := context.Background()
+		if err := ncm.evpnController.Start(evpnStartupCtx); err != nil {
 			return fmt.Errorf("failed to start EVPN controller: %w", err)
 		}
 
@@ -562,7 +567,7 @@ waitForControllerSyncLoop:
 			}
 			klog.Infof("Removing flows to drop GARP")
 			ncm.defaultNodeNetworkController.Gateway.SetDefaultBridgeGARPDropFlows(false)
-			if err := ncm.defaultNodeNetworkController.Gateway.Reconcile(); err != nil {
+			if err := ncm.defaultNodeNetworkController.Gateway.Reconcile(ctx); err != nil {
 				return fmt.Errorf("failed to reconcile gateway after removing GARP drop flows for ext bridge: %v", err)
 			}
 			break waitForControllerSyncLoop
@@ -580,7 +585,7 @@ waitForControllerSyncLoop:
 }
 
 // Stop gracefully stops all managed controllers
-func (ncm *NodeControllerManager) Stop(isOVNKubeControllerSyncd *atomic.Bool) {
+func (ncm *NodeControllerManager) Stop(ctx context.Context, isOVNKubeControllerSyncd *atomic.Bool) {
 	if ncm.dpuController != nil {
 		ncm.dpuController.Stop()
 		ncm.dpuController = nil
@@ -613,13 +618,13 @@ func (ncm *NodeControllerManager) Stop(isOVNKubeControllerSyncd *atomic.Bool) {
 			}
 
 			if len(assignedIPs) > 0 {
-				if err := ncm.addEgressIPARPBlockRules(assignedIPs); err != nil {
+				if err := ncm.addEgressIPARPBlockRules(ctx, assignedIPs); err != nil {
 					klog.Errorf("Failed to add egress IP ARP block rules during shutdown: %v", err)
 				}
 			}
 
 			ncm.defaultNodeNetworkController.Gateway.SetDefaultBridgeGARPDropFlows(true)
-			if err := ncm.defaultNodeNetworkController.Gateway.Reconcile(); err != nil {
+			if err := ncm.defaultNodeNetworkController.Gateway.Reconcile(ctx); err != nil {
 				klog.Errorf("Failed to reconcile gateway after attempting to add flows to the external bridge to drop GARPs: %v", err)
 			}
 		}
@@ -720,11 +725,11 @@ func (ncm *NodeControllerManager) getAssignedEgressIPs() ([]string, error) {
 
 // addEgressIPARPBlockRules adds nftables rules to block ARP/NDP requests for egress IPs
 // during graceful shutdown. This prevents duplicate MAC responses during migration.
-func (ncm *NodeControllerManager) addEgressIPARPBlockRules(egressIPs []string) error {
+func (ncm *NodeControllerManager) addEgressIPARPBlockRules(ctx context.Context, egressIPs []string) error {
 	klog.Infof("Adding nftables ARP/NDP block rules for %d egress IPs during shutdown", len(egressIPs))
 
 	uplinkName := ncm.defaultNodeNetworkController.Gateway.GetUplinkName()
-	if err := node.SetupEgressIPARPBlockNFT(egressIPs, uplinkName); err != nil {
+	if err := node.SetupEgressIPARPBlockNFT(ctx, egressIPs, uplinkName); err != nil {
 		return fmt.Errorf("failed to setup egress IP ARP block nftables %s: %w", nodenft.OVNKubernetesEgressIPNFTablesName, err)
 	}
 

@@ -219,17 +219,27 @@ func (r *SampleReader) parseMsg(msgs []syscall.NetlinkMessage, printlnFunc func(
 			}
 			if attr.Type == PSAMPLE_ATTR_DATA {
 				packet := gopacket.NewPacket(attr.Value, layers.LayerTypeEthernet, gopacket.Lazy)
-				networkLayer := packet.NetworkLayer().NetworkFlow()
-				if r.printFullPacket {
-					packetStr = packet.String()
-				} else {
-					packetStr = fmt.Sprintf("src=%s, dst=%v\n",
-						networkLayer.Src().String(), networkLayer.Dst().String())
+				// Frames decoded without an IPv4/IPv6 layer (ARP, LLDP, a
+				// frame cut short in its Ethernet header) have no network
+				// layer: they carry no addresses and never match an IP filter.
+				var srcIP, dstIP string
+				hasIP := packet.NetworkLayer() != nil
+				if hasIP {
+					networkFlow := packet.NetworkLayer().NetworkFlow()
+					srcIP, dstIP = networkFlow.Src().String(), networkFlow.Dst().String()
 				}
-				if r.srcIP != "" && r.srcIP != networkLayer.Src().String() {
+				switch {
+				case r.printFullPacket:
+					packetStr = packet.String()
+				case hasIP:
+					packetStr = fmt.Sprintf("src=%s, dst=%v\n", srcIP, dstIP)
+				default:
+					packetStr = "non-IP packet\n"
+				}
+				if r.srcIP != "" && r.srcIP != srcIP {
 					return nil
 				}
-				if r.dstIP != "" && r.dstIP != networkLayer.Dst().String() {
+				if r.dstIP != "" && r.dstIP != dstIP {
 					return nil
 				}
 			}

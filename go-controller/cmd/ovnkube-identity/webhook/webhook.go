@@ -79,9 +79,19 @@ func Run(ctx context.Context, restCfg *rest.Config, config Config) error {
 
 	webhookMux := http.NewServeMux()
 
+	informerFactory := informers.NewSharedInformerFactory(kubeClient, 10*time.Minute)
+	nodeInformer := informerFactory.Core().V1().Nodes().Informer()
+	informerFactory.Start(stopCh)
+	klog.Infof("Waiting for caches to sync")
+	if !cache.WaitForCacheSync(ctx.Done(), nodeInformer.HasSynced) {
+		return fmt.Errorf("failed to sync admission informer caches")
+	}
+
+	nodeLister := listers.NewNodeLister(nodeInformer.GetIndexer())
+
 	nodeWebhook := admission.WithValidator(
 		scheme.Scheme,
-		ovnwebhook.NewNodeAdmissionWebhook(config.EnableHybridOverlay, config.ExtraAllowedUsers...),
+		ovnwebhook.NewNodeAdmissionWebhook(nodeLister, config.EnableHybridOverlay, config.ExtraAllowedUsers...),
 	).WithRecoverPanic(true)
 
 	nodeHandler, err := admission.StandaloneWebhook(
@@ -95,16 +105,6 @@ func Run(ctx context.Context, restCfg *rest.Config, config Config) error {
 		return fmt.Errorf("failed to setup the node admission webhook: %w", err)
 	}
 	webhookMux.Handle("/node", nodeHandler)
-
-	informerFactory := informers.NewSharedInformerFactory(kubeClient, 10*time.Minute)
-	nodeInformer := informerFactory.Core().V1().Nodes().Informer()
-	informerFactory.Start(stopCh)
-	klog.Infof("Waiting for caches to sync")
-	if !cache.WaitForCacheSync(ctx.Done(), nodeInformer.HasSynced) {
-		return fmt.Errorf("failed to sync admission informer caches")
-	}
-
-	nodeLister := listers.NewNodeLister(nodeInformer.GetIndexer())
 
 	// The NAD CRD is only installed with multi-network. Without it there are
 	// no user defined networks, and the pod webhook does not validate them.

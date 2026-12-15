@@ -228,6 +228,19 @@ reviews:
           add noise and obscure real logic.
         - Flag resource leaks: unclosed channels, namespace handles,
           informer factories, or goroutines without shutdown paths.
+        - Upgrade safety: when a change alters state that outlives a
+          pod restart or is shared between components (OVN database
+          objects, host-side OpenFlow, routes or nftables rules,
+          annotations on Nodes, Pods or NetworkAttachmentDefinitions,
+          identity webhook rules), review it against the checklist in
+          docs/design/upgrades.md. The supported order is
+          ovnkube-identity, then ovnkube-node, then
+          ovnkube-control-plane. Flag a new ovnkube-node that cannot
+          work with the previous release's cluster-manager or with
+          peer nodes on the previous release, and a webhook rule
+          removed or tightened in the same release that stops the
+          write. Do not ask for compatibility of old nodes with a new
+          cluster-manager; that combination is unsupported.
         - Use klog for logging (not fmt.Print or log.*). Flag misuse
           of log levels (e.g. klog.Infof for errors instead of klog.Errorf or klog.Warningf,
           klog.V(5) for important events that should be at lower verbosity).

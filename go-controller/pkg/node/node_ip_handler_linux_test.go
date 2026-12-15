@@ -110,7 +110,7 @@ var _ = Describe("Node IP Handler event tests", func() {
 		subscribe := func() (bool, chan netlink.AddrUpdate, error) {
 			defer atomic.StoreUint32(&tc.subscribed, 1)
 			tc.addrChan = make(chan netlink.AddrUpdate)
-			tc.ipManager.sync()
+			tc.ipManager.sync(context.Background())
 			return true, tc.addrChan, nil
 		}
 		tc.doneWg.Add(1)
@@ -406,7 +406,7 @@ var _ = Describe("addressManager.updateOVNEncapIPAndReconnect", func() {
 	ovntest.OnSupportedPlatformsIt("is a no-op when the encap IP is already configured", func() {
 		am := startHarness(map[string]string{"ovn-encap-ip": "10.1.1.10"})
 		// fexec has no expectations; if ovn-appctl runs, it fails the test.
-		am.updateOVNEncapIPAndReconnect(net.ParseIP("10.1.1.10"))
+		am.updateOVNEncapIPAndReconnect(context.Background(), net.ParseIP("10.1.1.10"))
 		Expect(currentEncapIP()).To(Equal("10.1.1.10"))
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue())
 	})
@@ -414,7 +414,7 @@ var _ = Describe("addressManager.updateOVNEncapIPAndReconnect", func() {
 	ovntest.OnSupportedPlatformsIt("writes the encap IP and restarts ovn-controller when it differs", func() {
 		am := startHarness(map[string]string{"ovn-encap-ip": "10.1.1.10"})
 		fexec.AddFakeCmdsNoOutputNoError([]string{ovnAppctlExitRestart})
-		am.updateOVNEncapIPAndReconnect(net.ParseIP("10.1.1.20"))
+		am.updateOVNEncapIPAndReconnect(context.Background(), net.ParseIP("10.1.1.20"))
 		Expect(currentEncapIP()).To(Equal("10.1.1.20"))
 		Expect(config.Default.EffectiveEncapIP).To(Equal("10.1.1.20"))
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue())
@@ -423,7 +423,7 @@ var _ = Describe("addressManager.updateOVNEncapIPAndReconnect", func() {
 	ovntest.OnSupportedPlatformsIt("writes the encap IP when no prior value exists", func() {
 		am := startHarness(nil)
 		fexec.AddFakeCmdsNoOutputNoError([]string{ovnAppctlExitRestart})
-		am.updateOVNEncapIPAndReconnect(net.ParseIP("10.1.1.10"))
+		am.updateOVNEncapIPAndReconnect(context.Background(), net.ParseIP("10.1.1.10"))
 		Expect(currentEncapIP()).To(Equal("10.1.1.10"))
 		Expect(fexec.CalledMatchesExpected()).To(BeTrue())
 	})
@@ -434,7 +434,7 @@ var _ = Describe("addressManager.updateOVNEncapIPAndReconnect", func() {
 			"system-id":    "node-a",
 		})
 		fexec.AddFakeCmdsNoOutputNoError([]string{ovnAppctlExitRestart})
-		am.updateOVNEncapIPAndReconnect(net.ParseIP("10.1.1.20"))
+		am.updateOVNEncapIPAndReconnect(context.Background(), net.ParseIP("10.1.1.20"))
 
 		got := []*vswitchd.OpenvSwitch{}
 		Expect(ovsClient.List(context.Background(), &got)).To(Succeed())

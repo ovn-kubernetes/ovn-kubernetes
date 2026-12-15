@@ -4,12 +4,14 @@
 package cni
 
 import (
+	"encoding/json"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
@@ -29,6 +31,42 @@ func (pr *PodRequest) updatePodDPUConnDetailsWithRetry(kube kube.Interface, podL
 	}
 
 	return err
+}
+
+// removeDPUConnDetailsForSandbox checks sandbox ownership on each update attempt.
+// The same pod UID can acquire a new sandbox while an old DEL is still running.
+func (pr *PodRequest) removeDPUConnDetailsForSandbox(pod *corev1.Pod) (*corev1.Pod, func(), error) {
+	details, err := util.UnmarshalPodDPUConnDetailsAllNetworks(pod.Annotations)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Default-network DEL also cleans up the primary UDN for this sandbox.
+	// A secondary-network DEL owns only its requested NAD.
+	changed := false
+	for nadKey, entry := range details {
+		if pr.netName != types.DefaultNetworkName && nadKey != pr.nadKey {
+			continue
+		}
+		if entry.SandboxId == pr.SandboxID {
+			delete(details, nadKey)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil, nil, nil
+	}
+
+	if len(details) == 0 {
+		delete(pod.Annotations, util.DPUConnectionDetailsAnnot)
+	} else {
+		value, err := json.Marshal(details)
+		if err != nil {
+			return nil, nil, err
+		}
+		pod.Annotations[util.DPUConnectionDetailsAnnot] = string(value)
+	}
+	return pod, nil, nil
 }
 
 // allocateDPUConnectionDetails allocates the connection details of the request's

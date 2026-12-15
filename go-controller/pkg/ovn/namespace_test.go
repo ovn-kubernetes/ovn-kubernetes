@@ -201,7 +201,7 @@ func TestNamespacePortGroupLifecycle(t *testing.T) {
 				}
 				bnc.nbClient = nbClient
 				namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "namespace"}}
-				_, unlock, err := bnc.ensureNamespaceLockedCommon(namespace.Name, false, namespace,
+				_, unlock, err := bnc.ensureNamespaceLockedCommon(context.Background(), namespace.Name, false, namespace,
 					func(context.Context, *namespaceInfo, *corev1.Namespace) error { return nil })
 				g.Expect(err).NotTo(gomega.HaveOccurred())
 				unlock()
@@ -351,7 +351,7 @@ var _ = ginkgo.Describe("OVN Namespace Operations", func() {
 			)
 			podMAC := ovntest.MustParseMAC(tP.podMAC)
 			podIPNets := []*net.IPNet{ovntest.MustParseIPNet(tP.podIP + "/24")}
-			fakeOvn.controller.logicalPortCache.add(tPod, tP.nodeName, ovntypes.DefaultNetworkName, fakeUUID, podMAC, podIPNets)
+			fakeOvn.controller.logicalPortCache.add(tPod, tP.nodeName, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkName, fakeUUID, podMAC, podIPNets)
 			err := fakeOvn.controller.WatchNamespaces()
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 

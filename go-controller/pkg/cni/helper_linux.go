@@ -1019,6 +1019,11 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 	if !pr.IsVFIO {
 		netns, err := ns.GetNS(pr.Netns)
 		if err != nil {
+			var missingNS ns.NSPathNotExistErr
+			if ifInfo.IsDPUHostMode && errors.As(err, &missingNS) {
+				// A repeated DEL may arrive after the old sandbox is gone.
+				return nil
+			}
 			return fmt.Errorf("failed to get container namespace %s: %v", podDesc, err)
 		}
 		defer netns.Close()
@@ -1035,7 +1040,18 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 		err = netns.Do(func(_ ns.NetNS) error {
 			// container side interface deletion
 			link, err := util.GetNetLinkOps().LinkByName(pr.IfName)
+			if err != nil && ifInfo.IsDPUHostMode && util.GetNetLinkOps().IsLinkNotFoundError(err) &&
+				ifInfo.NetdevName != "" && ifInfo.NetdevName != pr.IfName {
+				// An earlier DEL may have renamed the device before its move
+				// back to the host failed. Look for it in the same sandbox.
+				link, err = util.GetNetLinkOps().LinkByName(ifInfo.NetdevName)
+			}
 			if err != nil {
+				if ifInfo.IsDPUHostMode && util.GetNetLinkOps().IsLinkNotFoundError(err) {
+					// An earlier DEL may have restored the interface while its
+					// annotation cleanup failed and requested this retry.
+					return nil
+				}
 				return fmt.Errorf("failed to get container interface %s %s: %v", pr.IfName, podDesc, err)
 			}
 			if pr.CNIConf.DeviceID != "" {
@@ -1072,9 +1088,12 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 			// the host before the namespace is destroyed. Propagate errors so
 			// that the runtime retries the DEL rather than proceeding with the
 			// namespace teardown.
-			if err := returnSimulatedNetdevsToHost(netns, hostNS); err != nil {
-				return fmt.Errorf("failed to return simulated netdevices to host namespace %s: %v", podDesc, err)
+			if restoreErr := returnSimulatedNetdevsToHost(netns, hostNS); restoreErr != nil {
+				return errors.Join(err, fmt.Errorf("failed to return simulated netdevices to host namespace %s: %w", podDesc, restoreErr))
 			}
+		}
+		if ifInfo.IsDPUHostMode {
+			return err
 		}
 	}
 

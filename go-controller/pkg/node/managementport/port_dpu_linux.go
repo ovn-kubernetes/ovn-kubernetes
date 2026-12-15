@@ -7,6 +7,7 @@
 package managementport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -49,7 +50,7 @@ func newManagementPortRepresentor(name, repDevName string, cfg *managementPortCo
 	}
 }
 
-func (mp *managementPortRepresentor) create() error {
+func (mp *managementPortRepresentor) create(ctx context.Context) error {
 	klog.V(5).Infof("Lookup representor link and existing management port for '%v'", mp.repDevName)
 	// Get management port representor netdevice
 	link, err := util.GetNetLinkOps().LinkByName(mp.repDevName)
@@ -58,7 +59,7 @@ func (mp *managementPortRepresentor) create() error {
 	}
 
 	if link.Attrs().Name != mp.ifName {
-		if err := syncMgmtPortInterface(mp.ovsClient, mp.ifName, false); err != nil {
+		if err := syncMgmtPortInterface(ctx, mp.ovsClient, mp.ifName, false); err != nil {
 			return fmt.Errorf("failed to check existing management port: %v", err)
 		}
 	}
@@ -111,7 +112,7 @@ func (mp *managementPortRepresentor) reconcilePeriod() time.Duration {
 	return 5 * time.Second
 }
 
-func (mp *managementPortRepresentor) doReconcile() error {
+func (mp *managementPortRepresentor) doReconcile(_ context.Context) error {
 	return mp.checkRepresentorPortHealth()
 }
 
@@ -157,7 +158,7 @@ func (mp *managementPortNetdev) findNetdevByDeviceID() (netlink.Link, error) {
 	return link, nil
 }
 
-func (mp *managementPortNetdev) create() error {
+func (mp *managementPortNetdev) create(ctx context.Context) error {
 	klog.Infof("Management port netdev create: deviceID=%s, ifName=%s", mp.deviceID, mp.ifName)
 	link, err := mp.findNetdevByDeviceID()
 	if err != nil {
@@ -165,7 +166,7 @@ func (mp *managementPortNetdev) create() error {
 	}
 
 	if link.Attrs().Name != mp.ifName {
-		err = syncMgmtPortInterface(mp.ovsClient, mp.ifName, false)
+		err = syncMgmtPortInterface(ctx, mp.ovsClient, mp.ifName, false)
 		if err != nil {
 			return fmt.Errorf("failed to sync management port: %v", err)
 		}
@@ -188,7 +189,7 @@ func (mp *managementPortNetdev) create() error {
 		}
 	}
 
-	err = createPlatformManagementPort(mp.ifName, mp.cfg, mp.routeManager)
+	err = createPlatformManagementPort(ctx, mp.ifName, mp.cfg, mp.routeManager)
 	if err != nil {
 		return err
 	}
@@ -199,10 +200,10 @@ func (mp *managementPortNetdev) reconcilePeriod() time.Duration {
 	return 30 * time.Second
 }
 
-func (mp *managementPortNetdev) doReconcile() error {
-	if err := createPlatformManagementPort(mp.ifName, mp.cfg, mp.routeManager); err != nil {
+func (mp *managementPortNetdev) doReconcile(ctx context.Context) error {
+	if err := createPlatformManagementPort(ctx, mp.ifName, mp.cfg, mp.routeManager); err != nil {
 		klog.Warningf("Failed to reconcile management port netdev, attempting to recreate: %v", err)
-		if err := mp.create(); err != nil {
+		if err := mp.create(ctx); err != nil {
 			if errors.Is(err, errMgmtPortDeviceNotFound) {
 				// The VF's PCI device is no longer present on the bus.
 				// For example, a DPU reboot while the host container is
