@@ -155,6 +155,7 @@ type UserDefinedNetworkGateway struct {
 	// save BGP state at the start of reconciliation loop run to handle it consistently throughout the run
 	isNetworkAdvertisedToDefaultVRF bool
 	isNetworkAdvertised             bool
+	isBGPGateway                    bool
 }
 
 func NewUserDefinedNetworkGateway(netInfo util.NetInfo, nodeName string, nodeInformer coreinformers.NodeInformer,
@@ -1643,6 +1644,7 @@ func (udng *UserDefinedNetworkGateway) reconcileAdvertisedState(ctx context.Cont
 			return fmt.Errorf("missing bridge configuration for network %s", udng.GetNetworkName())
 		}
 		netConfig.Advertised.Store(udng.isNetworkAdvertised)
+		netConfig.BGPGateway.Store(udng.isBGPGateway)
 	}
 
 	if config.IsModeDPU() && udng.Uplink() != "" {
@@ -1994,4 +1996,5 @@ func (udng *UserDefinedNetworkGateway) deleteAdvertisedUDNIsolationRules(ctx con
 func (udng *UserDefinedNetworkGateway) updateAdvertisementStatus() {
 	udng.isNetworkAdvertised = util.IsPodNetworkAdvertisedAtNode(udng.NetInfo, udng.nodeName)
 	udng.isNetworkAdvertisedToDefaultVRF = util.IsPodNetworkAdvertisedAtNodeDefaultVRF(udng.NetInfo, udng.nodeName)
+	udng.isBGPGateway = udng.NetInfo.IsBGPGateway()
 }

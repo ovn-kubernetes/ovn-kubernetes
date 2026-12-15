@@ -597,11 +597,10 @@ func NewOVNKubeControllerWatchFactory(ovnClientset *util.OVNKubeControllerClient
 
 	if util.IsRouteAdvertisementsEnabled() {
 		wf.raFactory = routeadvertisementsinformerfactory.NewSharedInformerFactory(ovnClientset.RouteAdvertisementsClient, resyncInterval)
-		wf.RouteAdvertisementsInformer().Informer()
-		wf.frrFactory = frrinformerfactory.NewSharedInformerFactoryWithOptions(ovnClientset.FRRClient, resyncInterval,
-			frrinformerfactory.WithTweakListOptions(func(options *metav1.ListOptions) {
-				options.LabelSelector = labels.Set{types.OvnRouteAdvertisementsNodeKey: util.RouteAdvertisementsNodeLabel(nodeName)}.String()
-			}))
+		// make sure shared informer is created for a factory, so on wf.raFactory.Start() it is initialized and caches are synced.
+		wf.raFactory.K8s().V1().RouteAdvertisements().Informer()
+
+		wf.frrFactory = frrinformerfactory.NewSharedInformerFactory(ovnClientset.FRRClient, resyncInterval)
 		if err := addRouteAdvertisementsIndex(wf.FRRConfigurationsInformer().Informer()); err != nil {
 			return nil, err
 		}
@@ -949,11 +948,10 @@ func NewNodeWatchFactory(ovnClientset *util.OVNNodeClientset, nodeName string) (
 
 	if util.IsRouteAdvertisementsEnabled() {
 		wf.raFactory = routeadvertisementsinformerfactory.NewSharedInformerFactory(ovnClientset.RouteAdvertisementsClient, resyncInterval)
-		wf.RouteAdvertisementsInformer().Informer()
-		wf.frrFactory = frrinformerfactory.NewSharedInformerFactoryWithOptions(ovnClientset.FRRClient, resyncInterval,
-			frrinformerfactory.WithTweakListOptions(func(options *metav1.ListOptions) {
-				options.LabelSelector = labels.Set{types.OvnRouteAdvertisementsNodeKey: util.RouteAdvertisementsNodeLabel(nodeName)}.String()
-			}))
+		// make sure shared informer is created for a factory, so on wf.raFactory.Start() it is initialized and caches are synced.
+		wf.raFactory.K8s().V1().RouteAdvertisements().Informer()
+
+		wf.frrFactory = frrinformerfactory.NewSharedInformerFactory(ovnClientset.FRRClient, resyncInterval)
 		if err := addRouteAdvertisementsIndex(wf.FRRConfigurationsInformer().Informer()); err != nil {
 			return nil, err
 		}

@@ -100,6 +100,7 @@ type Controller struct {
 	frrLister         frrlisters.FRRConfigurationLister
 	nadLister         nadlisters.NetworkAttachmentDefinitionLister
 	nodeLister        corelisters.NodeLister
+	podLister         corelisters.PodLister
 	raLister          ralisters.RouteAdvertisementsLister
 	namespaceLister   corelisters.NamespaceLister
 	uplinkStateLister uplinklisters.UplinkStateLister
@@ -113,6 +114,7 @@ type Controller struct {
 	frrController         controllerutil.Controller
 	nadController         controllerutil.Controller
 	nodeController        controllerutil.Controller
+	podController         controllerutil.Controller
 	raController          controllerutil.Controller
 	nsController          controllerutil.Controller
 	uplinkStateController controllerutil.Controller
@@ -179,6 +181,7 @@ func NewController(
 		frrLister:       wf.FRRConfigurationsInformer().Lister(),
 		nadLister:       wf.NADInformer().Lister(),
 		nodeLister:      wf.NodeCoreInformer().Lister(),
+		podLister:       wf.PodCoreInformer().Lister(),
 		raLister:        wf.RouteAdvertisementsInformer().Lister(),
 		namespaceLister: wf.NamespaceInformer().Lister(),
 		frrClient:       ovnClient.FRRClient,
@@ -234,6 +237,16 @@ func NewController(
 		ObjNeedsUpdate: nodeNeedsUpdate,
 	}
 	c.nodeController = controllerutil.NewController("clustermanager routeadvertisements node controller", nodeConfig)
+
+	podConfig := &controllerutil.ControllerConfig[corev1.Pod]{
+		RateLimiter:    workqueue.DefaultTypedControllerRateLimiter[string](),
+		Reconcile:      func(_ context.Context, _ string) error { c.raController.ReconcileAll(); return nil },
+		Threadiness:    1,
+		Informer:       wf.PodCoreInformer().Informer(),
+		Lister:         wf.PodCoreInformer().Lister().List,
+		ObjNeedsUpdate: podNeedsUpdate,
+	}
+	c.podController = controllerutil.NewController("clustermanager routeadvertisements pod controller", podConfig)
 
 	if util.IsUplinkEnabled() {
 		uplinkStateConfig := &controllerutil.ControllerConfig[uplinkv1alpha1.UplinkState]{
@@ -300,6 +313,7 @@ func (c *Controller) Start() error {
 		c.frrController,
 		c.nadController,
 		c.nodeController,
+		c.podController,
 		c.raController,
 	}
 	if util.IsUplinkEnabled() {
@@ -317,6 +331,7 @@ func (c *Controller) Stop() {
 		c.frrController,
 		c.nadController,
 		c.nodeController,
+		c.podController,
 		c.raController,
 	}
 	if util.IsUplinkEnabled() {
@@ -807,7 +822,12 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 		return frrGenerationResult{err: fmt.Errorf("%w: invalid nodeSelector: %w", errConfig, err)}
 	}
 	if !nodeSelector.Empty() && advertisements.Has(ratypes.PodNetwork) {
-		return frrGenerationResult{err: fmt.Errorf("%w: node selector has to select all nodes if pod network is advertised", errConfig)}
+		for _, network := range selectedNetworks.networks {
+			transport := selectedNetworks.networkInfo[network].Transport()
+			if transport == types.NetworkTransportNoOverlay || transport == types.NetworkTransportEVPN {
+				return frrGenerationResult{err: fmt.Errorf("%w: nodeSelector is not supported for PodNetwork when selected networks use %s transport", errConfig, transport)}
+			}
+		}
 	}
 	allNodes, err := c.nodeLister.List(labels.Everything())
 	if err != nil {
@@ -829,6 +849,16 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 	// ordered, so that processing and error messages are deterministic across
 	// reconciles regardless of lister iteration order
 	slices.SortFunc(nodes, func(a, b *corev1.Node) int { return strings.Compare(a.Name, b.Name) })
+
+	// raSelectedNodes tracks nodes chosen by RA nodeSelector (whose subnets/pods
+	// are advertised). When nodeSelector is non-empty with PodNetwork, this set
+	// differs from the nodes iterated for FRRConfiguration generation (gateway nodes).
+	raSelectedNodes := sets.New[string]()
+	for _, node := range nodes {
+		raSelectedNodes.Insert(node.Name)
+	}
+	raSelectedNodeSlice := slices.Clone(nodes)
+
 	// prepare a map of selected nodes to the FRRConfigurations that apply to
 	// them
 	nodeTemplates := map[string][]*frrTemplate{}
@@ -872,23 +902,41 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 		return strings.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name)
 	})
 
+	selectsPodNetwork := !nodeSelector.Empty() && advertisements.Has(ratypes.PodNetwork)
 	frrRouterVRFs := sets.New[string]()
 	var templates []*frrTemplate
 	hasDefaultRouter := false
 	for _, frrConfig := range frrConfigs {
-		nodeSelector, err := metav1.LabelSelectorAsSelector(&frrConfig.Spec.NodeSelector)
+		frrNodeSelector, err := metav1.LabelSelectorAsSelector(&frrConfig.Spec.NodeSelector)
 		if err != nil {
 			result.nodeErrors = append(result.nodeErrors, fmt.Errorf("%w: FRRConfiguration %s/%s has an invalid node selector: %w",
 				errConfig, frrConfig.Namespace, frrConfig.Name, err))
 			continue
 		}
+		frrNodes, err := c.nodeLister.List(frrNodeSelector)
+		if err != nil {
+			result.nodeErrors = append(result.nodeErrors, fmt.Errorf("%w: FRRConfiguration %s/%s: failed to list nodes: %w",
+				errConfig, frrConfig.Namespace, frrConfig.Name, err))
+			continue
+		}
 		var template *frrTemplate
 		var usable bool
-		for _, node := range nodes {
-			networks := nodeToNetworks[node.Name]
-			if len(networks) == 0 || !nodeSelector.Matches(labels.Set(node.Labels)) {
-				continue
+		for _, node := range frrNodes {
+			if !raSelectedNodes.Has(node.Name) {
+				if selectsPodNetwork {
+					// Gateway node not RA-selected: include it for
+					// FRRConfiguration generation — it will advertise
+					// prefixes from RA-selected nodes.
+					if _, exists := nodeToNetworks[node.Name]; !exists {
+						nodeToNetworks[node.Name] = selectedNetworks.networks
+						nodes = append(nodes, node)
+					}
+				} else {
+					// this RouteAdvertisements does not select this node, skip
+					continue
+				}
 			}
+			networks := nodeToNetworks[node.Name]
 			if template == nil {
 				template = prepareFRRTemplate(ra.Spec.TargetVRF, frrConfig, selectedNetworks)
 				templates = append(templates, template)
@@ -904,6 +952,11 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 				frrRouterVRFs.Insert(router.VRF)
 			}
 		}
+	}
+
+	// Re-sort nodes after potentially appending gateway nodes
+	if selectsPodNetwork {
+		slices.SortFunc(nodes, func(a, b *corev1.Node) int { return strings.Compare(a.Name, b.Name) })
 	}
 
 	// Validate EVPN configuration requirements
@@ -1029,7 +1082,46 @@ func (c *Controller) generateFRRConfigurations(ctx context.Context, ra *ratypes.
 		var podPrefixes map[string][]string
 		var subnetErr error
 		if len(valid) > 0 && advertisements.Has(ratypes.PodNetwork) {
-			podPrefixes, subnetErr = selectedNetworks.podPrefixesForNode(node, nodeNetworks)
+			if !nodeSelector.Empty() {
+				// gateway node: advertise RA-selected nodes' host subnets;
+				// for L2 networks use per-pod IPs instead of the full subnet.
+				var l3Networks []string
+				for _, name := range nodeNetworks {
+					if selectedNetworks.networkInfo[name].TopologyType() != types.Layer2Topology {
+						l3Networks = append(l3Networks, name)
+					}
+				}
+				podPrefixes = make(map[string][]string)
+				if len(l3Networks) > 0 {
+					podPrefixes, subnetErr = selectedNetworks.podPrefixesForNodes(raSelectedNodeSlice, l3Networks)
+				}
+				for _, name := range nodeNetworks {
+					if selectedNetworks.networkInfo[name].TopologyType() != types.Layer2Topology {
+						continue
+					}
+					var (
+						l2Prefixes []string
+						err        error
+					)
+					ipv4Len, ipv6Len := selectedNetworks.networkInfo[name].L2BGPNodeBlockLengths()
+					if ipv4Len > 0 || ipv6Len > 0 {
+						// BGP node blocks configured: advertise per-node contiguous blocks
+						// from the node-subnets annotation. Migrated VMs retain their
+						// original IP (outside the destination node's block) and still
+						// get a /32 to override the block-level route.
+						l2Prefixes, err = c.l2NodeBlockPrefixesForBGPNodeSelector(name, raSelectedNodeSlice, raSelectedNodes)
+					} else {
+						l2Prefixes, err = c.l2PodPrefixesForBGPNodeSelector(name, raSelectedNodes)
+					}
+					if err != nil {
+						subnetErr = errors.Join(subnetErr, fmt.Errorf("network %q: %w", name, err))
+					} else {
+						podPrefixes[name] = l2Prefixes
+					}
+				}
+			} else {
+				podPrefixes, subnetErr = selectedNetworks.podPrefixesForNode(node, nodeNetworks)
+			}
 			if subnetErr != nil {
 				result.nodeErrors = append(result.nodeErrors, fmt.Errorf("node %q: %w", nodeName, subnetErr))
 				// A shared target imports every selected network. In auto mode
@@ -1127,6 +1219,162 @@ func (s *selectedNetworks) podPrefixesForNode(node *corev1.Node, networks []stri
 			prefixes[name] = util.StringSlice(subnets)
 		}
 	}
+	return prefixes, errors.Join(errs...)
+}
+
+// podPrefixesForNodes collects pod prefixes across multiple nodes. Used for
+// gateway nodes that advertise host subnets for all nodes in the cluster.
+func (s *selectedNetworks) podPrefixesForNodes(nodes []*corev1.Node, networks []string) (map[string][]string, error) {
+	prefixes := make(map[string][]string, len(networks))
+	var layer3 []string
+	var errs []error
+	for _, name := range networks {
+		if s.networkInfo[name].TopologyType() == types.Layer3Topology {
+			layer3 = append(layer3, name)
+			continue
+		}
+		if len(s.networkSubnets[name]) == 0 {
+			errs = append(errs, fmt.Errorf("%w: no layer2 subnets found for network %q", errConfig, name))
+			continue
+		}
+		prefixes[name] = s.networkSubnets[name]
+	}
+	if len(layer3) > 0 {
+		for _, node := range nodes {
+			hostSubnets, err := util.ParseNodeHostSubnetsForNetworks(node, layer3)
+			if err != nil {
+				// node may not have subnet annotation yet, skip it
+				continue
+			}
+			for name, subnets := range hostSubnets {
+				prefixes[name] = append(prefixes[name], util.StringSlice(subnets)...)
+			}
+		}
+		// verify at least one node had subnets
+		for _, name := range layer3 {
+			if len(prefixes[name]) == 0 {
+				errs = append(errs, fmt.Errorf("%w: waiting for subnet annotation for network %q", errNodeNotReady, name))
+			}
+		}
+	}
+	return prefixes, errors.Join(errs...)
+}
+
+// l2PodPrefixesForBGPNodeSelector returns per-pod /32 (or /128) IP prefixes for
+// an L2 network when BGP nodeSelector is active. Gateway nodes advertise individual
+// pod IPs rather than the full L2 subnet, ensuring only actually present pods are
+// reachable via the selected gateway nodes.
+func (c *Controller) l2PodPrefixesForBGPNodeSelector(networkName string, raSelectedNodes sets.Set[string]) ([]string, error) {
+	nadKeys := c.nm.GetNADKeysForNetwork(networkName)
+	if len(nadKeys) == 0 {
+		return nil, fmt.Errorf("%w: no NAD keys found for network %q", errConfig, networkName)
+	}
+	var prefixes []string
+	for _, nadKey := range nadKeys {
+		ns, _, err := cache.SplitMetaNamespaceKey(nadKey)
+		if err != nil {
+			return nil, fmt.Errorf("invalid NAD key %q: %w", nadKey, err)
+		}
+		pods, err := c.podLister.Pods(ns).List(labels.Everything())
+		if err != nil {
+			return nil, err
+		}
+		for _, pod := range pods {
+			if pod.Status.Phase != corev1.PodRunning || pod.Spec.HostNetwork {
+				continue
+			}
+			// only advertise pods on RA-selected nodes
+			if !raSelectedNodes.Has(pod.Spec.NodeName) {
+				continue
+			}
+			podIPs := util.GetPodCIDRsWithFullMaskOfNetwork(pod, nadKey)
+			for _, ipNet := range podIPs {
+				prefixes = append(prefixes, ipNet.String())
+			}
+		}
+	}
+	return prefixes, nil
+}
+
+// l2NodeBlockPrefixesForBGPNodeSelector returns BGP prefixes for a Layer2 network
+// with per-node block allocation enabled. For each RA-selected node it emits the
+// per-node block CIDR read from the node-subnets annotation (e.g. 10.244.1.0/24).
+// Additionally, any pod running on a selected node whose IP falls outside that
+// node's allocated block gets a per-pod /32 (or /128) route. This covers VMs
+// that have live-migrated to a different node: the VM retains its original IP
+// (which was drawn from the source node's block), so a more-specific /32 is
+// required to override the block-level advertisement and direct traffic to the
+// node where the VM is currently running.
+func (c *Controller) l2NodeBlockPrefixesForBGPNodeSelector(networkName string, selectedNodes []*corev1.Node, raSelectedNodes sets.Set[string]) ([]string, error) {
+	nadKeys := c.nm.GetNADKeysForNetwork(networkName)
+	if len(nadKeys) == 0 {
+		return nil, fmt.Errorf("%w: no NAD keys found for network %q", errConfig, networkName)
+	}
+
+	// Build a node→block map and collect the block prefixes to advertise.
+	nodeBlocks := make(map[string][]*net.IPNet, len(selectedNodes))
+	var prefixes []string
+	var errs []error
+	for _, node := range selectedNodes {
+		blocks, err := util.ParseNodeHostSubnetAnnotation(node, networkName)
+		if err != nil {
+			if util.IsAnnotationNotSetError(err) {
+				errs = append(errs, fmt.Errorf("%w: waiting for node-subnets annotation on node %q for network %q",
+					errNodeNotReady, node.Name, networkName))
+				continue
+			}
+			errs = append(errs, fmt.Errorf("failed to parse node-subnets annotation on node %q for network %q: %w",
+				node.Name, networkName, err))
+			continue
+		}
+		nodeBlocks[node.Name] = blocks
+		for _, block := range blocks {
+			prefixes = append(prefixes, block.String())
+		}
+	}
+
+	// Scan pods for IPs that fall outside their node's block. Only a VM that
+	// migrated from another node can have an IP outside its current node's block,
+	// since regular pod IPs are always drawn from the local node's allocation.
+	for _, nadKey := range nadKeys {
+		ns, _, err := cache.SplitMetaNamespaceKey(nadKey)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("invalid NAD key %q: %w", nadKey, err))
+			continue
+		}
+		pods, err := c.podLister.Pods(ns).List(labels.Everything())
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, pod := range pods {
+			if pod.Status.Phase != corev1.PodRunning || pod.Spec.HostNetwork {
+				continue
+			}
+			if !raSelectedNodes.Has(pod.Spec.NodeName) {
+				continue
+			}
+			blocks := nodeBlocks[pod.Spec.NodeName]
+			if len(blocks) == 0 {
+				// Block not yet annotated for this node; skip.
+				continue
+			}
+			podIPs := util.GetPodCIDRsWithFullMaskOfNetwork(pod, nadKey)
+			for _, ipNet := range podIPs {
+				inBlock := false
+				for _, block := range blocks {
+					if block.Contains(ipNet.IP) {
+						inBlock = true
+						break
+					}
+				}
+				if !inBlock {
+					prefixes = append(prefixes, ipNet.String())
+				}
+			}
+		}
+	}
+
 	return prefixes, errors.Join(errs...)
 }
 
@@ -2821,6 +3069,16 @@ func nodeNeedsUpdate(oldObj, newObj *corev1.Node) bool {
 		util.NodeL3GatewayAnnotationChanged(oldObj, newObj) ||
 		util.NodeChassisIDAnnotationChanged(oldObj, newObj) ||
 		util.NodeVTEPsAnnotationChanged(oldObj, newObj)
+}
+
+func podNeedsUpdate(oldObj, newObj *corev1.Pod) bool {
+	// Reconcile on pod add/delete, phase transitions, and pod-networks annotation changes
+	// (which carry the IPs used for /32 advertisements).
+	if oldObj == nil || newObj == nil {
+		return true
+	}
+	return oldObj.Status.Phase != newObj.Status.Phase ||
+		oldObj.Annotations[types.OvnPodAnnotationName] != newObj.Annotations[types.OvnPodAnnotationName]
 }
 
 func uplinkStateNeedsUpdate(oldObj, newObj *uplinkv1alpha1.UplinkState) bool {

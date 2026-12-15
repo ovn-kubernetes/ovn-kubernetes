@@ -186,6 +186,16 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 			netConfSpec.DefaultGatewayIPs = ipString(cfg.DefaultGatewayIPs)
 		}
 		netConfSpec.JoinSubnet = cidrString(renderJoinSubnets(cfg.Role, cfg.JoinSubnets))
+		if cfg.BGPNodeBlocks != nil {
+			blocks := &ovncnitypes.BGPNodeBlocksConf{}
+			if cfg.BGPNodeBlocks.IPv4 != nil {
+				blocks.IPv4 = int(*cfg.BGPNodeBlocks.IPv4)
+			}
+			if cfg.BGPNodeBlocks.IPv6 != nil {
+				blocks.IPv6 = int(*cfg.BGPNodeBlocks.IPv6)
+			}
+			netConfSpec.BGPNodeBlocks = blocks
+		}
 		// now generate transit subnet for layer2 topology
 		if cfg.Role == userdefinednetworkv1.NetworkRolePrimary {
 			err := util.SetTransitSubnets(netConfSpec)
@@ -322,6 +332,9 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 	}
 	if netConfSpec.MACSecurityMode != "" {
 		cniNetConf["macSecurityMode"] = netConfSpec.MACSecurityMode
+	}
+	if netConfSpec.BGPNodeBlocks != nil {
+		cniNetConf["bgpNodeBlocks"] = netConfSpec.BGPNodeBlocks
 	}
 
 	return cniNetConf, nil

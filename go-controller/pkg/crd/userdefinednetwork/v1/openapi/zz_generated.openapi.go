@@ -34,6 +34,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1.ClusterUserDefinedNetworkStatus{}.OpenAPIModelName():           schema_pkg_crd_userdefinednetwork_v1_ClusterUserDefinedNetworkStatus(ref),
 		v1.EVPNConfig{}.OpenAPIModelName():                                schema_pkg_crd_userdefinednetwork_v1_EVPNConfig(ref),
 		v1.IPAMConfig{}.OpenAPIModelName():                                schema_pkg_crd_userdefinednetwork_v1_IPAMConfig(ref),
+		v1.Layer2BGPNodeBlocks{}.OpenAPIModelName():                       schema_pkg_crd_userdefinednetwork_v1_Layer2BGPNodeBlocks(ref),
 		v1.Layer2Config{}.OpenAPIModelName():                              schema_pkg_crd_userdefinednetwork_v1_Layer2Config(ref),
 		v1.Layer3Config{}.OpenAPIModelName():                              schema_pkg_crd_userdefinednetwork_v1_Layer3Config(ref),
 		v1.Layer3Subnet{}.OpenAPIModelName():                              schema_pkg_crd_userdefinednetwork_v1_Layer3Subnet(ref),
@@ -566,6 +567,33 @@ func schema_pkg_crd_userdefinednetwork_v1_IPAMConfig(ref common.ReferenceCallbac
 	}
 }
 
+func schema_pkg_crd_userdefinednetwork_v1_Layer2BGPNodeBlocks(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "Layer2BGPNodeBlocks defines per-node BGP advertisement block prefix lengths for each IP family in an L2 network. Each node is assigned a contiguous address block of the given prefix length from the corresponding L2 subnet.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"ipv4": {
+						SchemaProps: spec.SchemaProps{
+							Description: "IPv4 specifies the prefix length for per-node BGP advertisement blocks carved from the IPv4 L2 subnet. Must be greater than the IPv4 subnet's own prefix length and less than 32.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"ipv6": {
+						SchemaProps: spec.SchemaProps{
+							Description: "IPv6 specifies the prefix length for per-node BGP advertisement blocks carved from the IPv6 L2 subnet. Must be greater than the IPv6 subnet's own prefix length and less than 128.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 func schema_pkg_crd_userdefinednetwork_v1_Layer2Config(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -679,12 +707,18 @@ func schema_pkg_crd_userdefinednetwork_v1_Layer2Config(ref common.ReferenceCallb
 							Ref:         ref(v1.MACSecurityConfig{}.OpenAPIModelName()),
 						},
 					},
+					"bgpNodeBlocks": {
+						SchemaProps: spec.SchemaProps{
+							Description: "BGPNodeBlocks optionally enables scalable BGP advertisement for L2 networks by assigning a contiguous address block to each node instead of advertising per-pod /32 routes. When set, the RouteAdvertisements controller allocates a block of the specified prefix length from the L2 subnet for each node and advertises it via BGP. This is not a dataplane construct — no per-node L3 subnets are created; the L2 network remains flat. Requires subnets to be set.",
+							Ref:         ref(v1.Layer2BGPNodeBlocks{}.OpenAPIModelName()),
+						},
+					},
 				},
 				Required: []string{"role"},
 			},
 		},
 		Dependencies: []string{
-			v1.IPAMConfig{}.OpenAPIModelName(), v1.MACSecurityConfig{}.OpenAPIModelName()},
+			v1.IPAMConfig{}.OpenAPIModelName(), v1.Layer2BGPNodeBlocks{}.OpenAPIModelName(), v1.MACSecurityConfig{}.OpenAPIModelName()},
 	}
 }
 
