@@ -464,6 +464,8 @@ func (oc *Layer3UserDefinedNetworkController) Cleanup(_ context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to deleting routers/switches of network %s: %v", netName, err)
 	}
+	// The transaction above removed this network's policies in bulk.
+	oc.forgetProgrammedMultiPolicies()
 
 	// Cleanup address sets after topology/ACL teardown has been applied so
 	// ovn-controller does not see address-set deletes while ACLs still reference them.

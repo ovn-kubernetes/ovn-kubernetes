@@ -67,7 +67,7 @@ This metric is registered when multi-network policies are enabled
 
 | Name | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `multi_network_policies` | Gauge | None | Number of MultiNetworkPolicy resources, whether or not they select a network managed by OVN-Kubernetes. |
+| `multi_network_policies` | Gauge | None | Number of MultiNetworkPolicies programmed, counted once for each network a policy applies to. A policy that selects no network managed by OVN-Kubernetes is not counted. |
 
 ### Configuration Duration Recorder
 

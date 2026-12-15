@@ -319,7 +319,7 @@ func (cm *ControllerManager) configureMetrics(stopChan <-chan struct{}) {
 	metrics.RegisterOVNKubeControllerPerformance(cm.nbClient)
 	metrics.RegisterOVNKubeControllerFunctional(stopChan)
 	if util.IsMultiNetworkPoliciesSupportEnabled() {
-		metrics.RegisterMultiNetworkPolicyCount(cm.watchFactory.MultiNetworkPolicyLister())
+		metrics.RegisterMultiNetworkPolicyCount()
 	}
 	metrics.RunTimestamp(stopChan, cm.sbClient, cm.nbClient)
 	metrics.MonitorIPSec(cm.nbClient)
