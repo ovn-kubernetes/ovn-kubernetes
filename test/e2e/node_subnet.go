@@ -50,6 +50,7 @@ var _ = ginkgo.Describe("Node subnet claims", func() {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		annotations[util.OvnNodeID] = nodes.Items[0].Annotations[util.OvnNodeID]
 		annotations[util.OvnTransitSwitchPortAddr] = nodes.Items[0].Annotations[util.OvnTransitSwitchPortAddr]
+		annotations[util.OvnNetworkIDs] = `{"test-network":"1"}`
 		annotations[ovntypes.UDNLayer2NodeGRLRPTunnelIDAnnotation] = `{"test-network":"1"}`
 
 		remoteNodeName := "node-subnet-claim-" + framework.RandomSuffix()
