@@ -6,6 +6,11 @@ package types
 import "time"
 
 const (
+	// The node client and the Pod relay use the identity issued by ovnkube-identity.
+	OVNNodeCertNamePrefix       = "ovnkube-client"
+	OVNNodeCertCommonNamePrefix = "system:ovn-node"
+	OVNNodeCertOrganization     = "system:ovn-nodes"
+
 	// ManagedBGPConfigurationName identifies the shared full-mesh BGP template.
 	ManagedBGPConfigurationName = "ovnk-managed-bgp"
 

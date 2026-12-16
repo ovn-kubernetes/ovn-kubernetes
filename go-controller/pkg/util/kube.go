@@ -59,6 +59,7 @@ import (
 	uplinkclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/clientset/versioned"
 	userdefinednetworkclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/clientset/versioned"
 	vtepclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1/apis/clientset/versioned"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
 // OVNClientset is a wrapper around all clientsets used by OVN-Kubernetes
@@ -139,12 +140,6 @@ type OVNClusterManagerClientset struct {
 	UplinkClient              uplinkclientset.Interface
 	VTEPClient                vtepclientset.Interface
 }
-
-const (
-	certNamePrefix       = "ovnkube-client"
-	certCommonNamePrefix = "system:ovn-node"
-	certOrganization     = "system:ovn-nodes"
-)
 
 var (
 	certUsages = []certificatesv1.KeyUsage{certificatesv1.UsageDigitalSignature, certificatesv1.UsageClientAuth}
@@ -253,8 +248,8 @@ func newKubernetesRestConfig(conf *config.KubernetesConfig) (*rest.Config, error
 			kconfig = &rest.Config{
 				Host: conf.APIServer,
 				TLSClientConfig: rest.TLSClientConfig{
-					KeyFile:  filepath.Join(conf.CertDir, certNamePrefix+"-current.pem"),
-					CertFile: filepath.Join(conf.CertDir, certNamePrefix+"-current.pem"),
+					KeyFile:  filepath.Join(conf.CertDir, types.OVNNodeCertNamePrefix+"-current.pem"),
+					CertFile: filepath.Join(conf.CertDir, types.OVNNodeCertNamePrefix+"-current.pem"),
 					CAData:   conf.CAData,
 				},
 			}
@@ -309,7 +304,7 @@ func StartNodeCertificateManager(ctx context.Context, wg *sync.WaitGroup, nodeNa
 		return kubernetes.NewForConfig(cfg)
 	}
 
-	certificateStore, err := certificate.NewFileStore(certNamePrefix, conf.CertDir, conf.CertDir, "", "")
+	certificateStore, err := certificate.NewFileStore(types.OVNNodeCertNamePrefix, conf.CertDir, conf.CertDir, "", "")
 	if err != nil {
 		return fmt.Errorf("failed to initialize the certificate store: %v", err)
 	}
@@ -317,7 +312,7 @@ func StartNodeCertificateManager(ctx context.Context, wg *sync.WaitGroup, nodeNa
 	// The CSR approver only accepts CSRs created by system:ovn-node:nodeName and system:node:nodeName.
 	// If the node name in the existing ovn-node certificate is different from the current node name,
 	// remove the certificate so the CSR will be created using the bootstrap kubeconfig using system:node:nodeName user.
-	certCommonName := fmt.Sprintf("%s:%s", certCommonNamePrefix, nodeName)
+	certCommonName := fmt.Sprintf("%s:%s", types.OVNNodeCertCommonNamePrefix, nodeName)
 	currentCertFromFile, err := certificateStore.Current()
 	if err == nil && currentCertFromFile.Leaf != nil {
 		if currentCertFromFile.Leaf.Subject.CommonName != certCommonName {
@@ -350,7 +345,7 @@ func StartNodeCertificateManager(ctx context.Context, wg *sync.WaitGroup, nodeNa
 		Template: &x509.CertificateRequest{
 			Subject: pkix.Name{
 				CommonName:   certCommonName,
-				Organization: []string{certOrganization},
+				Organization: []string{types.OVNNodeCertOrganization},
 			},
 		},
 		RequestedCertificateLifetime: &conf.CertDuration,
