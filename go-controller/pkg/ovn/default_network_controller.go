@@ -1053,12 +1053,11 @@ func (h *defaultNetworkControllerEventHandler) AddResource(ctx context.Context, 
 			// add the 103 qos rule to new node's switch
 			// NOTE: We don't need to remove this on node delete since entire node switch will get cleaned up
 			if h.oc.isLocalNode(node) {
-				if err := h.oc.eIPC.ensureDefaultNoRerouteQoSRules(node.Name); err != nil {
+				if err := h.oc.eIPC.ensureSwitchPoliciesForNode(h.oc.GetNetInfo(), node.Name); err != nil {
 					h.oc.syncEIPNodeRerouteFailed.Store(node.Name, true)
 					return err
 				}
 			}
-			// add the nodeIP to the default LRP (102 priority) destination address-set
 			err := h.oc.eIPC.ensureDefaultNoRerouteNodePolicies()
 			if err != nil {
 				h.oc.syncEIPNodeRerouteFailed.Store(node.Name, true)
@@ -1121,12 +1120,11 @@ func (h *defaultNetworkControllerEventHandler) UpdateResource(ctx context.Contex
 
 		// Retry previously failed reroute configuration for the local node.
 		if rerouteRetryPending && newNodeIsLocal {
-			if err := h.oc.eIPC.ensureDefaultNoRerouteQoSRules(newNode.Name); err != nil {
+			if err := h.oc.eIPC.ensureSwitchPoliciesForNode(h.oc.GetNetInfo(), newNode.Name); err != nil {
 				h.oc.syncEIPNodeRerouteFailed.Store(newNode.Name, true)
 				return err
 			}
 		}
-		// update the nodeIP in the default-reRoute (102 priority) destination address-set
 		if rerouteRetryPending || util.NodeHostCIDRsAnnotationChanged(oldNode, newNode) {
 			klog.Infof("Egress IP detected IP address change for node %s. Updating no re-route policies", newNode.Name)
 			err := h.oc.eIPC.ensureDefaultNoRerouteNodePolicies()
@@ -1169,7 +1167,6 @@ func (h *defaultNetworkControllerEventHandler) DeleteResource(ctx context.Contex
 
 	case factory.EgressNodeType:
 		node := obj.(*corev1.Node)
-		// remove the IPs from the destination address-set of the default LRP (102)
 		err := h.oc.eIPC.ensureDefaultNoRerouteNodePolicies()
 		if err != nil {
 			return err

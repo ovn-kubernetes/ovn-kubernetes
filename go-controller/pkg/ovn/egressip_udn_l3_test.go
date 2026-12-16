@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"time"
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
+	"github.com/google/uuid"
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -31,6 +33,7 @@ import (
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	egressipv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressip/v1"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
@@ -162,7 +165,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 			gomega.Expect(reconciledNodes.Has(node1Name)).To(gomega.BeTrue())
 		})
 
-		startWithUDNRouter := func(network userDefinedNetInfo, objects ...runtime.Object) (util.NetInfo, *corev1.Node) {
+		startWithUDNRouter := func(network userDefinedNetInfo, exemption *nbdb.LogicalRouterPolicy, objects ...runtime.Object) (util.NetInfo, *corev1.Node) {
 			ginkgo.GinkgoHelper()
 			nad, err := newNetworkAttachmentDefinition(ns, nadName, *network.netconf())
 			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create the primary UDN attachment")
@@ -171,6 +174,10 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 			router := &nbdb.LogicalRouter{Name: ni.GetNetworkScopedClusterRouterName(), UUID: "udn-router"}
 			udnEnabledSvcV4, _ := addressset.GetTestDbAddrSets(udnenabledsvc.GetAddressSetDBIDs(), nil)
 			data := []libovsdbtest.TestData{newOVNClusterRouter(), router, udnEnabledSvcV4}
+			if exemption != nil {
+				router.Policies = []string{exemption.UUID}
+				data = append(data, exemption)
+			}
 			fakeOvn.networkManager = &networkmanager.FakeNetworkManager{
 				PrimaryNetworks: map[string]util.NetInfo{ns: ni},
 				NADNetworks:     map[string]util.NetInfo{util.GetNADName(ns, nadName): ni},
@@ -192,6 +199,12 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 			return lrps
 		}
 
+		createDefaultSwitch := func() {
+			ginkgo.GinkgoHelper()
+			sw := &nbdb.LogicalSwitch{Name: node1Name}
+			gomega.Expect(libovsdbops.CreateOrUpdateLogicalSwitch(fakeOvn.nbClient, sw)).To(gomega.Succeed(), "failed to create the default switch")
+		}
+
 		expectReplyQoS := func(ni util.NetInfo) {
 			ginkgo.GinkgoHelper()
 			name := ni.GetNetworkScopedSwitchName(node1Name)
@@ -205,9 +218,81 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 			gomega.Expect(qos).To(gomega.Equal(expected), "unexpected reply marking rule on %s", name)
 		}
 
+		ginkgo.DescribeTable("preserves an existing UDN exemption during default network sync and retry", func(update bool) {
+			network := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
+			exemption := getNoReRouteReplyTrafficPolicyForController(network.netName, ovntypes.DefaultNetworkControllerName)
+			// The test database replaces named UUIDs. Use a real UUID to detect a delete and recreate.
+			exemption.UUID = uuid.NewString()
+			ni, node := startWithUDNRouter(network, exemption)
+			handler := &defaultNetworkControllerEventHandler{oc: fakeOvn.controller, objType: factory.EgressNodeType}
+			ctx := context.Background()
+			defaultNet := fakeOvn.controller.GetNetInfo()
+			controller := fakeOvn.eIPController.controllerName
+			subnetPolicies := expectedSubnetExemptions(defaultNet)
+			reply := getNoReRouteReplyTrafficPolicyForController(ovntypes.DefaultNetworkName, controller)
+			startup := append(subnetPolicies, reply)
+
+			ginkgo.By("starting the default network before either switch exists")
+			gomega.Expect(handler.SyncFunc(ctx, nil)).To(gomega.Succeed(), "failed to sync default network exemptions")
+			gomega.Expect(routerPolicies(defaultNet)).To(libovsdbtest.ConsistOfIgnoringUUIDs(startup...),
+				"startup must install the default pod-to-pod, pod-to-join and reply exemptions")
+			gomega.Expect(routerPolicies(ni)).To(gomega.ConsistOf(exemption), "startup must preserve the existing UDN policy")
+			err := handler.AddResource(ctx, node, false)
+			gomega.Expect(err).To(gomega.MatchError(gomega.And(
+				gomega.ContainSubstring("network %s", ovntypes.DefaultNetworkName),
+				gomega.ContainSubstring("failed to add QoS to logical switch %s:", node.Name),
+				gomega.ContainSubstring(libovsdbclient.ErrNotFound.Error()),
+			)), "the missing default switch must cause the initial failure")
+			_, failed := fakeOvn.controller.syncEIPNodeRerouteFailed.Load(node.Name)
+			gomega.Expect(failed).To(gomega.BeTrue(), "the missing default switch must mark node setup for retry")
+			gomega.Expect(routerPolicies(defaultNet)).To(libovsdbtest.ConsistOfIgnoringUUIDs(startup...),
+				"failed QoS setup must leave only the default startup exemptions")
+			gomega.Expect(routerPolicies(ni)).To(gomega.ConsistOf(exemption), "failed default node setup must preserve the UDN policy")
+
+			ginkgo.By("removing just the default reply exemption while the UDN is pending")
+			_, err = fakeOvn.fullL3UDNControllers[network.netName].newClusterRouter()
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to initialize the UDN router")
+			fakeOvn.eIPController.ensureNetworkPending(network.netName)
+			err = libovsdbops.DeleteLogicalRouterPoliciesWithPredicate(fakeOvn.nbClient, ovntypes.OVNClusterRouter,
+				func(p *nbdb.LogicalRouterPolicy) bool { return p.Match == reply.Match })
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to remove the default reply exemption")
+			gomega.Expect(routerPolicies(defaultNet)).To(libovsdbtest.ConsistOfIgnoringUUIDs(subnetPolicies...),
+				"only the two subnet exemptions should remain before resync")
+
+			ginkgo.By("repairing the default router without touching the UDN's identical reply match")
+			gomega.Expect(handler.SyncFunc(ctx, nil)).To(gomega.Succeed(), "default network sync must tolerate a pending UDN")
+			gomega.Expect(routerPolicies(defaultNet)).To(libovsdbtest.ConsistOfIgnoringUUIDs(startup...),
+				"resync must restore the default reply exemption before the node retry")
+			gomega.Expect(routerPolicies(ni)).To(gomega.ConsistOf(exemption), "sync must preserve the pending UDN policy and its UUID")
+
+			ginkgo.By("retrying default node setup with only the default switch available")
+			createDefaultSwitch()
+			if update {
+				err = handler.UpdateResource(ctx, node, node, true)
+			} else {
+				err = handler.AddResource(ctx, node, true)
+			}
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "default network retry must succeed without the UDN switch")
+			_, failed = fakeOvn.controller.syncEIPNodeRerouteFailed.Load(node.Name)
+			gomega.Expect(failed).To(gomega.BeFalse(), "default network retry must clear the failure flag")
+			expectReplyQoS(defaultNet)
+			ids := getEgressIPLRPNoReRoutePodToNodeDbIDs(IPFamilyValueV4, ovntypes.DefaultNetworkName, controller)
+			expected := getDefaultNoReroutePolicies(controller)
+			i := slices.IndexFunc(expected, libovsdbops.GetPredicate[*nbdb.LogicalRouterPolicy](ids, nil))
+			gomega.Expect(i).To(gomega.BeNumerically(">=", 0), "missing IPv4 pod-to-node exemption in the default network fixture")
+			gomega.Expect(routerPolicies(defaultNet)).To(libovsdbtest.ConsistOfIgnoringUUIDs(append(startup, expected[i])...),
+				"retry must add the marked pod-to-node exemption and preserve the startup exemptions")
+			gomega.Expect(routerPolicies(ni)).To(gomega.ConsistOf(exemption), "retry must preserve the UDN policy and its UUID")
+			_, err = libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: ni.GetNetworkScopedSwitchName(node.Name)})
+			gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound), "default network retry must leave the UDN switch absent")
+		},
+			ginkgo.Entry("on an add retry", false),
+			ginkgo.Entry("on a node update", true),
+		)
+
 		ginkgo.DescribeTable("waits for exemptions and reply marking on the replacement UDN switch", func(registered bool) {
 			network := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
-			ni, node := startWithUDNRouter(network)
+			ni, node := startWithUDNRouter(network, nil)
 			udn := fakeOvn.fullL3UDNControllers[network.netName]
 			e := fakeOvn.eIPController
 			ctx := context.Background()
@@ -282,10 +367,21 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				},
 				Status: egressipv1.EgressIPStatus{Items: []egressipv1.EgressIPStatusItem{{Node: node2Name, EgressIP: "192.168.126.101"}}},
 			}
-			ni, node := startWithUDNRouter(network, newUDNNamespace(ns), pod, &egressipv1.EgressIPList{Items: []egressipv1.EgressIP{eip}})
+			ni, node := startWithUDNRouter(network, nil, newUDNNamespace(ns), pod, &egressipv1.EgressIPList{Items: []egressipv1.EgressIP{eip}})
 			fakeOvn.portCache.add(pod, "", nadKey, network.netName, "", nil, []*net.IPNet{getIPNetWithIP(podIP + "/32")})
 			e := fakeOvn.eIPController
 			udn := fakeOvn.fullL3UDNControllers[network.netName]
+
+			ginkgo.By("starting the default network with an old UDN router and no UDN switch")
+			createDefaultSwitch()
+			handler := &defaultNetworkControllerEventHandler{oc: fakeOvn.controller, objType: factory.EgressNodeType}
+			syncDefault := func() {
+				gomega.Expect(handler.SyncFunc(context.Background(), nil)).To(gomega.Succeed(), "failed to sync the default network")
+				gomega.Expect(handler.AddResource(context.Background(), node, false)).To(gomega.Succeed(), "the missing UDN switch must not block default node setup")
+			}
+			syncDefault()
+			expectReplyQoS(fakeOvn.controller.GetNetInfo())
+			gomega.Expect(routerPolicies(ni)).To(gomega.BeEmpty(), "default network sync must leave the old UDN router alone")
 
 			ginkgo.By("finishing pod sync while the UDN router is unavailable")
 			err := libovsdbops.DeleteLogicalRouter(fakeOvn.nbClient, &nbdb.LogicalRouter{Name: ni.GetNetworkScopedClusterRouterName()})
@@ -301,6 +397,9 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 
 			_, err = udn.newClusterRouter()
 			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to restore the UDN router")
+			syncDefault()
+			gomega.Expect(routerPolicies(ni)).To(gomega.BeEmpty(), "default network sync must leave UDN repair to its controller")
+
 			expectExemptions := func() {
 				ginkgo.GinkgoHelper()
 				gomega.Expect(routerPolicies(ni)).To(libovsdbtest.ConsistOfIgnoringUUIDs(expectedUDNExemptions(ni)...),

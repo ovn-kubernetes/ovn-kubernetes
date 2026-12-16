@@ -195,10 +195,8 @@ type EgressIPController struct {
 	// networkMutexes is used for three reasons:
 	// (1) to ensure safe handling of node ip address updates. VIP addresses are
 	// dynamic and might move across nodes.
-	// (2) used in ensureDefaultNoRerouteQoSRules function to ensure
-	// creating QoS rules is thread safe since otherwise when two nodes are added
-	// at the same time by two different threads we end up creating duplicate
-	// QoS rules in database due to libovsdb cache race
+	// (2) to prevent concurrent switch updates from creating duplicate
+	// QoS rules before the first insert reaches the libovsdb cache
 	// (3) to update nextHop during layer2 topology upgrade
 	networkMutexes sync.Map
 	// podAssignment is a cache used for keeping track of which egressIP status
@@ -2517,16 +2515,9 @@ func (e *EgressIPController) patchReplaceEgressIPStatus(name string, statusItems
 	})
 }
 
-// initClusterEgressPolicies will initialize the default allow policies for
-// east<->west traffic. Egress IP is based on routing egress traffic to specific
-// egress nodes, we don't want to route any other traffic however and these
-// policies will take care of that. Also, we need to initialize the go-routine
-// which verifies if egress nodes are ready and reachable, typically if an
-// egress node experiences problems we want to move all egress IP assignment
-// away from that node elsewhere so that the pods using the egress IP can
-// continue to do so without any issues.
+// Each primary UDN installs its own exemptions during local node reconciliation
+// after initializing its router.
 func (e *EgressIPController) initClusterEgressPolicies(_ []interface{}) error {
-	// Init default network
 	defaultNetInfo := e.networkManager.GetNetwork(types.DefaultNetworkName)
 	subnets := util.GetAllClusterSubnetsFromEntries(defaultNetInfo.Subnets())
 	clusterNodeIPsAddrSetDbIDs, err := e.addressSetManager.EnsureClusterNodeIPsAddressSet(addresssetmanager.ClusterNodeIPsEgressIPBackRef)
@@ -2534,27 +2525,13 @@ func (e *EgressIPController) initClusterEgressPolicies(_ []interface{}) error {
 		return fmt.Errorf("failed to ensure cluster node IP address set for EgressIP: %w", err)
 	}
 	if err := InitClusterEgressPolicies(e.nbClient, e.addressSetFactory, defaultNetInfo, subnets, e.controllerName, defaultNetInfo.GetNetworkScopedClusterRouterName(), clusterNodeIPsAddrSetDbIDs); err != nil {
-		return fmt.Errorf("failed to initialize networks cluster logical router egress policies for the default network: %v", err)
+		return fmt.Errorf("failed to initialize default network egress policies: %w", err)
 	}
-
-	return e.networkManager.DoWithLock(func(network util.NetInfo) error {
-		if network.GetNetworkName() == types.DefaultNetworkName {
-			return nil
-		}
-		subnets = util.GetAllClusterSubnetsFromEntries(network.Subnets())
-		if len(subnets) == 0 {
-			return nil
-		}
-		routerName := network.GetNetworkScopedClusterRouterName()
-		if err := InitClusterEgressPolicies(e.nbClient, e.addressSetFactory, network, subnets, e.controllerName, routerName, clusterNodeIPsAddrSetDbIDs); err != nil {
-			return fmt.Errorf("failed to initialize networks cluster logical router egress policies for network %s: %v", network.GetNetworkName(), err)
-		}
-		return nil
-	})
+	return nil
 }
 
-// InitClusterEgressPolicies creates the global no reroute policies and address-sets
-// required by the egressIP and egressServices features.
+// InitClusterEgressPolicies creates the default network exemptions and
+// address sets shared by EgressIP and EgressService.
 func InitClusterEgressPolicies(nbClient libovsdbclient.Client, addressSetFactory addressset.AddressSetFactory, ni util.NetInfo,
 	clusterSubnets []*net.IPNet, controllerName, routerName string, clusterNodeIPsAddrSetDbIDs *libovsdbops.DbObjectIDs) error {
 	ops, err := initClusterEgressPoliciesOps(nbClient, addressSetFactory, ni, clusterSubnets,
@@ -3477,11 +3454,9 @@ func (e *EgressIPController) deletePodIPsFromAddressSet(network string, controll
 	return nil
 }
 
-// ensureRouterPoliciesForNetwork is the optimized version of batched ops
-// It batches all operations for a single network into one transaction.
-// This method is called by l2 and l3 udn controllers on `addUpdateLocalNodeEvent`.
-// addressSetManager has its own internal locking for EnsureClusterNodeIPsAddressSet.
-// There are no overlapping resources among networks being handled by this method.
+// ensureRouterPoliciesForNetwork installs the primary UDN's cluster and node
+// exemptions in one transaction. The address set manager keeps the shared
+// node IP address set up to date for all networks.
 func (e *EgressIPController) ensureRouterPoliciesForNetwork(ni util.NetInfo) error {
 	e.lockNetwork(ni.GetNetworkName())
 	defer e.unlockNetwork(ni.GetNetworkName())
@@ -3595,40 +3570,6 @@ func createDefaultReRouteQoSRuleOps(nbClient libovsdbclient.Client, addressSetFa
 	return qoses, ops, nil
 }
 
-func (e *EgressIPController) ensureDefaultNoRerouteQoSRules(nodeName string) error {
-	e.lockNetwork(types.DefaultNetworkName)
-	defer e.unlockNetwork(types.DefaultNetworkName)
-	defaultNetInfo := e.networkManager.GetNetwork(types.DefaultNetworkName)
-	var ops []ovsdb.Operation
-	ops, err := e.ensureDefaultNoReRouteQosRulesForNode(defaultNetInfo, nodeName, ops)
-	if err != nil {
-		return fmt.Errorf("failed to process default network: %v", err)
-	}
-	if _, err := libovsdbops.TransactAndCheck(e.nbClient, ops); err != nil {
-		return fmt.Errorf("failed to ensure default network no reroute QoS rules, err: %v", err)
-	}
-
-	if err = e.networkManager.DoWithLock(func(network util.NetInfo) error {
-		if network.GetNetworkName() == types.DefaultNetworkName {
-			return nil
-		}
-		e.lockNetwork(network.GetNetworkName())
-		defer e.unlockNetwork(network.GetNetworkName())
-		var networkOps []ovsdb.Operation
-		networkOps, err = e.ensureDefaultNoReRouteQosRulesForNode(network, nodeName, networkOps)
-		if err != nil {
-			return fmt.Errorf("failed to process network %s: %v", network.GetNetworkName(), err)
-		}
-		if _, err := libovsdbops.TransactAndCheck(e.nbClient, networkOps); err != nil {
-			return fmt.Errorf("failed to ensure network %s no reroute QoS rules, err: %v", network.GetNetworkName(), err)
-		}
-		return nil
-	}); err != nil {
-		return fmt.Errorf("failed to ensure default no reroute QoS rules: %v", err)
-	}
-	return nil
-}
-
 func (e *EgressIPController) ensureDefaultNoReRouteQosRulesForNode(ni util.NetInfo, nodeName string, ops []ovsdb.Operation) ([]ovsdb.Operation, error) {
 	// since this function is called from node update event, let us check
 	// libovsdb cache before trying to create insert/update ops so that it
@@ -3712,7 +3653,6 @@ func (e *EgressIPController) ensureDefaultNoRerouteNodePolicies() error {
 		return fmt.Errorf("cannot ensure that addressSet %s exists %v", NodeIPAddrSetName, err)
 	}
 
-	// ensure default network is processed
 	e.lockNetwork(types.DefaultNetworkName)
 	defer e.unlockNetwork(types.DefaultNetworkName)
 
@@ -3720,28 +3660,6 @@ func (e *EgressIPController) ensureDefaultNoRerouteNodePolicies() error {
 	err = ensureDefaultNoRerouteNodePolicies(e.nbClient, e.addressSetFactory, defaultNetInfo.GetNetworkName(), defaultNetInfo.GetNetworkScopedClusterRouterName(), e.controllerName, clusterNodesAddressSets, e.v4, e.v6)
 	if err != nil {
 		return fmt.Errorf("failed to ensure default no reroute policies for nodes for default network: %v", err)
-	}
-
-	if !isEgressIPForUDNSupported() {
-		return nil
-	}
-	if err = e.networkManager.DoWithLock(func(network util.NetInfo) error {
-		if network.GetNetworkName() == types.DefaultNetworkName {
-			return nil
-		}
-		e.lockNetwork(network.GetNetworkName())
-		defer e.unlockNetwork(network.GetNetworkName())
-
-		routerName := network.GetNetworkScopedClusterRouterName()
-
-		err := ensureDefaultNoRerouteNodePolicies(e.nbClient, e.addressSetFactory, network.GetNetworkName(), routerName,
-			e.controllerName, clusterNodesAddressSets, e.v4, e.v6)
-		if err != nil {
-			return fmt.Errorf("failed to ensure default no reroute policies for nodes for network %s: %v", network.GetNetworkName(), err)
-		}
-		return nil
-	}); err != nil {
-		return err
 	}
 	return nil
 }
