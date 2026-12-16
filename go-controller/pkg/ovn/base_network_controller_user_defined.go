@@ -44,6 +44,65 @@ import (
 	utilerrors "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/errors"
 )
 
+func (bsnc *BaseUserDefinedNetworkController) hasEgressIP() bool {
+	return config.OVNKubernetesFeature.EnableEgressIP && isEgressIPForUDNSupported() &&
+		bsnc.IsPrimaryNetwork() && bsnc.eIPController != nil
+}
+
+// EgressIP stale cleanup needs the pod cache, and live pod reroutes need
+// the router exemptions and reply marking. Whichever finishes last queues
+// the initial sync. Node retries after registration only repair policies.
+func (bsnc *BaseUserDefinedNetworkController) egressIPPodsSynced() {
+	bsnc.egressIPMu.Lock()
+	defer bsnc.egressIPMu.Unlock()
+	bsnc.egressIPPodsReady = true
+	if bsnc.egressIPPoliciesReady {
+		bsnc.eIPController.EnqueueNetwork(bsnc.GetNetworkName())
+	}
+}
+
+func (bsnc *BaseUserDefinedNetworkController) syncEgressIPPolicies(nodeName string) error {
+	if !bsnc.hasEgressIP() {
+		return nil
+	}
+	// On restart, a switch can still serve pods while router repair is
+	// retrying. Restore reply marking independently for those pods.
+	var errs []error
+	if err := bsnc.eIPController.ensureRouterPoliciesForNetwork(bsnc.GetNetInfo()); err != nil {
+		errs = append(errs, fmt.Errorf("failed to ensure EgressIP router policies for network %s: %w", bsnc.GetNetworkName(), err))
+	}
+	if err := bsnc.eIPController.ensureSwitchPoliciesForNode(bsnc.GetNetInfo(), nodeName); err != nil {
+		errs = append(errs, fmt.Errorf("failed to ensure EgressIP switch policies for network %s: %w", bsnc.GetNetworkName(), err))
+	}
+	if len(errs) > 0 {
+		bsnc.syncEIPNodeRerouteFailed.Store(nodeName, true)
+		return utilerrors.Join(errs...)
+	}
+	bsnc.syncEIPNodeRerouteFailed.Delete(nodeName)
+
+	bsnc.egressIPMu.Lock()
+	defer bsnc.egressIPMu.Unlock()
+	if !bsnc.egressIPPoliciesReady && bsnc.egressIPPodsReady {
+		bsnc.eIPController.EnqueueNetwork(bsnc.GetNetworkName())
+	}
+	bsnc.egressIPPoliciesReady = true
+	return nil
+}
+
+func (bsnc *BaseUserDefinedNetworkController) unregisterEgressIPNetwork() {
+	if !bsnc.hasEgressIP() {
+		return
+	}
+	bsnc.eIPController.UnregisterNetwork(bsnc.GetNetworkName())
+}
+
+func (bsnc *BaseUserDefinedNetworkController) cleanupEgressIPAddressSet() error {
+	if !bsnc.hasEgressIP() {
+		return nil
+	}
+	return bsnc.eIPController.DestroyNetworkServedPodsAddressSet(bsnc.GetNetworkName())
+}
+
 func (bsnc *BaseUserDefinedNetworkController) getPortInfoForUserDefinedNetwork(pod *corev1.Pod) map[string]*lpInfo {
 	if util.PodWantsHostNetwork(pod) {
 		return nil

@@ -194,7 +194,6 @@ type Layer2UserDefinedNetworkController struct {
 	mgmtPortFailed              sync.Map
 	gatewaysFailed              sync.Map
 	syncZoneICFailed            sync.Map
-	syncEIPNodeRerouteFailed    sync.Map
 	nodeClusterRouterPortFailed sync.Map
 
 	// Cluster-wide router default Control Plane Protection (COPP) UUID
@@ -217,9 +216,6 @@ type Layer2UserDefinedNetworkController struct {
 
 	// Shared controller in charge of services. Nil for cleanup-only controllers.
 	svcController *svccontroller.Controller
-
-	// EgressIP controller utilized only to initialize a network with OVN polices to support EgressIP functionality.
-	eIPController *EgressIPController
 }
 
 // NewLayer2UserDefinedNetworkController create a new OVN controller for the given layer2 NAD
@@ -263,6 +259,7 @@ func NewLayer2UserDefinedNetworkController(
 		BaseLayer2UserDefinedNetworkController: BaseLayer2UserDefinedNetworkController{
 
 			BaseUserDefinedNetworkController: BaseUserDefinedNetworkController{
+				eIPController: eIPController,
 				BaseNetworkController: BaseNetworkController{
 					CommonNetworkControllerInfo:  *cnci,
 					controllerName:               getNetworkControllerName(netInfo.GetNetworkName()),
@@ -290,7 +287,6 @@ func NewLayer2UserDefinedNetworkController(
 		syncZoneICFailed:       sync.Map{},
 		gatewayTopologyFactory: topology.NewGatewayTopologyFactory(cnci.nbClient),
 		gatewayManagers:        sync.Map{},
-		eIPController:          eIPController,
 	}
 	if oc.IsPrimaryNetwork() {
 		oc.onLogicalPortCacheAdd = func(pod *corev1.Pod, _ string) {
@@ -345,6 +341,7 @@ func (oc *Layer2UserDefinedNetworkController) Start(ctx context.Context) error {
 		oc.DeregisterNodeHandler()
 		return err
 	}
+	oc.egressIPPodsSynced()
 	return nil
 }
 
@@ -353,7 +350,6 @@ func (oc *Layer2UserDefinedNetworkController) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	oc.enqueueEgressIPNetwork()
 	if oc.svcController != nil {
 		startSvc := time.Now()
 
@@ -366,30 +362,6 @@ func (oc *Layer2UserDefinedNetworkController) run(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-func (oc *Layer2UserDefinedNetworkController) enqueueEgressIPNetwork() {
-	if !config.OVNKubernetesFeature.EnableEgressIP || !util.IsNetworkSegmentationSupportEnabled() ||
-		!oc.IsPrimaryNetwork() || oc.eIPController == nil {
-		return
-	}
-	oc.eIPController.EnqueueNetwork(oc.GetNetworkName())
-}
-
-func (oc *Layer2UserDefinedNetworkController) unregisterEgressIPNetwork() {
-	if !config.OVNKubernetesFeature.EnableEgressIP || !util.IsNetworkSegmentationSupportEnabled() ||
-		!oc.IsPrimaryNetwork() || oc.eIPController == nil {
-		return
-	}
-	oc.eIPController.UnregisterNetwork(oc.GetNetworkName())
-}
-
-func (oc *Layer2UserDefinedNetworkController) cleanupEgressIPAddressSet() error {
-	if !config.OVNKubernetesFeature.EnableEgressIP || !util.IsNetworkSegmentationSupportEnabled() ||
-		!oc.IsPrimaryNetwork() || oc.eIPController == nil {
-		return nil
-	}
-	return oc.eIPController.DestroyNetworkServedPodsAddressSet(oc.GetNetworkName())
 }
 
 // Cleanup cleans up logical entities for the given network, called from net-attach-def routine
@@ -510,9 +482,9 @@ func (oc *Layer2UserDefinedNetworkController) init(_ context.Context) (err error
 
 func (oc *Layer2UserDefinedNetworkController) Stop() {
 	klog.Infof("Stopping controller for UDN %s", oc.GetNetworkName())
-	oc.unregisterEgressIPNetwork()
 	oc.DeregisterServiceNetwork()
 	oc.DeregisterNodeHandler()
+	oc.unregisterEgressIPNetwork()
 	oc.BaseLayer2UserDefinedNetworkController.stop()
 }
 
@@ -745,20 +717,9 @@ func (oc *Layer2UserDefinedNetworkController) addUpdateLocalNodeEvent(_ context.
 			}
 		}
 
-		if config.OVNKubernetesFeature.EnableEgressIP && nSyncs.syncReroute {
-			rerouteFailed := false
-			if err := oc.eIPController.ensureRouterPoliciesForNetwork(oc.GetNetInfo()); err != nil {
-				errs = append(errs, fmt.Errorf("failed to ensure EgressIP router policies for network %s: %v", oc.GetNetworkName(), err))
-				rerouteFailed = true
-			}
-			if err := oc.eIPController.ensureSwitchPoliciesForNode(oc.GetNetInfo(), node.Name); err != nil {
-				errs = append(errs, fmt.Errorf("failed to ensure EgressIP switch policies for network %s: %v", oc.GetNetworkName(), err))
-				rerouteFailed = true
-			}
-			if rerouteFailed {
-				oc.syncEIPNodeRerouteFailed.Store(node.Name, true)
-			} else {
-				oc.syncEIPNodeRerouteFailed.Delete(node.Name)
+		if nSyncs.syncReroute {
+			if err := oc.syncEgressIPPolicies(node.Name); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}

@@ -1407,7 +1407,8 @@ func (e *EgressIPController) syncEgressIPs(_ []interface{}) error {
 	return e.SyncNetworkReady(types.DefaultNetworkName)
 }
 
-// EnqueueNetwork marks the network pending (if absent) and queues EgressIP bring-up.
+// EnqueueNetwork queues initial EgressIP sync after the UDN has populated
+// its pod cache and installed its exemptions, address sets and switch QoS.
 func (e *EgressIPController) EnqueueNetwork(networkName string) {
 	e.ensureNetworkPending(networkName)
 	e.networkReconciler.Reconcile(networkName)

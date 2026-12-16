@@ -305,6 +305,14 @@ func (oc *BaseNetworkController) DeregisterNodeHandler() {
 type BaseUserDefinedNetworkController struct {
 	BaseNetworkController
 
+	eIPController            *EgressIPController
+	syncEIPNodeRerouteFailed sync.Map
+
+	// Local node setup can finish before pod sync or retry after it.
+	egressIPMu            sync.Mutex
+	egressIPPodsReady     bool
+	egressIPPoliciesReady bool
+
 	// network policy events factory handler
 	netPolicyHandler *factory.Handler
 	// multi-network policy events factory handler
