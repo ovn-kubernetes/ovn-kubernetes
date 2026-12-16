@@ -5,6 +5,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,8 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/syncmap"
+	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
@@ -784,6 +787,47 @@ func TestBootstrapRetriesFailedLocalNodeOnLocalQueue(t *testing.T) {
 	defer controller.Stop(c.nodeController, c.localNodeController)
 	expectKeys(t, "local", local, scopedNodeQueueKey(localNode.Name, netName))
 	expectKeys(t, "shared", shared, scopedNodeQueueKey(remoteNode.Name, netName))
+}
+
+func TestLocalGatewaySNATReadinessUpdate(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "local-node"}}
+	shared, local := make(chan string, 1), make(chan string, 1)
+	c := newLocalQueueControllerForTest(t, node.Name, shared, local, node)
+	const network = types.DefaultNetworkName
+	withSNAT := func(subnets ...string) *corev1.Node {
+		t.Helper()
+		gateway := &util.L3GatewayConfig{
+			Mode:                    config.GatewayModeLocal,
+			MACAddress:              ovntest.MustParseMAC("0a:58:0a:01:01:01"),
+			IPAddresses:             ovntest.MustParseIPNets("192.0.2.2/24"),
+			NextHops:                ovntest.MustParseIPs("192.0.2.1"),
+			LocalGatewaySNATSubnets: subnets,
+		}
+		data, err := json.Marshal(map[string]*util.L3GatewayConfig{network: gateway})
+		if err != nil {
+			t.Fatalf("failed to encode the gateway annotation for subnets %v: %v", subnets, err)
+		}
+		n := node.DeepCopy()
+		n.Annotations = map[string]string{util.OvnNodeL3GatewayConfig: string(data)}
+		return n
+	}
+	oldNode, readyNode := withSNAT(), withSNAT("10.128.0.0/16")
+	oldState := c.annotationCache.UpdateNodeAnnotationState(oldNode, false)
+	newState := c.annotationCache.UpdateNodeAnnotationState(readyNode, true)
+	if !GatewayAnnotationChangedForNetworkWithState(oldState, newState, network) {
+		t.Fatal("publishing SNAT readiness alone must trigger gateway sync")
+	}
+
+	// Register directly so bootstrap cannot queue a retry before the update.
+	c.handlers.Store(network, &fakeNodeHandler{netName: network})
+	if err := controller.Start(c.nodeController, c.localNodeController); err != nil {
+		t.Fatalf("failed to start node queues: %v", err)
+	}
+	defer controller.Stop(c.nodeController, c.localNodeController)
+	if c.nodeNeedsReconcile(oldNode, readyNode) {
+		t.Fatal("local gateway readiness must bypass the shared queue")
+	}
+	expectKeys(t, "local", local, scopedNodeQueueKey(node.Name, network))
 }
 
 func TestLocalNodeEventsSkipSharedQueue(t *testing.T) {

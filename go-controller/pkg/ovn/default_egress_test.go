@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilnet "k8s.io/utils/net"
+	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
@@ -190,6 +191,40 @@ func TestGatewayCleanupRetriesDummyMACBindings(t *testing.T) {
 	err = cleanupGatewayRoutersForNetworkFromDB(client, ni, cr.Name, ni.GetNetworkScopedJoinSwitchName(), "local")
 	require.NoError(t, err, "failed to retry stale UDN cleanup")
 	g.Expect(client).To(libovsdbtest.HaveData(cr), "retry must remove the dummy MAC binding and gateway router")
+}
+
+// A controller restart can observe the previous version's gateway annotation
+// while the node manager is still preparing host rules. No NB cutover is safe
+// until both families (and every configured CIDR) are ready.
+func TestDefaultEgressWaitsForHostSNAT(t *testing.T) {
+	require.NoError(t, config.PrepareTestConfig(), "failed to prepare gateway test configuration")
+	t.Cleanup(func() { require.NoError(t, config.PrepareTestConfig(), "failed to restore gateway configuration") })
+	config.Gateway.Mode = config.GatewayModeLocal
+	config.Default.ClusterSubnets = []config.CIDRNetworkEntry{
+		{CIDR: ovntest.MustParseIPNet("10.128.0.0/16"), HostSubnetLength: 24},
+		{CIDR: ovntest.MustParseIPNet("10.129.0.0/16"), HostSubnetLength: 24},
+		{CIDR: ovntest.MustParseIPNet("fd00::/48"), HostSubnetLength: 64},
+	}
+	router := &nbdb.LogicalRouter{UUID: "cr", Name: types.OVNClusterRouter, StaticRoutes: []string{"old"}}
+	data := []libovsdbtest.TestData{router, &nbdb.LogicalRouterStaticRoute{
+		UUID: "old", IPPrefix: "10.128.0.0/16", Policy: ptr.To("src-ip"), Nexthop: "100.64.0.2",
+	}}
+	client, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: data}, nil)
+	require.NoError(t, err, "failed to initialize the gateway test database")
+	t.Cleanup(cleanup.Cleanup)
+	ni := &util.DefaultNetInfo{}
+	manager := NewGatewayManagerForCleanup(client, ni, router.Name, types.OVNJoinSwitch, "GR_node", "node")
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node"}}
+	for _, ready := range [][]string{nil, {"10.128.0.0/16"}, {"10.128.0.0/16", "10.129.0.0/16"}, {"10.128.0.0/16", "fd00::/48"}} {
+		cfg := &GatewayConfig{
+			annoConfig:  &util.L3GatewayConfig{Mode: config.GatewayModeLocal, LocalGatewaySNATSubnets: ready},
+			hostSubnets: ovntest.MustParseIPNets("10.128.1.0/24", "fd00:0:0:1::/64"),
+		}
+		require.ErrorContains(t, manager.SyncGateway(node, cfg, "node"), "waiting for local gateway host SNAT",
+			"gateway should wait for all cluster subnets when ready=%v", ready)
+		gomega.NewWithT(t).Expect(client).To(libovsdbtest.HaveData(data),
+			"gateway changed the old source route before SNAT was ready, ready=%v", ready)
+	}
 }
 
 func TestDefaultEgressDisabledGatewayCleanup(t *testing.T) {

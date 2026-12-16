@@ -120,10 +120,12 @@ func TestDefaultNetworkGatewayGARP(t *testing.T) {
 
 func TestLocalMigratablePodRoutingAndGateway(t *testing.T) {
 	for _, tc := range []struct {
-		name                                                        string
+		name, transport                                             string
 		home, notReady, source, ipv6Only, routeFailure, sendFailure bool
 	}{
 		{name: "foreign target"},
+		{name: "no-overlay foreign target", transport: types.NetworkTransportNoOverlay},
+		{name: "no-overlay IPv6 target", transport: types.NetworkTransportNoOverlay, ipv6Only: true},
 		{name: "return home", home: true},
 		{name: "in progress", notReady: true},
 		{name: "source pod", source: true},
@@ -133,10 +135,14 @@ func TestLocalMigratablePodRoutingAndGateway(t *testing.T) {
 		{name: "GARP retry after return-home cleanup", home: true, sendFailure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.NoError(t, config.PrepareTestConfig())
+			require.NoError(t, config.PrepareTestConfig(), "failed to prepare the migration test configuration")
+			config.Default.Transport = tc.transport
+			t.Cleanup(func() {
+				require.NoError(t, config.PrepareTestConfig(), "failed to restore the migration test configuration")
+			})
 			config.IPv4Mode, config.IPv6Mode = !tc.ipv6Only, tc.ipv6Only
 			wf, err := factory.NewOVNKubeControllerWatchFactory(util.GetOVNClientset().GetOVNKubeControllerClientset(), "target")
-			require.NoError(t, err)
+			require.NoError(t, err, "failed to create the migration watch factory")
 			t.Cleanup(wf.Shutdown)
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: "ns", UID: "target", CreationTimestamp: metav1.Now(),
@@ -147,102 +153,103 @@ func TestLocalMigratablePodRoutingAndGateway(t *testing.T) {
 			if !tc.notReady {
 				pod.Annotations[kubevirtv1.MigrationTargetReadyTimestamp] = "ready"
 			}
-			podIP, gateway, clusterCIDR := "10.244.1.8/24", "10.244.1.1", "10.244.0.0/16"
+			podIP, gateway := "10.244.1.8/24", "10.244.1.1"
 			if tc.ipv6Only {
-				podIP, gateway, clusterCIDR = "fd00:1::8/64", "fd00:1::1", "fd00::/48"
+				podIP, gateway = "fd00:1::8/64", "fd00:1::1"
 			}
+			podIPs := ovntest.MustParseIPNets(podIP)
 			pod.Annotations, err = util.MarshalPodAnnotation(pod.Annotations, &util.PodAnnotation{
-				IPs: ovntest.MustParseIPNets(podIP), MAC: ovntest.MustParseMAC("0a:58:0a:f4:01:08"), Gateways: ovntest.MustParseIPs(gateway),
+				IPs: podIPs, MAC: ovntest.MustParseMAC("0a:58:0a:f4:01:08"), Gateways: ovntest.MustParseIPs(gateway),
 			}, types.DefaultNetworkName)
-			require.NoError(t, err)
+			require.NoError(t, err, "failed to annotate the migrated pod with %s", podIP)
 			source := pod.DeepCopy()
 			source.Name, source.UID, source.Spec.NodeName = "source", "source", "source"
 			source.CreationTimestamp = metav1.NewTime(pod.CreationTimestamp.Add(-time.Minute))
 			delete(source.Annotations, kubevirtv1.MigrationTargetReadyTimestamp)
 			source.Labels[kubevirtv1.NodeNameLabel] = "source"
 			for _, p := range []*corev1.Pod{source, pod} {
-				require.NoError(t, wf.PodCoreInformer().Informer().GetStore().Add(p))
-			}
-			if !tc.routeFailure {
-				require.NoError(t, wf.NodeCoreInformer().Informer().GetStore().Add(&corev1.Node{
-					ObjectMeta: metav1.ObjectMeta{Name: "target", Annotations: map[string]string{util.OvnNodeID: "4"}},
-				}))
+				require.NoError(t, wf.PodCoreInformer().Informer().GetStore().Add(p), "failed to cache pod %s", p.Name)
 			}
 			staleRoute := &nbdb.LogicalRouterStaticRoute{UUID: "stale", IPPrefix: "10.244.1.8", Nexthop: "10.244.1.8",
 				Policy: ptr.To(nbdb.LogicalRouterStaticRoutePolicyDstIP), ExternalIDs: map[string]string{
 					VirtualMachineExternalIDsKey: "vm", NamespaceExternalIDsKey: "ns", OvnZoneExternalIDKey: OvnLocalZone,
 				}}
 			initial := []libovsdbtest.TestData{&nbdb.LogicalRouter{Name: types.OVNClusterRouter, UUID: "router"}}
-			if tc.home {
+			if tc.routeFailure {
+				// Without the cluster router, adding the VM host route must fail before GARP.
+				initial = nil
+			} else if tc.home {
 				initial = []libovsdbtest.TestData{staleRoute, &nbdb.LogicalRouter{Name: types.OVNClusterRouter, UUID: "router", StaticRoutes: []string{"stale"}}}
 			}
 			nbClient, dbCtx, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: initial}, nil)
-			require.NoError(t, err)
+			require.NoError(t, err, "failed to start the migration test database")
 			t.Cleanup(dbCtx.Cleanup)
 			lsManager := logicalswitchmanager.NewLogicalSwitchManager()
 			if tc.home {
-				require.NoError(t, lsManager.AddOrUpdateSwitch("target", ovntest.MustParseIPNets("10.244.1.0/24"), nil, nil))
+				require.NoError(t, lsManager.AddOrUpdateSwitch("target", ovntest.MustParseIPNets("10.244.1.0/24"), nil, nil),
+					"failed to configure the VM's home subnet on the target switch")
+			}
+			routeReady := func() bool {
+				var routes []nbdb.LogicalRouterStaticRoute
+				if err := nbClient.List(context.Background(), &routes); err != nil {
+					return false
+				}
+				if tc.home {
+					return len(routes) == 0
+				}
+				// Gateway reconciliation owns egress. Migration only adds
+				// the host destination route to the current node switch.
+				return len(routes) == 1 && routes[0].IPPrefix == podIPs[0].IP.String() &&
+					ptr.Deref(routes[0].Policy, "") == nbdb.LogicalRouterStaticRoutePolicyDstIP &&
+					ptr.Deref(routes[0].OutputPort, "") == "rtos-target"
+			}
+			if tc.source {
+				pod = source
+			}
+			if tc.routeFailure || tc.ipv6Only || tc.notReady || tc.source {
+				err = EnsureDefaultNetworkForLocalMigratablePod(wf, nbClient, lsManager, pod)
+				if tc.routeFailure {
+					require.ErrorContains(t, err, "failed adding static route",
+						"the coordinator must report the failed VM route before attempting GARP")
+					return
+				}
+				require.NoError(t, err, "failed to reconcile pod %s without an IPv4 announcement", pod.Name)
+				if tc.ipv6Only {
+					require.Eventually(t, routeReady, time.Second, 10*time.Millisecond,
+						"expected only the IPv6 host route to the migration target")
+				}
+				return
 			}
 			r := NewClusterDefaultNetworkGatewayAnnouncer(types.K8sMgmtIntfName)
 			calls := 0
 			sendErr := errors.New("send failed")
 			r.broadcastGARP = func(_ string, garp util.GARP) error {
 				calls++
-				// Verify that routing has converged before notifying the guest.
-				require.Eventually(t, func() bool {
-					var routes []nbdb.LogicalRouterStaticRoute
-					if err := nbClient.List(context.Background(), &routes); err != nil {
-						return false
-					}
-					if tc.home {
-						return len(routes) == 0
-					}
-					return len(routes) == 2
-				}, time.Second, 10*time.Millisecond)
-				require.Equal(t, ARPProxyMAC, garp.MAC().String())
+				require.Eventually(t, routeReady, time.Second, 10*time.Millisecond,
+					"the VM destination route must reflect its current location before GARP")
+				require.Equal(t, ARPProxyMAC, garp.MAC().String(), "GARP must advertise the proxy MAC")
 				if tc.sendFailure && calls == 1 {
 					return sendErr
 				}
 				return nil
 			}
-			if tc.source {
-				pod = source
-			}
-			clusterSubnets := []config.CIDRNetworkEntry{{CIDR: ovntest.MustParseIPNet(clusterCIDR), HostSubnetLength: 24}}
-			if tc.routeFailure || tc.ipv6Only {
-				// Exercise the public coordinator: route failures and IPv6-only
-				// configurations must not attempt to send a GARP.
-				err = EnsureDefaultNetworkForLocalMigratablePod(wf, nbClient, lsManager, pod, clusterSubnets)
-			} else {
-				require.NoError(t, ensureLocalZonePodAddressesToNodeRoute(wf, nbClient, lsManager, pod, types.DefaultNetworkName, clusterSubnets))
-				if tc.notReady || tc.source {
-					err = reconcileIPv4GatewayForMigratablePod(wf, pod)
-				} else {
-					status, discoverErr := DiscoverLiveMigrationStatus(wf.PodCoreInformer().Lister(), pod)
-					require.NoError(t, discoverErr)
-					require.NotNil(t, status)
-					err = r.AnnounceIPv4AfterLiveMigration(status)
-				}
-			}
-			switch {
-			case tc.routeFailure:
-				require.Error(t, err)
-				require.Zero(t, calls)
-			case tc.sendFailure:
-				require.ErrorIs(t, err, sendErr)
-				require.NoError(t, ensureLocalZonePodAddressesToNodeRoute(wf, nbClient, lsManager, pod, types.DefaultNetworkName, clusterSubnets))
+			reconcileAndAnnounce := func() error {
+				t.Helper()
+				require.NoError(t, ensureLocalZonePodAddressesToNodeRoute(wf, nbClient, lsManager, pod, types.DefaultNetworkName),
+					"failed to reconcile the migration route for pod %s", pod.Name)
 				status, discoverErr := DiscoverLiveMigrationStatus(wf.PodCoreInformer().Lister(), pod)
-				require.NoError(t, discoverErr)
-				require.NotNil(t, status)
-				require.NoError(t, r.AnnounceIPv4AfterLiveMigration(status))
-				require.Equal(t, 2, calls)
-			default:
-				require.NoError(t, err)
-				if tc.notReady || tc.source || tc.ipv6Only {
-					require.Zero(t, calls)
-				} else {
-					require.Equal(t, 1, calls)
-				}
+				require.NoError(t, discoverErr, "failed to discover migration status for pod %s", pod.Name)
+				require.NotNil(t, status, "expected migration status for the ready target")
+				return r.AnnounceIPv4AfterLiveMigration(status)
+			}
+			err = reconcileAndAnnounce()
+			if tc.sendFailure {
+				require.ErrorIs(t, err, sendErr, "expected the initial GARP failure to reach the caller")
+				require.NoError(t, reconcileAndAnnounce(), "failed to retry GARP after reconciling the route")
+				require.Equal(t, 2, calls, "expected one failed GARP and one retry")
+			} else {
+				require.NoError(t, err, "failed to announce the target gateway")
+				require.Equal(t, 1, calls, "expected one GARP for the ready IPv4 target")
 			}
 		})
 	}

@@ -38,7 +38,6 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	egressipv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressip/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
-	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/generator/udn"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
@@ -1563,15 +1562,6 @@ func (e *EgressIPController) SyncNodeCache() error {
 	return nil
 }
 
-// getLocalNodeName returns the controller's node after it has been observed in
-// the node state cache.
-func (e *EgressIPController) getLocalNodeName() (string, error) {
-	if _, ok := e.nodeState.Load(e.nodeName); ok {
-		return e.nodeName, nil
-	}
-	return "", fmt.Errorf("failed to find local node %q in the node cache", e.nodeName)
-}
-
 func (e *EgressIPController) StartNADReconciler() (err error) {
 	if err = e.StartNetworkReconciler(); err != nil {
 		return err
@@ -2524,28 +2514,6 @@ func (e *EgressIPController) patchReplaceEgressIPStatus(name string, statusItems
 		}
 		return e.kube.PatchEgressIP(context.TODO(), name, op)
 	})
-}
-
-func (e *EgressIPController) addEgressNode(node *corev1.Node) error {
-	if node == nil {
-		return nil
-	}
-	if node.Name == e.nodeName {
-		klog.V(5).Infof("Egress node: %s about to be initialized", node.Name)
-		// When the node gets deleted we do not remove this route intentionally because
-		// if the node is gone, then the ovn_cluster_router is also gone along with all
-		// the routes on it.
-		ni := e.networkManager.GetNetwork(types.DefaultNetworkName)
-		gatewayIPs, err := udn.GetGWRouterIPs(node, &util.DefaultNetInfo{})
-		if err != nil {
-			return fmt.Errorf("failed to get default network gateway router join IPs for node %q: %w", node.Name, err)
-		}
-		if err := libovsdbutil.CreateDefaultRouteToExternal(e.nbClient, ni.GetNetworkScopedClusterRouterName(),
-			ni.GetNetworkScopedGWRouterName(node.Name), ni.Subnets(), gatewayIPs); err != nil {
-			return fmt.Errorf("failed to create route to external for network %s: %v", ni.GetNetworkName(), err)
-		}
-	}
-	return nil
 }
 
 // initClusterEgressPolicies will initialize the default allow policies for
@@ -3513,7 +3481,7 @@ func (e *EgressIPController) deletePodIPsFromAddressSet(network string, controll
 // This method is called by l2 and l3 udn controllers on `addUpdateLocalNodeEvent`.
 // addressSetManager has its own internal locking for EnsureClusterNodeIPsAddressSet.
 // There are no overlapping resources among networks being handled by this method.
-func (e *EgressIPController) ensureRouterPoliciesForNetwork(ni util.NetInfo, node *corev1.Node) error {
+func (e *EgressIPController) ensureRouterPoliciesForNetwork(ni util.NetInfo) error {
 	e.lockNetwork(ni.GetNetworkName())
 	defer e.unlockNetwork(ni.GetNetworkName())
 
@@ -3521,11 +3489,6 @@ func (e *EgressIPController) ensureRouterPoliciesForNetwork(ni util.NetInfo, nod
 	subnets := util.GetAllClusterSubnetsFromEntries(subnetEntries)
 	if len(subnets) == 0 {
 		return nil
-	}
-
-	localNode, err := e.getLocalNodeName()
-	if err != nil {
-		return err
 	}
 
 	routerName := ni.GetNetworkScopedClusterRouterName()
@@ -3561,17 +3524,6 @@ func (e *EgressIPController) ensureRouterPoliciesForNetwork(ni util.NetInfo, nod
 	// Commit router and node policy operations under global per-network lock
 	if _, err := libovsdbops.TransactAndCheck(e.nbClient, ops); err != nil {
 		return fmt.Errorf("failed to commit batched policy operations for network %s: %v", ni.GetNetworkName(), err)
-	}
-
-	if ni.TopologyType() == types.Layer3Topology {
-		gatewayIPs, err := udn.GetGWRouterIPs(node, ni)
-		if err != nil {
-			return fmt.Errorf("failed to get %q network gateway router join IPs for node %q, err: %w", ni.GetNetworkName(), node.Name, err)
-		}
-		if err := libovsdbutil.CreateDefaultRouteToExternal(e.nbClient, routerName,
-			ni.GetNetworkScopedGWRouterName(localNode), subnetEntries, gatewayIPs); err != nil {
-			return fmt.Errorf("failed to create route to external for network %s: %v", ni.GetNetworkName(), err)
-		}
 	}
 
 	return nil
