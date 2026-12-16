@@ -1,0 +1,20 @@
+{{- if include "podWatchRelayEnabled" . }}
+{{- $existing := lookup "v1" "Secret" "ovn-kubernetes" "ovn-pod-relay" }}
+# Preserve trust across Helm upgrades and mixed-version rollouts. Only
+# the cluster manager mounts the private key. Workers pin the public cert.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ovn-pod-relay
+  namespace: ovn-kubernetes
+type: kubernetes.io/tls
+data:
+  {{- if $existing }}
+  tls.crt: {{ index $existing.data "tls.crt" | quote }}
+  tls.key: {{ index $existing.data "tls.key" | quote }}
+  {{- else }}
+  {{- $cert := genSelfSignedCert "ovn-pod-relay" nil (list "ovn-pod-relay") 365 }}
+  tls.crt: {{ $cert.Cert | b64enc | quote }}
+  tls.key: {{ $cert.Key | b64enc | quote }}
+  {{- end }}
+{{- end }}

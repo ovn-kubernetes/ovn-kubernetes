@@ -270,6 +270,11 @@ spec:
           {{- end }}
         terminationMessagePolicy: FallbackToLogsOnError
         volumeMounts:
+        {{- if include "podWatchRelayEnabled" . }}
+        - name: pod-watch-relay
+          mountPath: /run/ovn-pod-relay
+          readOnly: true
+        {{- end }}
         # Common mounts
         # for the iptables wrapper
         {{- if eq (hasKey .Values.global "unprivilegedMode" | ternary .Values.global.unprivilegedMode false) true }}
@@ -346,6 +351,10 @@ spec:
             {{ .Values.mgmtPortVFResourceName }}: {{ .Values.mgmtPortVFsCount }}
             {{- end }}
         env:
+        {{- if include "podWatchRelayEnabled" . }}
+        - name: OVN_POD_WATCH_RELAY
+          value: {{ default "auto" .Values.global.podWatchRelayAddress | quote }}
+        {{- end }}
         {{ if .Values.global.enableCoredumps -}}
         - name: GOTRACEBACK
           value: "crash"
@@ -635,6 +644,14 @@ spec:
               - key: k8s.ovn.org/dpu
                 operator: DoesNotExist
       volumes:
+      {{- if include "podWatchRelayEnabled" . }}
+      - name: pod-watch-relay
+        secret:
+          secretName: ovn-pod-relay
+          items:
+          - key: tls.crt
+            path: tls.crt
+      {{- end }}
       # Common volumes
       - name: host-var-run-dbus
         hostPath:

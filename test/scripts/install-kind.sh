@@ -94,3 +94,26 @@ popd # go out of $TMP_DIR
 pushd $SCRIPT_DIR/../../contrib
 ./kind-helm.sh
 popd # go our of $SCRIPT_DIR/../../contrib
+
+# The normal API watch is a valid fallback, but a CI run using only that
+# path tells us nothing about the relay. Check the last source transition
+# on every controller after the initial startup race with the manager.
+if [[ "${GITHUB_ACTIONS:-false}" == true && "${OVN_ENABLE_OVNKUBE_IDENTITY:-true}" == true && "${DPU_MODE:-none}" == none ]]; then
+  export KUBECONFIG=${KUBECONFIG:-${HOME}/${KIND_CLUSTER_NAME:-ovn}.conf}
+  controllers=$(kubectl -n ovn-kubernetes get pods -l app=ovnkube-node -o name)
+  test -n "$controllers"
+  deadline=$((SECONDS + 90))
+  for pod in $controllers; do
+    until kubectl -n ovn-kubernetes logs "$pod" -c ovnkube-controller | awk '
+      /Watching local Pods from Kubernetes and remote Pods from relay/ { connected = 1; status = $0 }
+      /reverting to cluster-wide Kubernetes Pod watch/ { connected = 0; status = $0 }
+      END { print status; exit !connected }
+    '; do
+      if (( SECONDS >= deadline )); then
+        echo "$pod did not connect to the Pod relay" >&2
+        exit 1
+      fi
+      sleep 3
+    done
+  done
+fi
