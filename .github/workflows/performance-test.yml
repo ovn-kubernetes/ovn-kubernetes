@@ -451,6 +451,8 @@ jobs:
     needs: go-cache
     name: Build-PR
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
     - name: Restore PR image cache
       id: image_cache_pr
