@@ -1662,8 +1662,8 @@ spec:
 // Creates a LoadBalancer service with the given IP and verifies it was set correctly.
 func createLBServiceWithIngressIP(cs kubernetes.Interface, namespace, name string, protocol v1.IPFamily, selector map[string]string,
 	port string, tweak ...func(svc *v1.Service)) *v1.Service {
-	portInt, err := strconv.Atoi(port)
-	framework.ExpectNoError(err, "port must be an integer", port)
+	portInt, err := strconv.ParseInt(port, 10, 32)
+	framework.ExpectNoError(err, "port must be a 32-bit integer", port)
 	svc := &v1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: namespace,
