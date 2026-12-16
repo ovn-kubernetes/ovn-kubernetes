@@ -582,6 +582,28 @@ func TestRunLocalnetVFIODHCPAlwaysRebindsVFIO(t *testing.T) {
 		return stub
 	}
 
+	// noNetdev makes the netdev lookup of the fake device fail without
+	// querying the host for it. The lookup polls until its context ends, so
+	// the returned context is already canceled: the poll stops after its
+	// first attempt.
+	noNetdev := func(t *testing.T) context.Context {
+		t.Helper()
+		vdpaOps := util_mocks.NewVdpaOps(t)
+		vdpaOps.On("GetVdpaDeviceByPci", deviceID).Return(nil, nil).Once()
+		sriovnetOps := util_mocks.NewSriovnetOps(t)
+		sriovnetOps.On("GetNetDevicesFromPci", deviceID).Return(nil, fmt.Errorf("no netdev")).Once()
+		origVdpaOps, origSriovnetOps := util.GetVdpaOps(), util.GetSriovnetOps()
+		util.SetVdpaOpsInst(vdpaOps)
+		util.SetSriovnetOpsInst(sriovnetOps)
+		t.Cleanup(func() {
+			util.SetVdpaOpsInst(origVdpaOps)
+			util.SetSriovnetOpsInst(origSriovnetOps)
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+
 	readOverride := func(t *testing.T, devicesRoot string) string {
 		t.Helper()
 		raw, err := os.ReadFile(filepath.Join(devicesRoot, deviceID, "driver_override"))
@@ -618,8 +640,10 @@ func TestRunLocalnetVFIODHCPAlwaysRebindsVFIO(t *testing.T) {
 		devicesRoot, _ := fakeSysfsPCI(t, deviceID, vfioPCIDriver, vfioPCIDriver)
 		stub := stubBind(t, nil)
 
-		// the fake device does not exist on the host, so getNetdevName fails
-		_, err := newVFIOPodRequest(t).runLocalnetVFIODHCP()
+		// the fake device has no netdev, so getNetdevName fails
+		pr := newVFIOPodRequest(t)
+		pr.ctx = noNetdev(t)
+		_, err := pr.runLocalnetVFIODHCP()
 		require.ErrorContains(t, err, "failed to find netdev")
 
 		require.Equal(t, []string{mlx5CoreDriver, vfioPCIDriver}, stub.calls,
@@ -635,7 +659,9 @@ func TestRunLocalnetVFIODHCPAlwaysRebindsVFIO(t *testing.T) {
 		stub := stubBind(t, nil)
 		stub.vfioErr = fmt.Errorf("vfio-pci refused the device")
 
-		_, err := newVFIOPodRequest(t).runLocalnetVFIODHCP()
+		pr := newVFIOPodRequest(t)
+		pr.ctx = noNetdev(t)
+		_, err := pr.runLocalnetVFIODHCP()
 		require.ErrorContains(t, err, "rebind")
 
 		require.True(t, journalExists(t),
@@ -671,7 +697,7 @@ func TestRunLocalnetVFIODHCPAlwaysRebindsVFIO(t *testing.T) {
 			"no journal must be written when the vendor is unsupported")
 	})
 
-	t.Run("rollback release is skipped when no netdev exists", func(_ *testing.T) {
+	t.Run("rollback release is skipped when no netdev exists", func(t *testing.T) {
 		// The retained probe lease is released on the rebind-failure rollback
 		// only when a netdev survived (or was recreated by) the failed rebind.
 		// With no netdev anywhere — the double-failure state where the device
@@ -679,8 +705,7 @@ func TestRunLocalnetVFIODHCPAlwaysRebindsVFIO(t *testing.T) {
 		// must return promptly without attempting one (the retried ADD
 		// re-acquires the same lease via the same MAC-keyed client-id).
 		// A canceled context makes the netdev re-resolve fail immediately.
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
+		ctx := noNetdev(t)
 		lease := &nclient4.Lease{ACK: &dhcpv4.DHCPv4{YourIPAddr: net.IPv4(172, 18, 0, 5)}}
 		releaseVFIOProbeLease(ctx, deviceID, nadapi.DeviceInfo{},
 			lease, ovntest.MustParseMAC("02:00:00:00:20:0b"))

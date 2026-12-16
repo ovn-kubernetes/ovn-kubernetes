@@ -825,6 +825,14 @@ var _ = Describe("DHCP IPAM workload differentiation", func() {
 			fakeSriovnetOps.On("GetNetDevicesFromPci", "0000:05:00.4").Return([]string{"ens1f0v2"}, nil)
 			fakeSriovnetOps.On("GetVfIndexByPciAddress", "0000:05:00.4").Return(2, nil)
 			fakeSriovnetOps.On("GetPfIndexByVfPciAddress", "0000:05:00.4").Return(0, nil)
+			// GetNetdevNameFromDeviceId looks for a vDPA device before the
+			// sriovnet lookup: answer "none" here, so that the host is not
+			// asked over netlink
+			fakeVdpaOps := utilMocks.VdpaOps{}
+			prevVdpaOps := util.GetVdpaOps()
+			util.SetVdpaOpsInst(&fakeVdpaOps)
+			DeferCleanup(func() { util.SetVdpaOpsInst(prevVdpaOps) })
+			fakeVdpaOps.On("GetVdpaDeviceByPci", "0000:05:00.4").Return(nil, nil)
 			// the DPU-readiness wait requires the plumbing status to be Ready
 			pod.Annotations[util.DPUConnectionStatusAnnot] = `{"foo-ns/localnet-nad":{"Status":"Ready"}}`
 			startCNIServer(testing.NewNamespace(podNamespace), pod)
