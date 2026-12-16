@@ -337,6 +337,7 @@ func (oc *DefaultNetworkController) syncNodeGateway(node *corev1.Node) error {
 
 	if err := oc.newGatewayManager(node.Name).SyncGateway(node,
 		gwConfig,
+		oc.nodeName,
 	); err != nil {
 		return fmt.Errorf("error creating gateway for node %s: %v", node.Name, err)
 	}

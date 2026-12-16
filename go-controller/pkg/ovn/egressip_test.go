@@ -3259,7 +3259,7 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 					err = fakeOvn.fakeClient.KubeClient.CoreV1().Nodes().Delete(context.TODO(), node1Name, metav1.DeleteOptions{})
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-					err = newGatewayManager(fakeOvn, node1Name).Cleanup() // simulate an already deleted node
+					err = newGatewayManager(fakeOvn, node1Name).Cleanup(fakeOvn.controller.nodeName) // simulate an already deleted node
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 					// NOTE: This test checks if plumbing is removed when node is gone but pod on the node is still present (unusual scenario)

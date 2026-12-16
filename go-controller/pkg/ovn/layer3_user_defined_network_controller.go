@@ -15,8 +15,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
-	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/pod"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
@@ -403,10 +401,6 @@ func (oc *Layer3UserDefinedNetworkController) Stop() {
 // Cleanup cleans up logical entities for the given network, called from the
 // net-attach-def routine or stale network cleanup.
 func (oc *Layer3UserDefinedNetworkController) Cleanup(_ context.Context) error {
-	// cleans up related OVN logical entities
-	var ops []ovsdb.Operation
-	var err error
-
 	// Note : Cluster manager removes the subnet annotation for the node.
 	netName := oc.GetNetworkName()
 	klog.Infof("Delete OVN logical entities for %s network controller of network %s", types.Layer3Topology, netName)
@@ -416,42 +410,26 @@ func (oc *Layer3UserDefinedNetworkController) Cleanup(_ context.Context) error {
 		oc.logicalPortCache.removeAllForNetwork(netName)
 	}
 
-	// For primary L3 UDN only: when this is a cleanup-only controller (dummy for stale UDN
-	// cleanup; GetNetworkID() is InvalidID because netInfo was never reconciled from a NAD),
-	// discover and cleanup all gateway routers from the NB DB. DB-driven cleanup works even
-	// when nodes are already gone.
-	if oc.IsPrimaryNetwork() && oc.GetNetworkID() == types.InvalidID {
-		if err := cleanupGatewayRoutersForNetworkFromDB(oc.nbClient, oc.GetNetInfo(),
-			oc.GetNetworkScopedClusterRouterName(), oc.GetNetworkScopedJoinSwitchName()); err != nil {
-			return fmt.Errorf("failed to cleanup gateway routers for network %s: %w", netName, err)
-		}
+	gatewayErr := oc.cleanupGateways(&oc.gatewayManagers)
+	if gatewayErr != nil {
+		gatewayErr = fmt.Errorf("failed to clean up gateways for network %s: %w", netName, gatewayErr)
 	}
 
-	// Node switches (which hold management port LSPs) are deleted below; LSPs are cascade-deleted with the logical switch.
-	// first delete node logical switches
-	ops, err = libovsdbops.DeleteLogicalSwitchesWithPredicateOps(oc.nbClient, ops,
+	ops, err := libovsdbops.DeleteLogicalSwitchesWithPredicateOps(oc.nbClient, nil,
 		func(item *nbdb.LogicalSwitch) bool {
 			return item.ExternalIDs[types.NetworkExternalID] == netName
 		})
 	if err != nil {
-		return fmt.Errorf("failed to get ops for deleting switches of network %s: %v", netName, err)
+		return utilerrors.Join(gatewayErr, fmt.Errorf("failed to get ops for deleting switches of network %s: %w", netName, err))
 	}
-
-	oc.gatewayManagers.Range(func(nodeName, value any) bool {
-		gwManager, isGWManagerType := value.(*GatewayManager)
-		if !isGWManagerType {
-			klog.Errorf(
-				"Failed to cleanup GW manager for network %q on node %s: could not retrieve GWManager",
-				netName,
-				nodeName,
-			)
-			return true
+	if gatewayErr != nil {
+		// Gateway retries need the router ports to identify next hops.
+		// Delete the switches but keep the routers and their address sets.
+		if _, err := libovsdbops.TransactAndCheck(oc.nbClient, ops); err != nil {
+			return utilerrors.Join(gatewayErr, fmt.Errorf("failed to delete switches of network %s: %w", netName, err))
 		}
-		if err := gwManager.Cleanup(); err != nil {
-			klog.Errorf("Failed to cleanup GW manager for network %q on node %s: %v", netName, nodeName, err)
-		}
-		return true
-	})
+		return gatewayErr
+	}
 
 	// now delete cluster router
 	ops, err = libovsdbops.DeleteLogicalRoutersWithPredicateOps(oc.nbClient, ops,
@@ -944,6 +922,7 @@ func (oc *Layer3UserDefinedNetworkController) addUpdateLocalNodeEvent(_ context.
 			} else {
 				if err := gwManager.SyncGateway(node,
 					gwConfig,
+					oc.nodeName,
 				); err != nil {
 					errs = append(errs, fmt.Errorf(
 						"failed to sync node GW for network %q: %v",
@@ -1092,7 +1071,7 @@ func (oc *Layer3UserDefinedNetworkController) deleteNodeEvent(node *corev1.Node)
 
 		if gwObj, ok := oc.gatewayManagers.Load(node.Name); ok {
 			if gw, ok := gwObj.(*GatewayManager); ok {
-				if err := gw.Cleanup(); err != nil {
+				if err := gw.Cleanup(oc.nodeName); err != nil {
 					return fmt.Errorf("failed to cleanup gateway on node %q: %w", node.Name, err)
 				}
 			} else {
@@ -1100,7 +1079,6 @@ func (oc *Layer3UserDefinedNetworkController) deleteNodeEvent(node *corev1.Node)
 			}
 			oc.gatewayManagers.Delete(node.Name)
 		}
-		oc.lsManager.DeleteSwitch(oc.GetNetworkScopedName(node.Name))
 		oc.addNodeFailed.Delete(node.Name)
 		oc.mgmtPortFailed.Delete(node.Name)
 		oc.nodeClusterRouterPortFailed.Delete(node.Name)

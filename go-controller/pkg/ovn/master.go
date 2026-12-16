@@ -248,7 +248,8 @@ func (oc *DefaultNetworkController) cleanupNodeResources(nodeName string) error 
 		return fmt.Errorf("error deleting node %s logical network: %v", nodeName, err)
 	}
 
-	if err := oc.newGatewayManager(nodeName).Cleanup(); err != nil {
+	gw := oc.newGatewayManager(nodeName)
+	if err := gw.Cleanup(oc.nodeName); err != nil {
 		return fmt.Errorf("failed to clean up node %s gateway: (%w)", nodeName, err)
 	}
 
@@ -787,7 +788,6 @@ func (oc *DefaultNetworkController) deleteOVNNodeEvent(node *corev1.Node) error 
 	}
 	oc.syncZoneICFailed.Delete(node.Name)
 
-	oc.lsManager.DeleteSwitch(node.Name)
 	oc.addNodeFailed.Delete(node.Name)
 	oc.mgmtPortFailed.Delete(node.Name)
 	oc.gatewaysFailed.Delete(node.Name)

@@ -559,7 +559,33 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 				fullL3UDNController.DeregisterNodeHandler()
 				Expect(fakeOvn.fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{})).To(Succeed())
 				Expect(fakeOvn.fakeClient.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(nad.Namespace).Delete(context.Background(), nad.Name, metav1.DeleteOptions{})).To(Succeed())
-				Expect(fullL3UDNController.Cleanup(context.Background())).To(Succeed())
+				By("keeping the gateway router for retry when MAC binding deletion fails")
+				gw := fullL3UDNController.gatewayManagerForNode(nodeName)
+				gw.nbClient = &podCleanupFailureClient{Client: fakeOvn.nbClient, failDeleteTable: nbdb.StaticMACBindingTable}
+				switchName := fullL3UDNController.GetNetworkScopedName(nodeName)
+				Expect(fullL3UDNController.lsManager.GetSwitchSubnets(switchName)).NotTo(BeEmpty(), "expected an allocator for %s before node deletion", switchName)
+				Expect(fullL3UDNController.ReconcileNode(context.Background(), testNode, nil, nil, nil)).To(MatchError(ContainSubstring("injected Static_MAC_Binding cleanup failure")),
+					"node deletion must report the gateway failure")
+				_, err = libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: switchName})
+				Expect(err).To(MatchError(libovsdbclient.ErrNotFound), "node deletion must remove switch %s", switchName)
+				Expect(fullL3UDNController.lsManager.GetSwitchSubnets(switchName)).To(BeEmpty(), "deleted switch %s must not allocate IPs", switchName)
+				cachedGW, _ := fullL3UDNController.gatewayManagers.Load(nodeName)
+				Expect(cachedGW).To(BeIdenticalTo(gw), "node deletion must retain the gateway manager for retry")
+
+				By("removing remaining switches while preserving the routers for gateway retry")
+				stale := &nbdb.LogicalSwitch{Name: networkConfig.GetNetworkScopedSwitchName("old-node"), ExternalIDs: standardNonDefaultNetworkExtIDs(networkConfig)}
+				Expect(libovsdbops.CreateOrUpdateLogicalSwitch(fakeOvn.nbClient, stale)).To(Succeed(), "failed to create stale switch %s", stale.Name)
+				Expect(fullL3UDNController.Cleanup(context.Background())).To(MatchError(ContainSubstring("injected Static_MAC_Binding cleanup failure")),
+					"network cleanup must report the gateway failure")
+				_, err = libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: stale.Name})
+				Expect(err).To(MatchError(libovsdbclient.ErrNotFound), "network cleanup must remove stale switch %s despite the gateway error", stale.Name)
+				_, err = libovsdbops.GetLogicalRouter(fakeOvn.nbClient, &nbdb.LogicalRouter{Name: networkConfig.GetNetworkScopedClusterRouterName()})
+				Expect(err).NotTo(HaveOccurred(), "gateway retry still needs the cluster router")
+				_, err = libovsdbops.GetLogicalRouter(fakeOvn.nbClient, &nbdb.LogicalRouter{Name: gw.gwRouterName})
+				Expect(err).NotTo(HaveOccurred(), "cleanup removed the gateway router before its bindings")
+
+				gw.nbClient = fakeOvn.nbClient
+				Expect(fullL3UDNController.Cleanup(context.Background())).To(Succeed(), "failed to retry network cleanup")
 				Eventually(fakeOvn.nbClient).WithTimeout(5 * time.Second).Should(libovsdbtest.HaveData(defaultNetExpectations))
 
 				return nil

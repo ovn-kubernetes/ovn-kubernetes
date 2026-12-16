@@ -398,15 +398,8 @@ func (oc *Layer2UserDefinedNetworkController) Cleanup(_ context.Context) error {
 	networkName := oc.GetNetworkName()
 	oc.unregisterEgressIPNetwork()
 
-	// For primary Layer2 UDN only: when this is a cleanup-only controller (dummy for stale UDN
-	// cleanup; GetNetworkID() is InvalidID because netInfo was never reconciled from a NAD),
-	// discover and cleanup all gateway routers from the NB DB. DB-driven cleanup works even
-	// when nodes are already gone.
-	if oc.IsPrimaryNetwork() && oc.GetNetworkID() == types.InvalidID {
-		if err := cleanupGatewayRoutersForNetworkFromDB(oc.nbClient, oc.GetNetInfo(),
-			oc.GetNetworkScopedClusterRouterName(), oc.GetNetworkScopedJoinSwitchName()); err != nil {
-			return fmt.Errorf("failed to cleanup gateway routers for network %s: %w", networkName, err)
-		}
+	if err := oc.cleanupGateways(&oc.gatewayManagers); err != nil {
+		return fmt.Errorf("failed to clean up gateways for network %s: %w", networkName, err)
 	}
 
 	// Switch that holds management ports is deleted below (BaseLayer2UserDefinedNetworkController.cleanup);
@@ -414,22 +407,6 @@ func (oc *Layer2UserDefinedNetworkController) Cleanup(_ context.Context) error {
 	if err := oc.BaseLayer2UserDefinedNetworkController.cleanup(); err != nil {
 		return fmt.Errorf("failed to cleanup network %q: %w", networkName, err)
 	}
-
-	oc.gatewayManagers.Range(func(nodeName, value any) bool {
-		gwManager, isGWManagerType := value.(*GatewayManager)
-		if !isGWManagerType {
-			klog.Errorf(
-				"Failed to cleanup GW manager for network %q on node %s: could not retrieve GWManager",
-				networkName,
-				nodeName,
-			)
-			return true
-		}
-		if err := gwManager.Cleanup(); err != nil {
-			klog.Errorf("Failed to cleanup GW manager for network %q on node %s: %v", networkName, nodeName, err)
-		}
-		return true
-	})
 
 	// now delete cluster router
 	ops, err := libovsdbops.DeleteLogicalRouterOps(oc.nbClient, nil,
@@ -729,6 +706,7 @@ func (oc *Layer2UserDefinedNetworkController) addUpdateLocalNodeEvent(_ context.
 				if err := gwManager.SyncGateway(
 					node,
 					gwConfig,
+					oc.nodeName,
 				); err != nil {
 					return err
 				}
@@ -927,7 +905,7 @@ func (oc *Layer2UserDefinedNetworkController) cleanupRouterSetupForRemoteNodeGR(
 func (oc *Layer2UserDefinedNetworkController) deleteNodeEvent(node *corev1.Node) error {
 	if oc.isLocalNode(node) {
 		if util.IsNetworkSegmentationSupportEnabled() && oc.IsPrimaryNetwork() {
-			if err := oc.gatewayManagerForNode(node.Name).Cleanup(); err != nil {
+			if err := oc.gatewayManagerForNode(node.Name).Cleanup(oc.nodeName); err != nil {
 				return fmt.Errorf("failed to cleanup gateway on node %q: %w", node.Name, err)
 			}
 			oc.gatewayManagers.Delete(node.Name)

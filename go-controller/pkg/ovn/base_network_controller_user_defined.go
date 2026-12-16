@@ -10,6 +10,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	mnpapi "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/apis/k8s.cni.cncf.io/v1beta1"
@@ -1298,13 +1299,32 @@ func (bsnc *BaseUserDefinedNetworkController) WatchMultiNetworkPolicy() error {
 	return nil
 }
 
-// cleanupGatewayRoutersForNetworkFromDB discovers all gateway routers for the given network from
-// the NB DB (by ExternalIDs and GWRouterPrefix) and cleans each one via a dummy GatewayManager.
-// Used when gateway managers are empty (e.g. dummy controller or stale cleanup) so cleanup works
-// even when nodes are gone.
+// Finish gateway cleanup before deleting the network's routers. A retry
+// needs their names and join ports to remove MAC bindings and routes.
+func (bsnc *BaseUserDefinedNetworkController) cleanupGateways(managers *sync.Map) error {
+	// A cleanup-only controller has no node state. Discover stale gateways
+	// from the database even if their nodes no longer exist.
+	if bsnc.IsPrimaryNetwork() && bsnc.GetNetworkID() == types.InvalidID {
+		return cleanupGatewayRoutersForNetworkFromDB(bsnc.nbClient, bsnc.GetNetInfo(),
+			bsnc.GetNetworkScopedClusterRouterName(), bsnc.GetNetworkScopedJoinSwitchName(), bsnc.nodeName)
+	}
+
+	var errs []error
+	managers.Range(func(nodeName, value any) bool {
+		gw, ok := value.(*GatewayManager)
+		if !ok {
+			errs = append(errs, fmt.Errorf("unexpected gateway manager %T for node %s", value, nodeName))
+		} else if err := gw.Cleanup(bsnc.nodeName); err != nil {
+			errs = append(errs, fmt.Errorf("failed to clean up gateway on node %s: %w", nodeName, err))
+		}
+		return true
+	})
+	return utilerrors.Join(errs...)
+}
+
 func cleanupGatewayRoutersForNetworkFromDB(nbClient libovsdbclient.Client,
 	netInfo util.NetInfo,
-	clusterRouterName, joinSwitchName string,
+	clusterRouterName, joinSwitchName, localNodeName string,
 ) error {
 	var errs []error
 	networkName := netInfo.GetNetworkName()
@@ -1319,7 +1339,7 @@ func cleanupGatewayRoutersForNetworkFromDB(nbClient libovsdbclient.Client,
 	for _, lr := range routers {
 		nodeName := netInfo.RemoveNetworkScopeFromName(util.GetWorkerFromGatewayRouter(lr.Name))
 		gw := NewGatewayManagerForCleanup(nbClient, netInfo, clusterRouterName, joinSwitchName, lr.Name, nodeName)
-		if err := gw.Cleanup(); err != nil {
+		if err := gw.Cleanup(localNodeName); err != nil {
 			errs = append(errs, fmt.Errorf("failed to cleanup gateway router %s for network %q (node %s): %w", lr.Name, networkName, nodeName, err))
 		}
 	}

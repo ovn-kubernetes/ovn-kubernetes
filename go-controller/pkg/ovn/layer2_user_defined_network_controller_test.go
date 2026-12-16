@@ -429,8 +429,16 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 				Expect(fakeOvn.fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{})).To(Succeed())
 				Expect(fakeOvn.fakeClient.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(nad.Namespace).Delete(context.Background(), nad.Name, metav1.DeleteOptions{})).To(Succeed())
 
-				err = fullUDNController.Cleanup(context.Background())
-				Expect(err).NotTo(HaveOccurred())
+				By("keeping the gateway router for retry when MAC binding deletion fails")
+				gw := fullUDNController.gatewayManagerForNode(nodeName)
+				gw.nbClient = &podCleanupFailureClient{Client: fakeOvn.nbClient, failDeleteTable: nbdb.StaticMACBindingTable}
+				Expect(fullUDNController.Cleanup(context.Background())).To(MatchError(ContainSubstring("injected Static_MAC_Binding cleanup failure")),
+					"network cleanup must report the gateway failure")
+				_, err = libovsdbops.GetLogicalRouter(fakeOvn.nbClient, &nbdb.LogicalRouter{Name: gw.gwRouterName})
+				Expect(err).NotTo(HaveOccurred(), "cleanup removed the gateway router before its bindings")
+
+				gw.nbClient = fakeOvn.nbClient
+				Expect(fullUDNController.Cleanup(context.Background())).To(Succeed(), "failed to retry network cleanup")
 				Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(generateUDNPostInitDB([]libovsdbtest.TestData{nbZone})))
 
 				return nil

@@ -2236,7 +2236,7 @@ var _ = ginkgo.Describe("Gateway Init Operations", func() {
 				},
 			})
 
-			err := newGatewayManager(fakeOvn, nodeName).Cleanup()
+			err := newGatewayManager(fakeOvn, nodeName).Cleanup(fakeOvn.controller.nodeName)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 			expectedDatabaseState := []libovsdbtest.TestData{
@@ -2372,7 +2372,7 @@ var _ = ginkgo.Describe("Gateway Init Operations", func() {
 					},
 				},
 			})
-			err := newGatewayManager(fakeOvn, nodeName).Cleanup()
+			err := newGatewayManager(fakeOvn, nodeName).Cleanup(fakeOvn.controller.nodeName)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 			expectedDatabaseState := []libovsdbtest.TestData{
