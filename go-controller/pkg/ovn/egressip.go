@@ -23,7 +23,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
@@ -48,8 +47,6 @@ import (
 	networkmanager "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	addressset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/address_set"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/addresssetmanager"
-	egresssvc "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/controller/egressservice"
-	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/controller/udnenabledsvc"
 	ovnretry "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/syncmap"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -2591,78 +2588,13 @@ func (e *EgressIPController) initClusterEgressPolicies(_ []interface{}) error {
 // required by the egressIP and egressServices features.
 func InitClusterEgressPolicies(nbClient libovsdbclient.Client, addressSetFactory addressset.AddressSetFactory, ni util.NetInfo,
 	clusterSubnets []*net.IPNet, controllerName, routerName string, clusterNodeIPsAddrSetDbIDs *libovsdbops.DbObjectIDs) error {
-	if len(clusterSubnets) == 0 {
-		return nil
-	}
-	var v4ClusterSubnet, v6ClusterSubnet []*net.IPNet
-	for _, subnet := range clusterSubnets {
-		if utilnet.IsIPv6CIDR(subnet) {
-			v6ClusterSubnet = append(v6ClusterSubnet, subnet)
-		} else {
-			v4ClusterSubnet = append(v4ClusterSubnet, subnet)
-		}
-	}
-	var v4JoinSubnet, v6JoinSubnet *net.IPNet
-	var err error
-	if len(v4ClusterSubnet) > 0 {
-		if config.Gateway.V4JoinSubnet == "" {
-			return fmt.Errorf("network %s: cannot process IPv4 addresses because no IPv4 join subnet is available", ni.GetNetworkName())
-		}
-		_, v4JoinSubnet, err = net.ParseCIDR(config.Gateway.V4JoinSubnet)
-		if err != nil {
-			return fmt.Errorf("network %s: failed to parse IPv4 join subnet: %v", ni.GetNetworkName(), err)
-		}
-	}
-	if len(v6ClusterSubnet) > 0 {
-		if config.Gateway.V6JoinSubnet == "" {
-			return fmt.Errorf("network %s: cannot process IPv6 addresses because no IPv6 join subnet is available", ni.GetNetworkName())
-		}
-		_, v6JoinSubnet, err = net.ParseCIDR(config.Gateway.V6JoinSubnet)
-		if err != nil {
-			return fmt.Errorf("network %s: failed to parse IPv6 join subnet: %v", ni.GetNetworkName(), err)
-		}
-	}
-	if err = createDefaultNoReroutePodPolicies(nbClient, ni.GetNetworkName(), controllerName, routerName, v4ClusterSubnet, v6ClusterSubnet); err != nil {
-		return fmt.Errorf("failed to create no reroute policies for pods on network %s: %v", ni.GetNetworkName(), err)
-	}
-	if err = createDefaultNoRerouteServicePolicies(nbClient, ni.GetNetworkName(), controllerName, routerName, v4ClusterSubnet, v6ClusterSubnet,
-		v4JoinSubnet, v6JoinSubnet); err != nil {
-		return fmt.Errorf("failed to create no reroute policies for services on network %s: %v", ni.GetNetworkName(), err)
-	}
-	if err = createDefaultNoRerouteReplyTrafficPolicy(nbClient, ni.GetNetworkName(), controllerName, routerName); err != nil {
-		return fmt.Errorf("failed to create no reroute reply traffic policy for network %s: %v", ni.GetNetworkName(), err)
-	}
-
-	// ensure the address-set for storing nodeIPs exists
-	// The address set with controller name 'default' is shared with all networks
-	if clusterNodeIPsAddrSetDbIDs == nil {
-		return fmt.Errorf("cluster node IP address set DB IDs are required")
-	}
-	if _, err = addressSetFactory.EnsureAddressSet(clusterNodeIPsAddrSetDbIDs); err != nil {
-		return fmt.Errorf("cannot ensure that addressSet %s exists %v", NodeIPAddrSetName, err)
-	}
-
-	// ensure the address-set for storing egressIP pods exists
-	dbIDs := getEgressIPAddrSetDbIDs(EgressIPServedPodsAddrSetName, ni.GetNetworkName(), controllerName)
-	_, err = addressSetFactory.EnsureAddressSet(dbIDs)
+	ops, err := initClusterEgressPoliciesOps(nbClient, addressSetFactory, ni, clusterSubnets,
+		controllerName, routerName, clusterNodeIPsAddrSetDbIDs, nil)
 	if err != nil {
-		return fmt.Errorf("cannot ensure that addressSet for egressIP pods %s exists for network %s: %v", EgressIPServedPodsAddrSetName, ni.GetNetworkName(), err)
+		return err
 	}
-
-	// ensure the address-set for storing egressservice pod backends exists
-	dbIDs = egresssvc.GetEgressServiceAddrSetDbIDs(controllerName)
-	_, err = addressSetFactory.EnsureAddressSet(dbIDs)
-	if err != nil {
-		return fmt.Errorf("cannot ensure that addressSet for egressService pods %s exists %v", egresssvc.EgressServiceServedPodsAddrSetName, err)
-	}
-
-	if !ni.IsDefault() && isEgressIPForUDNSupported() {
-		v4, v6 := len(v4ClusterSubnet) > 0, len(v6ClusterSubnet) > 0
-		if err = ensureDefaultNoRerouteUDNEnabledSvcPolicies(nbClient, addressSetFactory, ni, controllerName, routerName, v4, v6); err != nil {
-			return fmt.Errorf("failed to ensure no reroute for UDN enabled services for network %s: %v", ni.GetNetworkName(), err)
-		}
-	}
-	return nil
+	_, err = libovsdbops.TransactAndCheck(nbClient, ops)
+	return err
 }
 
 // egressStatusStatePending marks entries populated during EIP sync and
@@ -3576,35 +3508,6 @@ func (e *EgressIPController) deletePodIPsFromAddressSet(network string, controll
 	return nil
 }
 
-// createDefaultNoRerouteServicePolicies ensures service reachability from the
-// host network to any service (except ETP=local) backed by egress IP matching pods
-func createDefaultNoRerouteServicePolicies(nbClient libovsdbclient.Client, network, controller, clusterRouter string,
-	v4ClusterSubnet, v6ClusterSubnet []*net.IPNet, v4JoinSubnet, v6JoinSubnet *net.IPNet) error {
-	for _, v4Subnet := range v4ClusterSubnet {
-		if v4JoinSubnet == nil {
-			klog.Errorf("Creating no reroute services requires IPv4 join subnet but not found")
-			continue
-		}
-		dbIDs := getEgressIPLRPNoReRoutePodToJoinDbIDs(IPFamilyValueV4, network, controller)
-		match := fmt.Sprintf("ip4.src == %s && ip4.dst == %s", v4Subnet.String(), v4JoinSubnet.String())
-		if err := createEgressIPLogicalRouterPolicy(nbClient, clusterRouter, match, types.DefaultNoRereoutePriority, nil, dbIDs); err != nil {
-			return fmt.Errorf("unable to create IPv4 no-reroute service policies, err: %v", err)
-		}
-	}
-	for _, v6Subnet := range v6ClusterSubnet {
-		if v6JoinSubnet == nil {
-			klog.Errorf("Creating no reroute services requires IPv6 join subnet but not found")
-			continue
-		}
-		dbIDs := getEgressIPLRPNoReRoutePodToJoinDbIDs(IPFamilyValueV6, network, controller)
-		match := fmt.Sprintf("ip6.src == %s && ip6.dst == %s", v6Subnet.String(), v6JoinSubnet.String())
-		if err := createEgressIPLogicalRouterPolicy(nbClient, clusterRouter, match, types.DefaultNoRereoutePriority, nil, dbIDs); err != nil {
-			return fmt.Errorf("unable to create IPv6 no-reroute service policies, err: %v", err)
-		}
-	}
-	return nil
-}
-
 // ensureRouterPoliciesForNetwork is the optimized version of batched ops
 // It batches all operations for a single network into one transaction.
 // This method is called by l2 and l3 udn controllers on `addUpdateLocalNodeEvent`.
@@ -3684,43 +3587,6 @@ func (e *EgressIPController) ensureSwitchPoliciesForNode(ni util.NetInfo, nodeNa
 	if _, err = libovsdbops.TransactAndCheck(e.nbClient, ops); err != nil {
 		return fmt.Errorf("unable to ensure default no reroute QoS rules for network %s, err: %v", ni.GetNetworkName(), err)
 	}
-	return nil
-}
-
-// createDefaultNoRerouteReplyTrafficPolicies ensures any traffic which is a response/reply from the egressIP pods
-// will not be re-routed to egress-nodes. This ensures EIP can work well with ETP=local
-// this policy is ipFamily neutral
-func createDefaultNoRerouteReplyTrafficPolicy(nbClient libovsdbclient.Client, network, controller, routerName string) error {
-	match := fmt.Sprintf("pkt.mark == %d", types.EgressIPReplyTrafficConnectionMark)
-	dbIDs := getEgressIPLRPNoReRouteDbIDs(types.DefaultNoRereoutePriority, ReplyTrafficNoReroute, IPFamilyValue, network, controller)
-	if err := createEgressIPLogicalRouterPolicy(nbClient, routerName, match, types.DefaultNoRereoutePriority, nil, dbIDs); err != nil {
-		return fmt.Errorf("unable to create no-reroute reply traffic policies, err: %v", err)
-	}
-	return nil
-}
-
-// createDefaultNoReroutePodPolicies ensures egress pods east<->west traffic with regular pods,
-// i.e: ensuring that an egress pod can still communicate with a regular pod / service backed by regular pods
-func createDefaultNoReroutePodPolicies(nbClient libovsdbclient.Client, network, controller, routerName string, v4ClusterSubnet, v6ClusterSubnet []*net.IPNet) error {
-	for _, v4Subnet1 := range v4ClusterSubnet {
-		for _, v4Subnet2 := range v4ClusterSubnet {
-			match := fmt.Sprintf("ip4.src == %s && ip4.dst == %s", v4Subnet1.String(), v4Subnet2.String())
-			dbIDs := getEgressIPLRPNoReRoutePodToPodDbIDs(IPFamilyValueV4, network, controller)
-			if err := createEgressIPLogicalRouterPolicy(nbClient, routerName, match, types.DefaultNoRereoutePriority, nil, dbIDs); err != nil {
-				return fmt.Errorf("unable to create IPv4 no-reroute pod policies, err: %v", err)
-			}
-		}
-	}
-	for _, v6Subnet1 := range v6ClusterSubnet {
-		for _, v6Subnet2 := range v6ClusterSubnet {
-			match := fmt.Sprintf("ip6.src == %s && ip6.dst == %s", v6Subnet1.String(), v6Subnet2.String())
-			dbIDs := getEgressIPLRPNoReRoutePodToPodDbIDs(IPFamilyValueV6, network, controller)
-			if err := createEgressIPLogicalRouterPolicy(nbClient, routerName, match, types.DefaultNoRereoutePriority, nil, dbIDs); err != nil {
-				return fmt.Errorf("unable to create IPv6 no-reroute pod policies, err: %v", err)
-			}
-		}
-	}
-
 	return nil
 }
 
@@ -3927,65 +3793,16 @@ func (e *EgressIPController) ensureDefaultNoRerouteNodePolicies() error {
 	return nil
 }
 
-// ensureDefaultNoRerouteNodePolicies ensures egress pods east<->west traffic with hostNetwork pods,
-// i.e: ensuring that an egress pod can still communicate with a hostNetwork pod / service backed by hostNetwork pods
-// without using egressIPs.
-// sample: 101 ip4.src == $a12749576804119081385 && ip4.dst == $a11079093880111560446 allow pkt_mark=1008
-// All node addresses are listed here to decide which IP family policies are required.
+// Exempt traffic to host-network pods and services backed by them from
+// EgressIP rerouting.
 func ensureDefaultNoRerouteNodePolicies(nbClient libovsdbclient.Client, addressSetFactory addressset.AddressSetFactory,
 	network, router, controller string, clusterNodesAddressSets addressset.AddressSet, v4, v6 bool) error {
-	ipv4ClusterNodeIPAS, ipv6ClusterNodeIPAS := clusterNodesAddressSets.GetASHashNames()
-
-	var as addressset.AddressSet
-	var err error
-	// fetch the egressIP pods address-set
-	dbIDs := getEgressIPAddrSetDbIDs(EgressIPServedPodsAddrSetName, network, controller)
-	if as, err = addressSetFactory.GetAddressSet(dbIDs); err != nil {
-		return fmt.Errorf("cannot ensure that addressSet %s exists %v", EgressIPServedPodsAddrSetName, err)
+	ops, err := ensureDefaultNoRerouteNodePoliciesOps(nbClient, addressSetFactory, network, router, controller, v4, v6, clusterNodesAddressSets, nil)
+	if err != nil {
+		return err
 	}
-	ipv4EgressIPServedPodsAS, ipv6EgressIPServedPodsAS := as.GetASHashNames()
-
-	// fetch the egressService pods address-set
-	dbIDs = egresssvc.GetEgressServiceAddrSetDbIDs(controller)
-	if as, err = addressSetFactory.GetAddressSet(dbIDs); err != nil {
-		return fmt.Errorf("cannot ensure that addressSet %s exists %v", egresssvc.EgressServiceServedPodsAddrSetName, err)
-	}
-	ipv4EgressServiceServedPodsAS, ipv6EgressServiceServedPodsAS := as.GetASHashNames()
-
-	var matchV4, matchV6 string
-	// construct the policy match
-	if v4 {
-		// if address set hash name is empty, the address set has yet to be created
-		if ipv4EgressIPServedPodsAS == "" || ipv4EgressServiceServedPodsAS == "" || ipv4ClusterNodeIPAS == "" {
-			return types.NewSuppressedError(fmt.Errorf("address set name(s) %s not found %q %q %q", as.GetName(), ipv4EgressServiceServedPodsAS, ipv4EgressServiceServedPodsAS, ipv4ClusterNodeIPAS))
-		}
-		matchV4 = fmt.Sprintf(`(ip4.src == $%s || ip4.src == $%s) && ip4.dst == $%s`,
-			ipv4EgressIPServedPodsAS, ipv4EgressServiceServedPodsAS, ipv4ClusterNodeIPAS)
-	}
-	if v6 {
-		// if address set hash name is empty, the address set has yet to be created
-		if ipv6EgressIPServedPodsAS == "" || ipv6EgressServiceServedPodsAS == "" || ipv6ClusterNodeIPAS == "" {
-			return types.NewSuppressedError(fmt.Errorf("address set hash name(s) %s not found", as.GetName()))
-		}
-		matchV6 = fmt.Sprintf(`(ip6.src == $%s || ip6.src == $%s) && ip6.dst == $%s`,
-			ipv6EgressIPServedPodsAS, ipv6EgressServiceServedPodsAS, ipv6ClusterNodeIPAS)
-	}
-	options := map[string]string{"pkt_mark": types.EgressIPNodeConnectionMark}
-	// Create global allow policy for node traffic
-	if matchV4 != "" {
-		dbIDs = getEgressIPLRPNoReRoutePodToNodeDbIDs(IPFamilyValueV4, network, controller)
-		if err := createEgressIPLogicalRouterPolicy(nbClient, router, matchV4, types.DefaultNoRereoutePriority, options, dbIDs); err != nil {
-			return fmt.Errorf("unable to create IPv4 no-reroute node policies, err: %v", err)
-		}
-	}
-
-	if matchV6 != "" {
-		dbIDs = getEgressIPLRPNoReRoutePodToNodeDbIDs(IPFamilyValueV6, network, controller)
-		if err := createEgressIPLogicalRouterPolicy(nbClient, router, matchV6, types.DefaultNoRereoutePriority, options, dbIDs); err != nil {
-			return fmt.Errorf("unable to create IPv6 no-reroute node policies, err: %v", err)
-		}
-	}
-	return nil
+	_, err = libovsdbops.TransactAndCheck(nbClient, ops)
+	return err
 }
 
 func (e *EgressIPController) getPodNADKeyForNetwork(ni util.NetInfo, pod *corev1.Pod) (string, error) {
@@ -4056,35 +3873,6 @@ func (e *EgressIPController) getPodIPs(ni util.NetInfo, pod *corev1.Pod, nadKey 
 		}
 	}
 	return podIPs, nil
-}
-
-func createEgressIPLogicalRouterPolicy(nbClient libovsdbclient.Client, clusterRouter, match string, priority int, options map[string]string, dbIDs *libovsdbops.DbObjectIDs) error {
-	lrp := nbdb.LogicalRouterPolicy{
-		Priority:    priority,
-		Action:      nbdb.LogicalRouterPolicyActionAllow,
-		Match:       match,
-		ExternalIDs: dbIDs.GetExternalIDs(),
-		Options:     options,
-	}
-	p := libovsdbops.GetPredicate[*nbdb.LogicalRouterPolicy](dbIDs, nil)
-	externalIDs := dbIDs.GetExternalIDs()
-	objectType, ok := externalIDs[libovsdbops.ObjectNameKey.String()]
-	if !ok {
-		return fmt.Errorf("failed to find Name key for DB ID (%q)", dbIDs.String())
-	}
-	// if multiple cluster subnets, we will retrieve multiple LRPs if using a predicate generated from DB IDs alone,
-	// therefore filter by match and options also only for pod to pod and pod to join LRPs.
-	if objectType == string(NoReRoutePodToJoin) || objectType == string(NoReRoutePodToPod) {
-		p = libovsdbops.GetPredicate[*nbdb.LogicalRouterPolicy](dbIDs, func(item *nbdb.LogicalRouterPolicy) bool {
-			return item.Match == match
-		})
-	}
-
-	err := libovsdbops.CreateOrUpdateLogicalRouterPolicyWithPredicate(nbClient, clusterRouter, &lrp, p)
-	if err != nil {
-		return fmt.Errorf("error creating logical router policy %+v on router %s: %v", lrp, clusterRouter, err)
-	}
-	return nil
 }
 
 func (e *EgressIPController) buildSNATFromEgressIPStatus(ni util.NetInfo, podIP net.IP, status egressipv1.EgressIPStatusItem, egressIPName, podNamespace, podName string) (*nbdb.NAT, error) {
@@ -4158,78 +3946,6 @@ func (e *EgressIPController) getNetworkFromPodAssignment(podKey string) util.Net
 		return nil
 	}
 	return podAssignment.network
-}
-
-func ensureDefaultNoRerouteUDNEnabledSvcPolicies(nbClient libovsdbclient.Client, addressSetFactory addressset.AddressSetFactory,
-	ni util.NetInfo, controllerName, routerName string, v4, v6 bool) error {
-	var err error
-	var as addressset.AddressSet
-	// fetch the egressIP pods address-set
-	dbIDs := getEgressIPAddrSetDbIDs(EgressIPServedPodsAddrSetName, ni.GetNetworkName(), controllerName)
-	if as, err = addressSetFactory.GetAddressSet(dbIDs); err != nil {
-		return fmt.Errorf("cannot ensure that addressSet %s exists %v", EgressIPServedPodsAddrSetName, err)
-	}
-	ipv4EgressIPServedPodsAS, ipv6EgressIPServedPodsAS := as.GetASHashNames()
-
-	// fetch the egressService pods address-set
-	dbIDs = egresssvc.GetEgressServiceAddrSetDbIDs(controllerName)
-	if as, err = addressSetFactory.GetAddressSet(dbIDs); err != nil {
-		return fmt.Errorf("cannot ensure that addressSet %s exists %v", egresssvc.EgressServiceServedPodsAddrSetName, err)
-	}
-	ipv4EgressServiceServedPodsAS, ipv6EgressServiceServedPodsAS := as.GetASHashNames()
-
-	dbIDs = udnenabledsvc.GetAddressSetDBIDs()
-	var ipv4UDNEnabledSvcAS, ipv6UDNEnabledSvcAS string
-	// address set maybe not created immediately
-	err = wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, 5*time.Second, true, func(_ context.Context) (done bool, err error) {
-
-		as, err := addressSetFactory.GetAddressSet(dbIDs)
-		if err != nil {
-			klog.V(5).Infof("Failed to get UDN enabled service address set, retrying: %v", err)
-			return false, nil
-		}
-		ipv4UDNEnabledSvcAS, ipv6UDNEnabledSvcAS = as.GetASHashNames()
-		if ipv4UDNEnabledSvcAS == "" && ipv6UDNEnabledSvcAS == "" { // only one IP family is required
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("failed to retrieve UDN enabled service address set from NB DB: %v", err)
-	}
-	// if address set hash name is empty, the address set has yet to be created
-	if (v4 && ipv4UDNEnabledSvcAS == "") || (v6 && ipv6UDNEnabledSvcAS == "") {
-		return types.NewSuppressedError(fmt.Errorf("failed to retrieve UDN enabled service address set"))
-	}
-	var matchV4, matchV6 string
-	// construct the policy match
-	if v4 {
-		matchV4 = fmt.Sprintf(`(ip4.src == $%s || ip4.src == $%s) && ip4.dst == $%s`,
-			ipv4EgressIPServedPodsAS, ipv4EgressServiceServedPodsAS, ipv4UDNEnabledSvcAS)
-	}
-	if v6 {
-		if ipv6EgressIPServedPodsAS == "" || ipv6EgressServiceServedPodsAS == "" || ipv6UDNEnabledSvcAS == "" {
-			return fmt.Errorf("address set hash name(s) %s not found", as.GetName())
-		}
-		matchV6 = fmt.Sprintf(`(ip6.src == $%s || ip6.src == $%s) && ip6.dst == $%s`,
-			ipv6EgressIPServedPodsAS, ipv6EgressServiceServedPodsAS, ipv6UDNEnabledSvcAS)
-	}
-
-	// Create global allow policy for UDN enabled service traffic
-	if v4 && matchV4 != "" {
-		dbIDs = getEgressIPLRPNoReRouteDbIDs(types.DefaultNoRereoutePriority, NoReRouteUDNPodToCDNSvc, IPFamilyValueV4, ni.GetNetworkName(), controllerName)
-		if err := createEgressIPLogicalRouterPolicy(nbClient, routerName, matchV4, types.DefaultNoRereoutePriority, nil, dbIDs); err != nil {
-			return fmt.Errorf("unable to create IPv4 no-rerouteUDN pod to CDN svc, err: %v", err)
-		}
-	}
-
-	if v6 && matchV6 != "" {
-		dbIDs = getEgressIPLRPNoReRouteDbIDs(types.DefaultNoRereoutePriority, NoReRouteUDNPodToCDNSvc, IPFamilyValueV6, ni.GetNetworkName(), controllerName)
-		if err := createEgressIPLogicalRouterPolicy(nbClient, routerName, matchV6, types.DefaultNoRereoutePriority, nil, dbIDs); err != nil {
-			return fmt.Errorf("unable to create IPv6 no-reroute UDN pod to CDN svc policies, err: %v", err)
-		}
-	}
-	return nil
 }
 
 func getPodKey(pod *corev1.Pod) string {
