@@ -1,3 +1,7 @@
+---
+description: Run unit and end-to-end tests locally using KinD clusters.
+---
+
 # Running CI Locally
 
 This section describes how to run CI tests on a local machine. This may be

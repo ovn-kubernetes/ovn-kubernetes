@@ -1,3 +1,7 @@
+---
+description: Design alternatives considered and rejected for connecting User Defined Networks.
+---
+
 #### Network Topology Alternatives that were discarded
 
 **Connecting Layer3 type networks together**

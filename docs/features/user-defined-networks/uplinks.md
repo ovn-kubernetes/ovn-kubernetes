@@ -1,3 +1,7 @@
+---
+description: Expose User-Defined Networks to external physical networks via uplink interfaces.
+---
+
 # Uplinks for User Defined Networks
 
 ## Introduction

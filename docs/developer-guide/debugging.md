@@ -1,3 +1,7 @@
+---
+description: Techniques for debugging OVN-Kubernetes components during development.
+---
+
 # Debugging
 
 This document covers debugging techniques for ovn-kubernetes.

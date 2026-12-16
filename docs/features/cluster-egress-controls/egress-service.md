@@ -1,3 +1,7 @@
+---
+description: Route egress traffic from pods through a Service's load balancer IP.
+---
+
 # Egress Service
 
 ## Introduction

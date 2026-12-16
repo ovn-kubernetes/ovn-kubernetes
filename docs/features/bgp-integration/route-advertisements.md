@@ -1,3 +1,7 @@
+---
+description: Advertise pod and service CIDRs to external BGP peers for direct routing.
+---
+
 # Route Advertisements
 
 ## Introduction

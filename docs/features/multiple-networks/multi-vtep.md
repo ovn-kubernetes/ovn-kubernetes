@@ -1,3 +1,7 @@
+---
+description: Use multiple VTEP interfaces for parallel network paths across nodes.
+---
+
 # Multi-VTEP
 
 ## Introduction

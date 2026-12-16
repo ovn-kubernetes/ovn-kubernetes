@@ -1,3 +1,7 @@
+---
+description: Cluster-scoped network policies that take precedence over namespace-level NetworkPolicy.
+---
+
 # AdminNetworkPolicy
 
 ## Introduction

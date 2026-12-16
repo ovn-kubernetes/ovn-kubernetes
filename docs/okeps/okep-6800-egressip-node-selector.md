@@ -1,3 +1,7 @@
+---
+description: Per-object node selector to control which nodes host a specific EgressIP.
+---
+
 # OKEP-6800: EgressIP Node Selector
 
 * Issue: [#6800](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/6800)

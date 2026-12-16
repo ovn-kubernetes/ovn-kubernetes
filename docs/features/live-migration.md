@@ -1,3 +1,7 @@
+---
+description: Persistent IPs and seamless networking for KubeVirt VM live migrations.
+---
+
 # Live Migration
 
 ## Introduction

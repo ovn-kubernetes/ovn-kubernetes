@@ -1,3 +1,7 @@
+---
+description: Offload OVS to NVIDIA BlueField DPUs using the DOCA-based datapath.
+---
+
 # OVS Acceleration with DOCA datapath
 
 ## Introduction
