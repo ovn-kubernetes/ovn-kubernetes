@@ -404,6 +404,22 @@ func forwardIPWithIPTables(ip string) (func() error, error) {
 	return cleanUp, nil
 }
 
+// forwardRedirectIPOnNode inserts FORWARD accepts for redirectIP on the node.
+func forwardRedirectIPOnNode(nodeName string) {
+	isIPv6 := utilnet.IsIPv6String(redirectIP)
+	mask := "/32"
+	if isIPv6 {
+		mask = "/128"
+	}
+	for _, match := range []string{"-s", "-d"} {
+		ipTablesArgs := []string{"FORWARD", match, redirectIP + mask, "-j", "ACCEPT"}
+		updateIPTablesRulesForNode("insert", nodeName, ipTablesArgs, isIPv6)
+		ginkgo.DeferCleanup(func() {
+			updateIPTablesRulesForNode("delete", nodeName, ipTablesArgs, isIPv6)
+		})
+	}
+}
+
 // updatesNamespace labels while preserving the required UDN label
 func updateNamespaceLabels(f *framework.Framework, namespace *v1.Namespace, labels map[string]string) {
 	// Retry on conflict errors - the namespace may be modified by other controllers
@@ -771,19 +787,45 @@ var _ = ginkgo.Describe("e2e control plane", func() {
 
 		testPod := <-podChan
 		targetNodeName := testPod.Spec.NodeName
-		targetNodeInterface, err := infraprovider.Get().GetK8NodeNetworkInterface(targetNodeName, secondaryProviderNetwork)
-		framework.ExpectNoError(err, "must get Node %s address for network %s", targetNodeName, secondaryProviderNetwork.Name())
-		targetNodeIP := targetNodeInterface.IPv4
-		if IsIPv6Cluster(f.ClientSet) {
-			targetNodeIP = targetNodeInterface.IPv6
+		isIPv6 := IsIPv6Cluster(f.ClientSet)
+		// An address on the secondary network is the next hop, and the Docker
+		// host is the forwarder. With no such address, the next hop is the
+		// node InternalIP and the FORWARD accepts go on the node itself.
+		secondaryIface, ifaceErr := infraprovider.Get().GetK8NodeNetworkInterface(targetNodeName, secondaryProviderNetwork)
+		secondaryNodeIP := ""
+		if ifaceErr == nil {
+			secondaryNodeIP = secondaryIface.IPv4
+			if isIPv6 {
+				secondaryNodeIP = secondaryIface.IPv6
+			}
+		} else if !errors.Is(ifaceErr, infraapi.NotFound) {
+			framework.ExpectNoError(ifaceErr, "must get Node %s address for network %s", targetNodeName, secondaryProviderNetwork.Name())
 		}
-		gomega.Expect(targetNodeIP).NotTo(gomega.BeEmpty(), "unable to find Node IP for secondary network")
+		targetNodeIP := secondaryNodeIP
+		if targetNodeIP == "" {
+			nodeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			node, getErr := f.ClientSet.CoreV1().Nodes().Get(nodeCtx, targetNodeName, metav1.GetOptions{})
+			cancel()
+			framework.ExpectNoError(getErr, "failed to get Node %s", targetNodeName)
+			family := v1.IPv4Protocol
+			if isIPv6 {
+				family = v1.IPv6Protocol
+			}
+			ips := e2enode.GetAddressesByTypeAndFamily(node, v1.NodeInternalIP, family)
+			gomega.Expect(ips).NotTo(gomega.BeEmpty(), "no InternalIP for Node %s", targetNodeName)
+			targetNodeIP = ips[0]
+		}
 		framework.Logf("Target node is %q and IP is %q", targetNodeName, targetNodeIP)
-		err = setupHostRedirectPod(f, secondaryExternalContainer, targetNodeName, targetNodeIP, IsIPv6Cluster(f.ClientSet))
+		err = setupHostRedirectPod(f, secondaryExternalContainer, targetNodeName, targetNodeIP, isIPv6)
 		framework.ExpectNoError(err)
 
-		cleanUp, err := forwardIPWithIPTables(redirectIP)
-		ginkgo.DeferCleanup(cleanUp)
+		if secondaryNodeIP != "" {
+			var cleanUp func() error
+			cleanUp, err = forwardIPWithIPTables(redirectIP)
+			ginkgo.DeferCleanup(cleanUp)
+		} else {
+			forwardRedirectIPOnNode(targetNodeName)
+		}
 
 		// start TCP client
 		go func() {
