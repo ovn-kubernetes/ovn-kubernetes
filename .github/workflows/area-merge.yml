@@ -11,6 +11,11 @@ on:
     workflows: [ovn-ci]
     types: [completed]
 
+# The default token is only used to check out the base branch. Everything else
+# uses the merge app token.
+permissions:
+  contents: read
+
 jobs:
   area-merge:
     # Only react to /area-maintainer-approved at the start of a comment, and

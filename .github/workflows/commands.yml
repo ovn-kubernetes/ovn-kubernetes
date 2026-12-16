@@ -5,6 +5,14 @@ on:
 
 concurrency: commands-${{ github.ref }}
 
+# The retest action reads the PR, reruns or cancels its workflow runs, and
+# answers with a reaction and a comment.
+permissions:
+  contents: read
+  actions: write
+  pull-requests: write
+  issues: write
+
 jobs:
   retest:
     if: |
