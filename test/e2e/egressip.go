@@ -928,6 +928,7 @@ var _ = ginkgo.Describe("e2e egress IP validation", feature.EgressIP, func() {
 
 		// Determine what mode the CI is running in and get relevant endpoint information for the tests
 		ginkgo.BeforeEach(func() {
+			netConfigParams.resolveCIDR()
 			providerCtx = infraprovider.Get().NewTestContext()
 			nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.TODO(), f.ClientSet, 3)
 			framework.ExpectNoError(err)
@@ -4466,6 +4467,7 @@ spec:
 			if !isNetworkSegmentationEnabled() {
 				ginkgo.Skip("network segmentation is disabled")
 			}
+			otherNetworkAttachParms.resolveCIDR()
 			var otherNetworkNamespace *corev1.Namespace
 			var err error
 			gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
@@ -4582,7 +4584,7 @@ spec:
 			ginkgo.Entry("L3 Primary UDN", networkAttachmentConfigParams{
 				name:     "l3primary",
 				topology: types.Layer3Topology,
-				cidr:     primaryLayer3MultiCIDRs(),
+				cidrFn:   primaryLayer3MultiCIDRs,
 				role:     "primary",
 			}),
 			ginkgo.Entry("L2 Primary UDN", networkAttachmentConfigParams{
@@ -5634,7 +5636,7 @@ spec:
 			networkAttachmentConfigParams{
 				name:     "l3primaryv4",
 				topology: types.Layer3Topology,
-				cidr:     primaryLayer3MultiIPv4CIDRs(),
+				cidrFn:   primaryLayer3MultiIPv4CIDRs,
 				role:     "primary",
 			},
 		),
@@ -5644,7 +5646,7 @@ spec:
 			networkAttachmentConfigParams{
 				name:     "l3primaryv6",
 				topology: types.Layer3Topology,
-				cidr:     primaryLayer3MultiIPv6CIDRs(),
+				cidrFn:   primaryLayer3MultiIPv6CIDRs,
 				role:     "primary",
 			},
 		),
