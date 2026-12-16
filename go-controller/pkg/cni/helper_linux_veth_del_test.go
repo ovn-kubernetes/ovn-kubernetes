@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/containernetworking/cni/pkg/skel"
 	current "github.com/containernetworking/cni/pkg/types/100"
@@ -112,6 +113,68 @@ func TestSecondaryVethDelWithoutContainerIndex(t *testing.T) {
 				links.AssertNotCalled(t, "LinkByName", name)
 			}
 			require.Empty(t, readQoSRows(t, c, "read QoS rows after secondary DEL"), "orphaned QoS must also be removed on secondary DEL")
+			links.AssertExpectations(t)
+		})
+	}
+}
+
+func TestDefaultDelBeforeSecondaryDel(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sweepErr error
+	}{
+		{name: "secondary port already removed"},
+		{name: "secondary port still needs cleanup", sweepErr: errors.New("injected secondary port deletion failure")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, secondary, links := secondaryVethDelFixture(t)
+			secondary.Netns = filepath.Join(t.TempDir(), "gone")
+			defaultRequest := *secondary
+			defaultRequest.netName, defaultRequest.IfName = types.DefaultNetworkName, "eth0"
+			defaultRequest.nadName, defaultRequest.nadKey = types.DefaultNetworkName, types.DefaultNetworkName
+			defaultPort := vethDelSandbox[:15]
+			links.On("LinkByName", defaultPort).Return(nil, fmt.Errorf("default host link absent")).Once()
+			targetLink := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "secondary-veth"}}
+			siblingLink := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "sibling-veth"}}
+			links.On("LinkByName", "secondary-veth").Return(targetLink, nil).Once()
+			links.On("LinkByName", "sibling-veth").Return(siblingLink, nil).Once()
+			links.On("LinkByName", "other-veth").Return(nil, netlink.LinkNotFoundError{}).Once()
+			links.On("LinkDelete", targetLink).Return(nil).Once()
+			links.On("LinkDelete", siblingLink).Return(nil).Once()
+
+			var defaultClient client.Client = c
+			if tc.sweepErr != nil {
+				target, err := ovsops.GetOVSInterface(c, "secondary-veth")
+				require.NoError(t, err, "find the secondary interface for sweep failure injection")
+				defaultClient = &sandboxPortDeleteErrorClient{Client: c, uuid: target.UUID, err: tc.sweepErr}
+			}
+			ops := &defaultPodRequestInterfaceOps{}
+			info := &PodInterfaceInfo{}
+			err := ops.UnconfigureInterface(&defaultRequest, defaultClient, info, nil, nil)
+			require.ErrorIs(t, err, tc.sweepErr, "default DEL must report a failed port deletion for retry")
+			require.Eventually(t, func() bool {
+				_, defaultErr := ovsops.GetOVSPort(c, defaultPort)
+				_, siblingErr := ovsops.GetOVSPort(c, "sibling-veth")
+				return errors.Is(defaultErr, client.ErrNotFound) && errors.Is(siblingErr, client.ErrNotFound)
+			}, time.Second, time.Millisecond, "the default and unaffected secondary ports must be removed")
+			links.AssertNotCalled(t, "LinkSetDown", mock.Anything)
+			socket := strings.TrimPrefix(c.CurrentEndpoint(), "unix:")
+			lockDir := filepath.Join(filepath.Dir(socket), "."+filepath.Base(socket)+".ovn-kubernetes-locks")
+			require.NoDirExists(t, lockDir, "leftover veths must not create persistent lock files")
+			if tc.sweepErr != nil {
+				_, err = ovsops.GetOVSPort(c, "secondary-veth")
+				require.NoError(t, err, "the failed sweep must leave the port and veth for retry")
+				links.AssertNotCalled(t, "LinkDelete", targetLink)
+				links.On("LinkByName", "secondary-veth").Return(targetLink, nil).Once()
+			} else {
+				requirePortRemoved(t, c, "secondary-veth", "the sweep must detach the target before secondary DEL")
+			}
+
+			require.NoError(t, ops.UnconfigureInterface(secondary, c, &PodInterfaceInfo{}, nil, nil),
+				"secondary DEL must succeed regardless of whether the default sweep detached its port")
+			requirePortRemoved(t, c, "secondary-veth", "the secondary port must be gone after its own DEL")
+			_, err = ovsops.GetOVSPort(c, "foreign-veth")
+			require.NoError(t, err, "the port from another sandbox must survive both DELs")
 			links.AssertExpectations(t)
 		})
 	}

@@ -171,6 +171,90 @@ func TestUnconfigureDefaultVFAlsoCleansSandboxPorts(t *testing.T) {
 	links.AssertExpectations(t)
 }
 
+type sweepLockClient struct {
+	client.Client
+	lockStarted chan struct{}
+}
+
+func (c *sweepLockClient) CurrentEndpoint() string {
+	// LockOVSInterfaces needs the socket path after the sweep selects rep0.
+	close(c.lockStarted)
+	return c.Client.CurrentEndpoint()
+}
+
+func TestSandboxSweepWaitsForReclaimedRepresentor(t *testing.T) {
+	for _, podIfName := range []string{primaryUDNIfName, "net2"} {
+		t.Run(podIfName, func(t *testing.T) {
+			pr, c, links := newVFDelFixture(t, types.DefaultNetworkName)
+			pr.CNIConf.DeviceID = "" // The default veth request has no VF DeviceID.
+			representor, err := ovsops.GetOVSInterface(c, "rep0")
+			require.NoError(t, err, "read the representor before updating its attachment metadata")
+			representor.ExternalIDs["pod-if-name"] = podIfName
+			representor.ExternalIDs[types.NADExternalID] = "ns/blue"
+			if podIfName != primaryUDNIfName {
+				delete(representor.ExternalIDs, "vf-netdev-name")
+				// DEL identifies this representor before ADD reclaims it under the lock.
+				links.On("LinkByName", "rep0").Unset()
+				links.On("LinkByName", "rep0").Return(&netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "rep0"}}, nil).Once()
+			}
+			metadataOps, err := c.Where(representor).Update(representor, &representor.ExternalIDs)
+			require.NoError(t, err, "build the representor metadata update")
+			_, err = ovsops.TransactAndCheck(c, metadataOps)
+			require.NoError(t, err, "record the representor's attachment")
+			require.Eventually(t, func() bool {
+				iface, getErr := ovsops.GetOVSInterface(c, "rep0")
+				return getErr == nil && iface.ExternalIDs["pod-if-name"] == podIfName
+			}, time.Second, time.Millisecond, "wait for the updated attachment metadata in the monitor")
+			release, err := ovsops.LockOVSInterfaces(context.Background(), c, "rep0")
+			require.NoError(t, err, "acquire representor lock before simulating VF reuse")
+			sweep := &sweepLockClient{Client: c, lockStarted: make(chan struct{})}
+			done := make(chan error, 1)
+			workerDone := make(chan struct{})
+			t.Cleanup(func() {
+				release()
+				<-workerDone
+			})
+			go func() {
+				defer close(workerDone)
+				_, sweepErr := pr.deleteSandboxPorts(sweep)
+				done <- sweepErr
+			}()
+			// Transferring ownership before DEL selects rep0 would let an empty sweep pass.
+			select {
+			case <-sweep.lockStarted:
+			case sweepErr := <-done:
+				t.Fatalf("sandbox cleanup finished before attempting the representor lock: %v", sweepErr)
+			case <-time.After(types.OVSDBTimeout):
+				t.Fatal("sandbox cleanup did not attempt the representor lock")
+			}
+			iface, err := ovsops.GetOVSInterface(c, "rep0")
+			require.NoError(t, err, "read the representor while DEL waits for the lock")
+			iface.ExternalIDs["sandbox"] = "new-sandbox"
+			ops, err := c.Where(iface).Update(iface, &iface.ExternalIDs)
+			require.NoError(t, err, "build the sandbox ownership update for the reclaimed VF")
+			_, err = ovsops.TransactAndCheck(c, ops)
+			require.NoError(t, err, "transfer representor ownership before releasing the lock")
+			release()
+			select {
+			case err = <-done:
+				require.NoError(t, err, "finish cleanup after the representor lock is released")
+			case <-time.After(types.OVSDBTimeout):
+				t.Fatal("sandbox cleanup did not finish after releasing the lock")
+			}
+			retained, err := ovsops.GetOVSInterfaceFromDB(context.Background(), c, "rep0")
+			require.NoError(t, err, "read representor after the new sandbox claims it")
+			require.Equal(t, "new-sandbox", retained.ExternalIDs["sandbox"], "cleanup must preserve the reclaimed representor")
+			if podIfName == primaryUDNIfName {
+				links.AssertNotCalled(t, "LinkByName", mock.Anything)
+			} else {
+				links.AssertNumberOfCalls(t, "LinkByName", 1)
+			}
+			links.AssertNotCalled(t, "LinkSetDown", mock.Anything)
+			links.AssertNotCalled(t, "LinkDelete", mock.Anything)
+		})
+	}
+}
+
 func TestUnconfigureDefaultVFContinuesAfterLookupFailure(t *testing.T) {
 	pr, c, links := newVFDelFixture(t, types.DefaultNetworkName)
 	info := &PodInterfaceInfo{}
@@ -178,6 +262,33 @@ func TestUnconfigureDefaultVFContinuesAfterLookupFailure(t *testing.T) {
 	require.ErrorContains(t, err, "unexpected sandbox interface scan", "DEL must report the failed primary UDN lookup")
 	requirePortCount(t, c, 0, "the default VF port must still be removed after the primary UDN lookup fails")
 	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
+}
+
+func TestSecondaryVFDelAfterDefaultSweep(t *testing.T) {
+	pr, c, links := newVFDelFixture(t, "blue")
+	pr.nadName = "ns/blue"
+	sriovOps := new(utilmocks.SriovnetOps)
+	sriovOps.On("GetUplinkRepresentor", pr.CNIConf.DeviceID).Return("", os.ErrNotExist).Twice()
+	util.SetSriovnetOpsInst(sriovOps)
+	ops := &defaultPodRequestInterfaceOps{}
+	info := &PodInterfaceInfo{}
+	err := ops.UnconfigureInterface(pr, c, info, nil, nil)
+	require.ErrorIs(t, err, os.ErrNotExist, "secondary DEL must report the unresolved representor")
+	_, err = ovsops.GetOVSInterfaceFromDB(t.Context(), c, "rep0")
+	require.NoError(t, err, "secondary DEL must leave unresolved ports for the default sweep")
+	links.AssertNotCalled(t, "LinkByName", mock.Anything)
+	require.Len(t, readQoSRows(t, c, "read QoS after the representor lookup failure"), 1, "only the referenced QoS row should remain")
+
+	// Multus continues to default DEL before retrying the failed secondary.
+	defaultReq := *pr
+	defaultReq.netName, defaultReq.IfName = types.DefaultNetworkName, "eth0"
+	defaultReq.CNIConf = &ovncnitypes.NetConf{}
+	require.NoError(t, ops.UnconfigureInterface(&defaultReq, c, info, nil, nil), "default DEL must sweep the secondary port")
+	_, err = ovsops.GetOVSInterfaceFromDB(t.Context(), c, "rep0")
+	require.ErrorIs(t, err, client.ErrNotFound, "the default sweep must remove the stale representor")
+	require.NoError(t, ops.UnconfigureInterface(pr, c, info, nil, nil), "secondary DEL must succeed after the sweep")
+	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 2)
+	sriovOps.AssertExpectations(t)
 }
 
 func TestDefaultVFDelRetriesMissedPort(t *testing.T) {
