@@ -8,6 +8,7 @@
 [![Go Report Card][go-report-card-badge]][go-report-url]
 [![Go Doc][go-doc-badge]][go-doc-url]
 [![Static Badge][slack-badge]][slack-url]
+[![OpenSSF Best Practices][bestpractices-badge]][bestpractices-url]
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Fovn-kubernetes%2Fovn-kubernetes.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Fovn-kubernetes%2Fovn-kubernetes?ref=badge_shield)
 
 
@@ -22,6 +23,8 @@
 [go-doc-url]: https://pkg.go.dev/github.com/ovn-kubernetes/ovn-kubernetes
 [slack-badge]: https://img.shields.io/badge/slack-ovn_kubernetes-blue
 [slack-url]: https://cloud-native.slack.com/archives/C08452HR8V6
+[bestpractices-badge]: https://www.bestpractices.dev/projects/10385/badge
+[bestpractices-url]: https://www.bestpractices.dev/projects/10385
 
 ## Welcome to ovn-kubernetes
 
