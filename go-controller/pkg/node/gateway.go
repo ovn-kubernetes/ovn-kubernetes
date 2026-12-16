@@ -488,10 +488,8 @@ func gatewayInitInternal(ovsClient libovsdbclient.Client, nodeName, gwIntf, egre
 	// newGateway installs host SNAT before publishing this configuration.
 	// Recording the CIDRs also prevents an old readiness value from enabling
 	// the route transition when the configured cluster CIDRs have changed.
-	if config.Gateway.Mode == config.GatewayModeLocal && config.IsModeFull() {
-		for _, subnet := range getLocalGatewaySNATSubnets() {
-			l3GwConfig.LocalGatewaySNATSubnets = append(l3GwConfig.LocalGatewaySNATSubnets, subnet.String())
-		}
+	if config.IsModeFull() {
+		l3GwConfig.LocalGatewaySNATSubnets = localGatewaySNATCoverage()
 	}
 	err = util.SetL3GatewayConfig(nodeAnnotator, &l3GwConfig)
 	return gatewayBridge, egressGWBridge, err
@@ -601,7 +599,7 @@ func (g *gateway) reconcile(ctx context.Context, syncServices func() []error) er
 			}
 		}
 	}
-	// DPU hosts do not have a node IP manager.
+	// DPU hosts reconcile SNAT directly on network advertisement changes.
 	if config.IsModeFull() {
 		err := g.updateSNATRules(ctx)
 		if err != nil {

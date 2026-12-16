@@ -54,6 +54,13 @@ func getLocalGatewaySNATSubnets() []*net.IPNet {
 	return util.GetAllClusterSubnetsFromEntries(config.Default.ClusterSubnets)
 }
 
+func localGatewaySNATCoverage() []string {
+	if config.Gateway.Mode != config.GatewayModeLocal {
+		return nil
+	}
+	return util.IPNetsToStringSlice(getLocalGatewaySNATSubnets())
+}
+
 func getGatewayFamilyAddrs(gatewayIfAddrs []*net.IPNet) (string, string) {
 	var gatewayIPv4, gatewayIPv6 string
 	for _, gatewayIfAddr := range gatewayIfAddrs {

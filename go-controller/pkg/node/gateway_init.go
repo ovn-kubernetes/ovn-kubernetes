@@ -403,9 +403,8 @@ func interfaceForEXGW(ovsClient libovsdbclient.Client, intfName string) (string,
 	return intfName, nil
 }
 
-// TODO(adrianc): revisit if support for nodeIPManager is needed.
 func (nc *DefaultNodeNetworkController) initGatewayDPUHostPreStart(ctx context.Context, kubeNodeIP net.IP, nodeAnnotator kube.Annotator) error {
-	klog.Info("Initializing Shared Gateway Functionality for Gateway PreStart on DPU host")
+	klog.Info("Preparing the DPU host gateway")
 
 	// Find the network interface that has the Kubernetes node IP assigned to it
 	// This interface will be used for DPU host gateway operations
@@ -442,8 +441,23 @@ func (nc *DefaultNodeNetworkController) initGatewayDPUHostPreStart(ctx context.C
 		kubeIntf = config.Gateway.Interface
 	}
 
-	// Set the primary DPU address annotation on the node with the interface addresses
-	if err := util.SetNodePrimaryDPUHostAddr(nodeAnnotator, ifAddrs); err != nil {
+	// The management port is on the host. Install SNAT here before the
+	// controller can switch migrated VMs to the management port.
+	if config.Gateway.Mode == config.GatewayModeLocal {
+		// Advertised networks only masquerade traffic to remote nodes.
+		// WatchNodes fills those sets before returning and keeps them current.
+		if err := nc.WatchNodes(); err != nil {
+			return fmt.Errorf("failed to watch nodes on the DPU host: %w", err)
+		}
+		advertised := util.IsPodNetworkAdvertisedAtNode(nc.networkManager.GetNetwork(types.DefaultNetworkName), nc.name)
+		if err := initLocalGateway(ctx, nc.mgmtPortController, advertised); err != nil {
+			return fmt.Errorf("failed to initialize the local gateway on the DPU host: %w", err)
+		}
+	} else if err := delLocalGatewayPodSubnetNFTRules(ctx); err != nil {
+		return fmt.Errorf("failed to clear local gateway SNAT on the DPU host: %w", err)
+	}
+
+	if err := util.SetNodePrimaryDPUHostAddr(nodeAnnotator, ifAddrs, localGatewaySNATCoverage()...); err != nil {
 		klog.Errorf("Unable to set primary IP net label on node, err: %v", err)
 		return err
 	}
@@ -495,11 +509,9 @@ func (nc *DefaultNodeNetworkController) initGatewayDPUHostPreStart(ctx context.C
 }
 
 func (nc *DefaultNodeNetworkController) initGatewayDPUHost(ctx context.Context) error {
-	// A DPU host gateway is complementary to the shared gateway running
-	// on the DPU embedded CPU. it performs some initializations and
-	// watch on services for nftables rule updates and run a loadBalancerHealth checker
-	// Note: all K8s Node related annotations are handled from DPU.
-	klog.Info("Initializing Shared Gateway Functionality for Gateway Start on DPU host")
+	// The DPU manages the gateway bridge. The host watches its own
+	// addresses and handles NodePort traffic in nftables.
+	klog.Info("Starting the DPU host gateway")
 	var err error
 
 	gw := nc.Gateway.(*gateway)
