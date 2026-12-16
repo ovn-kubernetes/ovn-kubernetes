@@ -179,9 +179,12 @@ func (r *repair) runBeforeSync(useTemplates bool, netInfo util.NetInfo, nodes ma
 		var ops []ovsdb.Operation
 		if netInfo.TopologyType() == types.Layer2Topology {
 			for _, node := range nodes {
-				if ops, err = libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicateOps(r.nbClient, ops, netInfo.GetNetworkScopedGWRouterName(node.name), udnDelPredicate); err != nil {
+				nextOps, err := libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicateOps(r.nbClient, ops, netInfo.GetNetworkScopedGWRouterName(node.name), udnDelPredicate)
+				if err != nil {
 					klog.Errorf("Failed to create a delete logical router static route op: %v", err)
+					continue
 				}
+				ops = nextOps
 			}
 		} else {
 			if ops, err = libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicateOps(r.nbClient, ops, netInfo.GetNetworkScopedClusterRouterName(), udnDelPredicate); err != nil {
