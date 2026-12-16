@@ -18,6 +18,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilnet "k8s.io/utils/net"
 
+	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	egressserviceapi "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
@@ -73,6 +75,25 @@ var _ = ginkgo.Describe("OVN Egress Service Operations", func() {
 
 	ginkgo.AfterEach(func() {
 		fakeOVN.shutdown()
+	})
+
+	ginkgo.It("fails startup when EgressService cannot install its exemptions", func() {
+		fakeOVN.start()
+		c, err := fakeOVN.controller.InitEgressServiceZoneController()
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create EgressService controller")
+		err = c.Run(fakeOVN.egressSVCWg, 1)
+		gomega.Expect(err).To(gomega.MatchError(gomega.And(
+			gomega.ContainSubstring("failed to initialize EgressService cluster policies"),
+			gomega.ContainSubstring("failed to create pod-to-pod policy ops"),
+			gomega.ContainSubstring(libovsdbclient.ErrNotFound.Error()),
+		)), "the missing cluster router must prevent EgressService from installing its exemptions")
+
+		done := make(chan struct{})
+		go func() {
+			fakeOVN.egressSVCWg.Wait()
+			close(done)
+		}()
+		gomega.Eventually(done, 5*time.Second).Should(gomega.BeClosed(), "failed startup must leave no workers waiting for the stop channel")
 	})
 
 	ginkgo.XContext("on startup repair", func() {

@@ -225,13 +225,12 @@ func NewController(
 	return c, nil
 }
 
-// Run waits for informer caches, repairs stale EgressService state, and starts
-// reconciliation workers that stop when the controller stop channel closes.
-func (c *Controller) Run(wg *sync.WaitGroup, threadiness int) error {
-	defer utilruntime.HandleCrash()
+func (c *Controller) shutdownQueues() {
+	c.egressServiceQueue.ShutDown()
+	c.nodesQueue.ShutDown()
+}
 
-	klog.Infof("Starting Egress Services Controller")
-
+func (c *Controller) initialize() error {
 	if !util.WaitForInformerCacheSyncWithTimeout("egressservices", c.stopCh, c.egressServiceSynced) {
 		return fmt.Errorf("timed out waiting for egress service caches to sync")
 	}
@@ -260,7 +259,21 @@ func (c *Controller) Run(wg *sync.WaitGroup, threadiness int) error {
 	subnets := util.GetAllClusterSubnetsFromEntries(c.Subnets())
 	err = c.initClusterEgressPolicies(c.nbClient, c.addressSetFactory, c, subnets, c.controllerName, c.GetNetworkScopedClusterRouterName())
 	if err != nil {
-		klog.Errorf("Failed to init Egress Services cluster policies: %v", err)
+		return fmt.Errorf("failed to initialize EgressService cluster policies: %w", err)
+	}
+	return nil
+}
+
+// Run waits for informer caches, repairs stale EgressService state, and starts
+// reconciliation workers that stop when the controller stop channel closes.
+func (c *Controller) Run(wg *sync.WaitGroup, threadiness int) error {
+	defer utilruntime.HandleCrash()
+
+	klog.Infof("Starting Egress Services Controller")
+
+	if err := c.initialize(); err != nil {
+		c.shutdownQueues()
+		return err
 	}
 
 	for i := 0; i < threadiness; i++ {
@@ -291,8 +304,7 @@ func (c *Controller) Run(wg *sync.WaitGroup, threadiness int) error {
 		<-c.stopCh
 
 		klog.Infof("Shutting down Egress Services controller")
-		c.egressServiceQueue.ShutDown()
-		c.nodesQueue.ShutDown()
+		c.shutdownQueues()
 	}()
 
 	return nil
