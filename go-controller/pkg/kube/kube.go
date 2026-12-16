@@ -17,6 +17,7 @@ import (
 	ocpcloudnetworkclientset "github.com/openshift/client-go/cloudnetwork/clientset/versioned"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -35,6 +36,7 @@ import (
 	egressqosclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressqos/v1/apis/clientset/versioned"
 	egressserviceclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1/apis/clientset/versioned"
 	networkqosclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/networkqos/v1alpha1/apis/clientset/versioned"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/podrelay"
 )
 
 // InterfaceOVN represents the exported methods for dealing with getting/setting
@@ -172,6 +174,24 @@ func (k *Kube) PatchPodStatusAnnotations(ctx context.Context, oldPod, newPod *co
 	}
 	if len(changedKeys) == 0 {
 		return nil
+	}
+
+	// A remote Pod may omit unrelated annotations. Rebuild the patch guards
+	// from the API object, preserving the caller's tests for the keys it read.
+	if _, projected := podrelay.SourceVersion(oldPod.ResourceVersion); projected {
+		live, err := k.KClient.CoreV1().Pods(oldPod.Namespace).Get(ctx, oldPod.Name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		for key := range changedKeys {
+			oldValue, oldOK := oldPod.Annotations[key]
+			liveValue, liveOK := live.Annotations[key]
+			if oldPod.UID != live.UID || oldOK != liveOK || oldValue != liveValue {
+				return apierrors.NewConflict(corev1.Resource("pods"), oldPod.Name,
+					fmt.Errorf("pod was replaced or annotation %q changed", key))
+			}
+		}
+		oldPod = live
 	}
 
 	keys := make([]string, 0, len(changedKeys))

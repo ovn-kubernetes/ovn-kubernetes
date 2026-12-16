@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -454,6 +455,7 @@ type KubernetesConfig struct {
 	CACertData              string        `gcfg:"cacert-data"`
 	CAData                  []byte
 	APIServer               string `gcfg:"apiserver"`
+	PodWatchRelay           string `gcfg:"pod-watch-relay"`
 	Token                   string `gcfg:"token"`
 	TokenFile               string `gcfg:"tokenFile"`
 	CompatServiceCIDR       string `gcfg:"service-cidr"`
@@ -1498,6 +1500,12 @@ var K8sFlags = []cli.Flag{
 		Value:       Kubernetes.APIServer,
 	},
 	&cli.StringFlag{
+		Name:        "k8s-pod-watch-relay",
+		EnvVars:     []string{"OVN_POD_WATCH_RELAY"},
+		Usage:       "experimental Pod relay IP:port or auto for a single KinD control plane",
+		Destination: &cliConfig.Kubernetes.PodWatchRelay,
+	},
+	&cli.StringFlag{
 		Name:        "cert-dir",
 		Usage:       "absolute path to the directory of the client key and certificate (not required if --k8s-kubeconfig or --k8s-apiserver, --k8s-ca-cert, and --k8s-token are given)",
 		Destination: &cliConfig.Kubernetes.CertDir,
@@ -2213,6 +2221,18 @@ func buildKubernetesConfig(exec kexec.Interface, cli, file *config, saPath strin
 		return fmt.Errorf("kubernetes API server address %q invalid: %v", Kubernetes.APIServer, err)
 	} else if url.Scheme != "https" && url.Scheme != "http" {
 		return fmt.Errorf("kubernetes API server URL scheme %q invalid", url.Scheme)
+	}
+
+	// KinD runs the API server and the single cluster manager on the same
+	// host. Use the host address before OVN services and DNS are available.
+	if Kubernetes.PodWatchRelay == "auto" {
+		Kubernetes.PodWatchRelay = net.JoinHostPort(url.Hostname(), "10443")
+	}
+	if Kubernetes.PodWatchRelay != "" {
+		addr, err := netip.ParseAddrPort(Kubernetes.PodWatchRelay)
+		if err != nil || addr.Port() == 0 || addr.Addr().IsUnspecified() {
+			return fmt.Errorf("pod-watch-relay requires a concrete IP:port, got %q", Kubernetes.PodWatchRelay)
+		}
 	}
 
 	// Legacy --service-cluster-ip-range or --k8s-service-cidr options override config file or --k8s-service-cidrs.

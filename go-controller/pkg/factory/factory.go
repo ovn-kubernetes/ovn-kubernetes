@@ -110,6 +110,7 @@ import (
 	userdefinednetworkinformer "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/informers/externalversions/userdefinednetwork/v1"
 	vtepinformerfactory "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1/apis/informers/externalversions"
 	vtepinformer "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1/apis/informers/externalversions/vtep/v1"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/podrelay"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
@@ -428,6 +429,20 @@ func NewOVNKubeControllerWatchFactory(ovnClientset *util.OVNKubeControllerClient
 
 	if err := networkconnectapi.AddToScheme(networkconnectscheme.Scheme); err != nil {
 		return nil, err
+	}
+
+	// Register before the first Pods().Informer() call so the queued handlers,
+	// indexes and typed listers all see the same local and remote Pods.
+	if addr := config.Kubernetes.PodWatchRelay; addr != "" {
+		remote, err := podrelay.NewClient(addr, config.Kubernetes.CertDir)
+		if err != nil {
+			return nil, fmt.Errorf("creating Pod relay client: %w", err)
+		}
+		wf.iFactory.InformerFor(&corev1.Pod{}, func(c kubernetes.Interface, resync time.Duration) cache.SharedIndexInformer {
+			source := podrelay.NewListWatch(c.CoreV1().Pods(corev1.NamespaceAll), remote, nodeName)
+			return cache.NewSharedIndexInformer(source, &corev1.Pod{}, resync,
+				cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		})
 	}
 
 	// For Services and Endpoints, pre-populate the shared Informer with one that
@@ -1228,6 +1243,11 @@ func NewClusterManagerWatchFactory(ovnClientset *util.OVNClusterManagerClientset
 		wf.iFactory.Core().V1().Namespaces().Informer()
 
 		// make sure pod informer cache is initialized and synced when on Start().
+		wf.iFactory.Core().V1().Pods().Informer()
+	}
+
+	// The relay also needs the Pod informer on a default-network-only cluster.
+	if config.Kubernetes.PodWatchRelay != "" {
 		wf.iFactory.Core().V1().Pods().Informer()
 	}
 

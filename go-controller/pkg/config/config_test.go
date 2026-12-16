@@ -413,6 +413,7 @@ var _ = Describe("Config Operations", func() {
 			gomega.Expect(Kubernetes.Token).To(gomega.Equal(""))
 			gomega.Expect(Kubernetes.TokenFile).To(gomega.Equal(""))
 			gomega.Expect(Kubernetes.APIServer).To(gomega.Equal(DefaultAPIServer))
+			gomega.Expect(Kubernetes.PodWatchRelay).To(gomega.BeEmpty())
 			gomega.Expect(Kubernetes.RawServiceCIDRs).To(gomega.Equal("172.16.1.0/24"))
 			gomega.Expect(Kubernetes.RawNoHostSubnetNodes).To(gomega.Equal(""))
 			gomega.Expect(Kubernetes.HealthzBindAddress).To(gomega.Equal(""))
@@ -755,6 +756,7 @@ routing-table-id-start=2002
 			gomega.Expect(Kubernetes.Token).To(gomega.Equal("asdfasdfasdfasfd"))
 			gomega.Expect(Kubernetes.TokenFile).To(gomega.Equal("/new/path/to/token"))
 			gomega.Expect(Kubernetes.APIServer).To(gomega.Equal("https://4.4.3.2:8080"))
+			gomega.Expect(Kubernetes.PodWatchRelay).To(gomega.Equal("4.4.3.2:10443"))
 			gomega.Expect(Kubernetes.RawServiceCIDRs).To(gomega.Equal("172.15.0.0/24"))
 			gomega.Expect(Kubernetes.RawNoHostSubnetNodes).To(gomega.Equal("test=pass"))
 			gomega.Expect(Kubernetes.HealthzBindAddress).To(gomega.Equal("0.0.0.0:4321"))
@@ -845,6 +847,7 @@ routing-table-id-start=2002
 			"-cert-dir=" + certDir,
 			"-cert-duration=999s",
 			"-k8s-apiserver=https://4.4.3.2:8080",
+			"-k8s-pod-watch-relay=auto",
 			"-k8s-cacert=" + kubeCAFile,
 			"-k8s-token=asdfasdfasdfasfd",
 			"-k8s-token-file=/new/path/to/token",
@@ -1748,6 +1751,10 @@ udn-allowed-default-services= ns/svc, ns1/svc1
 			generateTestsSimple("CA cert does not exist",
 				"open /foo/bar/baz.cert: no such file or directory",
 				"-k8s-apiserver=https://localhost:8443", "-k8s-cacert=/foo/bar/baz.cert")
+
+			generateTestsSimple("Pod relay address is a wildcard",
+				"pod-watch-relay requires a concrete IP:port",
+				"-k8s-pod-watch-relay=0.0.0.0:10443")
 
 			generateTestsSimple("apiserver URL scheme is invalid",
 				"kubernetes API server URL scheme \"gggggg\" invalid",
