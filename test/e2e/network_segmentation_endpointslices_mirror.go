@@ -61,6 +61,7 @@ var _ = Describe("Network Segmentation EndpointSlices mirroring", feature.Networ
 						netConfig networkAttachmentConfigParams,
 						isHostNetwork bool,
 					) {
+						netConfig.resolveCIDR()
 						By("creating the network")
 						netConfig.namespace = f.Namespace.Name
 						Expect(createNetworkFn(ctx, netConfig)).To(Succeed())
@@ -139,7 +140,7 @@ var _ = Describe("Network Segmentation EndpointSlices mirroring", feature.Networ
 						networkAttachmentConfigParams{
 							name:     nadName,
 							topology: "layer3",
-							cidr:     primaryLayer3MultiCIDRs(),
+							cidrFn:   primaryLayer3MultiCIDRs,
 							role:     "primary",
 						},
 						false,
@@ -159,7 +160,7 @@ var _ = Describe("Network Segmentation EndpointSlices mirroring", feature.Networ
 						networkAttachmentConfigParams{
 							name:     nadName,
 							topology: "layer3",
-							cidr:     primaryLayer3MultiCIDRs(),
+							cidrFn:   primaryLayer3MultiCIDRs,
 							role:     "primary",
 						},
 						true,

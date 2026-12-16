@@ -177,6 +177,7 @@ func containingNetworkSubnet(nodeSubnet *net.IPNet, clusterCIDRsv4, clusterCIDRs
 
 type networkAttachmentConfigParams struct {
 	cidr                string
+	cidrFn              func() string
 	excludeCIDRs        []string
 	infrastructureCIDRs string
 	defaultGatewayIPs   string
@@ -191,6 +192,13 @@ type networkAttachmentConfigParams struct {
 	mtu                 int
 	physicalNetworkName string
 	disableMACSecurity  bool
+}
+
+// Table entries set cidrFn instead of cidr so the spec tree builds without a cluster.
+func (p *networkAttachmentConfigParams) resolveCIDR() {
+	if p.cidrFn != nil {
+		p.cidr = p.cidrFn()
+	}
 }
 
 type networkAttachmentConfig struct {
