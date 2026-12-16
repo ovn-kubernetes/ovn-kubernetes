@@ -65,7 +65,24 @@ escape_sed_replacement() {
   printf '%s' "$1" | sed 's/[\\|&]/\\&/g'
 }
 
+set_image_default_params() {
+  OCI_BIN=${KIND_EXPERIMENTAL_PROVIDER:-docker}
+  OVN_IMAGE=${OVN_IMAGE:-local}
+  OVN_IMAGE_FAMILY=${OVN_IMAGE_FAMILY:-fedora}
+  OVN_REPO=${OVN_REPO:-""}
+  OVN_GITREF=${OVN_GITREF:-""}
+  case "${OVN_IMAGE_FAMILY}" in
+    fedora|ubuntu)
+      ;;
+    *)
+      echo "Unsupported OVN image family: ${OVN_IMAGE_FAMILY}"
+      exit 1
+      ;;
+  esac
+}
+
 set_common_default_params() {
+  set_image_default_params
   # KIND/cluster params
   KIND_CREATE=${KIND_CREATE:-true}
   KIND_IMAGE=${KIND_IMAGE:-kindest/node}
@@ -81,7 +98,6 @@ set_common_default_params() {
   KIND_INSTALL_PLUGINS=${KIND_INSTALL_PLUGINS:-false}
   KIND_INSTALL_KUBEVIRT=${KIND_INSTALL_KUBEVIRT:-false}
   KIND_REMOVE_TAINT=${KIND_REMOVE_TAINT:-true}
-  OCI_BIN=${KIND_EXPERIMENTAL_PROVIDER:-docker}
   # Setup KUBECONFIG patch based on cluster-name
   export KUBECONFIG=${KUBECONFIG:-${HOME}/${KIND_CLUSTER_NAME}.conf}
   # Scrub any existing kubeconfigs at the path
@@ -89,22 +105,9 @@ set_common_default_params() {
     rm -f "${KUBECONFIG}"
   fi
 
-  # Image/source code params
-  OVN_IMAGE=${OVN_IMAGE:-local}
-  OVN_IMAGE_FAMILY=${OVN_IMAGE_FAMILY:-fedora}
-  OVN_REPO=${OVN_REPO:-""}
-  OVN_GITREF=${OVN_GITREF:-""}
   # Pods to force-delete on --deploy so they respawn with the kind-loaded image.
   # ovs-node excluded: restarting it under live ovnkube-node pods breaks the cluster.
   OVN_DEPLOY_PODS=${OVN_DEPLOY_PODS:-"ovnkube-identity ovnkube-control-plane ovnkube-node"}
-  case "${OVN_IMAGE_FAMILY}" in
-    fedora|ubuntu)
-      ;;
-    *)
-      echo "Unsupported OVN image family: ${OVN_IMAGE_FAMILY}"
-      exit 1
-      ;;
-  esac
 
   # Subnet params
   # Input not currently validated. Modify outside script at your own risk.

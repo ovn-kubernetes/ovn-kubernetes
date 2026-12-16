@@ -79,6 +79,11 @@ fedora-image:
 		-t ${IMAGE} \
 		-f Dockerfile.fedora ./../..
 
+CHART_DIR ?= _output
+.PHONY: helm-chart
+helm-chart:
+	../../contrib/kind-helm.sh --experimental-provider $(OCI_BIN) --package-chart $(CHART_DIR)
+
 DOCKER_IMAGE_TAG = latest
 
 # Multi-arch the ubuntu based image with fat-manifest
