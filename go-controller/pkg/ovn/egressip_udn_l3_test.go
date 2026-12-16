@@ -205,6 +205,68 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 			gomega.Expect(qos).To(gomega.Equal(expected), "unexpected reply marking rule on %s", name)
 		}
 
+		ginkgo.DescribeTable("waits for exemptions and reply marking on the replacement UDN switch", func(registered bool) {
+			network := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
+			ni, node := startWithUDNRouter(network)
+			udn := fakeOvn.fullL3UDNControllers[network.netName]
+			e := fakeOvn.eIPController
+			ctx := context.Background()
+			switchName := ni.GetNetworkScopedSwitchName(node.Name)
+			createSwitch := func() {
+				ginkgo.GinkgoHelper()
+				gomega.Expect(libovsdbops.CreateOrUpdateLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: switchName})).To(gomega.Succeed(),
+					"failed to create %s", switchName)
+			}
+			createSwitch()
+			gomega.Expect(udn.syncEgressIPPolicies(node.Name)).To(gomega.Succeed(), "failed to set up the original UDN switch")
+			expectReplyQoS(ni)
+
+			if registered {
+				udn.egressIPPodsSynced()
+				gomega.Expect(e.SyncNetworkReady(network.netName)).To(gomega.Succeed(), "failed to register the original switch")
+				gomega.Expect(e.IsNetworkRegistered(network.netName)).To(gomega.BeTrue(), "the network must be registered before deletion")
+			}
+
+			ginkgo.By("deleting the local switch")
+			gomega.Expect(udn.ReconcileNode(ctx, node, nil, nil, nil)).To(gomega.Succeed(), "failed to delete the local node")
+			_, err := libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: switchName})
+			gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound), "deleting the node must remove the original switch")
+			if !registered {
+				udn.egressIPPodsSynced()
+			}
+			gomega.Expect(e.SyncNetworkReady(network.netName)).To(gomega.Succeed(), "failed to check registration after switch deletion")
+			gomega.Expect(e.IsNetworkRegistered(network.netName)).To(gomega.BeFalse(), "the deleted switch cannot supply reply marking")
+
+			ginkgo.By("restoring reply marking even while the router is missing")
+			createSwitch()
+			err = libovsdbops.DeleteLogicalRouter(fakeOvn.nbClient, &nbdb.LogicalRouter{Name: ni.GetNetworkScopedClusterRouterName()})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to remove the UDN router")
+			err = udn.syncEgressIPPolicies(node.Name)
+			gomega.Expect(err).To(gomega.MatchError(gomega.And(
+				gomega.ContainSubstring("failed to ensure EgressIP router policies"),
+				gomega.ContainSubstring(libovsdbclient.ErrNotFound.Error()),
+			)), "the missing router must prevent exemption setup")
+			expectReplyQoS(ni)
+			gomega.Expect(e.SyncNetworkReady(network.netName)).To(gomega.Succeed(), "failed to check registration before router repair")
+			gomega.Expect(e.IsNetworkRegistered(network.netName)).To(gomega.BeFalse(), "reply marking alone must not enable reroutes")
+
+			_, err = udn.newClusterRouter()
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to restore the UDN router")
+			gomega.Expect(udn.ReconcileNode(ctx, node, node, nil, nil)).To(gomega.Succeed(), "failed to retry router setup")
+			_, failed := udn.syncEIPNodeRerouteFailed.Load(node.Name)
+			gomega.Expect(failed).To(gomega.BeFalse(), "router repair must clear the failed node retry")
+			expectReplyQoS(ni)
+			gomega.Expect(routerPolicies(ni)).To(libovsdbtest.ConsistOfIgnoringUUIDs(expectedUDNExemptions(ni)...),
+				"the retry must restore all UDN exemptions")
+			gomega.Expect(e.StartNetworkReconciler()).To(gomega.Succeed(), "failed to start the EgressIP network reconciler")
+			defer e.StopNetworkReconciler()
+			gomega.Eventually(func() bool { return e.IsNetworkRegistered(network.netName) }, 10*time.Second).Should(gomega.BeTrue(),
+				"restoring exemptions must enable EgressIP on the new switch")
+		},
+			ginkgo.Entry("when pod sync finishes after switch deletion", false),
+			ginkgo.Entry("when a registered network loses its switch", true),
+		)
+
 		ginkgo.It("leaves UDN exemptions and switch QoS to the UDN controller, including on retry", func() {
 			network := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
 			const podIP = "192.168.1.5"

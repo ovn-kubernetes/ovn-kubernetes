@@ -93,6 +93,9 @@ func (bsnc *BaseUserDefinedNetworkController) unregisterEgressIPNetwork() {
 	if !bsnc.hasEgressIP() {
 		return
 	}
+	bsnc.egressIPMu.Lock()
+	bsnc.egressIPPoliciesReady = false
+	bsnc.egressIPMu.Unlock()
 	bsnc.eIPController.UnregisterNetwork(bsnc.GetNetworkName())
 }
 

@@ -1025,6 +1025,9 @@ func (oc *Layer3UserDefinedNetworkController) deleteNodeEvent(node *corev1.Node)
 		"various caches", node.Name, oc.GetNetworkName())
 
 	if oc.isLocalNode(node) {
+		// Reply marking belongs to this switch. If pod sync finishes
+		// during deletion, it must wait for the replacement switch.
+		oc.unregisterEgressIPNetwork()
 		if err := oc.deleteNode(node.Name); err != nil {
 			return err
 		}
