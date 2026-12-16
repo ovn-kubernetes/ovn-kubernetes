@@ -47,9 +47,9 @@ func (f *fakeNodeHandler) ReconcileNode(_ context.Context, oldNode *corev1.Node,
 	}
 	if newNode == nil {
 		f.deleteCalls++
-		return nil
+	} else {
+		f.reconcileCalls++
 	}
-	f.reconcileCalls++
 	return f.reconcileErr
 }
 
@@ -508,6 +508,36 @@ func TestReconcileNodeRemoteNodeBecomesInactiveDeletes(t *testing.T) {
 	}
 	if c.nodeNeedsDeleteReconciliation(handler.netName, node.Name) {
 		t.Fatal("expected delete reconciliation marker to be cleared")
+	}
+}
+
+func TestReconcileLocalNodeRecreatedAfterFailedDelete(t *testing.T) {
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "original"}}
+	handler := &fakeNodeHandler{netName: "net-a", reconcileErr: errors.New("cleanup failed")}
+	c := newLocalQueueControllerForTest(t, node.Name, nil, nil)
+	c.networkManager = &fakeNodeActivityNetworkManager{active: true}
+	c.handlers.Store(handler.netName, handler)
+	c.setCachedNode(handler.netName, node)
+	c.setNodeActive(handler.netName, node.Name)
+	key := scopedNodeQueueKey(node.Name, handler.netName)
+
+	if err := c.reconcileNode(context.Background(), key); !errors.Is(err, handler.reconcileErr) {
+		t.Fatalf("expected the local cleanup failure, got %v", err)
+	}
+
+	replacement := node.DeepCopy()
+	replacement.UID = "replacement"
+	c.nodeLister = newNodeLister(t, replacement)
+	handler.reconcileErr = nil
+	if err := c.reconcileNode(context.Background(), key); err != nil {
+		t.Fatalf("failed to reconcile the replacement: %v", err)
+	}
+	if handler.deleteCalls != 2 || handler.reconcileCalls != 1 || handler.lastOldNode != nil {
+		t.Fatalf("expected cleanup retry followed by a fresh add, got %d deletes, %d updates and old node %v",
+			handler.deleteCalls, handler.reconcileCalls, handler.lastOldNode)
+	}
+	if !c.nodeHasNetwork(handler.netName, node.Name) || c.nodeNeedsReconciliation(handler.netName, node.Name) {
+		t.Fatal("replacement should be active with no pending reconciliation")
 	}
 }
 
