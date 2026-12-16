@@ -63,6 +63,20 @@ less specific cluster subnet source-IP routes that point at the gateway router,
 which is how pod egress is forced through the host kernel. A default route is
 too weak to win that comparison.
 
+## Gateway Routes After Subnet Reallocation
+
+Gateway reconciliation removes routes left by an earlier node subnet
+allocation while retaining routes for the current allocation. The cleanup is
+scoped to the network's routers and next hops; cluster-wide, default, and
+feature-owned routes must not be treated as obsolete node-subnet routes.
+
+In local gateway mode, Layer 3 source routes through management ports need
+an additional check because they do not identify their owning node. Cleanup
+preserves every subnet still assigned to a node in that network. If a node's
+subnet annotation is malformed, it leaves these routes in place and lets
+gateway setup continue. A later reconciliation can retry the cleanup once
+the assignments can be read.
+
 ## When to Use Which
 
 | Consideration | Shared | Local |
