@@ -937,12 +937,16 @@ var _ = ginkgo.Describe("e2e control plane", func() {
 			// terminated state. This can result in no new pods being scheduled or running. In a real-world
 			// scenario, this limitation is mitigated by deploying multiple API server replicas, which is not
 			// the case for the basic kind cluster deployment.
+			// A file source marks a static or mirror pod. Deleting the API object leaves it in place.
 			if pod.Spec.NodeName == ovnKubeControlPlaneNode && pod.Name != "connectivity-test-continuous" &&
-				pod.Name != "etcd-ovn-control-plane" &&
+				pod.Annotations["kubernetes.io/config.source"] != "file" &&
 				!strings.HasPrefix(pod.Name, "ovnkube-identity") &&
 				!strings.HasPrefix(pod.Name, "ovs-node") {
 				framework.Logf("%q", pod.Namespace)
-				deletePodWithWaitByName(context.Background(), f.ClientSet, pod.GetName(), ovnKubeNamespace)
+				deleteCtx, cancel := context.WithTimeout(context.Background(), e2epod.PodDeleteTimeout)
+				err = deletePodWithWaitByName(deleteCtx, f.ClientSet, pod.GetName(), pod.Namespace)
+				cancel()
+				framework.ExpectNoError(err, "failed to delete pod %s/%s", pod.Namespace, pod.Name)
 				framework.Logf("Deleted control plane pod %q", pod.Name)
 			}
 		}
