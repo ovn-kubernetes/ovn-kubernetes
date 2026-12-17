@@ -312,11 +312,12 @@ the upgrade is in progress are covered by the same rule: they get the
 started they run the new release, with no state left from release N, against
 the old cluster-manager. Upgrade tooling must not start the new cluster-manager
 while any node, including one added midway, still runs the old `ovnkube-node`.
-The network ID move from Node
-annotations to NAD annotations
-initially violated this: workers upgraded first, looked for the ID on the NAD
-only, and could not start pods until the cluster-manager migrated it (fixed in
-`d5e8d2e8d`).
+
+The network ID migration illustrates this rule. Workers upgraded first and
+looked for the ID only on the NAD. They could not start pods until the
+cluster-manager migrated the ID. Commit `d5e8d2e8d` added a fallback to the
+Node annotation. All supported upgrade sources now store network IDs on NADs,
+so controllers no longer use that fallback.
 
 **Startup is a full, idempotent sync.** Every ovnkube-controller reconciles its
 database against the desired state on start. Stale objects are recognised by

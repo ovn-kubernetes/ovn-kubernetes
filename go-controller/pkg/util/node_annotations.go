@@ -1282,25 +1282,6 @@ func UpdateNetworkIDAnnotation(annotations map[string]string, netName string, ne
 	return annotations, nil
 }
 
-// GetNodeNetworkIDsAnnotationNetworkIDs parses the "k8s.ovn.org/network-ids" annotation
-// on a node and returns the map of network name and ids.
-func GetNodeNetworkIDsAnnotationNetworkIDs(node *corev1.Node) (map[string]int, error) {
-	networkIDsStrMap, err := parseNetworkMapAnnotation(node.Annotations, OvnNetworkIDs)
-	if err != nil {
-		return nil, err
-	}
-
-	networkIDsMap := map[string]int{}
-	for netName, v := range networkIDsStrMap {
-		id, e := strconv.Atoi(v)
-		if e == nil {
-			networkIDsMap[netName] = id
-		}
-	}
-
-	return networkIDsMap, nil
-}
-
 // NodeNetworkIDAnnotationChanged returns true if the OvnNetworkIDs annotation in the corev1.Nodes doesn't match
 func NodeNetworkIDAnnotationChanged(oldNode, newNode *corev1.Node, netName string) bool {
 	oldNodeNetID, _ := ParseNetworkIDAnnotation(oldNode, netName)

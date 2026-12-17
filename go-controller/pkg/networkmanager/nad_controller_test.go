@@ -1005,8 +1005,6 @@ func TestNADController(t *testing.T) {
 				},
 			}
 			fakeClient := util.GetOVNClientset().GetClusterManagerClientset()
-			wf, err := factory.NewClusterManagerWatchFactory(fakeClient)
-			g.Expect(err).ToNot(gomega.HaveOccurred())
 			nadController := &nadController{
 				nads:                map[string]string{},
 				primaryNADs:         map[string]string{},
@@ -1014,7 +1012,6 @@ func TestNADController(t *testing.T) {
 				networkIDAllocator:  id.NewIDAllocator("NetworkIDs", MaxNetworks),
 				tunnelKeysAllocator: id.NewTunnelKeyAllocator("TunnelKeys"),
 				nadClient:           fakeClient.NetworkAttchDefClient,
-				nodeLister:          wf.NodeCoreInformer().Lister(),
 				namespaceLister:     &fakeNamespaceLister{},
 			}
 			err = nadController.networkIDAllocator.ReserveID(types.DefaultNetworkName, types.DefaultNetworkID)
@@ -1508,16 +1505,11 @@ func TestDynamicDeleteDoesNotReleaseNetworkID(t *testing.T) {
 	g.Expect(nadController.networkIDAllocator.GetID(netConf.Name)).To(gomega.Equal(2))
 }
 
-func TestSyncAllReservesExistingAndLegacyIDsBeforeAllocation(t *testing.T) {
+func TestSyncAllReservesExistingNADIDsBeforeAllocation(t *testing.T) {
 	g := gomega.NewWithT(t)
 	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
 	config.OVNKubernetesFeature.EnableMultiNetwork = true
-	fakeClient := util.GetOVNClientset(&corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "node",
-			Annotations: map[string]string{util.OvnNetworkIDs: `{"legacy":"2"}`},
-		},
-	}).GetClusterManagerClientset()
+	fakeClient := util.GetOVNClientset().GetClusterManagerClientset()
 	wf, err := factory.NewClusterManagerWatchFactory(fakeClient)
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	tcm := &testControllerManager{controllers: map[string]NetworkController{}}
@@ -1532,7 +1524,6 @@ func TestSyncAllReservesExistingAndLegacyIDsBeforeAllocation(t *testing.T) {
 	}{
 		{name: "new-network"},
 		{name: "healthy", networkID: "1"},
-		{name: "legacy"},
 	} {
 		annotations := map[string]string{types.OvnNetworkIDAnnotation: entry.networkID}
 		nad, err := buildNADWithAnnotations(entry.name, "test", &ovncnitypes.NetConf{
@@ -1550,10 +1541,10 @@ func TestSyncAllReservesExistingAndLegacyIDsBeforeAllocation(t *testing.T) {
 	g.Expect(wf.Start()).To(gomega.Succeed())
 	defer wf.Shutdown()
 	c := controller.(*nadController)
-	// Allocate the new network only after existing and legacy IDs are reserved.
+	// Allocate the new network only after existing NAD IDs are reserved.
 	c.nadLister = &fakeNADLister{nadList: nads}
 	g.Expect(c.syncAll()).To(gomega.Succeed())
-	for name, wantID := range map[string]string{"new-network": "3", "healthy": "1", "legacy": "2"} {
+	for name, wantID := range map[string]string{"new-network": "2", "healthy": "1"} {
 		nad, err := fakeClient.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions("test").
 			Get(context.Background(), name, metav1.GetOptions{})
 		g.Expect(err).ToNot(gomega.HaveOccurred())
@@ -1707,7 +1698,7 @@ func TestSyncAll(t *testing.T) {
 			expectGeneratedID: true,
 		},
 		{
-			name: "nad without network ID + node with network ID should not fail to sync in cluster manager mode",
+			name: "cluster manager assigns a new ID when only the node has a legacy ID",
 			testNADs: []TestNAD{
 				{
 					name:    "test/nad1",
@@ -1722,7 +1713,8 @@ func TestSyncAll(t *testing.T) {
 					},
 				},
 			},
-			mode: modeClusterManager,
+			mode:              modeClusterManager,
+			expectGeneratedID: true,
 		},
 		{
 			name: "nad with network ID + node with network ID should preserve NAD ID on sync in cluster manager mode",
@@ -1744,7 +1736,7 @@ func TestSyncAll(t *testing.T) {
 			mode: modeClusterManager,
 		},
 		{
-			name: "nad without network ID + node with network ID should sync in node mode",
+			name: "node waits for the NAD ID even when the node has a legacy ID",
 			testNADs: []TestNAD{
 				{
 					name:    "test/nad1",
@@ -1759,7 +1751,8 @@ func TestSyncAll(t *testing.T) {
 					},
 				},
 			},
-			mode: modeNode,
+			mode:             modeNode,
+			expectNADIgnored: true,
 		},
 		{
 			name: "two NADs same network but conflicting IDs on node -> second should not sync in node mode",
@@ -1896,9 +1889,6 @@ func TestSyncAll(t *testing.T) {
 						g.Expect(err).ToNot(gomega.HaveOccurred())
 						mutableNetInfo.SetNetworkID(id)
 						netInfo = mutableNetInfo
-					} else if tt.node != nil {
-						mutableNetInfo.SetNetworkID(nodeNetworkID)
-						netInfo = mutableNetInfo
 					}
 					g.Expect(err).ToNot(gomega.HaveOccurred())
 					expectedNetworks[testNAD.netconf.Name] = netInfo
@@ -2000,8 +1990,6 @@ func TestResourceCleanup(t *testing.T) {
 		},
 	}
 	fakeClient := util.GetOVNClientset().GetClusterManagerClientset()
-	wf, err := factory.NewClusterManagerWatchFactory(fakeClient)
-	g.Expect(err).ToNot(gomega.HaveOccurred())
 	nadController := &nadController{
 		nads:                map[string]string{},
 		primaryNADs:         map[string]string{},
@@ -2010,7 +1998,6 @@ func TestResourceCleanup(t *testing.T) {
 		tunnelKeysAllocator: id.NewTunnelKeyAllocator("TunnelKeys"),
 		nadClient:           fakeClient.NetworkAttchDefClient,
 		namespaceLister:     &fakeNamespaceLister{},
-		nodeLister:          wf.NodeCoreInformer().Lister(),
 	}
 	err = nadController.networkIDAllocator.ReserveID(types.DefaultNetworkName, types.DefaultNetworkID)
 	g.Expect(err).ToNot(gomega.HaveOccurred())
@@ -2059,8 +2046,6 @@ func newClusterNADTestController(t *testing.T) (*nadController, *util.OVNCluster
 		},
 	}
 	fakeClient := util.GetOVNClientset().GetClusterManagerClientset()
-	wf, err := factory.NewClusterManagerWatchFactory(fakeClient)
-	g.Expect(err).NotTo(gomega.HaveOccurred())
 	c := &nadController{
 		nads:                map[string]string{},
 		primaryNADs:         map[string]string{},
@@ -2069,7 +2054,6 @@ func newClusterNADTestController(t *testing.T) (*nadController, *util.OVNCluster
 		tunnelKeysAllocator: id.NewTunnelKeyAllocator("TunnelKeys"),
 		nadClient:           fakeClient.NetworkAttchDefClient,
 		namespaceLister:     &fakeNamespaceLister{},
-		nodeLister:          wf.NodeCoreInformer().Lister(),
 	}
 	g.Expect(c.networkIDAllocator.ReserveID(types.DefaultNetworkName, types.DefaultNetworkID)).To(gomega.Succeed())
 	g.Expect(c.networkController.Start()).To(gomega.Succeed())
