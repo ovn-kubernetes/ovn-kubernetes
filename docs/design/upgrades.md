@@ -317,7 +317,8 @@ The network ID migration illustrates this rule. Workers upgraded first and
 looked for the ID only on the NAD. They could not start pods until the
 cluster-manager migrated the ID. Commit `d5e8d2e8d` added a fallback to the
 Node annotation. All supported upgrade sources now store network IDs on NADs,
-so controllers no longer use that fallback.
+so controllers no longer use that fallback. At startup, the cluster-manager
+removes the legacy `k8s.ovn.org/network-ids` annotation from Nodes.
 
 **Startup is a full, idempotent sync.** Every ovnkube-controller reconciles its
 database against the desired state on start. Stale objects are recognised by

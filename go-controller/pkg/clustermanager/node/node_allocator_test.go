@@ -431,44 +431,27 @@ func newFakeNodeLister(nodes []*corev1.Node) listersv1.NodeLister {
 
 func TestController_CleanupStaleAnnotation(t *testing.T) {
 	ctx := context.Background()
-
-	// create a node with an annotation that shouldn't be changed and one that should be cleaned up.
-	newNode := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "node1",
-			Annotations: map[string]string{"leave-me": "value", util.OVNNodeGRLRPAddrs: "remove-me"},
-		},
-	}
-	fakeClient := fake.NewClientset(newNode)
-	kube := &kube.Kube{
-		KClient: fakeClient,
-	}
-
-	netInfo, err := util.NewNetInfo(
-		&ovncnitypes.NetConf{
-			NetConf: cnitypes.NetConf{Name: types.DefaultNetworkName},
-		},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	na := &NodeAllocator{
-		nodeLister: newFakeNodeLister([]*corev1.Node{newNode}),
-		kube:       kube,
-		netInfo:    netInfo,
-	}
-	na.CleanupStaleAnnotation(ctx)
-	nodes, err := fakeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(nodes.Items) != 1 {
-		t.Fatalf("Expected 1 node, got %d", len(nodes.Items))
-	}
-	// check that unrelated annotation is not changed, and stale one is cleaned up
-	if !reflect.DeepEqual(nodes.Items[0].Annotations, map[string]string{"leave-me": "value"}) {
-		t.Fatalf("Expected annotation %s to be cleaned up, got %v", util.OVNNodeGRLRPAddrs, nodes.Items[0].Annotations)
+	for key, value := range map[string]string{
+		util.OVNNodeGRLRPAddrs: "remove-me",
+		util.OvnNetworkIDs:     `{"default":"0","blue":"1"}`,
+	} {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name: "node1", Annotations: map[string]string{"leave-me": "value", key: value},
+		}}
+		client := fake.NewClientset(node)
+		na := &NodeAllocator{
+			nodeLister: newFakeNodeLister([]*corev1.Node{node}),
+			kube:       &kube.Kube{KClient: client},
+			netInfo:    &util.DefaultNetInfo{},
+		}
+		na.CleanupStaleAnnotation(ctx)
+		updated, err := client.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(updated.Annotations, map[string]string{"leave-me": "value"}) {
+			t.Errorf("expected only %s to be removed, got %v", key, updated.Annotations)
+		}
 	}
 }
 

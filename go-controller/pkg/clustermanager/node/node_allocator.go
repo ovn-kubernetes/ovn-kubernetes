@@ -115,14 +115,23 @@ func (na *NodeAllocator) CleanupStaleAnnotation(ctx context.Context) {
 		return
 	}
 
+	staleAnnotations := []string{
+		util.OVNNodeGRLRPAddrs,
+		// TODO: Remove this cleanup in December 2027. Supported upgrades already have network IDs on NADs.
+		util.OvnNetworkIDs,
+	}
 	for _, node := range existingNodes {
-		if _, ok := node.Annotations[util.OVNNodeGRLRPAddrs]; !ok {
+		patch := map[string]interface{}{}
+		for _, key := range staleAnnotations {
+			if _, ok := node.Annotations[key]; ok {
+				patch[key] = nil
+			}
+		}
+		if len(patch) == 0 {
 			continue
 		}
-		// to cleanup an annotation, set it to nil
-		if err = na.kube.SetAnnotationsOnNode(ctx, node.Name, map[string]interface{}{util.OVNNodeGRLRPAddrs: nil}); err != nil {
-			klog.Warningf("Failed to clear node %s annotation %s: %v",
-				node.Name, util.OVNNodeGRLRPAddrs, err)
+		if err := na.kube.SetAnnotationsOnNode(ctx, node.Name, patch); err != nil {
+			klog.Warningf("Failed to clear stale annotations on node %s: %v", node.Name, err)
 		}
 	}
 }
