@@ -3813,6 +3813,95 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		networksToTest,
 	)
 
+	ginkgo.It("restores EVPN pod routes when the last VTEP address returns", feature.EVPN, func(ctx context.Context) {
+		if !ipFamilySet.Has(utilnet.IPv4) {
+			e2eskipper.Skipf("the EVPN test infrastructure provisions IPv4 VTEPs")
+		}
+		// Use a dedicated loopback address so removing it cannot disrupt the
+		// node's underlay or other networks using the shared VTEP.
+		bgpAlloc, err := allocators.AllocateBGP(f, ictx)
+		framework.ExpectNoError(err, "allocating a dedicated VTEP")
+		spec := layer2MACVRFIPVRFNetworkSpecGen(bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6, bgpAlloc)
+		spec.Layer2.Subnets = matchL2SubnetsByIPFamilies(ipFamilySet, spec.Layer2.Subnets...)
+		ns, servers, _ := configureNetworkWithInfra(f, ictx, testBaseName, ipFamilySet,
+			testNetworkName, cudnAdvertisedEVPNUnmanagedRandomVTEP, spec, bgpAlloc)
+		pod := e2epod.PodClientNS(f, ns.Name).CreateSync(ctx, e2epod.NewAgnhostPod(ns.Name, "vtep-pod", nil, nil, nil, "netexec"))
+		network, err := ovnutil.UnmarshalPodAnnotation(pod.Annotations, namespacedName(ns.Name, testNetworkName))
+		framework.ExpectNoError(err, "reading the pod's primary network")
+		gomega.Expect(network.IPs).To(gomega.HaveLen(ipFamilySet.Len()), "one pod address per IP family")
+		node, err := f.ClientSet.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
+		framework.ExpectNoError(err, "reading the pod node")
+		vteps, err := ovnutil.ParseNodeVTEPs(node)
+		framework.ExpectNoError(err, "reading the VTEP address on %s", node.Name)
+		ips := vteps[testNetworkName+"-vtep"].IPs
+		gomega.Expect(ips).To(gomega.HaveLen(1), "the test must remove the only VTEP address")
+		prefix := ips[0] + "/32"
+		onNode := func(g gomega.Gomega, args ...string) string {
+			ginkgo.GinkgoHelper()
+			out, err := infraprovider.Get().ExecK8NodeCommand(node.Name, args)
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "running %v on %s", args, node.Name)
+			return strings.TrimSpace(out)
+		}
+		if ipFamilySet.Has(utilnet.IPv6) {
+			id, err := strconv.Atoi(getNADNetworkID(ctx, f, ns.Name, testNetworkName))
+			framework.ExpectNoError(err, "looking up the management port for %s", testNetworkName)
+			mp := ovnutil.GetNetworkScopedK8sMgmtHostIntfName(uint(id))
+			gomega.Expect(onNode(gomega.Default, "cat", "/proc/sys/net/ipv6/conf/"+mp+"/accept_dad")).To(gomega.Equal("0"), "DAD on %s", mp)
+		}
+
+		port, svi := "ovl2-"+testNetworkName, "svl2-"+testNetworkName
+		mac := network.MAC.String()
+		// Unknown-unicast flooding can mask missing routes. Check the kernel
+		// entries and the advertisements on the peer before sending traffic.
+		checkPod := func() {
+			ginkgo.GinkgoHelper()
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(onNode(g, "cat", "/sys/class/net/"+port+"/brport/learning")).To(gomega.Equal("0"), "learning on %s", port)
+				g.Expect(onNode(g, "bridge", "fdb", "show", "dev", port)).To(gomega.MatchRegexp(mac+" .*static"), "static FDB entry on %s", port)
+				neighbors := onNode(g, "ip", "neigh", "show", "dev", svi, "nud", "permanent")
+				routes, err := infraprovider.Get().ExecExternalContainerCommand(infraapi.ExternalContainer{Name: routerContainerName},
+					[]string{"vtysh", "-c", "show bgp l2vpn evpn route type macip"})
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "reading Type 2 routes on external FRR")
+				for _, addr := range network.IPs {
+					ip := addr.IP.String()
+					g.Expect(neighbors).To(gomega.ContainSubstring(ip+" lladdr "+mac), "permanent neighbor on %s", svi)
+					g.Expect(routes).To(gomega.ContainSubstring(evpnType2MACIPNLRI(mac, ip, utilnet.IPFamilyOf(addr.IP))), "external Type 2 route for %s", ip)
+				}
+			}, timeout, polling).Should(gomega.Succeed(), "waiting for pod routes on %s", node.Name)
+			for _, addr := range network.IPs {
+				for _, server := range servers {
+					gomega.Eventually(func() (string, error) {
+						return infraprovider.Get().ExecExternalContainerCommand(infraapi.ExternalContainer{Name: server},
+							[]string{"curl", "-gsSf", "--max-time", curlMaxTimeStr, agnhostNetexecURL(addr.IP.String())})
+					}, timeout, polling).Should(gomega.Equal(pod.Name), "reaching %s from %s", addr.IP, server)
+				}
+			}
+		}
+		ginkgo.By("checking the pod before the outage")
+		checkPod()
+		ginkgo.By("removing the VTEP address and waiting for the kernel devices to disappear")
+		onNode(gomega.Default, "ip", "addr", "del", prefix, "dev", "lo")
+		// The infrastructure cleanup expects the address to be present.
+		ginkgo.DeferCleanup(func() {
+			if prefix != "" {
+				onNode(gomega.Default, "ip", "addr", "replace", prefix, "dev", "lo")
+			}
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			devices := strings.Fields(onNode(g, "ls", "/sys/class/net"))
+			g.Expect(devices).NotTo(gomega.ContainElement(port), "waiting for OVS port removal")
+			g.Expect(devices).NotTo(gomega.ContainElement(svi), "waiting for SVI removal")
+		}, timeout, polling).Should(gomega.Succeed(), "waiting for VTEP teardown on %s", node.Name)
+		ginkgo.By("restoring the VTEP address without touching the pod")
+		onNode(gomega.Default, "ip", "addr", "add", prefix, "dev", "lo")
+		prefix = ""
+		checkPod()
+		current, err := f.ClientSet.CoreV1().Pods(ns.Name).Get(ctx, pod.Name, metav1.GetOptions{})
+		framework.ExpectNoError(err, "reading the pod after VTEP recovery")
+		gomega.Expect(current.UID).To(gomega.Equal(pod.UID), "the original pod must survive the outage")
+		gomega.Expect(current.Annotations[types.OvnPodAnnotationName]).To(gomega.Equal(pod.Annotations[types.OvnPodAnnotationName]), "recovery must not depend on a pod network update")
+	})
+
 	// The node annotation is shared by all EVPN networks on that node, so this
 	// test must not overlap other tests that configure or depend on those networks.
 	ginkgo.It("withdraws and restores VTEP advertisements after an invalid node annotation", feature.EVPN, ginkgo.Serial, func() {
@@ -4183,7 +4272,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 				gomega.Expect(supErrB).NotTo(gomega.HaveOccurred(),
 					fmt.Sprintf("node %s: expected tcpdump to time out without matching broadcast ARP/NS for PodA %s or external %s on %s (suppression failed)", nodeB, podAIP, extMACVRFIPs[fam], l2SVI))
 				gomega.Expect(<-floodErrCh).NotTo(gomega.HaveOccurred(),
-					"%s: PodA should reach external MAC-VRF agnhost at %s", familyStr, bumE2EAgnhostNetexecURL(extMACVRFIPs[fam]))
+					"%s: PodA should reach external MAC-VRF agnhost at %s", familyStr, agnhostNetexecURL(extMACVRFIPs[fam]))
 			}
 			framework.Logf("BUM suppression: done for all families for network %q", bumTestNetworkName)
 		},
@@ -4227,8 +4316,8 @@ func bumE2EQuoteTcpdumpFilter(f string) string {
 	return `'` + strings.ReplaceAll(f, `'`, `'"'"'`) + `'`
 }
 
-// bumE2EAgnhostNetexecURL is the in-pod URL for the default agnhost netexec --http-port=%d/hostname (see netexecPort). Uses net.JoinHostPort for IPv4/IPv6.
-func bumE2EAgnhostNetexecURL(host string) string {
+// agnhostNetexecURL returns the hostname endpoint for an IPv4 or IPv6 address.
+func agnhostNetexecURL(host string) string {
 	return fmt.Sprintf("http://%s/hostname", net.JoinHostPort(host, strconv.Itoa(netexecPort)))
 }
 
@@ -4236,7 +4325,7 @@ func bumE2EAgnhostNetexecURL(host string) string {
 // on targetIP in a background goroutine, running until ctx is cancelled.
 // The returned channel receives the last error (nil on success) when the goroutine exits.
 func bumE2EStartFloodAgnhostHTTP(ctx context.Context, namespace, podAName, targetIP string) <-chan error {
-	url := bumE2EAgnhostNetexecURL(targetIP)
+	url := agnhostNetexecURL(targetIP)
 	errCh := make(chan error, 1)
 	go func() {
 		var lastErr error
