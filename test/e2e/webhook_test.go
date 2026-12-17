@@ -246,10 +246,8 @@ var _ = ginkgo.Describe("Pod network annotation admission for ovnkube-node", fun
 			if utilnet.IsIPv6CIDR(subnet) != IsIPv6Cluster(f.ClientSet) {
 				continue
 			}
-			ip := make(net.IP, len(subnet.IP))
-			copy(ip, subnet.IP)
-			ip[len(ip)-1] = 200
-			return &net.IPNet{IP: ip, Mask: subnet.Mask}
+			// Use the penultimate address to stay in the subnet and avoid the IPv4 broadcast address.
+			return util.GetLastIPOfSubnet(subnet, 1)
 		}
 		framework.Failf("node %s has no default network subnet of the expected IP family: %v", node.Name, subnets)
 		return nil
