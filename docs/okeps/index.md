@@ -83,3 +83,7 @@ DHCP-based IPAM for localnet secondary networks.
 **[Scalable ARP/NDP Broadcast Handling for UDN](okep-6691-scalable-arp-ndp-broadcast-udn.md)**
 
 Scalable ARP/NDP broadcast handling to keep UDN external connectivity working at high UDN density.
+
+**[Optimized Node and Pod Watches for Interconnect](okep-7543-optimized-watches.md)**
+
+Reduce API server watch traffic by sending remote zones the Node and Pod fields their controllers use.
