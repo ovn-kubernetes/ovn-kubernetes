@@ -64,7 +64,7 @@ The chart uses `values-single-node-zone.yaml` by default.
 - Run `helm install` with the appropriate `k8sAPIServer`, image repo and tag:
 ```
 # cd helm/ovn-kubernetes
-# helm install ovn-kubernetes . -f values-single-node-zone.yaml --set k8sAPIServer="https://$(kubectl get pods -n kube-system -l component=kube-apiserver -o jsonpath='{.items[0].status.hostIP}'):6443" --set global.image.repository=ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu --set global.image.tag=master
+# helm install ovn-kubernetes . -f values-single-node-zone.yaml --set k8sAPIServer="https://$(kubectl get pods -n kube-system -l component=kube-apiserver -o jsonpath='{.items[0].status.hostIP}'):6443" --set global.image.repository=ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu --set global.image.tag=release-1.4
 ```
 
 - Optional: build a custom OVN-Kubernetes image, push it to a registry the cluster nodes can pull from, and point `helm install` at it via `--set global.image.repository=...` / `--set global.image.tag=...`:
