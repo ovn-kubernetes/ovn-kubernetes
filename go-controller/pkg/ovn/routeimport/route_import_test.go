@@ -9,6 +9,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
@@ -880,6 +881,62 @@ func Test_controller_syncLinkUpdate(t *testing.T) {
 			g.Consistently(matchReconcile).WithArguments(tt.expectReconciles).Should(gomega.Succeed())
 		})
 	}
+}
+
+// TestControllerSubscribeWaitsForTableReader verifies that the cache reset waits
+// for active readers and finishes before the next link subscription.
+func TestControllerSubscribeWaitsForTableReader(t *testing.T) {
+	g := gomega.NewWithT(t)
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	var stopArg <-chan struct{} = stop
+	routeSubscribed := make(chan struct{})
+	initialLink := make(chan chan<- netlink.LinkUpdate, 1)
+	tableCountAtResubscribe := make(chan int, 1)
+	nlmock := &mocks.NetLinkOps{}
+	c := &controller{
+		log:     logr.Discard(),
+		netlink: nlmock,
+		tables:  map[int]int{1000: 1},
+	}
+	nlmock.On("RouteSubscribeWithOptions", mock.AnythingOfType("chan<- netlink.RouteUpdate"), stopArg, mock.Anything).
+		Run(func(mock.Arguments) { close(routeSubscribed) }).
+		Return(nil).Once()
+	nlmock.On("LinkSubscribeWithOptions", mock.AnythingOfType("chan<- netlink.LinkUpdate"), stopArg, mock.Anything).
+		Run(func(args mock.Arguments) { initialLink <- args.Get(0).(chan<- netlink.LinkUpdate) }).
+		Return(nil).Once()
+	nlmock.On("LinkSubscribeWithOptions", mock.AnythingOfType("chan<- netlink.LinkUpdate"), stopArg, mock.Anything).
+		Run(func(mock.Arguments) {
+			// The link subscriber is the only writer in this test. Snapshot the
+			// count here so a reset after resubscription cannot pass the test.
+			tableCountAtResubscribe <- len(c.tables)
+		}).
+		Return(nil).Once()
+
+	c.subscribe(stop)
+	var linkEventCh chan<- netlink.LinkUpdate
+	g.Eventually(initialLink).WithTimeout(5*subscribePeriod).Should(gomega.Receive(&linkEventCh),
+		"the initial link subscription should be established")
+	g.Eventually(routeSubscribed).WithTimeout(5*subscribePeriod).Should(gomega.BeClosed(),
+		"the initial route subscription should be established")
+
+	// Simulate netlink closing the channel while a route reader holds the lock.
+	// Release the reader before waiting for the reset to finish.
+	func() {
+		c.RLock()
+		defer c.RUnlock()
+		close(linkEventCh)
+		g.Consistently(tableCountAtResubscribe).WithTimeout(100*time.Millisecond).ShouldNot(gomega.Receive(),
+			"link resubscription must wait for the table reader to release its lock")
+		g.Expect(c.tables).To(gomega.HaveKeyWithValue(1000, 1),
+			"table 1000 should still map to network 1 while the reader holds the lock")
+	}()
+
+	var tableCount int
+	g.Eventually(tableCountAtResubscribe).WithTimeout(5*subscribePeriod).Should(gomega.Receive(&tableCount),
+		"the link subscription should be reestablished after the reader releases its lock")
+	g.Expect(tableCount).To(gomega.BeZero(), "the reset should clear the table cache before link resubscription")
+	nlmock.AssertExpectations(t)
 }
 
 func Test_controller_subscribe(t *testing.T) {
