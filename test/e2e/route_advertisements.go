@@ -3229,6 +3229,19 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 				)
 			})
 
+			diagnoseOnFailure := func() func(string, string) {
+				var server, ip string
+				evpn := networkSpec.EVPN
+				if testedNetworkType == cudnAdvertisedEVPNUnmanagedSharedVTEP && evpn != nil && evpn.MACVRF != nil && evpn.IPVRF != nil {
+					ginkgo.DeferCleanup(func() {
+						if ginkgo.CurrentSpecReport().Failed() && ip != "" {
+							dumpEVPNPath(f, testPod, testNetworkName, evpn, server, ip)
+						}
+					})
+				}
+				return func(name, addr string) { server, ip = name, addr }
+			}
+
 			ginkgo.Describe("When a pod runs on the tested network", func() {
 				ginkgo.BeforeEach(func() {
 					ginkgo.By("Running a pod on the tested network namespace")
@@ -3260,9 +3273,11 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 						} else {
 							ginkgo.By("Ensuring a request from the pod can reach the external servers without being SNATed")
 						}
+						recordPeer := diagnoseOnFailure()
 						for _, externalServer := range externalServers {
 							serverIP := getExternalServerIPForFamily(externalServer, family)
 							gomega.Expect(serverIP).NotTo(gomega.BeEmpty())
+							recordPeer(externalServer, serverIP)
 							framework.Logf("Checking request from pod reaches server %q", externalServer)
 							testPodToHostnameAndExpect(testPod, serverIP, externalServer)
 
@@ -3310,9 +3325,11 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 							e2eskipper.Skipf("IP family %v not supported", family)
 						}
 						ginkgo.By("Ensuring a request from the external servers can reach the pod")
+						recordPeer := diagnoseOnFailure()
 						for _, externalServer := range externalServers {
 							serverIP := getExternalServerIPForFamily(externalServer, family)
 							gomega.Expect(serverIP).NotTo(gomega.BeEmpty())
+							recordPeer(externalServer, serverIP)
 							podIP, err := getPodAnnotationIPsForPrimaryNetworkByIPFamily(
 								f.ClientSet,
 								testPod.Namespace,
@@ -4191,6 +4208,122 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		ginkgo.Entry("MAC-VRF and IP-VRF", feature.EVPN, "bsup2", layer2MACVRFIPVRFNetworkSpecGen),
 	)
 })
+
+// dumpEVPNPath records the failed attempt before Ginkgo tears down the CUDN.
+// The external router can return traffic through any of the nodes advertising
+// the subnet, even when the pod and the selected next hop are on different nodes.
+func dumpEVPNPath(f *framework.Framework, pod *corev1.Pod, network string, evpn *udnv1.EVPNConfig, server, serverIP string) {
+	family := utilnet.IPFamilyOfString(serverIP)
+	flag, afi := "-4", "ipv4"
+	if family == utilnet.IPv6 {
+		flag, afi = "-6", "ipv6"
+	}
+	provider := infraprovider.Get()
+	peer := infraapi.ExternalContainer{Name: server}
+	router := infraapi.ExternalContainer{Name: routerContainerName}
+	vrf := fmt.Sprintf("vrf%d", evpn.IPVRF.VNI)
+	logResult := func(where string, cmd []string, out string, err error) {
+		framework.Logf("EVPN %s [%s] %v (err=%v)\n%s", network, where, cmd, err, out)
+	}
+	runInPod := func(cmd ...string) (string, error) {
+		args := append([]string{"--request-timeout=10s", "exec", pod.Name, "--"}, cmd...)
+		return e2ekubectl.RunKubectl(pod.Namespace, args...)
+	}
+	framework.Logf("EVPN %s pod %s on %s, peer %s (%s), MAC-VRF VNI %d, IP-VRF VNI %d",
+		network, pod.Name, pod.Spec.NodeName, server, serverIP, evpn.MACVRF.VNI, evpn.IPVRF.VNI)
+	// The MAC-VRF bridge can own the same gateway address as OVN.
+	// Log only matching interfaces on the runner.
+	annotation, err := ovnutil.UnmarshalPodAnnotation(pod.Annotations, namespacedName(pod.Namespace, network))
+	if err != nil {
+		framework.Logf("EVPN %s reading pod annotation: %v", network, err)
+	} else {
+		for _, gateway := range annotation.Gateways {
+			name, err := findInterfaceByIP(gateway.String())
+			if err != nil {
+				framework.Logf("EVPN %s runner gateway lookup: %v", network, err)
+				continue
+			}
+			iface, err := net.InterfaceByName(name)
+			if err == nil {
+				framework.Logf("EVPN %s runner %s gateway %s MAC %s", network, name, gateway, iface.HardwareAddr)
+			}
+		}
+	}
+	for _, cmd := range [][]string{{"ip", flag, "neigh"}, {"ip", flag, "route"}, {"ip", flag, "addr"}} {
+		out, err := runInPod(cmd...)
+		logResult(pod.Name, cmd, out, err)
+		out, err = provider.ExecExternalContainerCommand(peer, cmd)
+		logResult(server, cmd, out, err)
+	}
+
+	macRoutes := fmt.Sprintf("show bgp l2vpn evpn route vni %d type macip", evpn.MACVRF.VNI)
+	for _, cmd := range [][]string{
+		{"ip", flag, "route", "show", "vrf", vrf},
+		{"ip", flag, "neigh", "show", "vrf", vrf},
+		{"bridge", "fdb", "show", "br", "br" + network},
+		{"vtysh", "-c", macRoutes},
+		{"vtysh", "-c", fmt.Sprintf("show bgp vrf %s %s unicast", vrf, afi)},
+	} {
+		out, err := provider.ExecExternalContainerCommand(router, cmd)
+		logResult(router.Name, cmd, out, err)
+	}
+
+	ns := deploymentconfig.Get().OVNKubernetesNamespace()
+	agents, err := f.ClientSet.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{LabelSelector: "app=ovnkube-node"})
+	if err != nil {
+		framework.Logf("EVPN %s listing ovnkube-node pods: %v", network, err)
+		return
+	}
+	for _, agent := range agents.Items {
+		node := agent.Spec.NodeName
+		for _, cmd := range [][]string{
+			{"ip", flag, "route", "show", "vrf", network},
+			{"ip", flag, "neigh", "show", "vrf", network},
+			{"ip", "-d", "link", "show", "master", network},
+			{"bridge", "fdb", "show", "dev", "ovl2-" + network},
+		} {
+			out, err := provider.ExecK8NodeCommand(node, cmd)
+			logResult(node, cmd, out, err)
+		}
+		for _, cmd := range []string{macRoutes, fmt.Sprintf("show bgp vrf %s %s unicast", network, afi)} {
+			out, err := execVtyshOnFRRK8s(f, node, cmd)
+			logResult(node, []string{"vtysh", "-c", cmd}, out, err)
+		}
+		if node == pod.Spec.NodeName {
+			port := types.TransitRouterToSwitchPrefix + ovnutil.GetNetworkScopedNameForNetwork(types.CUDNPrefix+network, types.OVNLayer2Switch)
+			cmd := []string{"ovn-nbctl", "--timeout=5", "get", "logical_router_port", port, "mac", "networks"}
+			out, err := e2ekubectl.RunKubectl(ns, append([]string{"exec", agent.Name, "-c", "nb-ovsdb", "--"}, cmd...)...)
+			logResult(node, cmd, out, err)
+		}
+	}
+
+	// Probe after taking the snapshots so the extra traffic cannot refresh
+	// a stale neighbor before we record it. Include the outer VXLAN packets.
+	podIP, err := getPodAnnotationIPsForPrimaryNetworkByIPFamily(f.ClientSet, pod.Namespace, pod.Name, network, family)
+	if err != nil || podIP == "" {
+		framework.Logf("EVPN %s missing %s pod address: %v", network, family, err)
+		return
+	}
+	filter := fmt.Sprintf("host %s or host %s or (udp port 4789 and (udp[12:4] >> 8 = %d or udp[12:4] >> 8 = %d))",
+		podIP, serverIP, evpn.MACVRF.VNI, evpn.IPVRF.VNI)
+	var captures sync.WaitGroup
+	for _, agent := range agents.Items {
+		captures.Go(func() {
+			cmd := []string{"timeout", "-s", "INT", "8", "tcpdump", "-nneli", "any", "-c", "48", filter}
+			stdout, stderr, err := ExecCommandInContainerWithFullOutput(f, ns, agent.Name, "ovnkube-controller", cmd...)
+			logResult(agent.Spec.NodeName, cmd, stdout+"\n"+stderr, err)
+		})
+	}
+	defer captures.Wait()
+	time.Sleep(time.Second)
+	curl := func(ip string) []string {
+		return []string{"curl", "-gsSv", "--max-time", "2", "http://" + net.JoinHostPort(ip, strconv.Itoa(netexecPort)) + "/clientip"}
+	}
+	out, err := runInPod(curl(serverIP)...)
+	logResult(pod.Name, curl(serverIP), out, err)
+	out, err = provider.ExecExternalContainerCommand(peer, curl(podIP))
+	logResult(server, curl(podIP), out, err)
+}
 
 // getFRRK8sPodOnNode returns the frr-k8s DaemonSet pod on the given node.
 func getFRRK8sPodOnNode(f *framework.Framework, nodeName string) (*corev1.Pod, error) {
