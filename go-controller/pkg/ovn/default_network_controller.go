@@ -531,7 +531,7 @@ func (oc *DefaultNetworkController) ReconcileNode(ctx context.Context, oldNode, 
 			_, failed = oc.mgmtPortFailed.Load(newNode.Name)
 			mgmtSync := failed || defaultNodeSubnetChangedWithState(oldNode, newNode, oldState, newState)
 			_, failed = oc.gatewaysFailed.Load(newNode.Name)
-			gwSync := failed || gatewayChanged(oldNode, newNode, oldState, newState, oc.GetNetworkName()) ||
+			gwSync := failed || oc.gatewayChanged(oldState, newState) ||
 				nodeChassisChanged(oldNode, newNode) ||
 				defaultNodeSubnetChangedWithState(oldNode, newNode, oldState, newState) ||
 				hostCIDRsChanged(oldNode, newNode) || nodeGatewayMTUSupportChanged(oldNode, newNode)
