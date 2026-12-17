@@ -21,7 +21,6 @@ import (
 	"github.com/urfave/cli/v2"
 
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/client-go/informers"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/client-go/tools/record"
@@ -273,11 +272,6 @@ func combineMetricsEndpoints(runMode *ovnkubeRunMode) bool {
 		(config.IsModeDPU() || config.IsModeFull())
 }
 
-type replicaRelay struct {
-	core informers.SharedInformerFactory
-	stop context.CancelFunc
-}
-
 func startOvnKube(ctx *cli.Context, cancel context.CancelFunc) error {
 	pidfile := ctx.String("pidfile")
 	if pidfile != "" {
@@ -298,14 +292,10 @@ func startOvnKube(ctx *cli.Context, cancel context.CancelFunc) error {
 	}
 
 	ovnKubeStartWg := &sync.WaitGroup{}
-	var relay *replicaRelay
 	defer func() {
 		// make sure everything stops and wait
 		cancel()
 		ovnKubeStartWg.Wait()
-		if relay != nil {
-			relay.core.Shutdown()
-		}
 	}()
 
 	if config.Kubernetes.BootstrapKubeconfig != "" {
@@ -351,19 +341,14 @@ func startOvnKube(ctx *cli.Context, cancel context.CancelFunc) error {
 		if runMode.ovnkubeController {
 			metrics.RegisterOVNKubeControllerBase()
 		}
-		return runOvnKube(ctx.Context, runMode, ovnClientset, eventRecorder, nil)
+		return runOvnKube(ctx.Context, runMode, ovnClientset, eventRecorder)
 	}
 
 	metrics.RegisterClusterManagerBase()
 	if config.Kubernetes.PodWatchRelay == "discover" {
-		// Start just the Pod watch on standbys. Relay readiness waits for its
-		// own snapshot without delaying election or the leader's controllers.
-		relayCtx, stop := context.WithCancel(ctx.Context)
-		relay = &replicaRelay{core: factory.NewClusterManagerCore(ovnClientset.KubeClient), stop: stop}
-		pods := relay.core.Core().V1().Pods().Informer()
-		relay.core.StartWithContext(relayCtx)
+		// Every replica serves projected Pods, independent of leader election.
 		ovnKubeStartWg.Go(func() {
-			if err := podrelay.Start(relayCtx, "discover", config.Kubernetes.PodRelayMode, config.Kubernetes.CAData, pods); err != nil && relayCtx.Err() == nil {
+			if err := podrelay.Start(ctx.Context, "discover", config.Kubernetes.PodRelayMode, config.Kubernetes.CAData, ovnClientset.KubeClient); err != nil && ctx.Context.Err() == nil {
 				klog.Errorf("Starting Pod relay: %v", err)
 				cancel()
 			}
@@ -416,7 +401,7 @@ func startOvnKube(ctx *cli.Context, cancel context.CancelFunc) error {
 				metrics.MetricClusterManagerLeader.Set(1)
 				ovnKubeStopLock.Unlock()
 				klog.Infof("Won leader election; in active mode")
-				if err := runOvnKube(ctx, runMode, ovnClientset, eventRecorder, relay); err != nil {
+				if err := runOvnKube(ctx, runMode, ovnClientset, eventRecorder); err != nil {
 					klog.Error(err)
 					cancel()
 				}
@@ -455,7 +440,7 @@ func startOvnKube(ctx *cli.Context, cancel context.CancelFunc) error {
 	return nil
 }
 
-func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util.OVNClientset, eventRecorder record.EventRecorder, relay *replicaRelay) (err error) {
+func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util.OVNClientset, eventRecorder record.EventRecorder) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("recovering from a panic in runOvnKube: %v", r)
@@ -495,7 +480,7 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 		}
 	}
 
-	watchFactory, err := newWatchFactory(runMode, ovnClientset, relay)
+	watchFactory, err := newWatchFactory(runMode, ovnClientset)
 	if err != nil {
 		return fmt.Errorf("failed to initialize watch factory: %w", err)
 	}
@@ -696,11 +681,6 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 	<-ctx.Done()
 	klog.Infof("Stopping ovnkube...")
 	cancel()
-	if relay != nil {
-		// The Pod watch predates the leader's stop channel. A failed leader
-		// startup must stop it before Shutdown waits for all core informers.
-		relay.stop()
-	}
 	watchFactory.Shutdown()
 	wg.Wait()
 	klog.Infof("Stopped ovnkube")
@@ -715,10 +695,8 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 
 // newWatchFactory returns the proper watch factory to use depending on the run
 // mode
-func newWatchFactory(runMode *ovnkubeRunMode, ovnClientset *util.OVNClientset, relay *replicaRelay) (watchFactory *factory.WatchFactory, err error) {
+func newWatchFactory(runMode *ovnkubeRunMode, ovnClientset *util.OVNClientset) (watchFactory *factory.WatchFactory, err error) {
 	switch {
-	case runMode.clusterManager && relay != nil:
-		watchFactory, err = factory.NewClusterManagerWatchFactoryWithCore(ovnClientset.GetClusterManagerClientset(), relay.core)
 	case runMode.clusterManager:
 		watchFactory, err = factory.NewClusterManagerWatchFactory(ovnClientset.GetClusterManagerClientset())
 	case runMode.ovnkubeController:

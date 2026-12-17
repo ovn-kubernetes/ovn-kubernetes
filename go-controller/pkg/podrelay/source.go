@@ -56,6 +56,7 @@ type session struct {
 	localRV, relayRV, lastRV string
 	pods                     map[cache.ObjectName]version
 	tombstones               int
+	resumed                  bool
 }
 
 type version struct {
@@ -156,7 +157,7 @@ func (s *source) watch(ctx context.Context, opts metav1.ListOptions) (watch.Inte
 		return nil, apierrors.NewResourceExpired("need a fresh Pod relay snapshot")
 	}
 	remote, err := s.relay.Watch(ctx, metav1.ListOptions{
-		ResourceVersion: st.relayRV, TimeoutSeconds: opts.TimeoutSeconds,
+		ResourceVersion: st.relayRV, TimeoutSeconds: opts.TimeoutSeconds, AllowWatchBookmarks: true,
 	})
 	if err != nil {
 		if !apierrors.IsResourceExpired(err) && !apierrors.IsGone(err) {
@@ -177,7 +178,8 @@ func (s *source) watch(ctx context.Context, opts metav1.ListOptions) (watch.Inte
 	if relays, ok := s.relay.(*relaySet); ok {
 		endpoint = relays.endpoint
 	}
-	klog.Infof("Watching local Pods from Kubernetes and remote Pods from relay on %s endpoint=%s mode=%s", s.node, endpoint, s.mode)
+	klog.Infof("Watching local Pods from Kubernetes and remote Pods from relay on %s endpoint=%s mode=%s resumed=%t", s.node, endpoint, s.mode, st.resumed)
+	st.resumed = true
 	out := make(chan watch.Event)
 	w := watch.NewProxyWatcher(out)
 	go func() {
@@ -195,10 +197,13 @@ func (s *source) watch(ctx context.Context, opts metav1.ListOptions) (watch.Inte
 			case event, ok = <-local.ResultChan():
 				fromCore = true
 			case event, ok = <-remote.ResultChan():
+				// A relay can die mid-frame. Treat a decoder failure like
+				// EOF and resume from the last complete event or bookmark.
+				if event.Type == watch.Error && apierrors.HasStatusCause(apierrors.FromObject(event.Object), "ClientWatchDecoding") {
+					ok = false
+				}
 			}
 			if !ok {
-				// Only a cleanly closed stream can resume. Every event
-				// delivered before this point was consumed by the reflector.
 				s.next.Store(st)
 				return
 			}

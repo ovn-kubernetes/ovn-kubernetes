@@ -1038,21 +1038,9 @@ func NewNodeWatchFactory(ovnClientset *util.OVNNodeClientset, nodeName string) (
 // informers to save memory + bandwidth. It is to be used by the cluster manager only
 // mode process.
 func NewClusterManagerWatchFactory(ovnClientset *util.OVNClusterManagerClientset) (*WatchFactory, error) {
-	return NewClusterManagerWatchFactoryWithCore(ovnClientset, NewClusterManagerCore(ovnClientset.KubeClient))
-}
-
-// NewClusterManagerCore lets a relay replica start only the Pod informer
-// before election, with the same cache transform the leader will use.
-func NewClusterManagerCore(client kubernetes.Interface) informerfactory.SharedInformerFactory {
-	return informerfactory.NewSharedInformerFactoryWithOptions(client, resyncInterval, informerfactory.WithTransform(informerObjectTrim))
-}
-
-// NewClusterManagerWatchFactoryWithCore registers the leader's remaining
-// informers. client-go skips the already running Pod informer on Start.
-func NewClusterManagerWatchFactoryWithCore(ovnClientset *util.OVNClusterManagerClientset, core informerfactory.SharedInformerFactory) (*WatchFactory, error) {
 	wf := &WatchFactory{
 		handlerCounter:       &handlerCounter{},
-		iFactory:             core,
+		iFactory:             informerfactory.NewSharedInformerFactoryWithOptions(ovnClientset.KubeClient, resyncInterval, informerfactory.WithTransform(informerObjectTrim)),
 		efFactory:            egressfirewallinformerfactory.NewSharedInformerFactory(ovnClientset.EgressFirewallClient, resyncInterval),
 		eipFactory:           egressipinformerfactory.NewSharedInformerFactory(ovnClientset.EgressIPClient, resyncInterval),
 		cpipcFactory:         ocpcloudnetworkinformerfactory.NewSharedInformerFactory(ovnClientset.CloudNetworkClient, resyncInterval),

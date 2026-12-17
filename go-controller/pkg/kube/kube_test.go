@@ -166,7 +166,7 @@ var _ = Describe("Kube", func() {
 			Expect(err).NotTo(HaveOccurred())
 			old := live.DeepCopy()
 			old.UID = types.UID(uid)
-			old.ResourceVersion = "relay.instance.1.14"
+			old.ResourceVersion = "relay.14"
 			old.Annotations = map[string]string{"k8s.ovn.org/test": value}
 			updated := old.DeepCopy()
 			updated.Annotations["k8s.ovn.org/test"] = "updated"

@@ -19,6 +19,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
@@ -41,10 +42,9 @@ const (
 	relayResourcePath  = relayDiscoveryPath + "/projectedpods"
 )
 
-// Start publishes the cluster manager's existing Pod informer. A new handler
-// on a running informer has its own initial delivery queue to drain before
-// any worker may use the snapshot.
-func Start(ctx context.Context, address, mode string, clientCA []byte, informer cache.SharedIndexInformer) error {
+// Start serves a snapshot only after the reflector has installed a complete
+// Pod collection. Standbys retain only the projected fields.
+func Start(ctx context.Context, address, mode string, clientCA []byte, client kubernetes.Interface) error {
 	if address == "discover" {
 		ip := net.ParseIP(os.Getenv("K8S_NODE_IP"))
 		if !ip.IsGlobalUnicast() {
@@ -61,12 +61,13 @@ func Start(ctx context.Context, address, mode string, clientCA []byte, informer 
 		return err
 	}
 	store := newPodStore()
-	handler, err := informer.AddEventHandler(store.handlers())
-	if err != nil {
-		return err
-	}
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, handler.HasSynced) {
+	lw := cache.NewListWatchFromClient(client.CoreV1().RESTClient(), "pods", corev1.NamespaceAll, fields.Everything())
+	reflector := cache.NewNamedReflector("pod-relay", lw, &corev1.Pod{}, store, 0)
+	go reflector.RunWithContext(ctx)
+	select {
+	case <-ctx.Done():
 		return fmt.Errorf("waiting for Pod relay initial sync: %w", ctx.Err())
+	case <-store.ready:
 	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {

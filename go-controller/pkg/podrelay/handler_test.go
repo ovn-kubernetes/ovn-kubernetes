@@ -29,12 +29,10 @@ func TestPodAPIReconnect(t *testing.T) {
 
 func testPodAPIReconnect(t *testing.T, mode string) {
 	t.Helper()
-	store := newPodStore()
-	handlers := store.handlers()
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Namespace: "demo", Name: "web", UID: "uid-1", ResourceVersion: "10",
 	}}
-	handlers.AddFunc(pod)
+	store := snapshotStore(t, "10", pod)
 	handler := podAPI(store, mode)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if mode == "aggregate" {
@@ -71,7 +69,7 @@ func testPodAPIReconnect(t *testing.T, mode string) {
 	next := pod.DeepCopy()
 	next.ResourceVersion = "11"
 	next.Labels = map[string]string{"role": "frontend"}
-	handlers.UpdateFunc(pod, next)
+	store.upsert(next)
 	event := <-w.ResultChan()
 	modified, ok := event.Object.(*corev1.Pod)
 	if !ok || event.Type != watch.Modified || modified.Labels["role"] != "frontend" {
@@ -83,7 +81,10 @@ func testPodAPIReconnect(t *testing.T, mode string) {
 		updated.ResourceVersion == list.ResourceVersion {
 		t.Fatalf("list after label change = %v, error = %v", updated, err)
 	}
-	handlers.DeleteFunc(next)
+	next.ResourceVersion = "12"
+	if err := store.Delete(next); err != nil {
+		t.Fatal(err)
+	}
 	reconnected, err := pods.Watch(ctx, metav1.ListOptions{ResourceVersion: modified.ResourceVersion})
 	if err != nil {
 		t.Fatal(err)
@@ -98,9 +99,9 @@ func testPodAPIReconnect(t *testing.T, mode string) {
 	if err != nil || len(empty.Items) != 0 || empty.ResourceVersion == updated.ResourceVersion {
 		t.Fatalf("list after delete = %v, error = %v", empty, err)
 	}
-	foreignRV := newPodStore().list().ResourceVersion
-	if _, err = pods.Watch(ctx, metav1.ListOptions{ResourceVersion: foreignRV}); !apierrors.IsResourceExpired(err) {
-		t.Fatalf("expected HTTP 410 for a different relay instance, got %v", err)
+	expiredRV := "relay.9"
+	if _, err = pods.Watch(ctx, metav1.ListOptions{ResourceVersion: expiredRV}); !apierrors.IsResourceExpired(err) {
+		t.Fatalf("expected HTTP 410 for an uncovered revision, got %v", err)
 	}
 }
 
@@ -151,7 +152,7 @@ func TestPodAPIRejectsUnsupportedRequests(t *testing.T) {
 
 func TestPodAPIWatchTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		store := newPodStore()
+		store := snapshotStore(t, "1")
 		path := "/api/v1/pods?watch=true&timeoutSeconds=30&resourceVersion=" + store.list().ResourceVersion
 		w := httptest.NewRecorder()
 		start := time.Now()

@@ -111,38 +111,6 @@ func TestRouteAdvertisementsNodeWatch(t *testing.T) {
 	}
 }
 
-func TestClusterManagerRelayPromotion(t *testing.T) {
-	g := NewWithT(t)
-	g.Expect(config.PrepareTestConfig()).To(Succeed())
-	t.Cleanup(func() { g.Expect(config.PrepareTestConfig()).To(Succeed()) })
-	config.OVNKubernetesFeature.EnableMultiNetwork = true
-	clients := util.GetOVNClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "demo", Name: "client"}})
-	replica := NewClusterManagerCore(clients.KubeClient)
-	ctx, stop := context.WithCancel(t.Context())
-	defer replica.Shutdown()
-	defer stop()
-	replica.Core().V1().Pods().Informer()
-	replica.StartWithContext(ctx)
-	g.Expect(replica.WaitForCacheSync(ctx.Done())).To(Equal(map[reflect.Type]bool{PodType: true}))
-
-	wf, err := NewClusterManagerWatchFactoryWithCore(clients.GetClusterManagerClientset(), replica)
-	g.Expect(err).NotTo(HaveOccurred())
-	defer func() {
-		stop()
-		wf.Shutdown()
-	}()
-	g.Expect(wf.Start()).To(Succeed())
-	g.Expect(wf.NodeInformer().HasSynced()).To(BeTrue())
-	g.Expect(wf.GetPod("demo", "client")).To(HaveField("Name", "client"))
-	var watches int
-	for _, action := range clients.KubeClient.(*fake.Clientset).Actions() {
-		if action.Matches("watch", "pods") {
-			watches++
-		}
-	}
-	g.Expect(watches).To(Equal(1), "promotion must reuse the relay's Pod watch")
-}
-
 func TestOVNKubeControllerNodeChassisIndex(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(config.PrepareTestConfig()).To(Succeed(), "prepare watch factory test configuration")

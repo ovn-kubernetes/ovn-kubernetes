@@ -132,7 +132,7 @@ func podAPI(store *podStore, mode string) http.Handler {
 			ctx, cancel = context.WithTimeout(ctx, time.Duration(*seconds)*time.Second)
 			defer cancel()
 		}
-		watcher, err := store.watch(opts.ResourceVersion)
+		watcher, err := store.watch(ctx, opts.ResourceVersion)
 		if err != nil {
 			writeStatus(w, err)
 			return
@@ -154,6 +154,9 @@ func podAPI(store *podStore, mode string) http.Handler {
 				if !ok {
 					return
 				}
+				if change.kind == watch.Bookmark && !opts.AllowWatchBookmarks {
+					continue
+				}
 				frame, err := change.frame()
 				if err != nil {
 					klog.Errorf("Encoding Pod watch event for %s: %v", klog.KObj(change.pod), err)
@@ -167,7 +170,7 @@ func podAPI(store *podStore, mode string) http.Handler {
 	})
 }
 
-// A typed Expired status tells client-go to relist after a relay restart.
+// A typed Expired status lets the worker try another relay before relisting.
 func writeStatus(w http.ResponseWriter, err error) {
 	var apiStatus apierrors.APIStatus
 	if !errors.As(err, &apiStatus) {
