@@ -4279,6 +4279,9 @@ func dumpEVPNPath(f *framework.Framework, pod *corev1.Pod, network string, evpn 
 		for _, cmd := range [][]string{
 			{"ip", flag, "route", "show", "vrf", network},
 			{"ip", flag, "neigh", "show", "vrf", network},
+			// A failed DAD check on the management port's link-local address
+			// prevents IPv6 neighbor discovery for traffic forwarded to the pod.
+			{"ip", flag, "addr", "show", "master", network},
 			{"ip", "-d", "link", "show", "master", network},
 			{"bridge", "fdb", "show", "dev", "ovl2-" + network},
 		} {
