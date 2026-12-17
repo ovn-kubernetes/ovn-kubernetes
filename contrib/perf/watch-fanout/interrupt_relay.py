@@ -39,12 +39,12 @@ def worker_sources(stage, since=None):
         events = []
         for line in log.splitlines():
             if "Watching local Pods from Kubernetes and remote Pods from relay" in line:
-                ip = re.search(r"endpoint=([0-9.]+):10443 mode=direct", line)
+                ip = re.search(r"endpoint=([0-9.]+):10443 mode=direct resumed=(true|false)", line)
                 if not ip:
                     raise ValueError(f"Unexpected worker source for {pod}")
-                events.append([line.split()[0], ip[1]])
+                events.append([line.split()[0], ip[1], ip[2] == "true"])
             elif "reverting to cluster-wide Kubernetes Pod watch" in line:
-                events.append([line.split()[0], "fallback"])
+                events.append([line.split()[0], "fallback", False])
         return events
 
     with concurrent.futures.ThreadPoolExecutor(5) as pool:

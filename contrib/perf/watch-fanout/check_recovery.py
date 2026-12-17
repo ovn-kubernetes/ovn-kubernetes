@@ -56,20 +56,30 @@ for e in sorted(events, key=lambda event: event["disconnectedAt"]):
     if e["from"] == victim:
         first.setdefault(e["worker"], e)
 switched = [e for e in first.values() if e["to"] != victim and e.get("connectedAt")]
+resumed = [e for e in switched if not e["relists"]]
+# A LIST can legitimately replace part of the event stream. Everyone else
+# must have received the same workload changes through the 3,000th creation.
+relisted = {e["worker"] for e in end["syntheticRelayRecoveries"] if e["relists"]}
+digests = [d for worker, d in end["syntheticBurstDigests"].items() if worker not in relisted]
 real = {pod: log[-1][1] for pod, log in load("sources-before").items()}
 early, final = load("sources-early"), load("sources-end")
-transitions = {p: sorted(set((seconds(t), src) for t, src in early[p]+final[p] if seconds(t) >= killed)) for p in real}
+transitions = {p: sorted({(seconds(t), src, resume) for t, src, resume in early[p]+final[p] if seconds(t) >= killed})
+               for p in real}
 affected = {p: log for p, log in transitions.items() if real[p] == victim}
-real_recovery = {p: next(((t-killed, src) for t, src in log if src != "fallback"), None)
+real_recovery = {p: next(((t-killed, src) for t, src, _ in log if src != "fallback"), None)
                  for p, log in affected.items()}
-fallbacks = [p for p, log in transitions.items() if any(src == "fallback" for _, src in log)]
+fallbacks = [p for p, log in transitions.items() if any(src == "fallback" for _, src, _ in log)]
 summary = {
     "burst_created_by_kill": sum(t <= killed for t in created),
     "seconds_into_creation": killed-created[0],
     "replacement_ready_seconds": windows.get("restart_ready", killed)-killed,
     "real_affected": len(affected), "real_recoveries": real_recovery, "real_fallbacks": fallbacks,
+    "real_resumed": sum(1 for log in affected.values() if log and log[0][2]),
+    "real_relisted": sum(1 for log in affected.values() if log and not log[0][2] and log[0][1] != "fallback"),
     "synthetic_before": before["syntheticRelayWorkers"], "synthetic_end": end["syntheticRelayWorkers"],
     "synthetic_affected": len(first), "synthetic_switched": len(switched),
+    "synthetic_resumed": len(resumed), "synthetic_relisted": len(switched) - len(resumed),
+    "synthetic_burst_digests": len(digests), "distinct_burst_digests": len(set(digests)),
     "disconnect_to_watch_seconds": distribution(seconds(e["connectedAt"])-seconds(e["disconnectedAt"]) for e in switched),
     "kill_to_watch_seconds": distribution(seconds(e["connectedAt"])-killed for e in switched),
     "kill_to_frame_seconds": distribution(seconds(e["firstFrameAt"])-killed for e in switched if e.get("firstFrameAt")),
@@ -83,5 +93,8 @@ print(json.dumps(summary, indent=2))
 if (not affected or len(real) != 23 or fallbacks or
         any(not e or e[1] == victim for e in real_recovery.values()) or
         len(switched) != before["syntheticRelayWorkers"][victim] or
-        any(not e.get("firstFrameAt") or e["relistBytes"] <= 0 for e in switched)):
+        any(not e.get("firstFrameAt") for e in switched) or
+        any(e["relistBytes"] or e["lastRV"] != e["watchRV"] for e in resumed)):
     raise ValueError("Incomplete failover or a worker reverted to core Pod watches")
+if len(digests) != 577 - len(relisted) or len(set(digests)) != 1:
+    raise ValueError("Listeners without a relist did not receive identical burst events")

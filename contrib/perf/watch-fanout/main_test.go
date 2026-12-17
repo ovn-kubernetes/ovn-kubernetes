@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -92,7 +93,8 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 	if !ok {
 		t.Fatal("missing core protobuf serializer")
 	}
-	pod := &corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: metav1.ObjectMeta{ResourceVersion: "relay.test.2.42"}}
+	pod := &corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "udn-density-l2-pods-netpol-12", ResourceVersion: "relay.42"}}
 	data, err := runtime.Encode(serializer.Serializer, pod)
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +109,24 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	framed.Write(frame)
-	list := &corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, ListMeta: metav1.ListMeta{ResourceVersion: "relay.test.3"},
+	pool := &relayPool{digests: make(map[string]string)}
+	observe := pool.burstDigest("worker")
+	observe(frame)
+	event.Type = "ADDED"
+	added, err := event.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.New()
+	want.Write(frame)
+	for range 3000 {
+		observe(added)
+		want.Write(added)
+	}
+	if pool.digests["worker"] != fmt.Sprintf("%x", want.Sum(nil)) {
+		t.Fatal("missing or incorrect workload event digest")
+	}
+	list := &corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, ListMeta: metav1.ListMeta{ResourceVersion: "relay.43"},
 		Items: []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"data": strings.Repeat("x", 65536)}}}},
 	}
 	snapshot, err := runtime.Encode(serializer.Serializer, list)
@@ -121,9 +140,10 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 		name, wantRV string
 		relists      int64
 	}{
-		{"resume", "relay.test.2.42", 0},
-		{"expired", "relay.test.3", 1},
-		{"failover", "relay.test.3", 1},
+		{"resume", "relay.42", 0},
+		{"expired", "relay.43", 1},
+		{"failover", "relay.42", 0},
+		{"failover-expired", "relay.43", 1},
 	} {
 		t.Run(trial.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -141,11 +161,11 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 					w.Write(snapshot)
 					return
 				}
-				if rv == "relay.test.2.42" && trial.relists == 1 {
+				if rv == "relay.42" && trial.relists == 1 {
 					w.WriteHeader(http.StatusGone)
 					return
 				}
-				if rv == "relay.test.1" {
+				if rv == "relay.41" {
 					w.Write(framed.Bytes())
 					w.Write(framed.Bytes()[:3])
 					return
@@ -157,12 +177,12 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 			}))
 			defer srv.Close()
 			group, watchCtx := errgroup.WithContext(ctx)
-			r := &resource{path: projectedPath, relayBase: srv.URL, revision: "relay.test.1"}
+			r := &resource{path: projectedPath, relayBase: srv.URL, revision: "relay.41"}
 			pool := &relayPool{}
 			var slices discovery.EndpointSliceInterface
 			next := r
 			client := srv.Client()
-			if trial.name == "failover" {
+			if strings.HasPrefix(trial.name, "failover") {
 				r.relayIP = "192.0.2.1"
 				next = &resource{path: "/api/v1/pods", relayBase: "https://192.0.2.2:10443", relayIP: "192.0.2.2"}
 				pool.byAddress = map[string]*resource{"192.0.2.2:10443": next}
@@ -206,6 +226,7 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 			}
 			recovery := pool.recoveries[0]
 			if recovery.From != r.relayIP || recovery.To != next.relayIP ||
+				recovery.LastRV != "relay.42" || recovery.WatchRV != trial.wantRV || int64(recovery.Relists) != trial.relists ||
 				recovery.ConnectedAt.Before(recovery.DisconnectedAt) || recovery.FirstFrameAt.Before(recovery.ConnectedAt) ||
 				recovery.RelistBytes != int64(len(snapshot))*trial.relists || next.workers != 1 || r.reconnecting != 0 {
 				t.Fatalf("invalid recovery %+v", recovery)
