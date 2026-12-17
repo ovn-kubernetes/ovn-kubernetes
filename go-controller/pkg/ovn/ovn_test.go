@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"sync"
 
 	ipamclaimsapi "github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1"
@@ -15,6 +16,7 @@ import (
 	mnpfake "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/client/clientset/versioned/fake"
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	fakenadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
+	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	ocpnetworkapiv1alpha1 "github.com/openshift/api/network/v1alpha1"
 	ocpnetworkfake "github.com/openshift/client-go/network/clientset/versioned/fake"
@@ -119,6 +121,7 @@ type FakeOVN struct {
 	fakeClient        *util.OVNKubeControllerClientset
 	watcher           *factory.WatchFactory
 	controller        *DefaultNetworkController
+	shutdownOnce      sync.Once
 	stopChan          chan struct{}
 	wg                *sync.WaitGroup
 	asf               *addressset.FakeAddressSetFactory
@@ -134,7 +137,6 @@ type FakeOVN struct {
 	eIPController     *EgressIPController
 	addressSetManager *addresssetmanager.AddressSetManager
 	portCache         *PortCache
-	udnNodeController *nodecontroller.NodeController
 
 	// information map of all UDN controllers
 	userDefinedNetworkControllers map[string]userDefinedNetworkControllerInfo
@@ -153,6 +155,8 @@ func NewFakeOVN(useFakeAddressSet bool, nodeName string) *FakeOVN {
 		nodeName:     nodeName,
 		asf:          asf,
 		fakeRecorder: record.NewFakeRecorder(10),
+		stopChan:     make(chan struct{}),
+		wg:           &sync.WaitGroup{},
 		egressQoSWg:  &sync.WaitGroup{},
 		egressSVCWg:  &sync.WaitGroup{},
 		anpWg:        &sync.WaitGroup{},
@@ -249,33 +253,92 @@ func (o *FakeOVN) startWithDBSetup(dbSetup libovsdbtest.TestSetup, objects ...ru
 	o.start(objects...)
 }
 
+// AfterEach may run after setup failed or after a test shut down the fixture.
 func (o *FakeOVN) shutdown() {
-	if o.udnNodeController != nil {
-		o.udnNodeController.Stop()
+	if o == nil {
+		return
 	}
-	if o.controller != nil && o.controller.nodeReconciler != nil {
-		o.controller.nodeReconciler.Stop()
-	}
-	o.watcher.Shutdown()
-	close(o.stopChan)
-	o.controller.cancelableCtx.Cancel()
-	o.wg.Wait()
-	o.egressQoSWg.Wait()
-	o.egressSVCWg.Wait()
-	o.anpWg.Wait()
-	if o.networkManager != nil {
-		o.networkManager.Stop()
-	}
-	if o.addressSetManager != nil {
-		o.addressSetManager.Stop()
-	}
-	o.nbsbCleanup.Cleanup()
-	for _, ocInfo := range o.userDefinedNetworkControllers {
-		close(ocInfo.bnc.stopChan)
-		ocInfo.bnc.cancelableCtx.Cancel()
-		ocInfo.bnc.wg.Wait()
-	}
+	o.shutdownOnce.Do(func() {
+		if o.controller != nil && o.controller.nodeReconciler != nil {
+			o.controller.nodeReconciler.Stop()
+		}
+		if o.watcher != nil {
+			o.watcher.Shutdown()
+		}
+		close(o.stopChan)
+		// Some tests install a placeholder controller before startup.
+		if o.controller != nil && o.controller.stopChan != nil {
+			o.controller.cancelableCtx.Cancel()
+		}
+		o.wg.Wait()
+		o.egressQoSWg.Wait()
+		o.egressSVCWg.Wait()
+		o.anpWg.Wait()
+		if o.networkManager != nil {
+			o.networkManager.Stop()
+		}
+		if o.addressSetManager != nil {
+			o.addressSetManager.Stop()
+		}
+		for _, ocInfo := range o.userDefinedNetworkControllers {
+			if ocInfo.bnc.stopChan != nil {
+				close(ocInfo.bnc.stopChan)
+				ocInfo.bnc.cancelableCtx.Cancel()
+				ocInfo.bnc.wg.Wait()
+			}
+		}
+		if o.nbsbCleanup != nil {
+			o.nbsbCleanup.Cleanup()
+		}
+	})
 }
+
+var _ = ginkgo.Describe("FakeOVN shutdown", func() {
+	var o *FakeOVN
+
+	ginkgo.BeforeEach(func() {
+		gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "prepare the fixture shutdown tests")
+		o = NewFakeOVN(false, "node1")
+		ginkgo.DeferCleanup(o.shutdown)
+	})
+
+	ginkgo.It("can run before startup", func() {
+		o.controller = getFakeController(types.DefaultNetworkControllerName)
+		o.shutdown()
+		gomega.Expect(o.stopChan).To(gomega.BeClosed(), "signal fixture shutdown")
+	})
+
+	invalidRows := []libovsdbtest.TestData{&metav1.ObjectMeta{}}
+	ginkgo.DescribeTable("preserves the setup error when a database fails to start",
+		func(setup libovsdbtest.TestSetup) {
+			// Nesting the socket under a long TMPDIR can exceed the Unix path limit.
+			socketDir, err := os.MkdirTemp("/tmp", "ovn-")
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "create a short directory for database sockets")
+			ginkgo.DeferCleanup(os.RemoveAll, socketDir)
+			ginkgo.GinkgoT().Setenv("TMPDIR", socketDir)
+			err = gomega.InterceptGomegaFailure(func() {
+				o.startWithDBSetup(setup)
+			})
+			gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("is not part of the DBModel")),
+				"the database must reject the invalid row during setup")
+			o.shutdown()
+			gomega.Eventually(os.ReadDir, 3).WithArguments(socketDir).Should(gomega.BeEmpty(),
+				"failed setup must release any database sockets and locks")
+		},
+		ginkgo.Entry("before NB starts", libovsdbtest.TestSetup{NBData: invalidRows}),
+		ginkgo.Entry("after NB starts", libovsdbtest.TestSetup{SBData: invalidRows}),
+	)
+
+	ginkgo.It("stops the informers and database clients before cleanup runs again", func() {
+		o.start()
+		o.shutdown()
+		gomega.Expect(o.stopChan).To(gomega.BeClosed(), "signal fixture shutdown")
+		gomega.Expect(o.controller.cancelableCtx.Done()).To(gomega.BeClosed(), "cancel the default network controller")
+		gomega.Expect(o.watcher.NodeInformer().IsStopped()).To(gomega.BeTrue(), "node informer still running")
+		gomega.Expect(o.nbClient.Connected()).To(gomega.BeFalse(), "NB client still connected")
+		gomega.Expect(o.sbClient.Connected()).To(gomega.BeFalse(), "SB client still connected")
+	})
+})
 
 func (o *FakeOVN) init(nadList []nettypes.NetworkAttachmentDefinition) {
 	var err error
@@ -289,9 +352,6 @@ func (o *FakeOVN) init(nadList []nettypes.NetworkAttachmentDefinition) {
 
 	o.nbClient, o.sbClient, o.nbsbCleanup, err = libovsdbtest.NewNBSBTestHarness(o.dbSetup)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-	o.stopChan = make(chan struct{})
-	o.wg = &sync.WaitGroup{}
 
 	if o.networkManager == nil {
 		o.networkManager = networkmanager.Default()
@@ -344,7 +404,6 @@ func (o *FakeOVN) init(nadList []nettypes.NetworkAttachmentDefinition) {
 	)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	o.controller.multicastSupport = config.EnableMulticast
-	o.udnNodeController = o.controller.nodeReconciler
 
 	setupCOPP := false
 	setupClusterController(o.controller, setupCOPP)
@@ -359,7 +418,7 @@ func (o *FakeOVN) init(nadList []nettypes.NetworkAttachmentDefinition) {
 	err = o.addressSetManager.Start()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-	err = o.udnNodeController.Start()
+	err = o.controller.nodeReconciler.Start()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 	err = o.networkManager.Start()
@@ -572,7 +631,7 @@ func (o *FakeOVN) NewUserDefinedNetworkController(netattachdef *nettypes.Network
 		switch topoType {
 		case types.Layer3Topology:
 			l3Controller, err := NewLayer3UserDefinedNetworkController(cnci, mutableNetInfo, o.networkManager.Interface(), nil,
-				o.eIPController, o.portCache, o.addressSetManager, o.udnNodeController, o.controller.ServiceController())
+				o.eIPController, o.portCache, o.addressSetManager, o.controller.nodeReconciler, o.controller.ServiceController())
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			if o.asf != nil { // use fake asf only when enabled
 				l3Controller.addressSetFactory = asf
@@ -581,7 +640,7 @@ func (o *FakeOVN) NewUserDefinedNetworkController(netattachdef *nettypes.Network
 			o.fullL3UDNControllers[netName] = l3Controller
 		case types.Layer2Topology:
 			l2Controller, err := NewLayer2UserDefinedNetworkController(cnci, mutableNetInfo, o.networkManager.Interface(), nil,
-				o.portCache, o.eIPController, o.addressSetManager, o.udnNodeController, o.controller.ServiceController())
+				o.portCache, o.eIPController, o.addressSetManager, o.controller.nodeReconciler, o.controller.ServiceController())
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			if o.asf != nil { // use fake asf only when enabled
 				l2Controller.addressSetFactory = asf
@@ -590,7 +649,7 @@ func (o *FakeOVN) NewUserDefinedNetworkController(netattachdef *nettypes.Network
 			o.fullL2UDNControllers[netName] = l2Controller
 		case types.LocalnetTopology:
 			localnetController := NewLocalnetUserDefinedNetworkController(cnci, mutableNetInfo, o.networkManager.Interface(), o.addressSetManager,
-				o.udnNodeController)
+				o.controller.nodeReconciler)
 			if o.asf != nil { // use fake asf only when enabled
 				localnetController.addressSetFactory = asf
 			}

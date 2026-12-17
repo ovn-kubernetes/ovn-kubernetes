@@ -96,6 +96,7 @@ func NewNBSBTestHarness(setup TestSetup) (libovsdbclient.Client, libovsdbclient.
 	}
 	sbClient, _, err := NewSBTestHarness(setup, testCtx)
 	if err != nil {
+		testCtx.Cleanup()
 		return nil, nil, nil, err
 	}
 	return nbClient, sbClient, testCtx, nil
@@ -239,6 +240,7 @@ func newNBClient(sockPath string, testCtx *Context) (libovsdbclient.Client, erro
 	stopChan := make(chan struct{})
 	nbClient, err := libovsdb.NewNBClientWithEndpoint("unix:"+sockPath, prometheus.NewRegistry(), stopChan)
 	if err != nil {
+		close(stopChan)
 		return nil, err
 	}
 	clientWaitOnCleanup(testCtx, nbClient, stopChan)
@@ -249,6 +251,7 @@ func newSBClient(sockPath string, testCtx *Context) (libovsdbclient.Client, erro
 	stopChan := make(chan struct{})
 	sbClient, err := libovsdb.NewSBClientWithEndpoint("unix:"+sockPath, prometheus.NewRegistry(), stopChan)
 	if err != nil {
+		close(stopChan)
 		return nil, err
 	}
 
@@ -256,6 +259,7 @@ func newSBClient(sockPath string, testCtx *Context) (libovsdbclient.Client, erro
 	// see CreateTransitSwitchPortBindings
 	_, err = sbClient.Monitor(context.Background(), sbClient.NewMonitor(libovsdbclient.WithTable(&sbdb.DatapathBinding{})))
 	if err != nil {
+		close(stopChan)
 		return nil, err
 	}
 
