@@ -36,7 +36,7 @@ type udnManagementPort interface {
 // the device watch only once the ports are plumbed, Delete drains it before
 // tearing them down, and the watch runs one reconcile at a time. This holds
 // because the network lifecycle never runs Create and Delete concurrently,
-// and because the controller is not reused after Delete.
+// and because Create never runs again once teardown begins.
 type UDNManagementPortController struct {
 	cfg   *udnManagementPortConfig
 	ports map[string]udnManagementPort
@@ -96,15 +96,19 @@ func (c *UDNManagementPortController) Stop() {
 // Delete stops following the device published for this network and then
 // removes the ports of its management port. Stopping waits for a device
 // update already in flight, so none can re-plumb behind the teardown.
+// A retry only visits ports that failed to delete. Another network may
+// already own a VF released before an unrelated gateway cleanup error.
 func (c *UDNManagementPortController) Delete() error {
 	c.deviceController.Stop()
-	for _, port := range c.ports {
-		err := port.delete()
-		if err != nil {
-			return err
+	var errs []error
+	for kind, port := range c.ports {
+		if err := port.delete(); err != nil {
+			errs = append(errs, err)
+			continue
 		}
+		delete(c.ports, kind)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // Reconcile re-plumbs the representor when the device published for this
@@ -342,7 +346,7 @@ func syncUDNManagementPortEntities(cfg *udnManagementPortConfig, mgmtIfName stri
 		//		mgmtIfName, cfg.GetNetworkName())
 		//	link, _ := util.GetNetLinkOps().LinkByName(mgmtIfName)
 		//	if link != nil {
-		//		err = TearDownManagementPortLink(cfg.GetNetworkName(), link, "")
+		//		err = TearDownManagementPortLink(cfg.GetNetworkName(), link, "", cfg.hasSharedIPv6Address())
 		//		if err != nil {
 		//			klog.Errorf("Failed to bring down OVS netdev interface %s for network %s: %v", mgmtIfName, cfg.GetNetworkName(), err)
 		//		}
@@ -375,7 +379,7 @@ func syncUDNManagementPortEntities(cfg *udnManagementPortConfig, mgmtIfName stri
 		if deviceId != mpdev.DeviceId {
 			klog.Infof("Management port device %s for network %s deviceID mismatch: expected %s but is %s",
 				mgmtIfName, cfg.GetNetworkName(), mpdev.DeviceId, deviceId)
-			err = TearDownManagementPortLink(cfg.GetNetworkName(), link, "")
+			err = TearDownManagementPortLink(cfg.GetNetworkName(), link, "", cfg.hasSharedIPv6Address())
 			if err != nil {
 				klog.Errorf("Failed to bring down stale OVS netdev interface %s for network %s: %v", mgmtIfName, cfg.GetNetworkName(), err)
 			}
@@ -422,9 +426,27 @@ func (mp *udnManagementPortOVS) create() error {
 	return mp.configureLink()
 }
 
+func (mp *udnManagementPortConfig) hasSharedIPv6Address() bool {
+	_, ipv6 := mp.IPMode()
+	return ipv6 && mp.EVPNMACVRFVNI() != 0
+}
+
+// EVPN bridges nodes that share the same L2 management MAC. A peer's DAD
+// probe can invalidate our link-local address and prevent neighbor discovery
+// for local pods. Disable DAD before link-up creates the address.
+func (mp *udnManagementPortConfig) configureDAD(ifName string) error {
+	if !mp.hasSharedIPv6Address() {
+		return nil
+	}
+	return util.SetSysctlNet("ipv6/conf/"+ifName+"/accept_dad", "0")
+}
+
 func (mp *udnManagementPortOVS) configureLink() error {
 	klog.V(3).Infof("Added OVS management port interface %s for network %s", mp.ifName, mp.GetNetworkName())
 	// STEP2
+	if err := mp.configureDAD(mp.ifName); err != nil {
+		return err
+	}
 	_, err := util.LinkSetUp(mp.ifName)
 	if err != nil {
 		return fmt.Errorf("failed to set the link up for interface %s while plumbing network %s, err: %v",
@@ -490,7 +512,14 @@ func (mp *udnManagementPortNetdev) create() error {
 
 	klog.V(5).Infof("Setup netdevice management port %s for network %s: netdevice %s, MAC %v MTU: %v",
 		mp.ifName, mp.GetNetworkName(), netdevice, mp.mpMAC, mp.MTU())
-	err = bringupManagementPortLink(mp.GetNetworkName(), link, &mp.mpMAC, mp.ifName, mp.MTU())
+	if err := prepareManagementPortLink(mp.GetNetworkName(), link, &mp.mpMAC, mp.ifName, mp.MTU()); err != nil {
+		return err
+	}
+	// Cleanup can only restore the VF's sysctls once it has the management port name.
+	if err := mp.configureDAD(mp.ifName); err != nil {
+		return err
+	}
+	err = util.GetNetLinkOps().LinkSetUp(link)
 	if err != nil {
 		return fmt.Errorf("bring up management port %s for network %s failed: %v", mp.ifName, mp.GetNetworkName(), err)
 	}
@@ -510,14 +539,11 @@ func (mp *udnManagementPortNetdev) create() error {
 func (mp *udnManagementPortNetdev) delete() error {
 	link, err := util.GetNetLinkOps().LinkByName(mp.ifName)
 	if err != nil {
-		klog.Warningf("Failed to lookup management port interface %s for network %s: %v", mp.ifName, mp.GetNetworkName(), err)
-		return nil
+		if util.GetNetLinkOps().IsLinkNotFoundError(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to look up management port %s for network %s: %w", mp.ifName, mp.GetNetworkName(), err)
 	}
 
-	// original management port interface name can be found from link alias
-	err = TearDownManagementPortLink(mp.GetNetworkName(), link, "")
-	if err != nil {
-		return fmt.Errorf("tearing down management port %s for network %s failed: %v", mp.ifName, mp.GetNetworkName(), err)
-	}
-	return nil
+	return TearDownManagementPortLink(mp.GetNetworkName(), link, "", mp.hasSharedIPv6Address())
 }

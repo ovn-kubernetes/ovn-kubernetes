@@ -6,6 +6,7 @@ package node
 import (
 	"context"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,8 @@ import (
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/deviceresource"
+	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	uplinkfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/clientset/versioned/fake"
 	uplinkinformerfactory "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/informers/externalversions"
@@ -73,6 +76,59 @@ var _ = Describe("UserDefinedNodeNetworkController", func() {
 	AfterEach(func() {
 		util.ResetRunner()
 		ovntest.DelLink("breth0")
+	})
+
+	ovntest.OnSupportedPlatformsIt("keeps the VF reserved until management port cleanup succeeds", func() {
+		config.OvnKubeNode.Mode = types.NodeModeDPUHost
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.IPv6Mode = true
+		const device = "0000:05:00.1"
+		GinkgoT().Setenv("PCIDEVICE_EXAMPLE_COM_DAD", device)
+		allocator, err := deviceresource.DeviceResourceManager().GetDeviceResourceAllocator("example.com/dad")
+		Expect(err).NotTo(HaveOccurred(), "create the single VF pool")
+		DeferCleanup(allocator.ReleaseResourcesDeviceID, "blue")
+		DeferCleanup(allocator.ReleaseResourcesDeviceID, "green")
+		Expect(allocator.ReserveResourcesDeviceIDByDeviceID("blue", device)).To(Succeed(), "reserve the VF for blue")
+
+		conf := &ovncnitypes.NetConf{
+			Topology: types.Layer2Topology, Role: types.NetworkRolePrimary, Subnets: "fd00::/64",
+			Transport: types.NetworkTransportEVPN, EVPN: &ovncnitypes.EVPNConfig{VTEP: "vtep", MACVRF: &ovncnitypes.VRFConfig{VNI: 100}},
+		}
+		conf.Name = "blue"
+		network, err := util.NewNetInfo(conf)
+		Expect(err).NotTo(HaveOccurred(), "create the EVPN network")
+		info := util.NewMutableNetInfo(network)
+		info.SetNetworkID(3)
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker1", Annotations: map[string]string{
+			util.OvnNodeManagementPort: fmt.Sprintf(`{"blue":{"DeviceId":%q,"PfId":0,"FuncId":1}}`, device),
+		}}}
+		mp, err := managementport.NewUDNManagementPortController(nil, nodeInformerWithNode(Default, node), node.Name,
+			[]*net.IPNet{ovntest.MustParseIPNet(conf.Subnets)}, info)
+		Expect(err).NotTo(HaveOccurred(), "construct the host management port")
+		ctrl := &UserDefinedNodeNetworkController{
+			BaseNodeNetworkController: BaseNodeNetworkController{ReconcilableNetInfo: util.NewReconcilableNetInfo(info)},
+			gateway: &UserDefinedNetworkGateway{NetInfo: info, gateway: &gateway{}, ruleManager: &iprulemanager.FakeControllerWithError{},
+				vrfManager: vrfmanager.NewController(nil), mgmtPortController: mp},
+			mpdm: managementport.NewMgmtPortDeviceManager(nil, nil, node.Name, allocator),
+		}
+		name := util.GetNetworkScopedK8sMgmtHostIntfName(3)
+		link := ovntest.AddLink(name)
+		DeferCleanup(netlink.LinkDel, link)
+		Expect(netlink.LinkSetAlias(link, "vf0")).To(Succeed(), "save the original VF name")
+		Expect(util.SetSysctlNet("ipv6/conf/"+name+"/accept_dad", "0")).To(Succeed(), "disable DAD for blue")
+
+		By("failing DAD restoration because the host default is missing")
+		Expect(ctrl.Cleanup(context.Background())).To(MatchError(managementport.ErrRestoreDAD), "report the failed restore")
+		_, err = allocator.ReserveResourcesDeviceID("green")
+		Expect(err).To(HaveOccurred(), "green must not receive the unrestored VF")
+
+		By("releasing the restored VF even if rule cleanup still fails")
+		Expect(util.SetSysctlNet("ipv6/conf/default/accept_dad", "1")).To(Succeed(), "restore the host default")
+		Expect(ctrl.Cleanup(context.Background())).To(MatchError(ContainSubstring("fake delete metadata error")), "report the independent rule error")
+		id, err := allocator.ReserveResourcesDeviceID("green")
+		Expect(err).NotTo(HaveOccurred(), "green can now reserve the VF")
+		Expect(id).To(Equal(device), "reuse the restored VF")
 	})
 
 	ovntest.OnSupportedPlatformsIt("ensure UDNGateway is not invoked when feature gate is OFF", func() {

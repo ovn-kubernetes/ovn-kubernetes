@@ -158,6 +158,28 @@ var _ = Describe("UDN management port controller", func() {
 		}
 	})
 
+	It("continues representor cleanup when VF restoration fails", func() {
+		config.OvnKubeNode.Mode = types.NodeModeFull
+		netInfo := controller.cfg.NetInfo.(*multinetworkmocks.NetInfo)
+		netInfo.On("IPMode").Return(false, true)
+		netInfo.On("EVPNMACVRFVNI").Return(int32(100))
+		name := util.GetNetworkScopedK8sMgmtHostIntfName(udnNetworkID)
+		controller.ports[netdevPort] = newUDNManagementPortNetdev(controller.cfg, name, "0000:05:00.1")
+		link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Alias: "vf0"}}
+		netlinkOpsMock.On("LinkByName", name).Return(link, nil)
+		Expect(util.SetSysctlNet("ipv6/conf/"+name+"/accept_dad", "0")).To(Succeed(), "disable DAD on the VF")
+
+		// The test sysctl tree has no host default for the VF to restore.
+		repErr := fmt.Errorf("representor lookup failed")
+		netlinkOpsMock.On("LinkByName", stalePortRep).Return(nil, repErr)
+		netlinkOpsMock.On("IsLinkNotFoundError", repErr).Return(false)
+		err := controller.Delete()
+		Expect(err).To(MatchError(And(ContainSubstring("default/accept_dad"), ContainSubstring(repErr.Error()))),
+			"report both failures regardless of which port is visited first")
+		_, err = ops.GetOVSPort(controller.cfg.ovsClient, stalePortRep)
+		Expect(err).To(MatchError(libovsdbclient.ErrNotFound), "remove the OVS port even though the VF remains reserved")
+	})
+
 	Context("Reconcile", func() {
 		It("re-plumbs the representor when the published device changes", func() {
 			expectRepResolves(0, 3, freshPortRep)

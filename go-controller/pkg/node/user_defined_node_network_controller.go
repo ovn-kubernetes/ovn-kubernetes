@@ -5,6 +5,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -109,23 +110,24 @@ func (nc *UserDefinedNodeNetworkController) Stop() {
 
 // Cleanup cleans up node entities for the given user-defined network
 func (nc *UserDefinedNodeNetworkController) Cleanup(ctx context.Context) error {
-	var errors []error
-	var err error
-
+	var errs []error
 	if nc.gateway != nil {
-		if err = nc.gateway.Cleanup(ctx); err != nil {
-			errors = append(errors, fmt.Errorf("deleting network gateway for network %s failed: %v", nc.GetNetworkName(), err))
+		if err := nc.gateway.Cleanup(ctx); err != nil {
+			gatewayErr := fmt.Errorf("deleting network gateway for network %s failed: %w", nc.GetNetworkName(), err)
+			// Another network could acquire the VF before cleanup retries
+			// restoring its DAD policy or removing its representor.
+			if errors.Is(err, errUDNManagementPortDelete) {
+				return gatewayErr
+			}
+			errs = append(errs, gatewayErr)
 		}
 	}
 	if nc.mpdm != nil && util.IsNetworkSegmentationSupportEnabled() && nc.IsPrimaryNetwork() {
-		if err = nc.mpdm.ReleaseDeviceIDForNetwork(nc.GetNetworkName()); err != nil {
-			errors = append(errors, fmt.Errorf("deleting device ID for network %s failed: %v", nc.GetNetworkName(), err))
+		if err := nc.mpdm.ReleaseDeviceIDForNetwork(nc.GetNetworkName()); err != nil {
+			errs = append(errs, fmt.Errorf("deleting device ID for network %s failed: %w", nc.GetNetworkName(), err))
 		}
 	}
-	if len(errors) > 0 {
-		return kerrors.NewAggregate(errors)
-	}
-	return nil
+	return kerrors.NewAggregate(errs)
 }
 
 // HandleNetworkRefChange satisfies the NetworkController interface. UDN node controllers only
