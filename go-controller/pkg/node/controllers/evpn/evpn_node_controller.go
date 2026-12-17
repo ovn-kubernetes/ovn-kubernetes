@@ -153,7 +153,10 @@ func NewController(nodeName string, wf factory.NodeWatchFactory, kube kube.Inter
 	c.podNeighbors = make(map[string]*neighEntries)
 	c.podController = controller.NewController("evpn-pod-neighbor-controller",
 		&controller.ControllerConfig[corev1.Pod]{
-			RateLimiter:    workqueue.DefaultTypedControllerRateLimiter[string](),
+			// The SVI can be ready before the OVS port joins the bridge.
+			// Giving up on a failed FDB write would leave an unchanged pod
+			// without a Type 2 route even after the port is attached.
+			MaxAttempts:    controller.InfiniteAttempts,
 			Reconcile:      func(_ context.Context, key string) error { return c.reconcilePod(key) },
 			ObjNeedsUpdate: c.podNeedsUpdate,
 			Threadiness:    1,
@@ -522,6 +525,7 @@ func (c *Controller) reconcileNAD(_ context.Context, key string) error {
 
 // evpnNetworkInfo holds EVPN config for a network.
 type evpnNetworkInfo struct {
+	networkName          string
 	macVRFVID, macVRFVNI int
 	ipVRFVID, ipVRFVNI   int
 	l3SVIName            string
@@ -543,6 +547,7 @@ func (c *Controller) collectEVPNNetworks(vtepName string) ([]evpnNetworkInfo, er
 		}
 		switchName := netInfo.GetNetworkScopedSwitchName(types.OVNLayer2Switch)
 		networks = append(networks, evpnNetworkInfo{
+			networkName:   netInfo.GetNetworkName(),
 			macVRFVID:     netInfo.EVPNMACVRFVID(),
 			macVRFVNI:     int(netInfo.EVPNMACVRFVNI()),
 			ipVRFVID:      netInfo.EVPNIPVRFVID(),
@@ -606,6 +611,10 @@ func (c *Controller) reconcileSVIs(bridgeName string, networks []evpnNetworkInfo
 				},
 				VLANParent: bridgeName,
 				Master:     net.vrfName,
+				// A quick VTEP recovery can overlap deletion of the old SVI.
+				// Replay on the link NDM finishes configuring, even if the old
+				// one was still visible when we requested its replacement.
+				OnLinkReady: func() { c.podController.Reconcile(replayNetworkPods + net.networkName) },
 			}); err != nil {
 				return fmt.Errorf("failed to ensure L2 SVI %s: %w", net.l2SVIName, err)
 			}

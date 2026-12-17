@@ -117,6 +117,7 @@ var _ = Describe("EVPN pod controller", func() {
 			sviLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: sviName, Index: 10}}
 			ovsPortLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: ovsPortName, Index: 20}}
 
+			nlMock.On("LinkByName", sviName).Return(nil, netlink.LinkNotFoundError{}).Once()
 			nlMock.On("LinkByName", sviName).Return(sviLink, nil)
 			nlMock.On("LinkByName", ovsPortName).Return(ovsPortLink, nil)
 			nlMock.On("NeighSet", mock.Anything).Return(nil)
@@ -133,7 +134,9 @@ var _ = Describe("EVPN pod controller", func() {
 			}
 			ctrl.podLister = newFakePodLister(pod)
 
-			Expect(ctrl.reconcilePod("test-ns/test-pod")).To(Succeed())
+			const key = "test-ns/test-pod"
+			Expect(ctrl.reconcilePod(key)).To(MatchError(netlink.LinkNotFoundError{}), "return the missing link error to the worker")
+			Expect(ctrl.reconcilePod(key)).To(Succeed(), "program the unchanged pod after the SVI appears")
 
 			By("verifying FDB entry was added on OVS port")
 			nlMock.AssertCalled(GinkgoT(), "NeighSet", mock.MatchedBy(func(n *netlink.Neigh) bool {
@@ -511,6 +514,32 @@ var _ = Describe("EVPN pod controller", func() {
 				nlMock.AssertNotCalled(GinkgoT(), "NeighSet", mock.Anything)
 			})
 
+			It("removes partial source entries if the pod disappears before retry", func() {
+				ctrl.nodeName = sourceNode
+				source := newVirtLauncherPod("virt-launcher-source", sourceNode, -time.Minute, false)
+				source.Annotations[types.OvnPodAnnotationName] = `{"test-ns/test-nad":{"ip_addresses":["10.0.0.5/24","fd00::5/64"],"mac_address":"0a:58:0a:00:00:05"}}`
+				target := newVirtLauncherPod("virt-launcher-target", nodeName, 0, false)
+				ctrl.podLister = newFakePodLister(source, target)
+				const key = "test-ns/virt-launcher-source"
+				nlMock.On("NeighSet", mock.Anything).Return(func(n *netlink.Neigh) error {
+					if n.IP.Equal(net.ParseIP("fd00::5")) {
+						return syscall.ENOBUFS
+					}
+					return nil
+				})
+				Expect(ctrl.reconcilePod(key)).To(MatchError(syscall.ENOBUFS), "fail after writing the FDB and IPv4 neighbor")
+
+				ctrl.podLister = newFakePodLister(target)
+				nlMock.On("NeighDel", mock.Anything).Return(nil)
+				Expect(ctrl.reconcilePod(key)).To(Succeed(), "clean up without a successful retry")
+				nlMock.AssertCalled(GinkgoT(), "NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
+					return n.LinkIndex == ovsPortLink.Attrs().Index && n.HardwareAddr.String() == "0a:58:0a:00:00:05"
+				}))
+				nlMock.AssertCalled(GinkgoT(), "NeighDel", mock.MatchedBy(func(n *netlink.Neigh) bool {
+					return n.LinkIndex == sviLink.Attrs().Index && n.IP.Equal(net.ParseIP("10.0.0.5"))
+				}))
+			})
+
 			It("deletes neighbors on source node after target domain is ready", func() {
 				mac, _ := net.ParseMAC("0a:58:0a:00:00:05")
 				sourceKey := "test-ns/virt-launcher-source"
@@ -553,7 +582,7 @@ var _ = Describe("EVPN pod controller", func() {
 				Expect(exists).To(BeFalse())
 			})
 
-			It("keeps the programmed source entry intact before the target domain is ready", func() {
+			It("restores the cached source entries until the target domain is ready", func() {
 				mac, _ := net.ParseMAC("0a:58:0a:00:00:05")
 				sourceKey := "test-ns/virt-launcher-source"
 
@@ -578,10 +607,16 @@ var _ = Describe("EVPN pod controller", func() {
 				targetPod := newVirtLauncherPod("virt-launcher-target", nodeName, 0, false)
 				ctrl.podLister = newFakePodLister(sourcePod, targetPod)
 
-				Expect(ctrl.reconcilePod(sourceKey)).To(Succeed())
+				nlMock.On("NeighSet", mock.Anything).Return(nil)
+				Expect(ctrl.reconcilePod(sourceKey)).To(Succeed(), "keep the source active until the target is ready")
 
-				By("verifying nothing was programmed or removed")
-				nlMock.AssertNotCalled(GinkgoT(), "NeighSet", mock.Anything)
+				By("restoring the source MAC and its previously programmed IP")
+				nlMock.AssertCalled(GinkgoT(), "NeighSet", mock.MatchedBy(func(n *netlink.Neigh) bool {
+					return n.LinkIndex == ovsPortLink.Attrs().Index && n.HardwareAddr.String() == mac.String()
+				}))
+				nlMock.AssertCalled(GinkgoT(), "NeighSet", mock.MatchedBy(func(n *netlink.Neigh) bool {
+					return n.LinkIndex == sviLink.Attrs().Index && n.IP.Equal(programmedIP)
+				}))
 				nlMock.AssertNotCalled(GinkgoT(), "NeighDel", mock.Anything)
 
 				By("verifying the cached entry was not rebuilt from the annotation")

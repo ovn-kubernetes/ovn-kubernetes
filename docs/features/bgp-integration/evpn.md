@@ -433,6 +433,15 @@ information before the pod sends traffic. The Linux bridge disables MAC
 learning on `ovl2-{name}` so traffic from the shared management port cannot
 cause FRR to advertise its MAC as a local host on multiple nodes.
 
+Losing the last VTEP address removes the bridge and its entries. If the
+address returns quickly, the old SVI may still be visible while deletion
+is in progress. Once the Netlink Device Manager finishes configuring the
+replacement L2 SVI, ovnkube-node queues the local pods on that network to
+restore their entries. At startup the pod informer also queues existing
+pods. The SVI can be ready before the OVS port joins the bridge. If a
+write fails, the pod controller retries with exponential backoff up to
+one minute between attempts, even if the pod does not change.
+
 These entries are cleaned up when the pod is deleted. For KubeVirt live
 migration, the source pod's entries are removed when the migration target
 becomes ready, triggering FRR to withdraw the Type 2 routes from the source node
