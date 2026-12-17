@@ -396,6 +396,35 @@ jobs:
         gateway-mode: [local, shared]
     env:
       JOB_NAME: "Upgrade-Tests-${{ matrix.gateway-mode }}-dualstack"
+      MONITOR_BIN: "${{ github.workspace }}/test/_artifacts/bin/e2e-monitor"
+      # Each stage splits both suites by the Serial label. Keep their focus
+      # expressions separate because test names overlap across networks.
+      # Limit the focus to features affected by version skew to keep each
+      # stage around 40 minutes.
+      CDN_SKEW_TESTS: "\
+        Should validate the egress IP functionality against remote hosts|\
+        Should re-assign egress IPs when node readiness / reachability goes down/up|\
+        Should validate the egress firewall policy functionality for allowed IP|\
+        Should validate the egress firewall policy functionality for allowed CIDR and port|\
+        should provide Internet connection continuously when|\
+        Validating ingress traffic|\
+        queries to the nodePort service shall work|\
+        Creates a host-network service|\
+        session-affinity|\
+        Maintains service connectivity during rolling update|\
+        e2e network policy hairpinning validation|\
+        Network Policy: ICMP bypass"
+      # Use table names to avoid matching unrelated primary UDN contexts.
+      # Check isolation once with CUDN and overlapping CIDRs only with L2.
+      # The L3 case probes 20x20 pod pairs and takes another 4 to 8 minutes.
+      UDN_SKEW_TESTS: "\
+        Network Segmentation can perform east/west traffic between nodes|\
+        created using ClusterUserDefinedNetwork is isolated from the default network|\
+        isolates overlapping CIDRs with L2 primary UDN|\
+        Network Segmentation: services|\
+        Network Segmentation: Node Annotations|\
+        UserDefinedNetwork CRD Controller|\
+        ClusterUserDefinedNetwork CRD Controller"
       PLATFORM_IPV4_SUPPORT: "true"
       PLATFORM_IPV6_SUPPORT: "true"
       OVN_HYBRID_OVERLAY_ENABLE: "false"
@@ -518,11 +547,20 @@ jobs:
       run: |
         docker load --input ${CI_IMAGE_PR_TAR} && rm -rf ${CI_IMAGE_PR_TAR}
 
+    - name: Build E2E monitor
+      run: go -C test/e2e build -o "$MONITOR_BIN" ./monitor
+
     # Stage 1 rolls every ovnkube-node but one to the PR image while the
     # cluster-manager stays on the base image, so e2e covers both skews the
     # supported order produces: new nodes with an old control plane, and new
     # nodes with an old node. Stage 2 rolls the last node, resumes the control
     # plane, and e2e runs again on the fully upgraded cluster.
+    - name: Start E2E monitors before nodes-first
+      id: start_nodes_first
+      run: |
+        "$MONITOR_BIN" start --kubeconfig "${KUBECONFIG:-$HOME/ovn.conf}" \
+          --report-dir "${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/monitors"
+
     - name: ovn upgrade stage 1 (nodes-first)
       run: |
         export OVN_IMAGE="ovn-daemonset-fedora:pr"
@@ -533,30 +571,40 @@ jobs:
         JOB_NAME="${JOB_NAME}-nodes-first" make -C test shard-conformance \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/shard-conformance"
 
-    # Primary UDN east/west, isolation, overlapping CIDRs, services, node
-    # annotations and the UDN/CUDN controllers: the state that crosses the
-    # cluster-manager/node boundary. Table names are used instead of the
-    # "a user defined primary network" context because that string also
-    # matches the pod2Egress and services contexts. Isolation runs for one
-    # creation method only (CUDN), since the method does not change the
-    # node-side behaviour, and overlapping CIDRs runs only its L2 entry: the
-    # L3 entry probes 20x20 pod pairs with 2s connect timeouts and takes 4 to
-    # 8 minutes for the same isolation check.
     - name: Run E2E Network Segmentation after nodes-first
       run: |
         JOB_NAME="${JOB_NAME}-nodes-first-udn" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/network-segmentation" \
-          WHAT="Network Segmentation can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
+          WHAT="$UDN_SKEW_TESTS"
 
-    # Default-network features whose protocol spans cluster-manager and node:
-    # EgressIP assignment vs. node programming, egress firewall ACLs, ingress
-    # and NodePort service paths, and the control plane disruption tests.
-    # Narrowed to named tests to keep each stage around 40 minutes.
     - name: Run E2E control-plane skew suites after nodes-first
       run: |
         JOB_NAME="${JOB_NAME}-nodes-first-cp" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/control-plane-skew" \
-          WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass"
+          WHAT="$CDN_SKEW_TESTS"
+
+    - name: Stop E2E monitors and validate nodes-first
+      if: always() && steps.start_nodes_first.outcome == 'success'
+      run: |
+        "$MONITOR_BIN" stop --report-dir "${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/monitors"
+
+    - name: Run serial E2E Network Segmentation after nodes-first
+      run: |
+        PARALLEL=false JOB_NAME="${JOB_NAME}-nodes-first-udn-serial" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/network-segmentation-serial" \
+          WHAT="Serial $UDN_SKEW_TESTS"
+
+    - name: Run serial E2E control-plane skew tests after nodes-first
+      run: |
+        PARALLEL=false JOB_NAME="${JOB_NAME}-nodes-first-serial" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/serial" \
+          WHAT="Serial $CDN_SKEW_TESTS"
+
+    - name: Start E2E monitors before control-plane-last
+      id: start_control_plane_last
+      run: |
+        "$MONITOR_BIN" start --kubeconfig "${KUBECONFIG:-$HOME/ovn.conf}" \
+          --report-dir "${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/monitors"
 
     - name: ovn upgrade stage 2 (control-plane-last)
       run: |
@@ -572,17 +620,68 @@ jobs:
       run: |
         JOB_NAME="${JOB_NAME}-control-plane-last-udn" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/network-segmentation" \
-          WHAT="Network Segmentation can perform east/west traffic between nodes|created using ClusterUserDefinedNetwork is isolated from the default network|isolates overlapping CIDRs with L2 primary UDN|Network Segmentation: services|Network Segmentation: Node Annotations|UserDefinedNetwork CRD Controller|ClusterUserDefinedNetwork CRD Controller"
+          WHAT="$UDN_SKEW_TESTS"
 
-    # Default-network features whose protocol spans cluster-manager and node:
-    # EgressIP assignment vs. node programming, egress firewall ACLs, ingress
-    # and NodePort service paths, and the control plane disruption tests.
-    # Narrowed to named tests to keep each stage around 40 minutes.
     - name: Run E2E control-plane skew suites after control-plane-last
       run: |
         JOB_NAME="${JOB_NAME}-control-plane-last-cp" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/control-plane-skew" \
-          WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass"
+          WHAT="$CDN_SKEW_TESTS"
+
+    - name: Stop E2E monitors and validate control-plane-last
+      if: always() && steps.start_control_plane_last.outcome == 'success'
+      run: |
+        "$MONITOR_BIN" stop --report-dir "${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/monitors"
+
+    - name: Run serial E2E Network Segmentation after control-plane-last
+      run: |
+        PARALLEL=false JOB_NAME="${JOB_NAME}-control-plane-last-udn-serial" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/network-segmentation-serial" \
+          WHAT="Serial $UDN_SKEW_TESTS"
+
+    - name: Run serial E2E control-plane skew tests after control-plane-last
+      run: |
+        PARALLEL=false JOB_NAME="${JOB_NAME}-control-plane-last-serial" make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/serial" \
+          WHAT="Serial $CDN_SKEW_TESTS"
+
+    - name: Upload E2E monitor diagnostics
+      id: monitor_diagnostics
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: monitors-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+        path: |
+          test/_artifacts/junit/*/monitors/monitor.log
+          test/_artifacts/junit/*/monitors/intervals.json
+        if-no-files-found: ignore
+
+    - name: Summarize E2E monitors
+      if: always() && steps.start_nodes_first.outcome != 'skipped'
+      continue-on-error: true
+      env:
+        DIAGNOSTICS_URL: ${{ steps.monitor_diagnostics.outputs.artifact-url }}
+        SECOND_STAGE: ${{ steps.start_control_plane_last.outcome }}
+      run: |
+        {
+          echo "## E2E monitors — $OVN_GATEWAY_MODE gateway"
+          for stage in nodes-first control-plane-last; do
+            echo
+            echo "### $stage"
+            echo
+            if [[ "$stage" == control-plane-last && "$SECOND_STAGE" == skipped ]]; then
+              echo "Monitoring did not start."
+              continue
+            fi
+            "$MONITOR_BIN" summary --report-dir "test/_artifacts/junit/$stage/monitors" ||
+              echo "Monitor report unavailable. Check the monitor logs."
+          done
+          if [[ -n "$DIAGNOSTICS_URL" ]]; then
+            echo
+            echo "[Download monitor logs and full timelines]($DIAGNOSTICS_URL)"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
 
     - name: Upload E2E JUnit reports
       if: always()
