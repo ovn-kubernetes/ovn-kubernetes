@@ -94,10 +94,17 @@ OVS for that port. DEL finishes the scan before reporting OVS or locking
 failures for retry.
 
 VF cleanup reads the Interface directly under the representor lock. The OVS
-monitor may still be missing its Port or Bridge, or the Port may refer to an
-older Interface UUID. DEL returns an error in those cases so a retry can use
-the updated topology. A port not attached to `br-int` is left untouched
-without retry because it may legitimately belong to another bridge.
+monitor may be missing the Port or show an older Interface UUID. DEL retries
+only if OVSDB confirms a same-named Port containing just that Interface.
+This retry applies even to a Port on another bridge, such as `br-ex`.
+DEL skips bond members.
+
+Once the monitor shows the matching Port, DEL retries if `br-int` is missing.
+If the monitor shows `br-int` without the Port, DEL checks both rows in one
+OVSDB transaction. It skips cleanup only if `br-int` still excludes the Port
+and the Port still has the same UUID, name, and sole Interface UUID.
+Otherwise, DEL retries.
+
 If representor lookup fails, DEL checks OVSDB for interfaces missed by
 the monitor. Default DEL excludes rows already considered by the sweep
 so a deliberately skipped port cannot block teardown. Secondary DEL

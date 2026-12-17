@@ -1348,10 +1348,22 @@ func getPodPortForCleanup(ctx context.Context, ovsClient client.Client, iface *v
 	if err != nil && !errors.Is(err, client.ErrNotFound) {
 		return nil, fmt.Errorf("failed to look up OVS port %s: %w", iface.Name, err)
 	}
-	// VF DEL reads the Interface directly from OVSDB. The monitor may
-	// still be missing the Port or show its previous Interface UUID.
 	if retryTopology && (err != nil || (len(port.Interfaces) == 1 && port.Interfaces[0] != iface.UUID)) {
-		return nil, fmt.Errorf("OVS monitor port %s does not yet reference interface %s; retry VF cleanup", iface.Name, iface.UUID)
+		// A bond member may never have a same-named Port. Retry only if
+		// OVSDB confirms the monitor missed a matching single-interface Port.
+		results, readErr := ovsops.TransactAndCheckWithContext(ctx, ovsClient, []ovsdb.Operation{{
+			Op: ovsdb.OperationSelect, Table: vswitchd.PortTable, Columns: []string{"_uuid"},
+			Where: []ovsdb.Condition{
+				ovsdb.NewCondition("name", ovsdb.ConditionEqual, iface.Name),
+				ovsdb.NewCondition("interfaces", ovsdb.ConditionEqual, ovsdb.UUID{GoUUID: iface.UUID}),
+			},
+		}})
+		if readErr != nil {
+			return nil, fmt.Errorf("failed to check OVS port for interface %s: %w", iface.Name, readErr)
+		}
+		if len(results[0].Rows) > 0 {
+			return nil, fmt.Errorf("OVS monitor port %s does not yet reference interface %s; retry VF cleanup", iface.Name, iface.UUID)
+		}
 	}
 	if err != nil || len(port.Interfaces) != 1 || port.Interfaces[0] != iface.UUID {
 		klog.Warningf("Leaving interface %s untouched: not a matching single-interface OVS port", iface.Name)

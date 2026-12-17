@@ -84,6 +84,28 @@ func TestDeletePortIncompleteMonitor(t *testing.T) {
 	}
 }
 
+func TestSandboxSweepSkipsBondMember(t *testing.T) {
+	pr := &PodRequest{Command: CNIDel, SandboxID: vethDelSandbox, IfName: "eth0",
+		netName: types.DefaultNetworkName, CNIConf: &ovncnitypes.NetConf{}}
+	c, _ := newShimOVSTestServer(t, []libovsdbtest.TestData{
+		&vswitchd.OpenvSwitch{UUID: "root", Bridges: []string{"bridge"}},
+		&vswitchd.Bridge{UUID: "bridge", Name: "br-int", Ports: []string{"bond"}},
+		&vswitchd.Port{UUID: "bond", Name: "bond0", Interfaces: []string{"first", "second"}},
+		&vswitchd.Interface{UUID: "first", Name: "rep0", ExternalIDs: map[string]string{"sandbox": pr.SandboxID, "vf-netdev-name": "vf0"}},
+		&vswitchd.Interface{UUID: "second", Name: "rep1"},
+	})
+	for attempt := 1; attempt <= 2; attempt++ {
+		err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil)
+		require.NoError(t, err, "default DEL attempt %d must skip rep0 in bond0 without retry", attempt)
+	}
+	remaining, err := pr.hasUnsweptInterfaces(c, nil)
+	require.NoError(t, err, "check bond membership after a missed sweep")
+	require.False(t, remaining, "bond0 must not block DEL when the monitor misses rep0")
+	bond, err := ovsops.GetOVSPort(c, "bond0")
+	require.NoError(t, err, "the sweep must preserve bond0")
+	require.Len(t, bond.Interfaces, 2, "both interfaces must remain in bond0")
+}
+
 func TestSandboxSweepRetriesUnmarkedRepresentor(t *testing.T) {
 	pr, c, links := newVFDelFixture(t, types.DefaultNetworkName)
 	pr.CNIConf.DeviceID = "" // The default veth provides no device information for the primary UDN.
