@@ -432,25 +432,16 @@ func (pr *PodRequest) cmdDel(clientset *ClientSet, ovsClient client.Client) (*Re
 				}
 			}
 		} else {
-			var ovsIfNames []string
-			// A replacement Pod can reorder NADs, and DEL may omit the UID.
-			// Use the interface name recorded in OVS for this sandbox.
-			if pr.netName != types.DefaultNetworkName {
-				ovsIfNames, err = findSecondaryPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.nadName)
-			} else {
-				ovsIfNames, err = findPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.netName, pr.nadKey)
-			}
-			if err != nil || len(ovsIfNames) != 1 {
-				klog.Warningf("Couldn't find the OVS interface for pod %s/%s NAD key %s: %v",
-					pr.PodNamespace, pr.PodName, pr.nadKey, err)
-			} else {
-				out, err := getInterfaceExternalID(ovsClient, ovsIfNames[0], "vf-netdev-name")
-				if err != nil {
-					klog.Warningf("Couldn't find the original Netdev name from OVS interface %s for pod %s/%s: %v",
-						ovsIfNames[0], pr.PodNamespace, pr.PodName, err)
-				} else {
-					netdevName = out
-				}
+			ifaces, lookupErr := findPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.netName, pr.nadName)
+			switch {
+			case lookupErr != nil:
+				klog.Warningf("Failed to find OVS interface for pod %s/%s: %v", pr.PodNamespace, pr.PodName, lookupErr)
+			case len(ifaces) != 1:
+				klog.Warningf("Expected one OVS interface for pod %s/%s NAD %s interface %s, found %d",
+					pr.PodNamespace, pr.PodName, pr.nadName, pr.IfName, len(ifaces))
+			default:
+				// A second lookup by name could read a new owner's VF metadata.
+				netdevName = ifaces[0].ExternalIDs["vf-netdev-name"]
 			}
 		}
 	}

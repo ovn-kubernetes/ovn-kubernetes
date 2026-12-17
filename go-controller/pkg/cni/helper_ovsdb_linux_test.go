@@ -158,7 +158,6 @@ func TestOVSClientInterfaceLookups(t *testing.T) {
 				ExternalIDs: map[string]string{
 					"sandbox":     "sandbox-id",
 					"pod-if-name": "eth0",
-					"test-key":    "default-value",
 				},
 			},
 			&vswitchd.Port{UUID: secondaryPortUUID, Name: "veth-blue", Interfaces: []string{secondaryIfaceUUID}},
@@ -169,7 +168,7 @@ func TestOVSClientInterfaceLookups(t *testing.T) {
 					"sandbox":           "sandbox-id",
 					"pod-if-name":       "net1",
 					types.NADExternalID: "ns/blue",
-					"test-key":          "secondary-value",
+					"vf-netdev-name":    "vf0",
 				},
 			},
 			&vswitchd.Port{UUID: otherPortUUID, Name: "veth-other", Interfaces: []string{otherIfaceUUID}},
@@ -183,75 +182,62 @@ func TestOVSClientInterfaceLookups(t *testing.T) {
 			},
 		},
 	})
-	require.NoError(t, err)
+	require.NoError(t, err, "create the OVS test database for sandbox interface lookups")
 	t.Cleanup(cleanup.Cleanup)
 
 	ifaces, err := findInterfacesWithSandbox(ovsClient, "sandbox-id")
-	require.NoError(t, err)
+	require.NoError(t, err, "list OVS interfaces for sandbox-id")
 	require.ElementsMatch(t, []string{"veth-default", "veth-blue"}, testInterfaceNames(ifaces), "find only the interfaces owned by sandbox-id")
 
-	names, err := findPodInterfaces(ovsClient, "sandbox-id", "eth0", types.DefaultNetworkName, types.DefaultNetworkName)
-	require.NoError(t, err)
-	require.Equal(t, []string{"veth-default"}, names)
+	ifaces, err = findPodInterfaces(ovsClient, "sandbox-id", "eth0", types.DefaultNetworkName, types.DefaultNetworkName)
+	require.NoError(t, err, "look up eth0 on the default network")
+	require.Equal(t, []string{"veth-default"}, testInterfaceNames(ifaces), "eth0 must match only the default port in sandbox-id")
 
-	names, err = findPodInterfaces(ovsClient, "sandbox-id", "missing", "blue", "ns/blue")
-	require.NoError(t, err)
-	require.Equal(t, []string{"veth-blue"}, names)
+	ifaces, err = findPodInterfaces(ovsClient, "sandbox-id", "net1", "blue", "ns/blue")
+	require.NoError(t, err, "look up net1 on NAD ns/blue")
+	require.Equal(t, []string{"veth-blue"}, testInterfaceNames(ifaces), "net1 must match only the ns/blue attachment")
+	require.Equal(t, "vf0", ifaces[0].ExternalIDs["vf-netdev-name"], "the matched net1 row must contain the original VF name")
 
-	// A unique name on a different attachment must not override the NAD.
-	names, err = findPodInterfaces(ovsClient, "sandbox-id", "eth0", "blue", "ns/blue")
-	require.NoError(t, err)
-	require.Equal(t, []string{"veth-blue"}, names)
-	names, err = findPodInterfaces(ovsClient, "sandbox-id", "net1", types.DefaultNetworkName, types.DefaultNetworkName)
-	require.NoError(t, err)
-	require.Equal(t, []string{"veth-default"}, names)
-
-	names, err = findPodInterfaces(ovsClient, "sandbox-id", "missing", types.DefaultNetworkName, types.DefaultNetworkName)
-	require.NoError(t, err)
-	require.Equal(t, []string{"veth-default"}, names)
-
-	value, err := getInterfaceExternalID(ovsClient, "veth-blue", "test-key")
-	require.NoError(t, err)
-	require.Equal(t, "secondary-value", value)
-
-	_, err = getInterfaceExternalID(ovsClient, "missing-interface", "test-key")
-	require.ErrorIs(t, err, libovsdbclient.ErrNotFound)
-	require.ErrorContains(t, err, "missing-interface")
-	require.ErrorContains(t, err, "test-key")
-
-	// An ambiguous pod interface name must still fall back to the network.
-	iface, err := ovsops.GetOVSInterface(ovsClient, "veth-blue")
-	require.NoError(t, err)
-	iface.ExternalIDs["pod-if-name"] = "eth0"
-	ops, err := ovsClient.Where(iface).Update(iface, &iface.ExternalIDs)
-	require.NoError(t, err)
-	_, err = ovsops.TransactAndCheck(ovsClient, ops)
-	require.NoError(t, err)
-	names, err = findPodInterfaces(ovsClient, "sandbox-id", "eth0", "blue", "ns/blue")
-	require.NoError(t, err)
-	require.Equal(t, []string{"veth-blue"}, names)
-	names, err = findPodInterfaces(ovsClient, "sandbox-id", "eth0", types.DefaultNetworkName, types.DefaultNetworkName)
-	require.NoError(t, err)
-	require.Equal(t, []string{"veth-default"}, names)
-	names, err = findPodInterfaces(ovsClient, "missing-sandbox", "eth0", types.DefaultNetworkName, types.DefaultNetworkName)
-	require.NoError(t, err)
-	require.Empty(t, names)
+	for _, name := range []string{"missing", "eth0"} {
+		ifaces, err = findPodInterfaces(ovsClient, "sandbox-id", name, "blue", "ns/blue")
+		require.NoError(t, err, "look up absent interface %q on NAD ns/blue", name)
+		require.Empty(t, ifaces, "secondary lookup must not fall back to a sibling when %s is absent from the NAD", name)
+	}
+	for _, name := range []string{"missing", "net1"} {
+		ifaces, err = findPodInterfaces(ovsClient, "sandbox-id", name, types.DefaultNetworkName, types.DefaultNetworkName)
+		require.NoError(t, err, "look up %q on the default network", name)
+		require.Equal(t, []string{"veth-default"}, testInterfaceNames(ifaces), "use the sole default port when %q does not match", name)
+	}
+	ifaces, err = findPodInterfaces(ovsClient, "missing-sandbox", "eth0", types.DefaultNetworkName, types.DefaultNetworkName)
+	require.NoError(t, err, "look up eth0 in a missing sandbox")
+	require.Empty(t, ifaces, "a missing sandbox must not match another sandbox's eth0")
 }
 
 func TestFindPodInterfacesPrefersNameWithinNAD(t *testing.T) {
 	bridge := &vswitchd.Bridge{UUID: "bridge", Name: "br-int"}
 	data := []libovsdbtest.TestData{&vswitchd.OpenvSwitch{UUID: "root", Bridges: []string{bridge.UUID}}, bridge}
-	for _, name := range []string{"net1", "net2"} {
-		bridge.Ports = append(bridge.Ports, name+"-port")
-		data = append(data, &vswitchd.Port{UUID: name + "-port", Name: name, Interfaces: []string{name + "-iface"}},
-			&vswitchd.Interface{UUID: name + "-iface", Name: name, ExternalIDs: map[string]string{
-				"sandbox": "sandbox", "pod-if-name": name, types.NADExternalID: "ns/blue",
+	for _, port := range []struct{ name, podIfName, nad string }{
+		{"default", "net1", ""},
+		{"unnamed", "", ""},
+		{"net1", "net1", "ns/blue"},
+		{"net2", "net2", "ns/blue/1"},
+	} {
+		bridge.Ports = append(bridge.Ports, port.name+"-port")
+		data = append(data, &vswitchd.Port{UUID: port.name + "-port", Name: port.name, Interfaces: []string{port.name + "-iface"}},
+			&vswitchd.Interface{UUID: port.name + "-iface", Name: port.name, ExternalIDs: map[string]string{
+				"sandbox": "sandbox", "pod-if-name": port.podIfName, types.NADExternalID: port.nad,
 			}})
 	}
 	c, _ := newShimOVSTestServer(t, data)
 	for _, name := range []string{"net1", "net2"} {
-		names, err := findPodInterfaces(c, "sandbox", name, "blue", "ns/blue")
-		require.NoError(t, err)
-		require.Equal(t, []string{name}, names)
+		ifaces, err := findPodInterfaces(c, "sandbox", name, "blue", "ns/blue")
+		require.NoError(t, err, "look up %s among repeated ns/blue attachments", name)
+		require.Equal(t, []string{name}, testInterfaceNames(ifaces), "only the ns/blue attachment named %s should match", name)
 	}
+	ifaces, err := findPodInterfaces(c, "sandbox", "net1", types.DefaultNetworkName, types.DefaultNetworkName)
+	require.NoError(t, err, "look up net1 among multiple default ports")
+	require.Equal(t, []string{"default"}, testInterfaceNames(ifaces), "prefer the exact name within the default network")
+	ifaces, err = findPodInterfaces(c, "sandbox", "missing", types.DefaultNetworkName, types.DefaultNetworkName)
+	require.NoError(t, err, "look up an absent interface among multiple default ports")
+	require.ElementsMatch(t, []string{"default", "unnamed"}, testInterfaceNames(ifaces), "return both default ports when neither name matches")
 }

@@ -601,60 +601,41 @@ func findInterfacesWithSandbox(ovsClient client.Client, sandboxID string) ([]*vs
 	return ifaces, nil
 }
 
-// findSecondaryPodInterfaces identifies an attachment without the Pod's indexed
-// NAD key. The container interface name distinguishes repeated uses of one NAD.
-func findSecondaryPodInterfaces(ovsClient client.Client, sandboxID, podIfName, nadName string) ([]string, error) {
+// findPodInterfaces returns OVS interfaces matching the sandbox and network.
+func findPodInterfaces(ovsClient client.Client, sandboxID, podIfName, netName, nadName string) ([]*vswitchd.Interface, error) {
 	ifaces, err := ovsops.FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
-		// Skip NAD parsing for unrelated interfaces in the node-wide cache.
-		if iface.ExternalIDs["sandbox"] != sandboxID || iface.ExternalIDs["pod-if-name"] != podIfName {
+		if iface.ExternalIDs["sandbox"] != sandboxID {
 			return false
 		}
-		nad, _, err := util.GetNadFromIndexedNADKey(iface.ExternalIDs[types.NADExternalID])
+		nadKey := iface.ExternalIDs[types.NADExternalID]
+		if netName == types.DefaultNetworkName {
+			return nadKey == ""
+		}
+		// A replacement Pod may reorder NADs, making its indexed NAD keys
+		// unreliable for DEL. Match the base NAD and container interface name
+		// to distinguish repeated attachments to the same NAD.
+		if iface.ExternalIDs["pod-if-name"] != podIfName {
+			return false
+		}
+		nad, _, err := util.GetNadFromIndexedNADKey(nadKey)
 		return err == nil && nad == nadName
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to find OVS interfaces for sandbox %s, interface %s, NAD %s: %w", sandboxID, podIfName, nadName, err)
 	}
-	names := make([]string, 0, len(ifaces))
-	for _, iface := range ifaces {
-		names = append(names, iface.Name)
-	}
-	return names, nil
-}
-
-func findPodInterfaces(ovsClient client.Client, sandboxID, podIfName, netName, nadKey string) ([]string, error) {
-	ifaces, err := ovsops.FindInterfacesWithPredicate(ovsClient, func(iface *vswitchd.Interface) bool {
-		return iface.ExternalIDs["sandbox"] == sandboxID &&
-			((netName == types.DefaultNetworkName && iface.ExternalIDs[types.NADExternalID] == "") ||
-				(netName != types.DefaultNetworkName && iface.ExternalIDs[types.NADExternalID] == nadKey))
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to find OVS interfaces for sandbox %s, interface %s, NAD %s: %w", sandboxID, podIfName, nadKey, err)
-	}
-	names := make([]string, 0, len(ifaces))
-	for _, iface := range ifaces {
-		if iface.ExternalIDs["pod-if-name"] == podIfName {
-			names = append(names, iface.Name)
+	// Prefer a unique name match, but allow a lone default port without pod-if-name.
+	if netName == types.DefaultNetworkName && len(ifaces) > 1 {
+		var matches []*vswitchd.Interface
+		for _, iface := range ifaces {
+			if iface.ExternalIDs["pod-if-name"] == podIfName {
+				matches = append(matches, iface)
+			}
+		}
+		if len(matches) == 1 {
+			return matches, nil
 		}
 	}
-	if len(names) == 1 {
-		return names, nil
-	}
-	// Reuse the sandbox snapshot for the network fallback instead of scanning
-	// every Interface a second time.
-	names = names[:0]
-	for _, iface := range ifaces {
-		names = append(names, iface.Name)
-	}
-	return names, nil
-}
-
-func getInterfaceExternalID(ovsClient client.Client, ifaceName, key string) (string, error) {
-	iface, err := ovsops.GetOVSInterface(ovsClient, ifaceName)
-	if err != nil {
-		return "", fmt.Errorf("failed to get external ID %s from OVS interface %s: %w", key, ifaceName, err)
-	}
-	return iface.ExternalIDs[key], nil
+	return ifaces, nil
 }
 
 // addOrUpdatePodPort creates or updates the OVS port and its single backing
@@ -1160,14 +1141,14 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 		case isSecondary && ifIndex == 0:
 			// Without the container index, the derived name selects the default
 			// veth. Use the attachment recorded in OVS, including repeated NADs.
-			ifaces, err := findSecondaryPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.nadName)
+			ifaces, err := findPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.netName, pr.nadName)
 			switch {
 			case err != nil:
 				lookupErr = fmt.Errorf("failed to find secondary attachment %s: %w", podDesc, err)
 			case len(ifaces) == 0:
 				klog.V(5).Infof("No OVS interface found for secondary attachment %s, sandbox %s interface %s", podDesc, pr.SandboxID, pr.IfName)
 			case len(ifaces) == 1:
-				hostIfName = ifaces[0]
+				hostIfName = ifaces[0].Name
 			default:
 				klog.Warningf("Skipping ambiguous secondary attachment %s, sandbox %s interface %s: found %d OVS interfaces", podDesc, pr.SandboxID, pr.IfName, len(ifaces))
 			}
