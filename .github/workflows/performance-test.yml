@@ -1,4 +1,4 @@
-name: Three Pod relays
+name: Pod relay memory and failover
 on:
   pull_request:
     branches: [master]
@@ -34,7 +34,7 @@ jobs:
       contents: read
 
   performance-job:
-    name: performance (three direct relays)
+    name: performance (${{ matrix.relay }}, 20k resident Pods)
     runs-on: [oracle-vm-32cpu-128gb-x86-64]
     timeout-minutes: 240
     needs: [build-pr]
@@ -52,7 +52,7 @@ jobs:
       # unique name to store artifacts.
       RELAY_MODE: "${{ matrix.relay }}"
       KIND_POD_RELAY_MODE: "${{ matrix.relay }}"
-      PERF_ARTIFACT_KEY: "fanout-burst-600-direct-3"
+      PERF_ARTIFACT_KEY: "fanout-20k-${{ matrix.relay }}"
       WATCH_PROFILE: "burst"
       KIND_MAX_PODS: "220"
       WATCH_TARGET: "600"
@@ -287,93 +287,27 @@ jobs:
         chmod +x kube-burner
         sudo mv kube-burner /usr/local/bin/
 
-    - name: Build synthetic worker watches
+    - name: Build the resident Pod and watch clients
       working-directory: go-controller
-      run: go build -mod=vendor -o /tmp/watch-fanout ../contrib/perf/watch-fanout/main.go
+      run: |
+        go build -mod=vendor -o /tmp/resident ../contrib/perf/watch-fanout/resident/main.go
+        go build -mod=vendor -o /tmp/watch-fanout ../contrib/perf/watch-fanout/main.go
 
-    - name: Run 3,000-Pod burst with 600 listeners
+    - name: Measure managers with 20,000 resident Pods
       timeout-minutes: 120
       run: |
         set -euo pipefail
         export KUBECONFIG="$PWD/kconfig"
-        kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090:9090 &
-        sleep 30
-
+        if [[ "$RELAY_MODE" == direct ]]; then
+          kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090:9090 &
+          sleep 30
+        fi
         cd contrib/perf
         envsubst < performance-meta.yml > perf-meta.yml
-        real=$(kubectl -n ovn-kubernetes get ds ovnkube-node -o json |
-          jq -er '.status | select(.desiredNumberScheduled == .numberReady and .numberReady == 23) | .numberReady')
-        kubectl -n ovn-kubernetes create serviceaccount fanout-reader
-        kubectl create clusterrole fanout-reader --verb=watch --resource=pods,nodes
-        kubectl create clusterrolebinding fanout-reader --clusterrole=fanout-reader --serviceaccount=ovn-kubernetes:fanout-reader
-        token=$(mktemp)
-        trap 'rm -f "$token"' EXIT
-        kubectl -n ovn-kubernetes create token fanout-reader --duration=2h > "$token"
-        bash watch-fanout/prepare.sh
+        bash watch-fanout/resident.sh
 
-        controllers() {
-          kubectl -n ovn-kubernetes get pods -l app=ovnkube-node -o json |
-            jq -ceS '[.items[] | [.metadata.name, .metadata.uid, (.status.containerStatuses[] |
-              select(.name=="ovnkube-controller" and .ready).restartCount)] | select(length==3)] |
-              select(length==23) | sort'
-        }
-        managers() {
-          local lease
-          lease=$(kubectl -n ovn-kubernetes get lease ovn-kubernetes-master -o json |
-            jq -ce '{leader:.spec.holderIdentity, transitions:.spec.leaseTransitions, leaseUID:.metadata.uid}')
-          kubectl -n ovn-kubernetes get pods -l name=ovnkube-control-plane -o json |
-            jq -ceS --argjson lease "$lease" '[.items[] | {
-              pod:.metadata.name, uid:.metadata.uid, node:.spec.nodeName, ip:.status.hostIP,
-              restarts:(.status.containerStatuses[] | select(.name=="ovnkube-cluster-manager" and .ready).restartCount)
-            }] | sort_by(.node) | select(length == 3 and (unique_by(.node) | length) == 3 and
-                (unique_by(.ip) | length) == 3 and any(.node == $lease.leader)) | $lease + {managers:.}'
-        }
-        # Only transitions during the benchmark can change a worker's initial endpoint.
-        relay_endpoints() {
-          local pod
-          for pod in $(jq -r '.[][0]' /tmp/fanout-workers.json); do
-            kubectl -n ovn-kubernetes logs "$pod" -c ovnkube-controller "$@" |
-              awk -v pod="$pod" -v mode="$RELAY_MODE" -v monitoring="$#" '
-                /Watching local Pods from Kubernetes and remote Pods from relay/ {
-                  connected = ($NF == "mode=" mode && $(NF-1) ~ /^endpoint=[0-9.]+:10443$/)
-                  if (!connected && monitoring) failed = 1
-                  endpoint = $(NF-1)
-                }
-                /reverting to cluster-wide Kubernetes Pod watch/ {
-                  connected = 0
-                  if (monitoring) failed = 1
-                }
-                END {
-                  if (failed || (!monitoring && !connected)) {
-                    print pod, "failed relay check" > "/dev/stderr"
-                    exit 1
-                  }
-                  if (connected) {
-                    sub(/^endpoint=/, "", endpoint)
-                    sub(/:10443$/, "", endpoint)
-                    print pod, endpoint
-                  }
-                }' || return 1
-          done
-        }
-        controllers > /tmp/fanout-workers.json
-        managers | tee fanout-managers.json
-        started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-        relay_endpoints | tee fanout-endpoints-start.txt
-        python3 watch-fanout/sample_cpu.py "$KIND_CLUSTER_NAME-control-plane" fanout-managers.json > fanout-cpu.jsonl &
-        sampler=$!
-        trap 'kill "$sampler" 2>/dev/null || true; rm -f "$token"' EXIT
-        sleep 2
-        kill -0 "$sampler"
-        /tmp/watch-fanout -real "$real" -target "$WATCH_TARGET" -relay-mode "$RELAY_MODE" \
-          -worker-token-file "$token" -out fanout.jsonl -- \
-          kube-burner init --config workloads/udn-density-l2-pods-netpol.yml \
-          -e metric-endpoint-local.yml --user-metadata perf-meta.yml
-        controllers | diff /tmp/fanout-workers.json -
-        managers | diff fanout-managers.json -
-        relay_endpoints --since-time="$started" | tee fanout-endpoint-changes.txt
-
-    - name: Verify and summarize watch fan-out
+    - name: Verify and summarize failover during the burst
+      if: always() && matrix.relay == 'direct'
       run: |
         set -euo pipefail
         export KUBECONFIG="$PWD/kconfig"
@@ -382,8 +316,8 @@ jobs:
           jq '[.items[] | select(.metadata.namespace | test("^udn-density-l2-pods-netpol-[0-9]+$"))] |
             {total: length, ready: ([.[] | select(.metadata.deletionTimestamp == null and
              .status.phase == "Running" and any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length)}' > fanout-inventory.json
-        python3 watch-fanout/summarize.py . | tee fanout-summary.json
-        jq -e --arg mode "$RELAY_MODE" '.mode == $mode' fanout-summary.json
+        python3 watch-fanout/summarize_failover.py . | tee fanout-failover-summary.json
+        python3 watch-fanout/check_recovery.py | tee fanout-summary.json
 
     - name: Upload watch counters
       if: always()
@@ -391,13 +325,7 @@ jobs:
       with:
         name: ${{ env.PERF_ARTIFACT_KEY }}-counters-${{ github.run_attempt }}
         path: |
-          contrib/perf/fanout.jsonl
-          contrib/perf/fanout-cpu.jsonl
-          contrib/perf/fanout-managers.json
-          contrib/perf/fanout-endpoints-start.txt
-          contrib/perf/fanout-endpoint-changes.txt
-          contrib/perf/fanout-summary.json
-          contrib/perf/fanout-inventory.json
+          contrib/perf/fanout*.json*
           contrib/perf/metrics/jobSummary.json
           contrib/perf/metrics/podLatencyMeasurement-udn-density-l2-pods-netpol.json
 

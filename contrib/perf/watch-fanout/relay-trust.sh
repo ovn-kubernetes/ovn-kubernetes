@@ -14,7 +14,7 @@ case "$1" in
       jq -e '{global: {podRelayMode: "aggregate", relayFrontCA: .data["requestheader-client-ca-file"],
                        relayFrontNames: .data["requestheader-allowed-names"]}}' > values.json
     ;;
-  direct)
+  direct|control)
     # CI-only credentials accepted by the relay. They grant no Kubernetes access.
     openssl req -new -newkey rsa:2048 -nodes -x509 -days 1 -subj /CN=benchmark-relay \
       -keyout ca.key -out ca.crt
@@ -24,8 +24,8 @@ case "$1" in
       -out client.crt -extfile <(printf 'extendedKeyUsage=clientAuth\n')
     # Keep one kube-apiserver and place two more managers on existing workers.
     # The chart's required Pod anti-affinity keeps the replicas on distinct hosts.
-    jq -n --rawfile ca ca.crt --arg cluster "${KIND_CLUSTER_NAME:-ovn}" '{
-      global: {podRelayMode: "direct", podWatchRelayAddress: "discover", relayBenchmarkCA: $ca},
+    jq -n --rawfile ca ca.crt --arg mode "$1" --arg cluster "${KIND_CLUSTER_NAME:-ovn}" '{
+      global: {enablePodWatchRelay: ($mode == "direct"), podRelayMode: "direct", podWatchRelayAddress: "discover", relayBenchmarkCA: $ca},
       "ovnkube-control-plane": {replicas: 3, affinity: {
         nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {
           nodeSelectorTerms: [{matchExpressions: [{key: "kubernetes.io/hostname", operator: "In",

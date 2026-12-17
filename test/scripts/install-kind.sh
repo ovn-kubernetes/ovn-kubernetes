@@ -98,7 +98,7 @@ popd # go our of $SCRIPT_DIR/../../contrib
 # The normal API watch is a valid fallback, but a CI run using only that
 # path tells us nothing about the relay. Check the last source transition
 # on every controller after the initial startup race with the manager.
-if [[ "${GITHUB_ACTIONS:-false}" == true && "${OVN_ENABLE_OVNKUBE_IDENTITY:-true}" == true && "${DPU_MODE:-none}" == none ]]; then
+if [[ "${GITHUB_ACTIONS:-false}" == true && "${OVN_ENABLE_OVNKUBE_IDENTITY:-true}" == true && "${DPU_MODE:-none}" == none && "${KIND_POD_RELAY_MODE:-}" != control ]]; then
   export KUBECONFIG=${KUBECONFIG:-${HOME}/${KIND_CLUSTER_NAME:-ovn}.conf}
   controllers=$(kubectl -n ovn-kubernetes get pods -l app=ovnkube-node -o name)
   test -n "$controllers"

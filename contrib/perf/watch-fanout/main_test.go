@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
+	discovery "k8s.io/client-go/kubernetes/typed/discovery/v1"
+	"k8s.io/client-go/rest"
 )
 
 func TestRelaySnapshotsAndCounters(t *testing.T) {
@@ -37,6 +40,7 @@ func TestRelaySnapshotsAndCounters(t *testing.T) {
 			list := &corev1.PodList{
 				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
 				ListMeta: metav1.ListMeta{ResourceVersion: "relay." + req.Host + ".7"},
+				Items:    []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Namespace: "relay-resident"}}, {ObjectMeta: metav1.ObjectMeta{Namespace: "demo"}}},
 			}
 			if err := serializer.Serializer.Encode(list, w); err != nil {
 				t.Error(err)
@@ -54,7 +58,7 @@ func TestRelaySnapshotsAndCounters(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
 	}
 	addrs := []string{"192.0.2.1:10443", "192.0.2.2:10443", "192.0.2.3:10443"}
-	relays, err := relayResources(ctx, client, "", addrs)
+	relays, err := relayResources(ctx, client, "", addrs, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +74,7 @@ func TestRelaySnapshotsAndCounters(t *testing.T) {
 		resources = append(resources, r)
 	}
 	var data bytes.Buffer
-	if err := sample(ctx, client, server.URL, resources, 6, 0, "direct", "end", json.NewEncoder(&data)); err != nil {
+	if err := sample(ctx, client, server.URL, resources, 6, 0, "direct", "end", json.NewEncoder(&data), &relayPool{}); err != nil {
 		t.Fatal(err)
 	}
 	var got struct{ SyntheticRelayWorkers, SyntheticRelayBytes, SyntheticResponseBytes map[string]int }
@@ -103,10 +107,15 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	framed.Write(frame)
-	list := &corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, ListMeta: metav1.ListMeta{ResourceVersion: "relay.test.3"}}
+	list := &corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, ListMeta: metav1.ListMeta{ResourceVersion: "relay.test.3"},
+		Items: []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"data": strings.Repeat("x", 65536)}}}},
+	}
 	snapshot, err := runtime.Encode(serializer.Serializer, list)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := streamedRevision(bytes.NewReader(snapshot[:len(snapshot)/2])); err == nil {
+		t.Fatal("accepted truncated snapshot")
 	}
 	for _, trial := range []struct {
 		name, wantRV string
@@ -114,12 +123,18 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 	}{
 		{"resume", "relay.test.2.42", 0},
 		{"expired", "relay.test.3", 1},
+		{"failover", "relay.test.3", 1},
 	} {
 		t.Run(trial.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			resumed := make(chan string, 1)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/apis/discovery.k8s.io/v1/namespaces/ovn-kubernetes/endpointslices" {
+					w.Header().Set("Content-Type", "application/json")
+					fmt.Fprint(w, `{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSliceList","items":[{"endpoints":[{"addresses":["192.0.2.2"]}]}]}`)
+					return
+				}
 				w.Header().Set("Content-Type", protobuf)
 				rv := req.URL.Query().Get("resourceVersion")
 				if req.URL.Query().Get("watch") == "" {
@@ -135,6 +150,7 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 					w.Write(framed.Bytes()[:3])
 					return
 				}
+				w.Write(framed.Bytes())
 				w.(http.Flusher).Flush()
 				resumed <- rv
 				<-req.Context().Done()
@@ -142,7 +158,26 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 			defer srv.Close()
 			group, watchCtx := errgroup.WithContext(ctx)
 			r := &resource{path: projectedPath, relayBase: srv.URL, revision: "relay.test.1"}
-			if err := openWatch(watchCtx, srv.Client(), srv.URL, "synthetic", r, group); err != nil {
+			pool := &relayPool{}
+			var slices discovery.EndpointSliceInterface
+			next := r
+			client := srv.Client()
+			if trial.name == "failover" {
+				r.relayIP = "192.0.2.1"
+				next = &resource{path: "/api/v1/pods", relayBase: "https://192.0.2.2:10443", relayIP: "192.0.2.2"}
+				pool.byAddress = map[string]*resource{"192.0.2.2:10443": next}
+				tr := client.Transport.(*http.Transport)
+				tr.TLSClientConfig.ServerName = "127.0.0.1"
+				tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+				}
+				d, err := discovery.NewForConfigAndClient(&rest.Config{Host: srv.URL}, client)
+				if err != nil {
+					t.Fatal(err)
+				}
+				slices = d.EndpointSlices("ovn-kubernetes")
+			}
+			if err := openWatch(watchCtx, client, srv.URL, "synthetic", r, group, pool, slices); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -153,18 +188,33 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 			case <-watchCtx.Done():
 				t.Fatalf("stream did not resume: %v", group.Wait())
 			}
-			for r.reopens.Load() == 0 && ctx.Err() == nil {
+			for ctx.Err() == nil {
+				pool.mu.Lock()
+				complete := len(pool.recoveries) > 0 && !pool.recoveries[0].FirstFrameAt.IsZero()
+				pool.mu.Unlock()
+				if complete {
+					break
+				}
 				time.Sleep(time.Millisecond)
 			}
 			cancel()
 			if err := group.Wait(); err != nil {
 				t.Fatal(err)
 			}
-			if r.relists.Load() != trial.relists {
-				t.Fatalf("observed %d relists", r.relists.Load())
+			if len(pool.recoveries) != 1 {
+				t.Fatalf("unexpected recoveries %+v", pool.recoveries)
 			}
-			if r.reopens.Load() != 1 {
-				t.Errorf("observed %d reopens", r.reopens.Load())
+			recovery := pool.recoveries[0]
+			if recovery.From != r.relayIP || recovery.To != next.relayIP ||
+				recovery.ConnectedAt.Before(recovery.DisconnectedAt) || recovery.FirstFrameAt.Before(recovery.ConnectedAt) ||
+				recovery.RelistBytes != int64(len(snapshot))*trial.relists || next.workers != 1 || r.reconnecting != 0 {
+				t.Fatalf("invalid recovery %+v", recovery)
+			}
+			if next.relists.Load() != trial.relists {
+				t.Fatalf("observed %d relists", next.relists.Load())
+			}
+			if next.reopens.Load() != 1 {
+				t.Errorf("observed %d reopens", next.reopens.Load())
 			}
 		})
 	}

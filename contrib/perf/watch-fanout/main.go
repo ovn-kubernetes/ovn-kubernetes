@@ -20,13 +20,16 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -37,16 +40,39 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/podrelay/peers"
 )
 
+const connectTimeout = 5 * time.Second
 const projectedPath = "/apis/relay.k8s.ovn.org/v1alpha1/projectedpods"
 const protobuf = "application/vnd.kubernetes.protobuf"
 
 type resource struct {
 	path, selector, revision string
 	relayBase, relayIP       string
-	workers                  int
+	background               int
+	workers, reconnecting    int // guarded by relayPool.mu
+	relistBytes              atomic.Int64
 	bytes                    atomic.Int64
 	reopens                  atomic.Int64
 	relists                  atomic.Int64
+}
+
+type recovery struct {
+	Worker         string    `json:"worker"`
+	From           string    `json:"from"`
+	To             string    `json:"to"`
+	DisconnectedAt time.Time `json:"disconnectedAt"`
+	ConnectedAt    time.Time `json:"connectedAt,omitzero"`
+	FirstFrameAt   time.Time `json:"firstFrameAt,omitzero"`
+	RelistBytes    int64     `json:"relistBytes"`
+	FailedAttempts int       `json:"failedAttempts"`
+	Error          string    `json:"error,omitempty"`
+}
+
+// The benchmark starts with three known hosts. Each worker rediscovers ready
+// endpoints after a disconnect, while counters stay tied to the initial IPs.
+type relayPool struct {
+	byAddress  map[string]*resource
+	mu         sync.Mutex
+	recoveries []*recovery
 }
 
 var errExpired = errors.New("watch cursor expired")
@@ -79,6 +105,11 @@ func clientFor(cfg *rest.Config) (*http.Client, error) {
 		return nil, err
 	}
 	tr := &http.Transport{TLSClientConfig: tlsConfig, ForceAttemptHTTP2: true, ResponseHeaderTimeout: 60 * time.Second}
+	if cfg.ServerName == "ovn-pod-relay" {
+		tr.DialContext = (&net.Dialer{Timeout: connectTimeout}).DialContext
+		tr.TLSHandshakeTimeout = connectTimeout
+		tr.ResponseHeaderTimeout = connectTimeout
+	}
 	if cfg.Proxy != nil {
 		tr.Proxy = cfg.Proxy
 	}
@@ -95,9 +126,10 @@ func (c counter) Write(p []byte) (int, error) { c.total.Add(int64(len(p))); retu
 
 var errInvalidFrame = errors.New("invalid watch frame")
 
-// Retain the most recent complete event so a closed watch can resume at its
-// revision. Only the final event needs decoding, even during a Pod burst.
-func lastFrame(input io.Reader) ([]byte, error) {
+// Keep the last complete frame for resumption. After a reconnect, verify
+// the first frame too so a successful HTTP handshake alone cannot count as
+// resumed delivery.
+func lastFrame(input io.Reader, first func([]byte) error) ([]byte, error) {
 	reader := bufio.NewReaderSize(input, 8192)
 	var latest, next []byte
 	for {
@@ -115,6 +147,12 @@ func lastFrame(input io.Reader) ([]byte, error) {
 		next = next[:size]
 		if _, err := io.ReadFull(reader, next); err != nil {
 			return latest, err
+		}
+		if first != nil {
+			if err := first(next); err != nil {
+				return nil, fmt.Errorf("%w: %v", errInvalidFrame, err)
+			}
+			first = nil
 		}
 		latest, next = next, latest
 	}
@@ -139,55 +177,202 @@ func revisionOf(frame []byte) (string, error) {
 	return md.GetResourceVersion(), nil
 }
 
-// A projected LIST is a protobuf PodList even when routed through the custom
-// API group. Its revision belongs to the relay, independently of core Pods.
-func relayRevision(ctx context.Context, client *http.Client, endpoint string) (string, error) {
+// Only the three initial snapshots are decoded in full. Verify each relay has
+// projected the resident workload before launching any of the burst Pods.
+func initialSnapshot(ctx context.Context, client *http.Client, endpoint string) (string, int, error) {
 	resp, err := request(ctx, client, endpoint, protobuf)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	obj, _, err := scheme.Codecs.UniversalDeserializer().Decode(data, nil, nil)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	list, err := meta.ListAccessor(obj)
+	list, ok := obj.(*corev1.PodList)
+	if !ok || !strings.HasPrefix(list.ResourceVersion, "relay.") {
+		return "", 0, fmt.Errorf("%s did not return a relay PodList", endpoint)
+	}
+	count := 0
+	for i := range list.Items {
+		if list.Items[i].Namespace == "relay-resident" {
+			count++
+		}
+	}
+	return list.ResourceVersion, count, nil
+}
+
+// A simultaneous relist must transfer every byte, but simulated workers don't
+// need to cache hundreds of copies of the resident Pods. The relay's Kubernetes
+// protobuf encoder writes Unknown.typeMeta, Unknown.raw, then PodList.metadata
+// at the start of the raw payload. Drain the remaining data before watching.
+func streamedRevision(input io.Reader) (string, error) {
+	r := bufio.NewReader(input)
+	var prefix [4]byte
+	if _, err := io.ReadFull(r, prefix[:]); err != nil || string(prefix[:]) != "k8s\x00" {
+		return "", errors.New("invalid Kubernetes protobuf prefix")
+	}
+	field := func(in *bufio.Reader, tag byte, maxSize uint64) (int64, error) {
+		wire, err := in.ReadByte()
+		if err != nil || wire != tag {
+			return 0, fmt.Errorf("expected protobuf tag %x, got %x", tag, wire)
+		}
+		n, err := binary.ReadUvarint(in)
+		if err != nil || n > maxSize {
+			return 0, fmt.Errorf("invalid length for tag %x", tag)
+		}
+		return int64(n), nil
+	}
+	n, err := field(r, 0x0a, 1<<16)
 	if err != nil {
 		return "", err
 	}
-	if !strings.HasPrefix(list.GetResourceVersion(), "relay.") {
-		return "", fmt.Errorf("%s returned a non-relay revision", endpoint)
+	if _, err = io.CopyN(io.Discard, r, n); err != nil {
+		return "", err
 	}
-	return list.GetResourceVersion(), nil
+	n, err = field(r, 0x12, 1<<31)
+	if err != nil {
+		return "", err
+	}
+	raw := &io.LimitedReader{R: r, N: n}
+	pods := bufio.NewReader(raw)
+	n, err = field(pods, 0x0a, 1<<16)
+	if err != nil {
+		return "", err
+	}
+	buf := make([]byte, n)
+	if _, err = io.ReadFull(pods, buf); err != nil {
+		return "", err
+	}
+	var meta metav1.ListMeta
+	if err = meta.Unmarshal(buf); err != nil || !strings.HasPrefix(meta.ResourceVersion, "relay.") {
+		return "", errors.New("invalid relay LIST revision")
+	}
+	if _, err = io.Copy(io.Discard, pods); err != nil {
+		return "", err
+	}
+	if raw.N != 0 {
+		return "", io.ErrUnexpectedEOF
+	}
+	_, err = io.Copy(io.Discard, r)
+	return meta.ResourceVersion, err
 }
 
-func openWatch(ctx context.Context, client *http.Client, host, node string, r *resource, group *errgroup.Group) error {
+func (r *resource) relist(ctx context.Context, client *http.Client, event *recovery) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	r.relists.Add(1)
+	resp, err := request(ctx, client, r.relayBase+r.path, protobuf)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var size atomic.Int64
+	rv, err := streamedRevision(io.TeeReader(resp.Body, counter{&size}))
+	r.relistBytes.Add(size.Load())
+	event.RelistBytes += size.Load()
+	return rv, err
+}
+
+func watchResponse(ctx context.Context, client *http.Client, host string, r *resource, opts url.Values) (*http.Response, error) {
+	resp, err := request(ctx, client, host+r.path+"?"+opts.Encode(), protobuf)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), protobuf) {
+		resp.Body.Close()
+		return nil, fmt.Errorf("%s: unexpected watch encoding %q", r.path, resp.Header.Get("Content-Type"))
+	}
+	return resp, nil
+}
+
+// Keep a healthy connection on its current replica at renewal. A different
+// replica has independent history, so always LIST it before opening the WATCH.
+func (pool *relayPool) recoverWatch(ctx context.Context, client *http.Client, endpoints discovery.EndpointSliceInterface, old *resource, opts url.Values, event *recovery) (*resource, *http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt != 0 {
+			select {
+			case <-time.After(time.Duration(attempt) * time.Second):
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		candidates := []*resource{old}
+		if endpoints != nil {
+			discoverCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+			addrs, err := peers.Discover(discoverCtx, endpoints)
+			cancel()
+			if err != nil {
+				event.FailedAttempts++
+				lastErr = err
+				continue
+			}
+			candidates = nil
+			if slices.Contains(addrs, strings.TrimPrefix(old.relayBase, "https://")) {
+				candidates = append(candidates, old)
+			}
+			for _, addr := range peers.Ranked(event.Worker, addrs) {
+				if r := pool.byAddress[addr]; r != nil && r != old {
+					candidates = append(candidates, r)
+				}
+			}
+			if len(candidates) == 0 {
+				event.FailedAttempts++
+				lastErr = errors.New("no known relay in discovered endpoints")
+			}
+		}
+		for _, r := range candidates {
+			if r == old && attempt == 0 {
+				resp, err := watchResponse(ctx, client, old.relayBase, old, opts)
+				if err == nil {
+					return old, resp, nil
+				}
+				lastErr = err
+				event.FailedAttempts++
+				if !errors.Is(err, errExpired) {
+					continue
+				}
+			}
+			rv, err := r.relist(ctx, client, event)
+			if err == nil {
+				opts.Set("resourceVersion", rv)
+				var resp *http.Response
+				resp, err = watchResponse(ctx, client, r.relayBase, r, opts)
+				if err == nil {
+					return r, resp, nil
+				}
+			}
+			lastErr = err
+			event.FailedAttempts++
+		}
+	}
+	return nil, nil, lastErr
+}
+
+func openWatch(ctx context.Context, client *http.Client, host, node string, r *resource, group *errgroup.Group, pool *relayPool, endpoints discovery.EndpointSliceInterface) error {
 	opts := url.Values{"watch": {"true"}, "allowWatchBookmarks": {"true"}, "resourceVersion": {r.revision}, "timeoutSeconds": {"7200"}}
 	if r.selector != "" {
 		opts.Set("fieldSelector", r.selector+"="+node)
 	}
-	open := func() (*http.Response, error) {
-		resp, err := request(ctx, client, host+r.path+"?"+opts.Encode(), protobuf)
-		if err != nil {
-			return nil, err
-		}
-		if !strings.HasPrefix(resp.Header.Get("Content-Type"), protobuf) {
-			resp.Body.Close()
-			return nil, fmt.Errorf("%s: unexpected watch encoding %q", r.path, resp.Header.Get("Content-Type"))
-		}
-		return resp, nil
-	}
-	resp, err := open()
+	resp, err := watchResponse(ctx, client, host, r, opts)
 	if err != nil {
 		return err
 	}
+	if pool != nil {
+		pool.mu.Lock()
+		r.workers++
+		pool.mu.Unlock()
+	}
 	group.Go(func() error {
+		var first func([]byte) error
 		for {
-			last, readErr := lastFrame(io.TeeReader(resp.Body, counter{&r.bytes}))
+			last, readErr := lastFrame(io.TeeReader(resp.Body, counter{&r.bytes}), first)
+			disconnected := time.Now().UTC()
 			resp.Body.Close()
 			if ctx.Err() != nil {
 				return nil
@@ -202,17 +387,38 @@ func openWatch(ctx context.Context, client *http.Client, host, node string, r *r
 				}
 				opts.Set("resourceVersion", rv)
 			}
-			resp, err = open()
-			if errors.Is(err, errExpired) && r.relayBase != "" {
-				// A slow reader may have missed the relay's replay window.
-				// Count its extra LIST separately from watch bytes.
-				r.relists.Add(1)
-				var rv string
-				rv, err = relayRevision(ctx, client, host+r.path)
-				if err == nil {
-					opts.Set("resourceVersion", rv)
-					resp, err = open()
+			if pool == nil {
+				resp, err = watchResponse(ctx, client, host, r, opts)
+			} else {
+				old := r
+				pool.mu.Lock()
+				old.workers--
+				old.reconnecting++
+				pool.mu.Unlock()
+				event := &recovery{Worker: node, From: old.relayIP, DisconnectedAt: disconnected}
+				r, resp, err = pool.recoverWatch(ctx, client, endpoints, old, opts, event)
+				pool.mu.Lock()
+				pool.recoveries = append(pool.recoveries, event)
+				if err != nil {
+					event.Error = err.Error()
+					r = old
+				} else {
+					old.reconnecting--
+					r.workers++
+					event.To = r.relayIP
+					event.ConnectedAt = time.Now().UTC()
+					first = func(data []byte) error {
+						rv, e := revisionOf(data)
+						if e != nil || !strings.HasPrefix(rv, "relay.") {
+							return fmt.Errorf("invalid first relay event revision %q: %v", rv, e)
+						}
+						pool.mu.Lock()
+						event.FirstFrameAt = time.Now().UTC()
+						pool.mu.Unlock()
+						return nil
+					}
 				}
+				pool.mu.Unlock()
 			}
 			if err != nil {
 				if ctx.Err() != nil {
@@ -236,9 +442,8 @@ func directConfig() *rest.Config {
 	}
 }
 
-// Each direct relay owns a separate replay history. Pin the initial cursor
-// and every reconnect for a worker to the same server.
-func relayResources(ctx context.Context, client *http.Client, base string, addresses []string) (map[string]*resource, error) {
+// Share only the pre-workload snapshot cursor for each server.
+func relayResources(ctx context.Context, client *http.Client, base string, addresses []string, background int) (map[string]*resource, error) {
 	relays := make(map[string]*resource, len(addresses))
 	for _, addr := range addresses {
 		r := &resource{path: projectedPath, relayBase: base}
@@ -249,17 +454,21 @@ func relayResources(ctx context.Context, client *http.Client, base string, addre
 			}
 			r.relayBase, r.relayIP, r.path = "https://"+addr, ip, "/api/v1/pods"
 		}
-		rv, err := relayRevision(ctx, client, r.relayBase+r.path)
+		rv, count, err := initialSnapshot(ctx, client, r.relayBase+r.path)
 		if err != nil {
 			return nil, fmt.Errorf("initial relay LIST at %s: %w", r.relayBase, err)
 		}
+		if count != background {
+			return nil, fmt.Errorf("%s has %d relay-resident Pods, expected %d", r.relayBase, count, background)
+		}
+		r.background = count
 		r.revision = rv
 		relays[addr] = r
 	}
 	return relays, nil
 }
 
-func sample(ctx context.Context, client *http.Client, host string, resources []*resource, target, real int, mode, phase string, enc *json.Encoder) error {
+func sample(ctx context.Context, client *http.Client, host string, resources []*resource, target, real int, mode, phase string, enc *json.Encoder, pool *relayPool) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	resp, err := request(ctx, client, host+"/metrics", "text/plain")
@@ -307,6 +516,11 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 	read := map[string]int64{}
 	reopens := map[string]int64{}
 	relists := map[string]int64{}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	relayBackground := map[string]int{}
+	relayReconnecting := map[string]int{}
+	relistBytes := map[string]int64{}
 	relayWorkers := map[string]int{}
 	relayBytes := map[string]int64{}
 	for _, r := range resources {
@@ -317,6 +531,9 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 		}
 		n := r.bytes.Load()
 		if r.relayIP != "" {
+			relayBackground[r.relayIP] = r.background
+			relayReconnecting[r.relayIP] = r.reconnecting
+			relistBytes[r.relayIP] = r.relistBytes.Load()
 			relayWorkers[r.relayIP] = r.workers
 			relayBytes[r.relayIP] = n
 		}
@@ -324,14 +541,21 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 		reopens[key] += r.reopens.Load()
 		relists[key] += r.relists.Load()
 	}
+	var records []*recovery
+	if phase == "end" || phase == "failed" {
+		records = pool.recoveries
+	}
 	return enc.Encode(map[string]any{
 		"time": time.Now().UTC(), "phase": phase, "target": target, "real": real, "optimized": true, "mode": mode,
 		"server": values, "syntheticResponseBytes": read, "watchReopens": reopens, "watchRelists": relists,
 		"syntheticRelayWorkers": relayWorkers, "syntheticRelayBytes": relayBytes,
+		"syntheticRelayBackground": relayBackground, "syntheticRelayReconnecting": relayReconnecting,
+		"syntheticRelayRelistBytes": relistBytes, "syntheticRelayRecoveries": records,
 	})
 }
 
-func run() error {
+func run() (runErr error) {
+	background := flag.Int("background-pods", 0, "required relay-resident Pod count per relay")
 	target := flag.Int("target", 0, "total real and simulated OVN workers")
 	real := flag.Int("real", 0, "number of real OVN workers")
 	mode := flag.String("relay-mode", "", "direct or aggregate")
@@ -397,11 +621,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	relays, err := relayResources(ctx, relayClient, base, addresses)
+	relays, err := relayResources(ctx, relayClient, base, addresses, *background)
 	relayClient.CloseIdleConnections()
 	if err != nil {
 		return err
 	}
+	pool := &relayPool{byAddress: relays, recoveries: []*recovery{}}
 	var setup errgroup.Group
 	setup.SetLimit(8)
 	for i := 0; i < *target-*real; i++ {
@@ -410,24 +635,29 @@ func run() error {
 		if *mode == "direct" {
 			projected = relays[peers.Ranked(node, addresses)[0]]
 		}
-		projected.workers++
 		setup.Go(func() error {
 			client, err := clientFor(workerConfig)
 			if err != nil {
 				return err
 			}
 			for _, r := range core {
-				if err = openWatch(ctx, client, base, node, r, group); err != nil {
+				if err = openWatch(ctx, client, base, node, r, group, nil, nil); err != nil {
 					return fmt.Errorf("worker %d %s: %w", i, r.path, err)
 				}
 			}
+			var endpoints discovery.EndpointSliceInterface
 			if *mode == "direct" {
+				d, err := discovery.NewForConfigAndClient(workerConfig, client)
+				if err != nil {
+					return err
+				}
+				endpoints = d.EndpointSlices("ovn-kubernetes")
 				client, err = clientFor(relayConfig)
 				if err != nil {
 					return err
 				}
 			}
-			return openWatch(ctx, client, projected.relayBase, node, projected, group)
+			return openWatch(ctx, client, projected.relayBase, node, projected, group, pool, endpoints)
 		})
 	}
 	if err = setup.Wait(); err != nil {
@@ -443,13 +673,24 @@ func run() error {
 	}
 	defer file.Close()
 	enc := json.NewEncoder(file)
+	pool.mu.Lock()
 	resources := core
 	for _, r := range relays {
 		log.Printf("%d simulated workers watching %s%s", r.workers, r.relayBase, r.path)
 		resources = append(resources, r)
 	}
+	pool.mu.Unlock()
+	defer func() {
+		if runErr != nil {
+			cancel()
+			_ = group.Wait()
+			if err := sample(context.Background(), metricsClient, base, resources, *target, *real, *mode, "failed", enc, pool); err != nil {
+				log.Printf("failed to write final sample: %v", err)
+			}
+		}
+	}()
 	snapshot := func(phase string) error {
-		return sample(ctx, metricsClient, base, resources, *target, *real, *mode, phase, enc)
+		return sample(ctx, metricsClient, base, resources, *target, *real, *mode, phase, enc, pool)
 	}
 	if err = snapshot("start"); err != nil {
 		return err

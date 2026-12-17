@@ -64,12 +64,30 @@ after a fresh LIST. A recovered endpoint can regain its previous workers at
 their next watch renewal. Each replica has its own revision history. Initial
 sync does not guarantee that one replica has caught up to another.
 
-The burst job places two extra managers on KinD workers to keep the same
-single kube-apiserver and 23 nodes. It checks the leader lease and each
-manager's CPU while 23 real and 577 simulated clients watch the launch of
-3,000 Pods. Simulated clients use a test-only signer and stay pinned to their
-chosen endpoint for the measurement. This job measures load distribution
-without injecting replica failures.
+## Memory and failover benchmark
+
+The two KinD jobs each place three managers on separate nodes in a 23-node
+cluster. One job disables the relay for a memory baseline. Both record RSS
+and anonymous RSS for each manager before and after creating 20,000 Pods
+with scheduling gates. These Pods fill actual informer caches. They carry
+600 bytes of projected annotation data and 1,024 bytes of other metadata.
+They stay Pending, so they do not model container status, running workloads
+or per-Pod network configuration.
+
+In the relay job, each relay must return all 20,000 Pods before the test
+adds the 577 simulated workers to the 23 real ones. Measure another minute
+with those connections open. Launch 3,000 real Pods in one wave and stop
+one nonleader manager container with SIGKILL during creation. Kubelet
+restarts that container. Check that leadership and the real worker
+processes stay stable and that workers resume projected watches.
+
+Simulated clients share one initial snapshot per replica. A change of
+endpoint requires each affected client to fetch an entire new snapshot.
+The clients process its revision and drain the remaining bytes without
+constructing a local informer cache. They use a test-only signing key
+and record the first complete projected event after each reconnection.
+They stay on a replacement relay while it is healthy. Real workers also
+check their preferred endpoint at normal watch renewal.
 
 ## Data path and limits
 
