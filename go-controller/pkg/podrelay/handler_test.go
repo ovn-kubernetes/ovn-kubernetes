@@ -28,6 +28,7 @@ func TestPodAPIReconnect(t *testing.T) {
 }
 
 func testPodAPIReconnect(t *testing.T, mode string) {
+	t.Helper()
 	store := newPodStore()
 	handlers := store.handlers()
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
