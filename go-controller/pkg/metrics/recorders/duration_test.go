@@ -6,6 +6,7 @@ package recorders
 import (
 	"fmt"
 	"math"
+	"testing"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -66,7 +67,6 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 		instance       *ConfigDurationRecorder
 		wf             *factory.WatchFactory
 		nbClient       client.Client
-		cleanup        *libovsdbtest.Context
 		stop           chan struct{}
 		testNamespaceA = "testnamespacea"
 		testPodNameA   = "testpoda"
@@ -91,18 +91,16 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 		var err error
 		wf, err = factory.NewOVNKubeControllerWatchFactory(fakeClient.GetOVNKubeControllerClientset(), "test-node")
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		ginkgo.DeferCleanup(wf.Shutdown)
 		err = wf.Start()
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		stop = make(chan struct{})
+		ginkgo.DeferCleanup(func() { close(stop) })
+		var cleanup *libovsdbtest.Context
 		_, nbClient, cleanup = setupOvn(libovsdbtest.TestSetup{
 			NBData: []libovsdbtest.TestData{&nbdb.NBGlobal{UUID: "cd-op-uuid"}}})
-	})
-
-	ginkgo.AfterEach(func() {
-		cleanup.Cleanup()
-		close(stop)
-		wf.Stop()
+		ginkgo.DeferCleanup(cleanup.Cleanup)
 	})
 
 	ginkgo.Context("Runtime", func() {
@@ -144,7 +142,7 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 			endTimestamp := instance.End("pod", testNamespaceA, testPodNameA)
 			endOVNTimestamp := startOVNTimestamp.Add(10 * time.Second)
 			setHvCfg(nbClient, 1, endOVNTimestamp)
-			delta := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + startTimestamp.Sub(endTimestamp).Seconds()
+			delta := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + endTimestamp.Sub(startTimestamp).Seconds()
 			var histoValue float64
 			gomega.Eventually(func() bool {
 				select {
@@ -175,7 +173,7 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 			endTimestamp := instance.End("pod", testNamespaceA, testPodNameA)
 			endOVNTimestamp := startOVNTimestamp.Add(10 * time.Second)
 			setHvCfg(nbClient, 1, endOVNTimestamp)
-			deltaFirstObj := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + startTimestamp.Sub(endTimestamp).Seconds()
+			deltaFirstObj := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + endTimestamp.Sub(startTimestamp).Seconds()
 			// recording 2 with different obj
 			startTimestamp, ok = instance.Start("networkpolicy", testNamespaceB, testPodNameB)
 			gomega.Expect(ok).To(gomega.BeTrue())
@@ -187,9 +185,11 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			txOkCallback()
 			endTimestamp = instance.End("networkpolicy", testNamespaceB, testPodNameB)
-			endOVNTimestamp = startOVNTimestamp.Add(10 * time.Second)
+			// The recorder ignores an hv_cfg update that carries the timestamp of the
+			// previous one, and both recordings can start within the same millisecond.
+			endOVNTimestamp = startOVNTimestamp.Add(11 * time.Second)
 			setHvCfg(nbClient, 2, endOVNTimestamp)
-			deltaSecondObj := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + startTimestamp.Sub(endTimestamp).Seconds()
+			deltaSecondObj := endOVNTimestamp.Sub(startOVNTimestamp).Seconds() + endTimestamp.Sub(startTimestamp).Seconds()
 			var histoValue float64
 			gomega.Eventually(func() bool {
 				if len(histoMock.GetCh()) != 2 {
@@ -261,3 +261,77 @@ var _ = ginkgo.Describe("Config Duration Operations", func() {
 		})
 	})
 })
+
+func TestRemoveOVNMeasurements(t *testing.T) {
+	const (
+		key   = "pod/ns/name"
+		hvCfg = 10
+	)
+	tests := []struct {
+		name string
+		// nbCfg of each OVN measurement before the removal
+		nbCfgs []int
+		// nbCfg of the OVN measurements expected after the removal
+		expectedNbCfgs []int
+		expectKey      bool
+	}{
+		{name: "single entry removed", nbCfgs: []int{10}},
+		{name: "all of two removed", nbCfgs: []int{9, 10}},
+		{name: "all of three removed", nbCfgs: []int{8, 9, 10}},
+		{name: "first of three removed", nbCfgs: []int{10, 11, 12}, expectedNbCfgs: []int{11, 12}, expectKey: true},
+		{name: "middle of three removed", nbCfgs: []int{11, 10, 12}, expectedNbCfgs: []int{11, 12}, expectKey: true},
+		{name: "first and last of three removed", nbCfgs: []int{9, 11, 10}, expectedNbCfgs: []int{11}, expectKey: true},
+		{name: "none removed", nbCfgs: []int{11, 12}, expectedNbCfgs: []int{11, 12}, expectKey: true},
+		{name: "no OVN measurements", expectKey: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			m := measurement{kind: "pod"}
+			for _, nbCfg := range tt.nbCfgs {
+				m.ovnMeasurements = append(m.ovnMeasurements, ovnMeasurement{nbCfg: nbCfg})
+			}
+			measurements := map[string]measurement{key: m}
+
+			removeOVNMeasurements(measurements, hvCfg)
+
+			got, ok := measurements[key]
+			g.Expect(ok).To(gomega.Equal(tt.expectKey), "unexpected presence of the measurement in the map")
+			var gotNbCfgs []int
+			for _, ovnM := range got.ovnMeasurements {
+				gotNbCfgs = append(gotNbCfgs, ovnM.nbCfg)
+			}
+			g.Expect(gotNbCfgs).To(gomega.ConsistOf(tt.expectedNbCfgs), "unexpected OVN measurements kept")
+		})
+	}
+}
+
+func TestRemoveOVNMeasurementsMultipleObjects(t *testing.T) {
+	g := gomega.NewWithT(t)
+	const hvCfg = 10
+	start := time.Now()
+	end := start.Add(time.Second)
+	kept := ovnMeasurement{startTimestamp: start, endTimestamp: end, complete: true, nbCfg: 11}
+	newMeasurement := func(ovnMeasurements ...ovnMeasurement) measurement {
+		return measurement{
+			kind:            "pod",
+			startTimestamp:  start,
+			endTimestamp:    end,
+			end:             true,
+			expiresAt:       end,
+			ovnMeasurements: ovnMeasurements,
+		}
+	}
+	measurements := map[string]measurement{
+		"pod/ns/all-stale":    newMeasurement(ovnMeasurement{nbCfg: 9}, ovnMeasurement{nbCfg: 10}),
+		"pod/ns/partly-stale": newMeasurement(ovnMeasurement{nbCfg: 9}, kept, ovnMeasurement{nbCfg: 10}),
+		"pod/ns/none-stale":   newMeasurement(kept),
+	}
+
+	removeOVNMeasurements(measurements, hvCfg)
+
+	g.Expect(measurements).To(gomega.Equal(map[string]measurement{
+		"pod/ns/partly-stale": newMeasurement(kept),
+		"pod/ns/none-stale":   newMeasurement(kept),
+	}), "unexpected measurements after the removal")
+}
