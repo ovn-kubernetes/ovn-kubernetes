@@ -292,7 +292,6 @@ var _ = ginkgo.Describe("Cluster Controller Manager", func() {
 							Name: "node1",
 							Annotations: map[string]string{
 								"k8s.ovn.org/node-subnets": "{\"default\":[\"10.244.0.0/24\"],\"blue\":[\"192.168.0.0/24\"],\"red\":[\"192.169.0.0/24\"]}",
-								"k8s.ovn.org/network-ids":  "{\"default\":\"0\",\"blue\":\"1\",\"red\":\"2\"}",
 							},
 						},
 					},
@@ -301,7 +300,6 @@ var _ = ginkgo.Describe("Cluster Controller Manager", func() {
 							Name: "node2",
 							Annotations: map[string]string{
 								"k8s.ovn.org/node-subnets": "{\"default\":[\"10.244.1.0/24\"],\"blue\":[\"192.168.1.0/24\"],\"red\":[\"192.169.1.0/24\"]}",
-								"k8s.ovn.org/network-ids":  "{\"default\":\"0\",\"blue\":\"1\",\"red\":\"2\"}",
 							},
 						},
 					},
@@ -310,7 +308,6 @@ var _ = ginkgo.Describe("Cluster Controller Manager", func() {
 							Name: "node3",
 							Annotations: map[string]string{
 								"k8s.ovn.org/node-subnets": "{\"default\":[\"10.244.2.0/24\"],\"blue\":[\"192.168.2.0/24\"],\"red\":[\"192.169.2.0/24\"]}",
-								"k8s.ovn.org/network-ids":  "{\"default\":\"0\",\"blue\":\"1\",\"red\":\"2\"}",
 							},
 						},
 					},
@@ -342,29 +339,15 @@ var _ = ginkgo.Describe("Cluster Controller Manager", func() {
 						if err != nil {
 							return err
 						}
-						_, err = util.ParseNetworkIDAnnotation(updatedNode, ovntypes.DefaultNetworkName)
-						if err != nil {
-							return err
-						}
 
 						_, err = util.ParseNodeHostSubnetAnnotation(updatedNode, "blue")
 						if err == nil && expectBlueCleanup {
 							return fmt.Errorf("unexpected subnet annotation presence for network blue on node %s: expected %v got %v", updatedNode.Name, !expectBlueCleanup, err == nil)
 						}
 
-						_, err = util.ParseNetworkIDAnnotation(updatedNode, "blue")
-						if err == nil && expectBlueCleanup {
-							return fmt.Errorf("unexpected network ID annotation presence for network blue on node %s: expected %v got %v", updatedNode.Name, !expectBlueCleanup, err == nil)
-						}
-
 						_, err = util.ParseNodeHostSubnetAnnotation(updatedNode, "red")
 						if err == nil && expectRedCleanup {
 							return fmt.Errorf("unexpected subnet annotation presence for network red on node %s: expected %v got %v", updatedNode.Name, !expectRedCleanup, err == nil)
-						}
-
-						_, err = util.ParseNetworkIDAnnotation(updatedNode, "red")
-						if err == nil && expectRedCleanup {
-							return fmt.Errorf("unexpected network ID annotation presence for network red on node %s: expected %v got %v", updatedNode.Name, !expectRedCleanup, err == nil)
 						}
 					}
 					return nil
@@ -432,7 +415,6 @@ var _ = ginkgo.Describe("Cluster Controller Manager", func() {
 							Name: "node1",
 							Annotations: map[string]string{
 								"k8s.ovn.org/node-subnets":                                  "{\"default\":[\"10.244.0.0/24\"]}",
-								"k8s.ovn.org/network-ids":                                   "{\"default\":\"0\"}",
 								"k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids": "{\"l2-primary\":\"5\"}",
 							},
 						},
@@ -442,7 +424,6 @@ var _ = ginkgo.Describe("Cluster Controller Manager", func() {
 							Name: "node2",
 							Annotations: map[string]string{
 								"k8s.ovn.org/node-subnets":                                  "{\"default\":[\"10.244.1.0/24\"]}",
-								"k8s.ovn.org/network-ids":                                   "{\"default\":\"0\"}",
 								"k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids": "{\"l2-primary\":\"6\"}",
 							},
 						},

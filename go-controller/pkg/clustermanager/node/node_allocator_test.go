@@ -704,10 +704,6 @@ func TestController_CleanupNodeRemovesUDNAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	node.Annotations, err = util.UpdateNetworkIDAnnotation(node.Annotations, networkName, 7)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	fakeClient := fake.NewClientset(node)
 	kube := &kube.Kube{KClient: fakeClient}
@@ -739,9 +735,6 @@ func TestController_CleanupNodeRemovesUDNAnnotations(t *testing.T) {
 	}
 	if util.HasNodeHostSubnetAnnotation(updatedNode, networkName) {
 		t.Fatalf("expected host subnet annotation to be removed for network %s", networkName)
-	}
-	if _, err := util.ParseNetworkIDAnnotation(updatedNode, networkName); !util.IsAnnotationNotSetError(err) {
-		t.Fatalf("expected network ID annotation to be removed for network %s, got: %v", networkName, err)
 	}
 	v4used, v6used := na.clusterSubnetAllocator.Usage()
 	if v4used != 0 || v6used != 0 {
@@ -782,7 +775,7 @@ func TestCleanupNode_RemovesLegacyTunnelID(t *testing.T) {
 	}
 
 	fakeClient := fake.NewClientset(node)
-	na := NewNodeAllocator(1, netInfo, newFakeNodeLister([]*corev1.Node{node}), &kube.Kube{KClient: fakeClient}, fakeClient)
+	na := NewNodeAllocator(netInfo, newFakeNodeLister([]*corev1.Node{node}), &kube.Kube{KClient: fakeClient}, fakeClient)
 
 	if err := na.CleanupNode(ctx, node.Name, node); err != nil {
 		t.Fatalf("CleanupNode failed: %v", err)
@@ -818,7 +811,7 @@ func TestSyncNodeNetworkAnnotations_NoLegacyTunnelID(t *testing.T) {
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
 	fakeClient := fake.NewClientset(node)
-	na := NewNodeAllocator(1, netInfo, newFakeNodeLister([]*corev1.Node{node}), &kube.Kube{KClient: fakeClient}, fakeClient)
+	na := NewNodeAllocator(netInfo, newFakeNodeLister([]*corev1.Node{node}), &kube.Kube{KClient: fakeClient}, fakeClient)
 	if err := na.syncNodeNetworkAnnotations(ctx, node); err != nil {
 		t.Fatal(err)
 	}
@@ -908,7 +901,6 @@ func TestSyncNodeNetworkAnnotations_ReleaseOnPatchFailure(t *testing.T) {
 				kube:                   kubeIface,
 				nodeClient:             fakeClient,
 				netInfo:                netInfo,
-				networkID:              types.DefaultNetworkID,
 				clusterSubnetAllocator: NewSubnetAllocator(),
 			}
 			if err := na.Init(ctx); err != nil {

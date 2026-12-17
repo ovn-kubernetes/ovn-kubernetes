@@ -1392,9 +1392,6 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			&corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "worker1",
-					Annotations: map[string]string{
-						"k8s.ovn.org/network-ids": `{"bluenet": "3"}`,
-					},
 				},
 			},
 			&corev1.Service{
@@ -1699,9 +1696,6 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			&corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "worker1",
-					Annotations: map[string]string{
-						"k8s.ovn.org/network-ids": `{"other": "3"}`,
-					},
 				},
 			},
 		)
@@ -1746,9 +1740,6 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 			&corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "worker1",
-					Annotations: map[string]string{
-						"k8s.ovn.org/network-ids": `{"other": "3"}`,
-					},
 				},
 			},
 			namespace,
@@ -1849,8 +1840,7 @@ var _ = Describe("BaseUserDefinedNetworkController", func() {
 					ObjectMeta: metav1.ObjectMeta{
 						Name: localNode,
 						Annotations: map[string]string{
-							"k8s.ovn.org/network-ids": `{"bluenet": "3"}`,
-							util.OvnNodeChassisID:     chassisIDForNode(localNode),
+							util.OvnNodeChassisID: chassisIDForNode(localNode),
 						},
 					},
 				},

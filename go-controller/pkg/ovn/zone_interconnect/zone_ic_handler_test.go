@@ -40,9 +40,6 @@ const (
 
 	// ovnNodeSubnetsAnnotation is the node annotation name to store the node subnets.
 	ovnNodeSubnetsAnnotation = "k8s.ovn.org/node-subnets"
-
-	// ovnNodeNetworkIDsAnnotation is the node annotation name to store the network ids.
-	ovnNodeNetworkIDsAnnotation = "k8s.ovn.org/network-ids"
 )
 
 func newClusterJoinSwitch() *nbdb.LogicalSwitch {
@@ -301,7 +298,6 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 						ovnNodeIDAnnotaton:                 "2",
 						ovnNodeSubnetsAnnotation:           "{\"default\":[\"10.244.2.0/24\"]}",
 						ovnTransitSwitchPortAddrAnnotation: "{\"ipv4\":\"100.88.0.2/16\"}",
-						ovnNodeNetworkIDsAnnotation:        "{\"default\":\"0\"}",
 					},
 				},
 				Status: corev1.NodeStatus{
@@ -317,7 +313,6 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 						ovnNodeIDAnnotaton:                 "3",
 						ovnNodeSubnetsAnnotation:           "{\"default\":[\"10.244.3.0/24\"]}",
 						ovnTransitSwitchPortAddrAnnotation: "{\"ipv4\":\"100.88.0.3/16\"}",
-						ovnNodeNetworkIDsAnnotation:        "{\"default\":\"0\"}",
 					},
 				},
 				Status: corev1.NodeStatus{
@@ -333,7 +328,6 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 						ovnNodeIDAnnotaton:                 "4",
 						ovnNodeSubnetsAnnotation:           "{\"default\":[\"10.244.4.0/24\"]}",
 						ovnTransitSwitchPortAddrAnnotation: "{\"ipv4\":\"100.88.0.4/16\"}",
-						ovnNodeNetworkIDsAnnotation:        "{\"default\":\"0\"}",
 					},
 				},
 				Status: corev1.NodeStatus{
@@ -1152,7 +1146,6 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 						ovnNodeIDAnnotaton:                 "2",
 						ovnNodeSubnetsAnnotation:           "{\"blue\":[\"10.244.2.0/24\"]}",
 						ovnTransitSwitchPortAddrAnnotation: "{\"ipv4\":\"100.88.0.2/16\"}",
-						ovnNodeNetworkIDsAnnotation:        "{\"blue\":\"1\"}",
 					},
 				},
 				Status: corev1.NodeStatus{
@@ -1168,7 +1161,6 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 						ovnNodeIDAnnotaton:                 "3",
 						ovnNodeSubnetsAnnotation:           "{\"blue\":[\"10.244.3.0/24\"]}",
 						ovnTransitSwitchPortAddrAnnotation: "{\"ipv4\":\"100.88.0.3/16\"}",
-						ovnNodeNetworkIDsAnnotation:        "{\"blue\":\"1\"}",
 					},
 				},
 				Status: corev1.NodeStatus{
@@ -1184,7 +1176,6 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 						ovnNodeIDAnnotaton:                 "4",
 						ovnNodeSubnetsAnnotation:           "{\"blue\":[\"10.244.4.0/24\"]}",
 						ovnTransitSwitchPortAddrAnnotation: "{\"ipv4\":\"100.88.0.4/16\"}",
-						ovnNodeNetworkIDsAnnotation:        "{\"blue\":\"1\"}",
 					},
 				},
 				Status: corev1.NodeStatus{
@@ -1300,7 +1291,6 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 						ovnNodeIDAnnotaton:                 "2",
 						ovnNodeSubnetsAnnotation:           "{\"red\":[\"10.244.2.0/24\"], \"blue\":[\"11.244.2.0/24\"]}",
 						ovnTransitSwitchPortAddrAnnotation: "{\"ipv4\":\"100.88.0.2/16\"}",
-						ovnNodeNetworkIDsAnnotation:        "{\"red\":\"2\", \"blue\":\"1\"}",
 					},
 				},
 				Status: corev1.NodeStatus{
@@ -1316,7 +1306,6 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 						ovnNodeIDAnnotaton:                 "3",
 						ovnNodeSubnetsAnnotation:           "{\"red\":[\"10.244.3.0/24\"], \"blue\":[\"11.244.3.0/24\"]}",
 						ovnTransitSwitchPortAddrAnnotation: "{\"ipv4\":\"100.88.0.3/16\"}",
-						ovnNodeNetworkIDsAnnotation:        "{\"red\":\"2\", \"blue\":\"1\"}",
 					},
 				},
 				Status: corev1.NodeStatus{
@@ -1332,7 +1321,6 @@ var _ = ginkgo.Describe("Zone Interconnect Operations", func() {
 						ovnNodeIDAnnotaton:                 "4",
 						ovnNodeSubnetsAnnotation:           "{\"red\":[\"10.244.4.0/24\"], \"blue\":[\"11.244.4.0/24\"]}",
 						ovnTransitSwitchPortAddrAnnotation: "{\"ipv4\":\"100.88.0.4/16\"}",
-						ovnNodeNetworkIDsAnnotation:        "{\"red\":\"2\", \"blue\":\"1\"}",
 					},
 				},
 				Status: corev1.NodeStatus{

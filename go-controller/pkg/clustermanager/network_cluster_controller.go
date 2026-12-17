@@ -375,18 +375,8 @@ func (ncc *networkClusterController) hasPodAllocation() bool {
 }
 
 func (ncc *networkClusterController) hasNodeAllocation() bool {
-	// we only do node allocation on L3, L2, or the default network
-	switch ncc.TopologyType() {
-	case types.Layer3Topology:
-		// we need to allocate network IDs and subnets
-		return true
-	case types.Layer2Topology:
-		// we need to allocate network IDs
-		return true
-	default:
-		// we need to allocate network IDs and subnets
-		return !ncc.IsUserDefinedNetwork()
-	}
+	// Layer 2 still needs cleanup of legacy gateway tunnel IDs.
+	return !ncc.IsUserDefinedNetwork() || ncc.TopologyType() == types.Layer3Topology || ncc.TopologyType() == types.Layer2Topology
 }
 
 func (ncc *networkClusterController) allowPersistentIPs() bool {
@@ -401,10 +391,8 @@ func (ncc *networkClusterController) init(ctx context.Context) error {
 		return fmt.Errorf("failed to reset network status: %w", err)
 	}
 
-	networkID := ncc.GetNetworkID()
-
 	if ncc.hasNodeAllocation() {
-		ncc.nodeAllocator = node.NewNodeAllocator(networkID, ncc.GetNetInfo(), ncc.watchFactory.NodeCoreInformer().Lister(), ncc.kube, ncc.nodeClient)
+		ncc.nodeAllocator = node.NewNodeAllocator(ncc.GetNetInfo(), ncc.watchFactory.NodeCoreInformer().Lister(), ncc.kube, ncc.nodeClient)
 		err := ncc.nodeAllocator.Init(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to initialize host subnet ip allocator: %w", err)
