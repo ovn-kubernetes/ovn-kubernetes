@@ -6,9 +6,9 @@ on:
   check_suite:
     types: [completed]
   # GitHub does not trigger check_suite workflows for suites created by
-  # GitHub Actions, so also retry a waiting merge when the PR CI completes.
+  # GitHub Actions, so retry when either workflow finishes its summary.
   workflow_run:
-    workflows: [ovn-ci]
+    workflows: [ovn-ci, DPU Offload]
     types: [completed]
 
 jobs:
