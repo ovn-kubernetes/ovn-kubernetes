@@ -78,6 +78,32 @@ handle VLAN tagging in the OVS external bridge. It is also supported to have add
 gateway bridge that use different VLAN tags than VLANID. These interfaces will operate in their own VLAN, and share the
 physical interface as a trunk.
 
+### Disable UDN ARP/NDP Flood Config
+
+`disable-udn-arp-ndp-flood` is a boolean gateway option that defaults to
+`false`. Set it with the `--disable-udn-arp-ndp-flood` command-line flag or
+with the `disable-udn-arp-ndp-flood` key in the `[gateway]` section of the
+configuration file. A command-line `--disable-udn-arp-ndp-flood=false` does
+not override `true` in the configuration file.
+
+When `true`, ovnkube-node steers unicast ARP/NDP addressed to the gateway
+bridge MAC to a single gateway router per bridge instead of replicating it to
+every primary UDN gateway router, and starts a MAC binding controller that
+mirrors the resulting neighbor entries to the other gateway routers. It
+requires `enable-multi-network` and `enable-network-segmentation`, and is read
+at startup, so changes take effect after ovnkube-node restarts.
+
+```ini
+[gateway]
+disable-udn-arp-ndp-flood=true
+```
+
+See the
+[ARP/NDP flooding feature page](../features/user-defined-networks/arp-ndp-flood.md)
+for deployment restrictions, Helm and KinD settings and verification, and
+[External Bridge (breth0) OpenFlow Design](../design/bridge-flows.md#opt-in-arpndp-steering)
+for the flows each value renders.
+
 ## Logging Config
 
 ## Monitoring Config

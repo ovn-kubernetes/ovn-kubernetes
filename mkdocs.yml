@@ -163,6 +163,7 @@ nav:
       - features/user-defined-networks/index.md
       - UserDefinedNetwork: features/user-defined-networks/user-defined-networks.md
       - Uplinks for UserDefinedNetworks: features/user-defined-networks/uplinks.md
+      - Disabling ARP/NDP Flooding to UDN Gateway Routers: features/user-defined-networks/arp-ndp-flood.md
       - Connecting UserDefinedNetworks: features/user-defined-networks/cluster-network-connect.md
       - Dynamic UDN Node Allocation: features/user-defined-networks/dynamic-udn.md
       - DHCP IPAM for Localnet Networks: features/user-defined-networks/dhcp-ipam-localnet.md

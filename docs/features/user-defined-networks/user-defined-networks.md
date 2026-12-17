@@ -240,6 +240,18 @@ default gateway bridge, see the [Uplinks feature page](uplinks.md). Uplinks
 allow a CUDN to use a pre-provisioned OVS bridge on selected nodes, including
 regular node and DPU deployments.
 
+Primary UDNs that share a gateway bridge also limit scale for some ARP/NDP
+traffic. By default, ARP replies and Neighbor/Router Advertisements addressed
+to the gateway bridge are copied to the gateway router of every primary UDN
+on that bridge, and each copy uses part of OVS's fixed resubmit budget. The
+budget can run out at roughly 35–50 primary UDNs on the same bridge; OVS then
+drops these frames, and UDN workloads can lose external connectivity; below that, the
+cost still grows with the number of UDNs. The opt-in
+`disable-udn-arp-ndp-flood` option delivers this traffic to a single gateway
+router per bridge and copies the learned neighbor entries to the others. It
+has deployment requirements; see the
+[ARP/NDP flooding feature page](arp-ndp-flood.md) before enabling it.
+
 ## Workflow Description
 
 A tenant consists of one or more namespaces in a cluster. Network segmentation
