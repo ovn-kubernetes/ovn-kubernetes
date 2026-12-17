@@ -2609,7 +2609,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 				},
 			},
 		),
-		ginkgo.Entry("Layer3 no-overlay SNAT disabled managed routing", feature.NoOverlay,
+		ginkgo.Entry("Layer3 no-overlay SNAT disabled managed routing", feature.NoOverlay, feature.NoOverlayManagedRouting,
 			&udnv1.ClusterUserDefinedNetwork{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   "bgp-l3-noovl-mgd-net-a",

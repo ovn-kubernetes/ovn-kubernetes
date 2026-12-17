@@ -311,7 +311,7 @@ var _ = ginkgo.Describe("No-Overlay: Default network is enabled with no-overlay"
 // the first such CUDN and deleted with the last. The base FRRConfiguration that
 // peers the nodes is shared with the cluster default network, so it outlives the
 // CUDNs whenever the default network is itself managed.
-var _ = ginkgo.Describe("No-Overlay: CUDN with managed routing", feature.NoOverlay, feature.NetworkSegmentation, feature.RouteAdvertisements, func() {
+var _ = ginkgo.Describe("No-Overlay: CUDN with managed routing", feature.NoOverlay, feature.NoOverlayManagedRouting, feature.NetworkSegmentation, feature.RouteAdvertisements, func() {
 	f := wrappedTestFramework("no-overlay-managed-cudn")
 
 	var (
