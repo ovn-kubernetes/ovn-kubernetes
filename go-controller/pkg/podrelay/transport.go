@@ -48,7 +48,7 @@ func Start(ctx context.Context, address, mode string, clientCA []byte, informer 
 	if address == "discover" {
 		ip := net.ParseIP(os.Getenv("K8S_NODE_IP"))
 		if !ip.IsGlobalUnicast() {
-			return errors.New("Pod relay requires a host IP in K8S_NODE_IP")
+			return errors.New("pod relay requires a host IP in K8S_NODE_IP")
 		}
 		address = net.JoinHostPort(ip.String(), peers.Port)
 	}
