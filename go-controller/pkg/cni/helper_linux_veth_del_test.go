@@ -217,7 +217,7 @@ func TestSecondaryVethDelContinuesAfterAttachmentLookupFailure(t *testing.T) {
 	pr.CNIConf.PrevResult = &current.Result{CNIVersion: "1.0.0", IPs: []*current.IPConfig{{
 		Address: net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(24, 32)},
 	}}}
-	links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(1), nil).Twice()
+	links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(1), nil).Maybe()
 	ops := &defaultPodRequestInterfaceOps{}
 	err := ops.UnconfigureInterface(pr, &vfDelSandboxListErrorClient{Client: c}, &PodInterfaceInfo{}, nil, nil)
 	require.ErrorContains(t, err, "failed to find secondary attachment", "DEL must report the attachment lookup failure")
@@ -228,11 +228,11 @@ func TestSecondaryVethDelContinuesAfterAttachmentLookupFailure(t *testing.T) {
 	}
 	require.Empty(t, readQoSRows(t, c, "read QoS rows after the attachment lookup failure"), "orphaned QoS cleanup must run despite the lookup failure")
 	links.AssertNotCalled(t, "LinkByName", mock.Anything)
-	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
 
 	links.On("LinkByName", "secondary-veth").Return(nil, fmt.Errorf("host link absent")).Once()
 	require.NoError(t, ops.UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil), "retry secondary DEL after lookup recovers")
 	requirePortRemoved(t, c, "secondary-veth", "the retry must remove the secondary port")
+	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 	links.AssertExpectations(t)
 }
 
@@ -301,7 +301,7 @@ func TestVethDelWithoutNamespace(t *testing.T) {
 					Address: net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(24, 32)},
 				}}}
 				links.On("LinkByName", target).Return(nil, fmt.Errorf("host link absent")).Once()
-				links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(1), nil).Once()
+				links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(1), nil).Maybe()
 				err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil)
 				if namespace == "access failure" {
 					require.ErrorContains(t, err, "failed to Statfs", "namespace access failures must be retried")
@@ -320,6 +320,7 @@ func TestVethDelWithoutNamespace(t *testing.T) {
 					}
 				}
 				require.Empty(t, readQoSRows(t, c, "read QoS rows after namespace failure"), "orphan QoS must be removed")
+				links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 				links.AssertExpectations(t)
 			})
 		}

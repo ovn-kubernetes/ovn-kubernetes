@@ -7,10 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/containernetworking/cni/pkg/skel"
+	current "github.com/containernetworking/cni/pkg/types/100"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 
@@ -140,6 +143,11 @@ func TestCmdDelVethIgnoresReplacementPodNADs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c, pr, links := secondaryVethDelFixture(t)
 			pr.PodNamespace, pr.PodName, pr.PodUID = "ns", "pod", tc.requestUID
+			pr.Netns = ""
+			pr.CNIConf.PrevResult = &current.Result{CNIVersion: "1.0.0", IPs: []*current.IPConfig{{
+				Address: net.IPNet{IP: net.ParseIP("10.0.0.5"), Mask: net.CIDRMask(24, 32)},
+			}}}
+			links.On("ConntrackDeleteFilters", mock.Anything, mock.Anything, mock.Anything).Return(uint(0), nil).Maybe()
 			links.On("LinkByName", "secondary-veth").Return(nil, fmt.Errorf("host link absent")).Once()
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 			replacement := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
@@ -147,9 +155,13 @@ func TestCmdDelVethIgnoresReplacementPodNADs(t *testing.T) {
 				Annotations: map[string]string{"k8s.v1.cni.cncf.io/networks": `[{"name":"red","interface":"net1"}]`},
 			}}
 			require.NoError(t, indexer.Add(replacement), "add the replacement Pod to the informer cache")
-			_, err := pr.cmdDel(&ClientSet{podLister: corev1listers.NewPodLister(indexer)}, c)
+			clientset := &ClientSet{podLister: corev1listers.NewPodLister(indexer)}
+			_, err := pr.cmdDel(clientset, c)
 			require.NoError(t, err, "delete the old veth without using the replacement Pod's NADs")
 			requirePortRemoved(t, c, "secondary-veth", "wait for the old secondary veth port to be removed")
+			_, err = pr.cmdDel(clientset, c)
+			require.NoError(t, err, "repeat DEL after the old attachment has already been removed")
+			links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 			for _, name := range []string{vethDelSandbox[:15], "sibling-veth", "foreign-veth", "other-veth"} {
 				_, err = ovsops.GetOVSPort(c, name)
 				require.NoError(t, err, "unrelated attachment %s must remain", name)

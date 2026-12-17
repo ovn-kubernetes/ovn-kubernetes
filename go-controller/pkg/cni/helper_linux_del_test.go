@@ -121,9 +121,17 @@ func TestUnconfigureVFWithoutNamespace(t *testing.T) {
 			requirePortCount(t, c, 0, "initial VF DEL must remove the representor port")
 			require.Empty(t, readQoSRows(t, c, "read QoS rows after the initial VF DEL"), "both referenced and orphaned QoS must be removed")
 			require.NoError(t, ops.UnconfigureInterface(pr, c, info, nil, nil), "DEL remains idempotent")
-			links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 2)
+			links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 		})
 	}
+}
+
+func TestVFIODeleteFlushesConntrack(t *testing.T) {
+	pr, c, links := newVFDelFixture(t, types.DefaultNetworkName)
+	pr.IsVFIO = true
+	err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil)
+	require.NoError(t, err, "VFIO DEL must succeed without opening a container namespace")
+	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
 }
 
 func TestUnconfigureVFRejectsReusedRepresentor(t *testing.T) {
@@ -140,7 +148,7 @@ func TestUnconfigureVFRejectsReusedRepresentor(t *testing.T) {
 	_, err = ovsops.GetOVSPort(c, "rep0")
 	require.NoError(t, err, "the new sandbox's representor port must survive the old DEL")
 	links.AssertNotCalled(t, "LinkByName", mock.Anything)
-	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
+	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 }
 
 func TestUnconfigureDefaultVFAlsoCleansSandboxPorts(t *testing.T) {
@@ -261,7 +269,7 @@ func TestUnconfigureDefaultVFContinuesAfterLookupFailure(t *testing.T) {
 	err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, &vfDelSandboxListErrorClient{Client: c}, info, nil, nil)
 	require.ErrorContains(t, err, "unexpected sandbox interface scan", "DEL must report the failed primary UDN lookup")
 	requirePortCount(t, c, 0, "the default VF port must still be removed after the primary UDN lookup fails")
-	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
+	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 }
 
 func TestSecondaryVFDelAfterDefaultSweep(t *testing.T) {
@@ -287,7 +295,7 @@ func TestSecondaryVFDelAfterDefaultSweep(t *testing.T) {
 	_, err = ovsops.GetOVSInterfaceFromDB(t.Context(), c, "rep0")
 	require.ErrorIs(t, err, client.ErrNotFound, "the default sweep must remove the stale representor")
 	require.NoError(t, ops.UnconfigureInterface(pr, c, info, nil, nil), "secondary DEL must succeed after the sweep")
-	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 2)
+	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 	sriovOps.AssertExpectations(t)
 }
 
@@ -312,7 +320,7 @@ func TestDefaultVFDelRetriesMissedPort(t *testing.T) {
 	require.NoError(t, ops.UnconfigureInterface(pr, c, info, nil, nil), "a successful sweep must clear the lookup error")
 	_, err = ovsops.GetOVSInterfaceFromDB(t.Context(), c, "rep0")
 	require.ErrorIs(t, err, client.ErrNotFound, "the sweep must remove the unresolved default VF")
-	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 3)
+	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 }
 
 func TestVFDelSkipsPortOutsideBrInt(t *testing.T) {
@@ -345,7 +353,7 @@ func TestUnconfigureWithMissingAuxiliaryDevice(t *testing.T) {
 	_, err := ovsops.GetOVSInterfaceFromDB(t.Context(), c, "rep0")
 	require.ErrorIs(t, err, client.ErrNotFound, "the removed SF must have no remaining OVS interface")
 	require.NoError(t, ops.UnconfigureInterface(pr, c, info, nil, nil), "repeated DEL must succeed after the SF and port are gone")
-	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 2)
+	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 }
 
 func TestUnconfigureDefaultVFContinuesAfterPortFailure(t *testing.T) {
@@ -367,11 +375,10 @@ func TestUnconfigureDefaultVFContinuesAfterPortFailure(t *testing.T) {
 	_, err = ovsops.GetOVSPort(c, "rep0")
 	require.NoError(t, err, "the default VF port must remain for retry")
 	requirePortRemoved(t, c, "udn-veth", "initial DEL must remove the primary UDN port even if default VF port deletion fails")
-	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
 	require.NoError(t, (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, c, info, nil, nil),
 		"default VF DEL must succeed on retry after the deletion failure clears")
 	requirePortCount(t, c, 0, "retry must remove the remaining default VF port")
-	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 2)
+	links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 }
 
 type sandboxPortDeleteErrorClient struct {
@@ -455,10 +462,9 @@ func TestUnconfigureVFReturnsCleanupErrors(t *testing.T) {
 			_, err = ovsops.GetOVSPort(c, "rep0")
 			require.NoError(t, err, "failed cleanup leaves the port for retry")
 			require.Len(t, readQoSRows(t, c, "read QoS rows after the injected %s failure", stage), 1, "independent orphan QoS cleanup still runs on failure")
-			links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
 			require.NoError(t, ops.UnconfigureInterface(pr, c, &PodInterfaceInfo{}, nil, nil), "VF DEL must succeed on retry after the %s failure clears", stage)
 			requirePortCount(t, c, 0, "retry must remove the VF representor port after the %s failure clears", stage)
-			links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 2)
+			links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 		})
 	}
 }
@@ -481,7 +487,7 @@ func TestUnconfigureNamespaceErrorScope(t *testing.T) {
 			if mode == "local VF" {
 				require.NoError(t, err, "local VF DEL must succeed after the namespace is unmounted")
 				links.AssertCalled(t, "LinkByName", "rep0")
-				links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
+				links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 				requirePortCount(t, c, 0, "local VF DEL must remove the representor port after the namespace is unmounted")
 			} else {
 				require.ErrorContains(t, err, "failed to get container namespace", "%s DEL must report the unmounted namespace", mode)
@@ -507,7 +513,7 @@ func TestUnconfigureVFJoinsNamespaceAndCleanupErrors(t *testing.T) {
 			err := (&defaultPodRequestInterfaceOps{}).UnconfigureInterface(pr, failingClient, &PodInterfaceInfo{}, nil, nil)
 			require.ErrorContains(t, err, "failed to get container namespace", "initial VF DEL must report the namespace access failure")
 			require.ErrorContains(t, err, "failed to Statfs", "initial VF DEL must preserve the error from the namespace filesystem check")
-			links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 1)
+			links.AssertNumberOfCalls(t, "ConntrackDeleteFilters", 0)
 			if stage == "delete failure" {
 				require.ErrorIs(t, err, failure, "initial VF DEL must also report the injected port deletion failure")
 				_, lookupErr := ovsops.GetOVSPort(c, "rep0")

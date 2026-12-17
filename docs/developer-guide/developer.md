@@ -62,7 +62,10 @@ process exit releases the kernel lock. After acquiring it, read ownership from
 OVS directly because another client's monitor may still show the old sandbox.
 Release the lock before waiting for OVN flow installation.
 
-Local CNI DEL still cleans up OVS when it cannot open the namespace.
+If local CNI DEL cannot open the container namespace, it still cleans up
+OVS ports and orphaned QoS but skips the conntrack flush. Another Pod may
+already be using the IPs cached in `prevResult`. VFIO skips the namespace
+lookup and retains its normal conntrack cleanup.
 
 Local DEL treats a missing path or an unmounted namespace file as already
 gone. It returns other open errors after host cleanup so the runtime can

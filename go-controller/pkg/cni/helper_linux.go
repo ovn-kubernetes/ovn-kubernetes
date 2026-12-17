@@ -1180,7 +1180,11 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 		if err := clearOrphanedPodQoS(ovsClient, pr.SandboxID); err != nil {
 			klog.Errorf("Failed to clear orphaned QoS for sandbox %v %s: %v", pr.SandboxID, podDesc, err)
 		}
-		pr.deletePodConntrack(podLister, pod)
+		// After namespace removal, another Pod may already use the IPs in
+		// prevResult. VFIO skips namespace lookup even during normal teardown.
+		if netns != nil || pr.IsVFIO {
+			pr.deletePodConntrack(podLister, pod)
+		}
 		return errors.Join(namespaceErr, lookupErr, deleteErr, sweepErr)
 	}
 	return nil
