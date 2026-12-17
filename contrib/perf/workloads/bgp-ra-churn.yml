@@ -19,9 +19,8 @@
 # work that recomputes the whole configuration and throws it away. The ratio of
 # unchanged to create is the measurement.
 #
-# The counters understate both. The controller drops a RouteAdvertisements'
-# series when it is deleted, so what it had counted before each deletion leaves
-# the totals, and the creates of a cycle only replace the ones it removed.
+# It reads the controller-wide counters. The per-resource ones are dropped when
+# a RouteAdvertisements is deleted, which would take its creates out of the sum.
 #
 # Keep in sync with bgp-ra-density-deep.yml; the only intended differences are
 # the job names, the churn configuration and this header.

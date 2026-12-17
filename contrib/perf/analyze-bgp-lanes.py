@@ -428,10 +428,6 @@ def coverage_section(lanes):
 def warnings_section(lanes):
     warns = []
     for l in lanes:
-        if l["name"] in CHURN:
-            warns.append(f"`{l['name']}` reconcile and write totals, and the figures derived from "
-                         f"them, are too low: the controller drops the counters of every "
-                         f"RouteAdvertisements it deletes.")
         if l.get("converged") is False:
             warns.append(f"`{l['name']}` snapshot taken mid-reload "
                          f"(spread {l.get('spread_permille')}/1000); its config sizes understate.")

@@ -61,28 +61,32 @@
 # RouteAdvertisements controller
 # ---------------------------------------------------------------------------
 
+# The route_advertisement_controller_* totals, not the per-resource series: those
+# are removed with their RouteAdvertisements, so summing them in a lane that
+# deletes any loses the work already counted.
+#
 # No rate(). A density workload finishes its transition in about ten seconds,
 # faster than the 30s scrape interval, so every counter it touches is already
 # flat by the first sample inside the job window and rate() is zero throughout.
 # Two CI runs returned nothing for the rate() form; the one run that did return
 # anything only caught the ramp by scrape-phase luck. Cumulative buckets give
 # the workload's p99 directly, because the cluster is new.
-- query: histogram_quantile(0.99, sum(ovnkube_clustermanager_route_advertisement_reconcile_duration_seconds_bucket) by (result, le)) > 0
+- query: histogram_quantile(0.99, sum(ovnkube_clustermanager_route_advertisement_controller_reconcile_duration_seconds_bucket) by (result, le)) > 0
   metricName: raReconcileDuration99th
 
-- query: sum(ovnkube_clustermanager_route_advertisement_reconcile_duration_seconds_count) by (result)
+- query: sum(ovnkube_clustermanager_route_advertisement_controller_reconcile_duration_seconds_count) by (result)
   metricName: raReconcileCount
 
-- query: sum(ovnkube_clustermanager_route_advertisement_reconcile_duration_seconds_sum) / sum(ovnkube_clustermanager_route_advertisement_reconcile_duration_seconds_count) > 0
+- query: sum(ovnkube_clustermanager_route_advertisement_controller_reconcile_duration_seconds_sum) / sum(ovnkube_clustermanager_route_advertisement_controller_reconcile_duration_seconds_count) > 0
   metricName: raReconcileDurationMean
 
 # op is one of create, update, delete, unchanged. The ratio of unchanged to the
 # rest is what separates useful reconcile work from state being re-derived and
 # thrown away.
-- query: sum(ovnkube_clustermanager_route_advertisement_frr_configuration_processed_total) by (op)
+- query: sum(ovnkube_clustermanager_route_advertisement_controller_frr_configuration_processed_total) by (op)
   metricName: raFRRConfigurationProcessed
 
-- query: sum(ovnkube_clustermanager_route_advertisement_nad_updates_total)
+- query: sum(ovnkube_clustermanager_route_advertisement_controller_nad_updates_total)
   metricName: raNADUpdates
 
 # ---------------------------------------------------------------------------

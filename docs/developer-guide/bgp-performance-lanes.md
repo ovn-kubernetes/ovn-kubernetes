@@ -112,9 +112,10 @@ value to within a factor of two, and two lanes a factor of two apart always
 read as exactly 2x. A quantile sitting on the last finite histogram bucket is
 reported as saturated, and lanes whose snapshot had not converged are flagged.
 
-The reconcile and write totals of `bgp-ra-churn` are too low. The controller
-drops the counters of a RouteAdvertisements when it is deleted, so the work
-counted before each deletion is missing. The report repeats this as a warning.
+The reconcile and write totals come from the `route_advertisement_controller_*`
+metrics, which keep counting across deletions. The per-resource metrics go away
+with their RouteAdvertisements, so adding them up would understate
+`bgp-ra-churn`.
 
 On pull requests the `performance-report` workflow runs it once the
 performance lanes finish, and posts the result in the performance results
