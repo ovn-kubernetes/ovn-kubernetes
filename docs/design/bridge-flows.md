@@ -74,7 +74,11 @@ rules handle traffic destined to the shared bridge MAC:
   source MAC. These don't conflict with the fan-out rule: the egress validation
   rules match `in_port=<patch-X>` (traffic originating from OVN), while
   the fan-out rule matches `dl_dst=<bridgeMAC>` (traffic destined *to*
-  the node, typically arriving from the physical port).
+  the node, typically arriving from the physical port). Traffic that a UDN
+  GR sends out, such as an ARP request for an external host, matches its
+  egress validation rule and reaches NORMAL there. On bridges that also
+  carry the default network, [no-flood](#no-flood-on-udn-patch-ports)
+  keeps NORMAL's flood away from the other UDN GRs.
 
   ```text
   priority=10, table=0, in_port=<patch-X>, dl_src=<bridgeMAC>, actions=output:NORMAL
@@ -154,10 +158,12 @@ Unicast solicited NAs — i.e. an external host replying to a Neighbor
 Solicitation that the *node* sent — arrive with `dl_dst=bridgeMAC` and
 are handled by priority-50 (`dl_dst=bridgeMAC, ip6 → ct → table 1`),
 then delivered to UDN patches via priority-14's explicit output actions.
-This is distinct from the GR's *outgoing* NA reply to an NS for the
-node IP: that exits OVN via the patch port and is handled by the
-priority-10 egress validation flow (`in_port=<patch>, dl_src=bridgeMAC
-→ NORMAL`), which sends it out the physical port.
+This is distinct from the GR's *outgoing* NA reply to a multicast NS for
+the node IP: only the default network GR receives that NS (priority 12;
+a unicast NS addressed to the bridge MAC can match priority 50 instead), and
+its NA exits OVN via the default patch port and is handled by the
+priority-100 IPv6 egress flow (`in_port=<patch>, dl_src=bridgeMAC, ipv6
+→ ct(commit), output:<phys>`), which sends it out the physical port.
 
 The `in_port=<phys>` match ensures only externally-originated broadcast
 is forwarded; OVN-originated traffic from patch ports is unaffected.
@@ -171,11 +177,10 @@ All remaining traffic falls through to the default rule:
 priority=0, table=0, actions=NORMAL
 ```
 
-Because UDN patch ports have `no-flood`, NORMAL's flood does not reach
-them. When a UDN sends an ARP for an external host (or any other
-broadcast/unknown-unicast), it hits priority-0, NORMAL performs an FDB
-lookup, and floods only to non-UDN ports if the MAC is unknown. There
-is no cross-UDN contamination through this path.
+It handles frames that no higher-priority flow matches, such as broadcast
+and multicast ARP/NDP from the physical port that the filters above do not
+catch. Since UDN patch ports on bridges that also carry the default network
+have `no-flood`, NORMAL's flood does not reach them.
 
 #### Why All Three Layers Are Required
 
