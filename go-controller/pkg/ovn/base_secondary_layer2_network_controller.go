@@ -221,7 +221,9 @@ func (oc *BaseLayer2UserDefinedNetworkController) initializeLogicalSwitch(switch
 			},
 		}
 		lsps = append(lsps, macvrfport)
-		acls = getDenyARPAndNSOnMACVRF(oc.controllerName, macvrfportName, nodeLRPMAC, gwIfAddrv4, gwIfAddrv6)
+		// Gateway NS needs no MAC-VRF ACL: OVN answers multicast NS in the
+		// ND responder and sends unicast NS to the router port.
+		acls = getDenyARPOnMACVRF(oc.controllerName, macvrfportName, nodeLRPMAC, gwIfAddrv4)
 	}
 
 	if clusterLoadBalancerGroupUUID != "" && switchLoadBalancerGroupUUID != "" {
@@ -271,11 +273,9 @@ func (oc *BaseLayer2UserDefinedNetworkController) initializeLogicalSwitch(switch
 	return &logicalSwitch, nil
 }
 
-// getDenyARPAndNSOnMACVRF provides ACLs to drop ARP and NS from pods to the
-// gateway IP on the MACVRF port. Even though these requests are unicast, OVN is
-// flooding them for historic reasons. We don't want these request to be flooded
-// over the EVPN overlay.
-func getDenyARPAndNSOnMACVRF(controllerName, macvrfportName string, nodeLRPMAC net.HardwareAddr, gwIfAddrv4, gwIfAddrv6 *net.IPNet) []*nbdb.ACL {
+// getDenyARPOnMACVRF drops ARP requests for the gateway that reach the
+// MAC-VRF port, keeping them off the EVPN overlay.
+func getDenyARPOnMACVRF(controllerName, macvrfportName string, nodeLRPMAC net.HardwareAddr, gwIfAddrv4 *net.IPNet) []*nbdb.ACL {
 	var acls []*nbdb.ACL
 	if gwIfAddrv4 != nil {
 		acls = append(acls, libovsdbutil.BuildACLWithDefaultTier(
@@ -293,28 +293,6 @@ func getDenyARPAndNSOnMACVRF(controllerName, macvrfportName string, nodeLRPMAC n
 				macvrfportName,
 				nodeLRPMAC.String(),
 				gwIfAddrv4.IP.String(),
-			),
-			nbdb.ACLActionDrop,
-			nil,
-			libovsdbutil.LportIngress,
-		))
-	}
-	if gwIfAddrv6 != nil {
-		acls = append(acls, libovsdbutil.BuildACLWithDefaultTier(
-			libovsdbops.NewDbObjectIDs(
-				libovsdbops.ACLUDN,
-				controllerName,
-				map[libovsdbops.ExternalIDKey]string{
-					libovsdbops.ObjectNameKey:      "DenyOnMACVRF-GatewayNS",
-					libovsdbops.PolicyDirectionKey: string(libovsdbutil.ACLIngress),
-				},
-			),
-			types.DefaultDenyPriority,
-			fmt.Sprintf(
-				"outport==%q && eth.dst==%s && nd && icmp.type==135 && nd.target==%s",
-				macvrfportName,
-				nodeLRPMAC.String(),
-				gwIfAddrv6.IP.String(),
 			),
 			nbdb.ACLActionDrop,
 			nil,

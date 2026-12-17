@@ -17,88 +17,55 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
-func Test_getDenyARPAndNSOnMACVRF(t *testing.T) {
+func Test_getDenyARPOnMACVRF(t *testing.T) {
 	controllerName := "testController"
 	macvrfportName := "testmacvrfportName"
 	mac := "00:11:22:33:44:55"
 	gwIPv4 := "100.200.0.1"
-	gwIPv6 := "fd11::1"
-	expectACLS := []*nbdb.ACL{
-		libovsdbutil.BuildACLWithDefaultTier(
-			libovsdbops.NewDbObjectIDs(
-				libovsdbops.ACLUDN,
-				controllerName,
-				map[libovsdbops.ExternalIDKey]string{
-					libovsdbops.ObjectNameKey:      "DenyOnMACVRF-GatewayARP",
-					libovsdbops.PolicyDirectionKey: string(libovsdbutil.ACLIngress),
-				},
-			),
-			types.DefaultDenyPriority,
-			fmt.Sprintf(
-				"outport==%q && eth.dst==%s && arp && arp.op==1 && arp.tpa==%s",
-				macvrfportName,
-				mac,
-				gwIPv4,
-			),
-			nbdb.ACLActionDrop,
-			nil,
-			libovsdbutil.LportIngress,
+	expectACL := libovsdbutil.BuildACLWithDefaultTier(
+		libovsdbops.NewDbObjectIDs(
+			libovsdbops.ACLUDN,
+			controllerName,
+			map[libovsdbops.ExternalIDKey]string{
+				libovsdbops.ObjectNameKey:      "DenyOnMACVRF-GatewayARP",
+				libovsdbops.PolicyDirectionKey: string(libovsdbutil.ACLIngress),
+			},
 		),
-		libovsdbutil.BuildACLWithDefaultTier(
-			libovsdbops.NewDbObjectIDs(
-				libovsdbops.ACLUDN,
-				controllerName,
-				map[libovsdbops.ExternalIDKey]string{
-					libovsdbops.ObjectNameKey:      "DenyOnMACVRF-GatewayNS",
-					libovsdbops.PolicyDirectionKey: string(libovsdbutil.ACLIngress),
-				},
-			),
-			types.DefaultDenyPriority,
-			fmt.Sprintf(
-				"outport==%q && eth.dst==%s && nd && icmp.type==135 && nd.target==%s",
-				macvrfportName,
-				mac,
-				gwIPv6,
-			),
-			nbdb.ACLActionDrop,
-			nil,
-			libovsdbutil.LportIngress,
+		types.DefaultDenyPriority,
+		fmt.Sprintf(
+			"outport==%q && eth.dst==%s && arp && arp.op==1 && arp.tpa==%s",
+			macvrfportName,
+			mac,
+			gwIPv4,
 		),
-	}
+		nbdb.ACLActionDrop,
+		nil,
+		libovsdbutil.LportIngress,
+	)
 	tests := []struct {
 		name       string
 		gwIfAddrv4 *net.IPNet
-		gwIfAddrv6 *net.IPNet
 		want       []*nbdb.ACL
 	}{
 		{
-			name:       "deny for IPv4",
+			name:       "IPv4 gateway",
 			gwIfAddrv4: &net.IPNet{IP: ovntest.MustParseIP(gwIPv4)},
-			want:       []*nbdb.ACL{expectACLS[0]},
+			want:       []*nbdb.ACL{expectACL},
 		},
 		{
-			name:       "deny for IPv6",
-			gwIfAddrv6: &net.IPNet{IP: ovntest.MustParseIP(gwIPv6)},
-			want:       []*nbdb.ACL{expectACLS[1]},
-		},
-		{
-			name:       "deny for dual-stack",
-			gwIfAddrv4: &net.IPNet{IP: ovntest.MustParseIP(gwIPv4)},
-			gwIfAddrv6: &net.IPNet{IP: ovntest.MustParseIP(gwIPv6)},
-			want:       expectACLS,
+			name: "no IPv4 gateway",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := getDenyARPAndNSOnMACVRF(
+			got := getDenyARPOnMACVRF(
 				controllerName,
 				macvrfportName,
 				ovntest.MustParseMAC(mac),
 				tt.gwIfAddrv4,
-				tt.gwIfAddrv6,
 			)
 			if diff := cmp.Diff(tt.want, got); diff != "" {
-				t.Errorf("getDenyARPAndNSOnMACVRF() mismatch (-want +got):\n%s", diff)
+				t.Errorf("getDenyARPOnMACVRF() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

@@ -1932,11 +1932,11 @@ func firstSubnetOf(subnet string, subnetSize int) string {
 // can start generating traffic. It fails the spec if the pod cannot be created or does not
 // become Running within startupTimeout.
 func startTcpdumpMonitorPodOnNode(f *framework.Framework, startupTimeout time.Duration,
-	name, nodeName, nodeIface, options, filter string) {
+	namespace, name, nodeName, nodeIface, options, filter string) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
-			Namespace: f.Namespace.Name,
+			Namespace: namespace,
 		},
 		Spec: corev1.PodSpec{
 			NodeSelector: map[string]string{
@@ -1965,8 +1965,8 @@ func startTcpdumpMonitorPodOnNode(f *framework.Framework, startupTimeout time.Du
 	startupCtx, cancel := context.WithTimeout(context.Background(), startupTimeout)
 	defer cancel()
 
-	_, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(startupCtx, pod, metav1.CreateOptions{})
+	_, err := f.ClientSet.CoreV1().Pods(namespace).Create(startupCtx, pod, metav1.CreateOptions{})
 	framework.ExpectNoError(err, "Failed to create traffic monitor pod")
-	err = e2epod.WaitTimeoutForPodRunningInNamespace(startupCtx, f.ClientSet, name, f.Namespace.Name, startupTimeout)
+	err = e2epod.WaitTimeoutForPodRunningInNamespace(startupCtx, f.ClientSet, name, namespace, startupTimeout)
 	framework.ExpectNoError(err, fmt.Sprintf("traffic monitor pod %s did not become Running within %v", name, startupTimeout))
 }
