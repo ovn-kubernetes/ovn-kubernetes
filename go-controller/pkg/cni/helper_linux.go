@@ -307,21 +307,32 @@ func setupNetwork(link netlink.Link, ifInfo *PodInterfaceInfo) error {
 	return nil
 }
 
+// Secondary veths share the sandbox ID, so reserve space for the container
+// interface index. Return an empty name if the sandbox prefix is too short.
+func hostVethName(sandboxID string, ifIndex int) string {
+	suffix := ""
+	if ifIndex != 0 {
+		suffix = fmt.Sprintf("_%d", ifIndex)
+	}
+	prefixLen := types.MaxInterfaceNameLength - len(suffix)
+	if len(sandboxID) < prefixLen {
+		return ""
+	}
+	return sandboxID[:prefixLen] + suffix
+}
+
 func setupInterface(netns ns.NetNS, containerID, ifName string, ifInfo *PodInterfaceInfo) (*current.Interface, *current.Interface, error) {
 	hostIface := &current.Interface{}
 	contIface := &current.Interface{}
-	ifnameSuffix := ""
+	if ifInfo.NetName == types.DefaultNetworkName {
+		hostIface.Name = hostVethName(containerID, 0)
+		if hostIface.Name == "" {
+			return nil, nil, errors.New("sandbox ID too short for default host veth name")
+		}
+	}
 
 	var oldHostVethName string
 	err := netns.Do(func(hostNS ns.NetNS) error {
-		// create the veth pair in the container and move host end into host netns
-		// set host interface name now for default network as it is already known; otherwise for secondary network,
-		// host interface will be renamed later.
-		if ifInfo.NetName == types.DefaultNetworkName {
-			hostIface.Name = containerID[:15]
-		} else {
-			hostIface.Name = ""
-		}
 		contIface.Mac = ifInfo.MAC.String()
 		hostVeth, containerVeth, err := ip.SetupVethWithName(ifName, hostIface.Name, ifInfo.MTU, contIface.Mac, hostNS)
 		if err != nil {
@@ -333,6 +344,14 @@ func setupInterface(netns ns.NetNS, containerID, ifName string, ifInfo *PodInter
 		link, err := util.GetNetLinkOps().LinkByName(contIface.Name)
 		if err != nil {
 			return fmt.Errorf("failed to lookup %s: %v", contIface.Name, err)
+		}
+		if ifInfo.NetName != types.DefaultNetworkName {
+			// The index is only available after creation. Remove the pair if naming fails.
+			hostIface.Name = hostVethName(containerID, containerVeth.Index)
+			if hostIface.Name == "" {
+				cleanupErr := util.GetNetLinkOps().LinkDelete(link)
+				return errors.Join(errors.New("sandbox ID too short for secondary host veth name"), cleanupErr)
+			}
 		}
 
 		err = setupNetwork(link, ifInfo)
@@ -349,12 +368,6 @@ func setupInterface(netns ns.NetNS, containerID, ifName string, ifInfo *PodInter
 		}
 
 		oldHostVethName = hostVeth.Name
-
-		// to generate the unique host interface name, postfix it with the podInterface index for non-default network
-		if ifInfo.NetName != types.DefaultNetworkName {
-			ifnameSuffix = fmt.Sprintf("_%d", containerVeth.Index)
-		}
-
 		return nil
 	})
 	if err != nil {
@@ -363,7 +376,6 @@ func setupInterface(netns ns.NetNS, containerID, ifName string, ifInfo *PodInter
 
 	// rename the host end of veth pair for the secondary network
 	if ifInfo.NetName != types.DefaultNetworkName {
-		hostIface.Name = containerID[:(15-len(ifnameSuffix))] + ifnameSuffix
 		if err := renameLink(oldHostVethName, hostIface.Name); err != nil {
 			return nil, nil, fmt.Errorf("failed to rename %s to %s: %v", oldHostVethName, hostIface.Name, err)
 		}
@@ -1039,7 +1051,7 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 		// in the case of VF, we need to rename the container interface to VF name and move it to host
 	}
 
-	ifnameSuffix := ""
+	var ifIndex int
 	isSecondary := pr.netName != types.DefaultNetworkName
 	var netns ns.NetNS
 	var namespaceErr error
@@ -1113,7 +1125,7 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 				}
 			}
 			if isSecondary {
-				ifnameSuffix = fmt.Sprintf("_%d", link.Attrs().Index)
+				ifIndex = link.Attrs().Index
 			}
 			return nil
 		})
@@ -1145,7 +1157,7 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 			if lookupErr != nil {
 				lookupErr = fmt.Errorf("failed to get the representor name for DeviceID %s %s: %w", pr.CNIConf.DeviceID, podDesc, lookupErr)
 			}
-		case isSecondary && ifnameSuffix == "":
+		case isSecondary && ifIndex == 0:
 			// Without the container index, the derived name selects the default
 			// veth. Use the attachment recorded in OVS, including repeated NADs.
 			ifaces, err := findSecondaryPodInterfaces(ovsClient, pr.SandboxID, pr.IfName, pr.nadName)
@@ -1160,11 +1172,8 @@ func (*defaultPodRequestInterfaceOps) UnconfigureInterface(pr *PodRequest, ovsCl
 				klog.Warningf("Skipping ambiguous secondary attachment %s, sandbox %s interface %s: found %d OVS interfaces", podDesc, pr.SandboxID, pr.IfName, len(ifaces))
 			}
 		default:
-			// ADD uses a full-length veth name. A shorter name could target an unrelated host link.
-			prefixLen := types.MaxInterfaceNameLength - len(ifnameSuffix)
-			if len(pr.SandboxID) >= prefixLen {
-				hostIfName = pr.SandboxID[:prefixLen] + ifnameSuffix
-			}
+			// A short ID cannot identify the host link, but sandbox cleanup can still run.
+			hostIfName = hostVethName(pr.SandboxID, ifIndex)
 		}
 		// Delete the known interface even if discovering other attachments fails.
 		var deleteErr, sweepErr error
