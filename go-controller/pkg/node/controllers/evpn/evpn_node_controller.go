@@ -678,6 +678,11 @@ func (c *Controller) ensureOVSPort(vtepName, bridgeName, portName, macVRFLSPName
 	if err := util.GetNetLinkOps().LinkSetMaster(ovsLink, evpnBridge); err != nil {
 		return fmt.Errorf("failed to attach OVS port %s to bridge %s: %w", portName, bridgeName, err)
 	}
+	// Pod MACs are programmed explicitly. Learning on this port would let
+	// FRR advertise the shared management MAC as a local host on each node.
+	if err := util.GetNetLinkOps().LinkSetLearning(ovsLink, false); err != nil {
+		return fmt.Errorf("failed to disable MAC learning on OVS port %s: %w", portName, err)
+	}
 	if err := util.GetNetLinkOps().LinkSetUp(ovsLink); err != nil {
 		return fmt.Errorf("failed to bring up OVS port %s: %w", portName, err)
 	}

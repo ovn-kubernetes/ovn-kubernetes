@@ -330,6 +330,7 @@ ip link set svl2-blue up
 # Connect OVS to the Linux Bridge
 ovs-vsctl add-port br-int ovl2-blue -- set interface ovl2-blue type=internal
 ip link set ovl2-blue master evbr-evpn-vtep
+bridge link set dev ovl2-blue learning off
 bridge vlan add dev ovl2-blue vid 12 pvid untagged
 ip link set ovl2-blue up
 
@@ -428,9 +429,9 @@ For each pod in a MAC-VRF enabled UDN, ovnkube-node creates:
 - A **static neighbor entry** on the L2 SVI for each pod IP.
 
 Both entries are needed for FRR to generate Type 2 EVPN routes with IP
-information. Creating the FDB entry statically also avoids depending on
-bootstrap traffic that would otherwise be needed to populate the entry through
-MAC learning.
+information before the pod sends traffic. The Linux bridge disables MAC
+learning on `ovl2-{name}` so traffic from the shared management port cannot
+cause FRR to advertise its MAC as a local host on multiple nodes.
 
 These entries are cleaned up when the pod is deleted. For KubeVirt live
 migration, the source pod's entries are removed when the migration target

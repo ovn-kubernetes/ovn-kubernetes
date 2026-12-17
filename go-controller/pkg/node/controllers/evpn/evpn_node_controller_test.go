@@ -763,24 +763,33 @@ var _ = Describe("EVPN node controller", func() {
 			}))
 		})
 
-		It("cleans up stale OVS ports for a VTEP", func() {
-			// Create a stale OVS port using the production helper
-			stalePortName := "evovs-stale"
-			Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, ovsBridgeInt, stalePortName,
-				map[string]string{types.EVPNVTEPExternalID: vtepName}, nil)).To(Succeed())
+		It("disables MAC learning on the OVS port and removes the port when the network is deleted", func() {
+			nlMock := &mocks.NetLinkOps{}
+			util.SetNetLinkOpMockInst(nlMock)
+			defer util.ResetNetLinkOpMockInst()
 
-			// Verify the port exists before cleanup
-			_, err := libovsdbops.GetOVSPort(ovsClient, stalePortName)
-			Expect(err).NotTo(HaveOccurred())
+			bridgeName := GetEVPNBridgeName(vtepName)
+			bridge := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: bridgeName}}
+			port := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ovl2-blue"}}
+			nlMock.On("LinkByName", port.Name).Return(port, nil)
+			nlMock.On("LinkByName", bridgeName).Return(bridge, nil)
+			mock.InOrder(
+				nlMock.On("LinkSetMaster", port, bridge).Return(nil),
+				nlMock.On("LinkSetLearning", port, false).Return(nil),
+				nlMock.On("LinkSetUp", port).Return(nil),
+			)
+			nlMock.On("BridgeVlanAdd", port, uint16(100), true, true, false, true).Return(nil)
 
 			ctrl := &Controller{ovsClient: ovsClient}
-
-			By("calling reconcileOVSPorts with no desired ports")
-			err = ctrl.reconcileOVSPorts(vtepName, GetEVPNBridgeName(vtepName), nil)
+			network := evpnNetworkInfo{ovsPortName: port.Name, macVRFLSPName: "blue-macvrf", macVRFVID: 100}
+			Expect(ctrl.reconcileOVSPorts(vtepName, bridgeName, []evpnNetworkInfo{network})).To(Succeed())
+			nlMock.AssertExpectations(GinkgoT())
+			_, err := libovsdbops.GetOVSPort(ovsClient, port.Name)
 			Expect(err).NotTo(HaveOccurred())
 
-			By("verifying the stale OVS port was removed")
-			_, err = libovsdbops.GetOVSPort(ovsClient, stalePortName)
+			By("removing the stale port when the VTEP no longer serves the network")
+			Expect(ctrl.reconcileOVSPorts(vtepName, bridgeName, nil)).To(Succeed())
+			_, err = libovsdbops.GetOVSPort(ovsClient, port.Name)
 			Expect(err).To(HaveOccurred())
 		})
 	})
