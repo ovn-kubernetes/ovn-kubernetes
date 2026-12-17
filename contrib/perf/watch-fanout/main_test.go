@@ -7,6 +7,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -18,6 +21,67 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
 )
+
+func TestRelaySnapshotsAndCounters(t *testing.T) {
+	serializer, ok := runtime.SerializerInfoForMediaType(scheme.Codecs.SupportedMediaTypes(), protobuf)
+	if !ok {
+		t.Fatal("missing core protobuf serializer")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/metrics":
+			fmt.Fprint(w, "process_start_time_seconds 1\napiserver_watch_events_sizes_sum{resource=\"pods\"} 1\n")
+		case "/api/v1/pods":
+			list := &corev1.PodList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+				ListMeta: metav1.ListMeta{ResourceVersion: "relay." + req.Host + ".7"},
+			}
+			if err := serializer.Serializer.Encode(list, w); err != nil {
+				t.Error(err)
+			}
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+	client := server.Client()
+	// Keep each simulated relay's Host while sending all requests to this test server.
+	tr := client.Transport.(*http.Transport)
+	tr.TLSClientConfig.ServerName = "127.0.0.1"
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	addrs := []string{"192.0.2.1:10443", "192.0.2.2:10443", "192.0.2.3:10443"}
+	relays, err := relayResources(ctx, client, "", addrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resources := []*resource{{path: "/api/v1/pods"}}
+	resources[0].bytes.Store(11)
+	for i, addr := range addrs {
+		r := relays[addr]
+		if r.revision != "relay."+addr+".7" {
+			t.Fatalf("unexpected cursor for %s: %s", addr, r.revision)
+		}
+		r.workers = i + 1
+		r.bytes.Store(int64((i + 1) * 10))
+		resources = append(resources, r)
+	}
+	var data bytes.Buffer
+	if err := sample(ctx, client, server.URL, resources, 6, 0, "direct", "end", json.NewEncoder(&data)); err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ SyntheticRelayWorkers, SyntheticRelayBytes, SyntheticResponseBytes map[string]int }
+	if err := json.Unmarshal(data.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.SyntheticRelayWorkers["192.0.2.2"] != 2 || got.SyntheticRelayBytes["192.0.2.3"] != 30 ||
+		got.SyntheticResponseBytes["projectedpods"] != 60 || got.SyntheticResponseBytes["/api/v1/pods"] != 11 {
+		t.Fatalf("unexpected watch counters: %s", data.Bytes())
+	}
+}
 
 func TestResumeFromLastCompleteEvent(t *testing.T) {
 	serializer, ok := runtime.SerializerInfoForMediaType(scheme.Codecs.SupportedMediaTypes(), protobuf)
@@ -77,7 +141,7 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 			}))
 			defer srv.Close()
 			group, watchCtx := errgroup.WithContext(ctx)
-			r := &resource{path: projectedPath, projected: true, revision: "relay.test.1"}
+			r := &resource{path: projectedPath, relayBase: srv.URL, revision: "relay.test.1"}
 			if err := openWatch(watchCtx, srv.Client(), srv.URL, "synthetic", r, group); err != nil {
 				t.Fatal(err)
 			}

@@ -7,9 +7,6 @@ cd /tmp/fanout-relay
 case "$RELAY_MODE" in
   direct)
     kubectl -n ovn-kubernetes get configmap ovn-pod-relay-trust -o jsonpath='{.data.tls\.crt}' >tls.crt
-    host=$(kubectl -n ovn-kubernetes get pods -l name=ovnkube-control-plane -o jsonpath='{.items[0].status.hostIP}')
-    test -n "$host"
-    printf '%s:10443' "$host" >address
     openssl verify -CAfile ca.crt client.crt
     ;;
   aggregate)

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -29,8 +30,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
+	discovery "k8s.io/client-go/kubernetes/typed/discovery/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/podrelay/peers"
 )
 
 const projectedPath = "/apis/relay.k8s.ovn.org/v1alpha1/projectedpods"
@@ -38,7 +42,8 @@ const protobuf = "application/vnd.kubernetes.protobuf"
 
 type resource struct {
 	path, selector, revision string
-	projected                bool
+	relayBase, relayIP       string
+	workers                  int
 	bytes                    atomic.Int64
 	reopens                  atomic.Int64
 	relists                  atomic.Int64
@@ -198,7 +203,7 @@ func openWatch(ctx context.Context, client *http.Client, host, node string, r *r
 				opts.Set("resourceVersion", rv)
 			}
 			resp, err = open()
-			if errors.Is(err, errExpired) && r.projected {
+			if errors.Is(err, errExpired) && r.relayBase != "" {
 				// A slow reader may have missed the relay's replay window.
 				// Count its extra LIST separately from watch bytes.
 				r.relists.Add(1)
@@ -221,19 +226,37 @@ func openWatch(ctx context.Context, client *http.Client, host, node string, r *r
 	return nil
 }
 
-func directConfig() (*rest.Config, error) {
+func directConfig() *rest.Config {
 	const dir = "/tmp/fanout-relay/"
-	addr, err := os.ReadFile(dir + "address")
-	if err != nil {
-		return nil, err
-	}
 	return &rest.Config{
-		Host: "https://" + strings.TrimSpace(string(addr)),
 		TLSClientConfig: rest.TLSClientConfig{
 			CAFile: dir + "tls.crt", CertFile: dir + "client.crt", KeyFile: dir + "client.key",
 			ServerName: "ovn-pod-relay",
 		},
-	}, nil
+	}
+}
+
+// Each direct relay owns a separate replay history. Pin the initial cursor
+// and every reconnect for a worker to the same server.
+func relayResources(ctx context.Context, client *http.Client, base string, addresses []string) (map[string]*resource, error) {
+	relays := make(map[string]*resource, len(addresses))
+	for _, addr := range addresses {
+		r := &resource{path: projectedPath, relayBase: base}
+		if addr != "" {
+			ip, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			r.relayBase, r.relayIP, r.path = "https://"+addr, ip, "/api/v1/pods"
+		}
+		rv, err := relayRevision(ctx, client, r.relayBase+r.path)
+		if err != nil {
+			return nil, fmt.Errorf("initial relay LIST at %s: %w", r.relayBase, err)
+		}
+		r.revision = rv
+		relays[addr] = r
+	}
+	return relays, nil
 }
 
 func sample(ctx context.Context, client *http.Client, host string, resources []*resource, target, real int, mode, phase string, enc *json.Encoder) error {
@@ -284,19 +307,27 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 	read := map[string]int64{}
 	reopens := map[string]int64{}
 	relists := map[string]int64{}
+	relayWorkers := map[string]int{}
+	relayBytes := map[string]int64{}
 	for _, r := range resources {
 		key := r.path
-		if r.projected {
+		if r.relayBase != "" {
 			// The direct endpoint has the same path as the local Pod watch.
 			key = "projectedpods"
 		}
-		read[key] = r.bytes.Load()
-		reopens[key] = r.reopens.Load()
-		relists[key] = r.relists.Load()
+		n := r.bytes.Load()
+		if r.relayIP != "" {
+			relayWorkers[r.relayIP] = r.workers
+			relayBytes[r.relayIP] = n
+		}
+		read[key] += n
+		reopens[key] += r.reopens.Load()
+		relists[key] += r.relists.Load()
 	}
 	return enc.Encode(map[string]any{
 		"time": time.Now().UTC(), "phase": phase, "target": target, "real": real, "optimized": true, "mode": mode,
 		"server": values, "syntheticResponseBytes": read, "watchReopens": reopens, "watchRelists": relists,
+		"syntheticRelayWorkers": relayWorkers, "syntheticRelayBytes": relayBytes,
 	})
 }
 
@@ -325,8 +356,8 @@ func run() error {
 	defer cancel()
 	group, ctx := errgroup.WithContext(ctx)
 	base := strings.TrimRight(config.Host, "/")
-	resources := []*resource{{path: "/api/v1/pods", selector: "spec.nodeName"}, {path: "/api/v1/nodes"}}
-	for _, r := range resources {
+	core := []*resource{{path: "/api/v1/pods", selector: "spec.nodeName"}, {path: "/api/v1/nodes"}}
+	for _, r := range core {
 		resp, err := request(ctx, metricsClient, base+r.path+"?limit=1", "application/json")
 		if err != nil {
 			return err
@@ -346,50 +377,57 @@ func run() error {
 		workerConfig = rest.AnonymousClientConfig(config)
 		workerConfig.BearerTokenFile = *tokenFile
 	}
-	projected := &resource{path: projectedPath, projected: true}
+	addresses := []string{""} // Aggregation uses the worker's API server.
 	relayConfig := workerConfig
 	if *mode == "direct" {
-		projected.path = "/api/v1/pods"
-		relayConfig, err = directConfig()
+		client, err := discovery.NewForConfig(config)
 		if err != nil {
 			return err
 		}
+		addresses, err = peers.Discover(ctx, client.EndpointSlices("ovn-kubernetes"))
+		if err != nil {
+			return err
+		}
+		if len(addresses) != 3 {
+			return fmt.Errorf("expected three ready relays, found %v", addresses)
+		}
+		relayConfig = directConfig()
 	}
 	relayClient, err := clientFor(relayConfig)
 	if err != nil {
 		return err
 	}
-	relayBase := strings.TrimRight(relayConfig.Host, "/")
-	projected.revision, err = relayRevision(ctx, relayClient, relayBase+projected.path)
+	relays, err := relayResources(ctx, relayClient, base, addresses)
 	relayClient.CloseIdleConnections()
 	if err != nil {
-		return fmt.Errorf("initial %s relay LIST: %w", *mode, err)
+		return err
 	}
-	resources = append(resources, projected)
 	var setup errgroup.Group
 	setup.SetLimit(8)
 	for i := 0; i < *target-*real; i++ {
+		node := fmt.Sprintf("fanout-empty-%d", i)
+		projected := relays[""]
+		if *mode == "direct" {
+			projected = relays[peers.Ranked(node, addresses)[0]]
+		}
+		projected.workers++
 		setup.Go(func() error {
 			client, err := clientFor(workerConfig)
 			if err != nil {
 				return err
 			}
-			for _, r := range resources {
-				host := base
-				if r.projected {
-					host = relayBase
-					if *mode == "direct" {
-						client, err = clientFor(relayConfig)
-						if err != nil {
-							return err
-						}
-					}
-				}
-				if err = openWatch(ctx, client, host, fmt.Sprintf("fanout-empty-%d", i), r, group); err != nil {
+			for _, r := range core {
+				if err = openWatch(ctx, client, base, node, r, group); err != nil {
 					return fmt.Errorf("worker %d %s: %w", i, r.path, err)
 				}
 			}
-			return nil
+			if *mode == "direct" {
+				client, err = clientFor(relayConfig)
+				if err != nil {
+					return err
+				}
+			}
+			return openWatch(ctx, client, projected.relayBase, node, projected, group)
 		})
 	}
 	if err = setup.Wait(); err != nil {
@@ -405,6 +443,11 @@ func run() error {
 	}
 	defer file.Close()
 	enc := json.NewEncoder(file)
+	resources := core
+	for _, r := range relays {
+		log.Printf("%d simulated workers watching %s%s", r.workers, r.relayBase, r.path)
+		resources = append(resources, r)
+	}
 	snapshot := func(phase string) error {
 		return sample(ctx, metricsClient, base, resources, *target, *real, *mode, phase, enc)
 	}

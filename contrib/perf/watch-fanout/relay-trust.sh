@@ -22,7 +22,17 @@ case "$1" in
       -keyout client.key -out client.csr
     openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 1 \
       -out client.crt -extfile <(printf 'extendedKeyUsage=clientAuth\n')
-    jq -n --rawfile ca ca.crt '{global: {podRelayMode: "direct", relayBenchmarkCA: $ca}}' > values.json
+    # Keep one kube-apiserver and place two more managers on existing workers.
+    # The chart's required Pod anti-affinity keeps the replicas on distinct hosts.
+    jq -n --rawfile ca ca.crt --arg cluster "${KIND_CLUSTER_NAME:-ovn}" '{
+      global: {podRelayMode: "direct", podWatchRelayAddress: "discover", relayBenchmarkCA: $ca},
+      "ovnkube-control-plane": {replicas: 3, affinity: {
+        nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {
+          nodeSelectorTerms: [{matchExpressions: [{key: "kubernetes.io/hostname", operator: "In",
+            values: [($cluster+"-control-plane"), ($cluster+"-worker"), ($cluster+"-worker2")]}]}]
+        }}
+      }}
+    }' > values.json
     ;;
   *) exit 2 ;;
 esac
