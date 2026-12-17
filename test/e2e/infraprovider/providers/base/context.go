@@ -16,21 +16,16 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework"
 )
 
-// UnderlayProvider is what underlay setup needs from an infrastructure
-// provider: the underlay network and each Node's interface on it.
-type UnderlayProvider interface {
-	GetNetwork(name string) (api.Network, error)
-	GetK8NodeNetworkInterface(instance string, network api.Network) (api.NetworkInterface, error)
-}
-
 // Context is a per-test sandbox. It sets up underlay networks by running
-// ovs-vsctl in the ovnkube-node Pods, and finds each Node's underlay
-// interface through Provider.
+// ovs-vsctl in the ovnkube-node Pods.
 type Context struct {
 	*testcontext.TestContext
 	api.ExternalContainerContextProvider
-	Provider UnderlayProvider
+	nodeAccess         NodeAccess
+	nodeInfrastructure NodeInfrastructure
 }
+
+var _ api.Context = &Context{}
 
 func (c *Context) SetupUnderlay(f *framework.Framework, underlay api.Underlay) error {
 	if underlay.LogicalNetworkName == "" {
@@ -74,14 +69,14 @@ func (c *Context) SetupUnderlay(f *framework.Framework, underlay api.Underlay) e
 	}
 	var underlayNetwork api.Network
 	if underlay.BridgeName != deploymentconfig.Get().ExternalBridgeName() {
-		underlayNetwork, err = c.Provider.GetNetwork(underlay.PhysicalNetworkName)
+		underlayNetwork, err = c.nodeInfrastructure.UnderlayNetwork(underlay.PhysicalNetworkName)
 		if err != nil {
 			return fmt.Errorf("failed to get underlay network %s: %w", underlay.PhysicalNetworkName, err)
 		}
 	}
 	for _, ovsPod := range ovsPods {
 		if underlay.BridgeName != deploymentconfig.Get().ExternalBridgeName() {
-			underlayInterface, err := c.Provider.GetK8NodeNetworkInterface(ovsPod.Spec.NodeName, underlayNetwork)
+			underlayInterface, err := c.nodeAccess.GetK8NodeNetworkInterface(ovsPod.Spec.NodeName, underlayNetwork)
 			if err != nil {
 				return fmt.Errorf("failed to get underlay interface for network %s on node %s: %w", underlay.PhysicalNetworkName, ovsPod.Spec.NodeName, err)
 			}
