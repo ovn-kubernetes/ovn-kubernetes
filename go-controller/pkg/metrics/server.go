@@ -23,6 +23,7 @@ import (
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
 	ovntls "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/tls"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
@@ -74,6 +75,18 @@ type MetricServer struct {
 
 	// Prometheus registry
 	registerer prometheus.Registerer
+
+	// The OVS metrics and the OVN metrics are each published as one snapshot,
+	// refreshed when their updaters finish.
+	ovsSnapshot *snapshotCollector
+	ovnSnapshot *snapshotCollector
+
+	// How long one collection of each component took. Each histogram is
+	// published in the snapshot of its group.
+	ovsCollectionDuration           prometheus.Histogram
+	ovnDBCollectionDuration         prometheus.Histogram
+	ovnControllerCollectionDuration prometheus.Histogram
+	ovnNorthdCollectionDuration     prometheus.Histogram
 }
 
 // NewMetricServer creates a new MetricServer instance
@@ -118,20 +131,39 @@ func NewMetricServer(opts MetricServerOptions) *MetricServer {
 func (s *MetricServer) registerMetrics() {
 	if s.opts.EnableOVSMetrics {
 		klog.Infof("MetricServer registers OVS metrics")
-		registerOvsMetrics(s.opts.OVSDBClient, s.registerer)
+		s.ovsSnapshot = newSnapshotCollector(types.MetricOvsNamespace, "OVS")
+		registerOvsMetrics(s.opts.OVSDBClient, s.ovsSnapshot)
+		s.ovsCollectionDuration = newCollectionDuration(types.MetricOvsNamespace, "", "OVS")
+		s.ovsSnapshot.MustRegister(s.ovsCollectionDuration)
+		s.registerer.MustRegister(s.ovsSnapshot)
 	}
+	if !s.ovnMetricsEnabled() {
+		return
+	}
+	s.ovnSnapshot = newSnapshotCollector(types.MetricOvnNamespace, "OVN")
 	if s.opts.EnableOVNDBMetrics {
 		klog.Infof("MetricServer registers OVN DB metrics")
-		s.ovsDbProperties, s.opts.dbFoundViaPath = RegisterOvnDBMetrics(s.registerer)
+		s.ovsDbProperties, s.opts.dbFoundViaPath = RegisterOvnDBMetrics(s.ovnSnapshot)
+		s.ovnDBCollectionDuration = newCollectionDuration(types.MetricOvnNamespace, types.MetricOvnSubsystemDB, "OVN database")
+		s.ovnSnapshot.MustRegister(s.ovnDBCollectionDuration)
 	}
 	if s.opts.EnableOVNControllerMetrics {
 		klog.Infof("MetricServer registers OVN Controller metrics")
-		RegisterOvnControllerMetrics(s.registerer)
+		RegisterOvnControllerMetrics(s.ovnSnapshot)
+		s.ovnControllerCollectionDuration = newCollectionDuration(types.MetricOvnNamespace, types.MetricOvnSubsystemController, "ovn-controller")
+		s.ovnSnapshot.MustRegister(s.ovnControllerCollectionDuration)
 	}
 	if s.opts.EnableOVNNorthdMetrics {
 		klog.Infof("MetricServer registers OVN Northd metrics")
-		RegisterOvnNorthdMetrics(s.registerer)
+		RegisterOvnNorthdMetrics(s.ovnSnapshot)
+		s.ovnNorthdCollectionDuration = newCollectionDuration(types.MetricOvnNamespace, types.MetricOvnSubsystemNorthd, "ovn-northd")
+		s.ovnSnapshot.MustRegister(s.ovnNorthdCollectionDuration)
 	}
+	s.registerer.MustRegister(s.ovnSnapshot)
+}
+
+func (s *MetricServer) ovnMetricsEnabled() bool {
+	return s.opts.EnableOVNDBMetrics || s.opts.EnableOVNControllerMetrics || s.opts.EnableOVNNorthdMetrics
 }
 
 // updateOvsMetrics updates the OVS metrics
@@ -199,16 +231,20 @@ func (s *MetricServer) collect() {
 	}()
 
 	if s.opts.EnableOVSMetrics {
-		s.updateOvsMetrics()
+		timeCollection(s.ovsCollectionDuration, s.updateOvsMetrics)
+		s.ovsSnapshot.refresh()
 	}
 	if s.opts.EnableOVNDBMetrics {
-		s.updateOvnDBMetrics()
+		timeCollection(s.ovnDBCollectionDuration, s.updateOvnDBMetrics)
 	}
 	if s.opts.EnableOVNControllerMetrics {
-		s.updateOvnControllerMetrics()
+		timeCollection(s.ovnControllerCollectionDuration, s.updateOvnControllerMetrics)
 	}
 	if s.opts.EnableOVNNorthdMetrics {
-		s.updateOvnNorthdMetrics()
+		timeCollection(s.ovnNorthdCollectionDuration, s.updateOvnNorthdMetrics)
+	}
+	if s.ovnMetricsEnabled() {
+		s.ovnSnapshot.refresh()
 	}
 }
 
