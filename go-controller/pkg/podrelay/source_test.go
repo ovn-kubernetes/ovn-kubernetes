@@ -6,16 +6,21 @@ package podrelay
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	discovery "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes/fake"
 	typed "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/cache"
+
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/podrelay/peers"
 )
 
 type podFeed struct {
@@ -190,6 +195,76 @@ func TestWatchFailureFallsBackAndRecovers(t *testing.T) {
 	defer recovered.Stop()
 	if core.watchOpts.FieldSelector != "spec.nodeName=here" || relay.watchOpts.ResourceVersion != relay.list.ResourceVersion {
 		t.Fatalf("expected resumed relay: %+v / %+v", core.watchOpts, relay.watchOpts)
+	}
+}
+
+func TestRelayFailover(t *testing.T) {
+	ctx := t.Context()
+	endpoints := &discovery.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "relays", Namespace: "ovn-kubernetes",
+			Labels: map[string]string{discovery.LabelServiceName: "ovn-pod-relay"}},
+		AddressType: discovery.AddressTypeIPv4,
+	}
+	for _, ip := range []string{"10.1.0.1", "10.1.0.2", "10.1.0.3"} {
+		endpoints.Endpoints = append(endpoints.Endpoints, discovery.Endpoint{Addresses: []string{ip}})
+	}
+	no, yes := false, true
+	endpoints.Endpoints = append(endpoints.Endpoints,
+		discovery.Endpoint{Addresses: []string{"10.1.0.4"}, Conditions: discovery.EndpointConditions{Ready: &no}},
+		discovery.Endpoint{Addresses: []string{"10.1.0.5"}, Conditions: discovery.EndpointConditions{Terminating: &yes}})
+	client := fake.NewClientset(endpoints).DiscoveryV1().EndpointSlices("ovn-kubernetes")
+	addrs, err := peers.Discover(ctx, client)
+	if err != nil || !slices.Equal(addrs, []string{"10.1.0.1:10443", "10.1.0.2:10443", "10.1.0.3:10443"}) {
+		t.Fatalf("ready addresses %v, err %v", addrs, err)
+	}
+	// The first replica fails after LIST. The second cannot serve a snapshot.
+	ranked := peers.Ranked("here", addrs)
+	offline := errors.New("offline")
+	first := &podFeed{list: newPodStore().list(), watchErr: offline}
+	last := &podFeed{list: newPodStore().list()}
+	feeds := map[string]*podFeed{ranked[0]: first, ranked[1]: {listErr: offline}, ranked[2]: last}
+	relay := &relaySet{node: "here", slices: client, connect: func(addr string) (podReader, error) {
+		return feeds[addr], nil
+	}}
+	core := &podFeed{list: &corev1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "21"}}}
+	lw := cache.ToListerWatcherWithContext(NewListWatch(core, relay, "here", "direct"))
+	start := func() (watch.Interface, error) {
+		list, err := lw.ListWithContext(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lw.WatchWithContext(ctx, metav1.ListOptions{ResourceVersion: list.(*corev1.PodList).ResourceVersion})
+	}
+	if _, err := start(); !apierrors.IsResourceExpired(err) {
+		t.Fatalf("expected a relist after losing the first relay, got %v", err)
+	}
+	w, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	if core.listOpts.FieldSelector != "spec.nodeName=here" || core.watchOpts.FieldSelector != "spec.nodeName=here" ||
+		last.watchOpts.ResourceVersion != last.list.ResourceVersion {
+		t.Fatalf("failed over to the wrong source: core %+v, relay %+v", core.watchOpts, last.watchOpts)
+	}
+
+	// When the preferred relay returns we can rebalance on a normal watch
+	// renewal, but only after acquiring its snapshot.
+	first.watchErr = nil
+	last.stream.Stop()
+	if _, ok := <-w.ResultChan(); ok {
+		t.Fatal("watch stayed open")
+	}
+	if _, err := lw.WatchWithContext(ctx, metav1.ListOptions{ResourceVersion: last.list.ResourceVersion}); !apierrors.IsResourceExpired(err) {
+		t.Fatalf("expected fresh snapshot before rebalancing, got %v", err)
+	}
+	recovered, err := start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Stop()
+	if relay.endpoint != ranked[0] || first.watchOpts.ResourceVersion != first.list.ResourceVersion {
+		t.Fatal("worker did not return to its preferred relay")
 	}
 }
 

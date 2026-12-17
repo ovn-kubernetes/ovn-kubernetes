@@ -1503,7 +1503,7 @@ var K8sFlags = []cli.Flag{
 	&cli.StringFlag{
 		Name:        "k8s-pod-watch-relay",
 		EnvVars:     []string{"OVN_POD_WATCH_RELAY"},
-		Usage:       "experimental Pod relay IP:port or auto for a single KinD control plane",
+		Usage:       "experimental Pod relay IP:port, discover via EndpointSlices, or auto for a single KinD control plane",
 		Destination: &cliConfig.Kubernetes.PodWatchRelay,
 	},
 	&cli.StringFlag{
@@ -2243,9 +2243,11 @@ func buildKubernetesConfig(exec kexec.Interface, cli, file *config, saPath strin
 		default:
 			return fmt.Errorf("invalid pod-relay-mode %q, expected direct or aggregate", Kubernetes.PodRelayMode)
 		}
-		addr, err := netip.ParseAddrPort(Kubernetes.PodWatchRelay)
-		if err != nil || addr.Port() == 0 || addr.Addr().IsUnspecified() {
-			return fmt.Errorf("pod-watch-relay requires a concrete IP:port, got %q", Kubernetes.PodWatchRelay)
+		if Kubernetes.PodWatchRelay != "discover" || Kubernetes.PodRelayMode != "direct" {
+			addr, err := netip.ParseAddrPort(Kubernetes.PodWatchRelay)
+			if err != nil || addr.Port() == 0 || addr.Addr().IsUnspecified() {
+				return fmt.Errorf("pod-watch-relay requires a concrete IP:port, got %q", Kubernetes.PodWatchRelay)
+			}
 		}
 	}
 

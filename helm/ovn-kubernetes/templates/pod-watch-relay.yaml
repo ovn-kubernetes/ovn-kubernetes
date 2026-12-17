@@ -82,5 +82,21 @@ metadata:
   namespace: ovn-kubernetes
 data:
   tls.crt: {{ $crt | b64dec | quote }}
+{{- if eq .Values.global.podWatchRelayAddress "discover" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ovn-pod-relay
+  namespace: ovn-kubernetes
+spec:
+  clusterIP: None
+  selector:
+    name: ovnkube-control-plane
+  ports:
+  - name: https
+    port: 10443
+    targetPort: 10443
+{{- end }}
 {{- end }}
 {{- end }}

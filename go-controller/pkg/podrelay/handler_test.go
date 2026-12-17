@@ -52,10 +52,7 @@ func testPodAPIReconnect(t *testing.T, mode string) {
 	}
 	var pods podReader = client.Pods(metav1.NamespaceAll)
 	if mode == "aggregate" {
-		pods, err = NewClient("", "", mode, client.RESTClient())
-		if err != nil {
-			t.Fatal(err)
-		}
+		pods = aggregatedPods{client.RESTClient()}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

@@ -21,7 +21,7 @@ skipCallToK8s: false
 global:
   # -- Enable the experimental Pod relay on single-control-plane KinD with ovnkube-identity.
   enablePodWatchRelay: true
-  # -- Use the API server host on port 10443, or specify a cluster-manager IP:port.
+  # -- Use discover for active relays on all managers, auto for one KinD control plane, or an IP:port.
   podWatchRelayAddress: auto
   # -- The interface on nodes that will be used for external gateway network traffic
   extGatewayNetworkInterface: ""

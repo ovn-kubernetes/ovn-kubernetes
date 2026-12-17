@@ -1,7 +1,7 @@
 # Pod watch relay experiment
 
 This branch tests a way to reduce API server traffic in single-node zones
-without storing a second copy of every Pod in etcd. It adds no CRD, APIService
+without storing a second copy of every Pod in etcd. Direct mode adds no CRD, APIService
 or per-Pod write. The existing OVN annotation writes and Node watches continue
 as before.
 
@@ -46,6 +46,31 @@ OVN node credentials. The manager checks the client chain against the KinD
 cluster CA and verifies the OVN node identity. No manual certificate setup is
 required.
 
+## Three active direct relays
+
+Use `global.podWatchRelayAddress=discover` with
+`ovnkube-control-plane.replicas=3` on three eligible hosts. Each manager
+starts a Pod informer before leader election and listens on its host IP
+at TCP port 10443 after the projection syncs. The elected manager shares
+that informer with its normal controllers. All three mount the same serving
+Secret. Only the elected manager runs the other controllers.
+
+The headless Service publishes ready endpoints. Workers list its EndpointSlices
+using existing Kubernetes permissions at snapshot time and watch renewal.
+They connect directly to the host addresses, so startup does not depend on
+cluster DNS, a Service VIP, or an external load balancer. Rendezvous hashing
+ranks endpoints for each node. A failed connection can use the next endpoint
+after a fresh LIST. A recovered endpoint can regain its previous workers at
+their next watch renewal. Each replica has its own revision history. Initial
+sync does not guarantee that one replica has caught up to another.
+
+The burst job places two extra managers on KinD workers to keep the same
+single kube-apiserver and 23 nodes. It checks the leader lease and each
+manager's CPU while 23 real and 577 simulated clients watch the launch of
+3,000 Pods. Simulated clients use a test-only signer and stay pinned to their
+chosen endpoint for the measurement. This job measures load distribution
+without injecting replica failures.
+
 ## Data path and limits
 
 * The cluster manager projects its shared Pod informer into memory. Labels,
@@ -62,6 +87,6 @@ required.
 * The manager still sends a projected stream to every controller, including
   the owner. Both lists have independent revisions. The merged cache is
   eventually consistent, with no global order across the two streams.
-* This is a CI experiment. HA discovery, serving certificate rotation,
+* This is a CI experiment. Snapshot freshness on failover, serving certificate rotation,
   compatibility with a different client CA, and complete field coverage
   for every optional controller remain open.

@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	typed "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/client-go/util/cert"
 	"k8s.io/klog/v2"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/podrelay/peers"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
@@ -43,6 +45,13 @@ const (
 // on a running informer has its own initial delivery queue to drain before
 // any worker may use the snapshot.
 func Start(ctx context.Context, address, mode string, clientCA []byte, informer cache.SharedIndexInformer) error {
+	if address == "discover" {
+		ip := net.ParseIP(os.Getenv("K8S_NODE_IP"))
+		if !ip.IsGlobalUnicast() {
+			return errors.New("Pod relay requires a host IP in K8S_NODE_IP")
+		}
+		address = net.JoinHostPort(ip.String(), peers.Port)
+	}
 	pair, err := tls.LoadX509KeyPair(certDir+"tls.crt", certDir+"tls.key")
 	if err != nil {
 		return err
@@ -144,16 +153,15 @@ func verifyNode(conn tls.ConnectionState) error {
 
 // NewClient reuses the worker's Kubernetes transport for aggregation. Direct
 // connections use the rotating OVN node identity and no API bearer token.
-func NewClient(address, nodeCertDir, mode string, core rest.Interface) (podReader, error) {
+func NewClient(address, nodeCertDir, mode, nodeName, namespace string, kube kubernetes.Interface) (podReader, error) {
 	if mode == "aggregate" {
-		return aggregatedPods{core}, nil
+		return aggregatedPods{kube.CoreV1().RESTClient()}, nil
 	}
 	if nodeCertDir == "" {
 		return nil, errors.New("pod watch relay requires ovnkube-identity")
 	}
 	nodeCert := filepath.Join(nodeCertDir, types.OVNNodeCertNamePrefix+"-current.pem")
 	cfg := &rest.Config{
-		Host:          "https://" + address,
 		ContentConfig: rest.ContentConfig{AcceptContentTypes: runtime.ContentTypeProtobuf},
 		TLSClientConfig: rest.TLSClientConfig{
 			ServerName: "ovn-pod-relay",
@@ -166,18 +174,31 @@ func NewClient(address, nodeCertDir, mode string, core rest.Interface) (podReade
 	if err != nil {
 		return nil, err
 	}
-	client, err := typed.NewForConfigAndClient(cfg, &http.Client{Transport: &http.Transport{
+	httpClient := &http.Client{Transport: &http.Transport{
 		TLSClientConfig:       tlsConfig,
 		DialContext:           (&net.Dialer{Timeout: connectTimeout}).DialContext,
 		TLSHandshakeTimeout:   connectTimeout,
 		ResponseHeaderTimeout: connectTimeout,
 		IdleConnTimeout:       time.Minute,
 		ForceAttemptHTTP2:     true,
-	}})
-	if err != nil {
-		return nil, err
+	}}
+	connect := func(addr string) (podReader, error) {
+		target := *cfg
+		target.Host = "https://" + addr
+		client, err := typed.NewForConfigAndClient(&target, httpClient)
+		if err != nil {
+			return nil, err
+		}
+		return client.Pods(corev1.NamespaceAll), nil
 	}
-	return client.Pods(corev1.NamespaceAll), nil
+	if address == "discover" {
+		return &relaySet{
+			slices:  kube.DiscoveryV1().EndpointSlices(namespace),
+			node:    nodeName,
+			connect: connect,
+		}, nil
+	}
+	return connect(address)
 }
 
 // Aggregation changes the request path. Use the core client's decoder since

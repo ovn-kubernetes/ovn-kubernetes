@@ -49,6 +49,12 @@ spec:
         image: {{ include "getImage" . }}
         imagePullPolicy: {{ default "IfNotPresent" .Values.global.image.pullPolicy }}
         command: ["/root/ovnkube.sh", "ovn-cluster-manager"]
+        {{- if and (include "podWatchRelayEnabled" .) (eq .Values.global.podWatchRelayAddress "discover") }}
+        readinessProbe:
+          tcpSocket:
+            port: 10443
+          periodSeconds: 5
+        {{- end }}
         securityContext:
           runAsUser: 0
         terminationMessagePolicy: FallbackToLogsOnError

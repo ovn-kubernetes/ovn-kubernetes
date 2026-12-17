@@ -65,7 +65,12 @@ type version struct {
 }
 
 func (s *source) relayList(ctx context.Context) (*corev1.PodList, error) {
-	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	timeout := connectTimeout
+	if _, ok := s.relay.(*relaySet); ok {
+		// Allow discovery plus one attempt per replica.
+		timeout *= 4
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return s.relay.List(ctx, metav1.ListOptions{})
 }
@@ -168,7 +173,11 @@ func (s *source) watch(ctx context.Context, opts metav1.ListOptions) (watch.Inte
 		return nil, err
 	}
 
-	klog.Infof("Watching local Pods from Kubernetes and remote Pods from relay on %s mode=%s", s.node, s.mode)
+	endpoint := "static"
+	if relays, ok := s.relay.(*relaySet); ok {
+		endpoint = relays.endpoint
+	}
+	klog.Infof("Watching local Pods from Kubernetes and remote Pods from relay on %s endpoint=%s mode=%s", s.node, endpoint, s.mode)
 	out := make(chan watch.Event)
 	w := watch.NewProxyWatcher(out)
 	go func() {

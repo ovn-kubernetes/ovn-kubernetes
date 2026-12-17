@@ -251,7 +251,8 @@ func (cm *ClusterManager) Start(ctx context.Context) error {
 		return err
 	}
 
-	if addr := config.Kubernetes.PodWatchRelay; addr != "" {
+	// In discovery mode every replica already serves the relay before election.
+	if addr := config.Kubernetes.PodWatchRelay; addr != "" && addr != "discover" {
 		if err := podrelay.Start(ctx, addr, config.Kubernetes.PodRelayMode, config.Kubernetes.CAData, cm.wf.PodCoreInformer().Informer()); err != nil {
 			return fmt.Errorf("starting Pod watch relay: %w", err)
 		}
