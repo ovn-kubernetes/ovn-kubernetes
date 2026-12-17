@@ -10,8 +10,10 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	acmetav1 "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/klog/v2"
-	anpapiapply "sigs.k8s.io/network-policy-api/pkg/client/applyconfiguration/apis/v1alpha1"
+
+	anpapiapply "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/thirdparty/crd/network-policy-api/v1alpha1/apis/applyconfiguration/apis/v1alpha1"
 )
 
 // Defined status.type fields for Admin Network Policy - This is prefixed with the zone name thus
@@ -124,7 +126,7 @@ func (c *Controller) updateANPZoneStatusCondition(ctx context.Context, newCondit
 		}
 	}
 	applyObj := anpapiapply.AdminNetworkPolicy(anpName).
-		WithStatus(anpapiapply.AdminNetworkPolicyStatus().WithConditions(newCondition))
+		WithStatus(anpapiapply.AdminNetworkPolicyStatus().WithConditions(applyConfigurationFromCondition(&newCondition)))
 	_, err = c.anpClientSet.PolicyV1alpha1().AdminNetworkPolicies().
 		ApplyStatus(ctx, applyObj, metav1.ApplyOptions{FieldManager: c.nodeName, Force: true})
 	if err == nil {
@@ -132,6 +134,15 @@ func (c *Controller) updateANPZoneStatusCondition(ctx context.Context, newCondit
 			anpName, newCondition.Type, newCondition.Status, newCondition.Reason, newCondition.Message)
 	}
 	return err
+}
+
+func applyConfigurationFromCondition(condition *metav1.Condition) *acmetav1.ConditionApplyConfiguration {
+	return &acmetav1.ConditionApplyConfiguration{
+		Type:    &condition.Type,
+		Status:  &condition.Status,
+		Reason:  &condition.Reason,
+		Message: &condition.Message,
+	}
 }
 
 // updateBANPStatusToReady updates the status of the policy to reflect that it is ready
@@ -190,7 +201,7 @@ func (c *Controller) updateBANPZoneStatusCondition(ctx context.Context, newCondi
 		}
 	}
 	applyObj := anpapiapply.BaselineAdminNetworkPolicy(banpName).
-		WithStatus(anpapiapply.BaselineAdminNetworkPolicyStatus().WithConditions(newCondition))
+		WithStatus(anpapiapply.BaselineAdminNetworkPolicyStatus().WithConditions(applyConfigurationFromCondition(&newCondition)))
 	_, err = c.anpClientSet.PolicyV1alpha1().BaselineAdminNetworkPolicies().
 		ApplyStatus(ctx, applyObj, metav1.ApplyOptions{FieldManager: c.nodeName, Force: true})
 	if err == nil {
