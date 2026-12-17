@@ -156,8 +156,8 @@ if [[ "${WHAT}" = "${UPLINK_TESTS}" ]]; then
   require_label "Feature:Uplink"
   [ $# -eq 0 ] || shift # don't "focus" on Uplink since we filter by label
 elif [[ "${WHAT}" = "${DPU_TESTS}" ]]; then
-  # Feature:DPU specs need the dpu-simulator layout and the Uplink e2e environment,
-  # and disrupt a host node, so the dpu-sim no-overlay lane runs them after Uplink.
+  # Feature:DPU specs need the dpu-simulator layout and the Uplink e2e environment.
+  # The host node deletion spec is disruptive, so this lane runs DPU specs after Uplink.
   require_label "Feature:DPU"
   [ $# -eq 0 ] || shift # don't "focus" on DPU since we filter by label
 elif [[ "${WHAT}" = "${NETWORK_SEGMENTATION_TESTS}"* ]]; then

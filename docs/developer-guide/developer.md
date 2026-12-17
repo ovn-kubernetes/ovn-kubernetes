@@ -194,3 +194,26 @@ Removing a NAD from that annotation does not prove that its interface or port
 has been removed. If the pod remains eligible and still matches the policy,
 removing the NAD selection alone does not remove protection from its recorded
 LSP. This does not provide hot-unplug or change CNI/IPAM ownership.
+
+## DPU host address annotation recovery
+
+In DPU-host mode, the host-side `ovnkube-node` address manager writes
+`k8s.ovn.org/host-cidrs` from the host interface addresses and
+`k8s.ovn.org/primary-dpu-host-addr` from the gateway interface. The DPU-side
+`ovnkube-node` reads `k8s.ovn.org/primary-dpu-host-addr` and derives
+`k8s.ovn.org/node-primary-ifaddr` and `k8s.ovn.org/l3-gateway-config` for the
+host Node.
+
+The host-side address manager uses a 30-second timer for address syncs.
+Each observed address event resets the timer, so the next timer-driven sync
+occurs 30 seconds after the latest event while the netlink subscription is
+active. If the subscription cannot be established, timer ticks retry it and
+sync resumes after a retry succeeds. When
+`k8s.ovn.org/primary-dpu-host-addr` is absent, the sync refreshes the host-owned
+annotations even if the current `host-cidrs` still matches the host interface
+addresses. This recovers a deletion during DPU provisioning without restarting
+either node agent.
+
+This recovery check detects an absent annotation. A present but malformed
+`k8s.ovn.org/primary-dpu-host-addr` does not trigger the host-side refresh and needs
+separate diagnosis.
