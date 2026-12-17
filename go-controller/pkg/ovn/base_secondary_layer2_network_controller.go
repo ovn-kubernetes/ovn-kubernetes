@@ -311,7 +311,7 @@ func getDenyARPAndNSOnMACVRF(controllerName, macvrfportName string, nodeLRPMAC n
 			),
 			types.DefaultDenyPriority,
 			fmt.Sprintf(
-				"outport==%q && eth.dst==%s && nd && icmp.type==135 && nd.target==%s",
+				"outport==%q && eth.dst==%s && nd_ns && nd.target==%s",
 				macvrfportName,
 				nodeLRPMAC.String(),
 				gwIfAddrv6.IP.String(),
