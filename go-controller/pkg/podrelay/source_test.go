@@ -49,7 +49,7 @@ func TestLocalSelectionAndWatchResume(t *testing.T) {
 		ListMeta: metav1.ListMeta{ResourceVersion: "14"},
 		Items:    []corev1.Pod{*local},
 	}}
-	lw := cache.ToListerWatcherWithContext(NewListWatch(core, relay, "here"))
+	lw := cache.ToListerWatcherWithContext(NewListWatch(core, relay, "here", "direct"))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	obj, err := lw.ListWithContext(ctx, metav1.ListOptions{ResourceVersion: "0", Limit: 500})
@@ -149,7 +149,7 @@ func TestBindingAndNameReuse(t *testing.T) {
 func TestWatchFailureFallsBackAndRecovers(t *testing.T) {
 	relay := &podFeed{list: newPodStore().list(), watchErr: errors.New("relay offline")}
 	core := &podFeed{list: &corev1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "10"}}}
-	lw := cache.ToListerWatcherWithContext(NewListWatch(core, relay, "here"))
+	lw := cache.ToListerWatcherWithContext(NewListWatch(core, relay, "here", "direct"))
 	ctx := t.Context()
 	listAndWatch := func() (watch.Interface, error) {
 		list, err := lw.ListWithContext(ctx, metav1.ListOptions{})

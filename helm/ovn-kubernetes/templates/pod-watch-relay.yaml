@@ -1,7 +1,12 @@
 {{- if include "podWatchRelayEnabled" . }}
 {{- $existing := lookup "v1" "Secret" "ovn-kubernetes" "ovn-pod-relay" }}
-# Preserve trust across Helm upgrades and mixed-version rollouts. Only
-# the cluster manager mounts the private key. Workers pin the public cert.
+{{- $cert := genSelfSignedCert "ovn-pod-relay" nil (list "ovn-pod-relay" "ovn-pod-relay.ovn-kubernetes.svc") 365 }}
+{{- $crt := $cert.Cert | b64enc }}
+{{- $key := $cert.Key | b64enc }}
+{{- if $existing }}
+{{- $crt = index $existing.data "tls.crt" }}
+{{- $key = index $existing.data "tls.key" }}
+{{- end }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -9,12 +14,73 @@ metadata:
   namespace: ovn-kubernetes
 type: kubernetes.io/tls
 data:
-  {{- if $existing }}
-  tls.crt: {{ index $existing.data "tls.crt" | quote }}
-  tls.key: {{ index $existing.data "tls.key" | quote }}
-  {{- else }}
-  {{- $cert := genSelfSignedCert "ovn-pod-relay" nil (list "ovn-pod-relay") 365 }}
-  tls.crt: {{ $cert.Cert | b64enc | quote }}
-  tls.key: {{ $cert.Key | b64enc | quote }}
+  tls.crt: {{ $crt | quote }}
+  tls.key: {{ $key | quote }}
+  {{- if eq .Values.global.podRelayMode "aggregate" }}
+  requestheader-client-ca-file: {{ required "missing aggregation CA" .Values.global.relayFrontCA | b64enc | quote }}
+  requestheader-allowed-names: {{ required "missing aggregation client names" .Values.global.relayFrontNames | b64enc | quote }}
+  {{- else if .Values.global.relayBenchmarkCA }}
+  benchmark-ca.crt: {{ .Values.global.relayBenchmarkCA | b64enc | quote }}
   {{- end }}
+{{- if eq .Values.global.podRelayMode "aggregate" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ovn-pod-relay
+  namespace: ovn-kubernetes
+spec:
+  selector:
+    name: ovnkube-control-plane
+  ports:
+  - name: https
+    port: 443
+    targetPort: 10443
+---
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata:
+  name: v1alpha1.relay.k8s.ovn.org
+spec:
+  group: relay.k8s.ovn.org
+  version: v1alpha1
+  groupPriorityMinimum: 1000
+  versionPriority: 10
+  caBundle: {{ $crt | quote }}
+  service:
+    name: ovn-pod-relay
+    namespace: ovn-kubernetes
+    port: 443
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ovn-pod-relay-reader
+rules:
+- apiGroups: ["relay.k8s.ovn.org"]
+  resources: ["projectedpods"]
+  verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ovn-pod-relay-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ovn-pod-relay-reader
+subjects:
+- kind: Group
+  apiGroup: rbac.authorization.k8s.io
+  name: system:ovn-nodes
+{{- else }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ovn-pod-relay-trust
+  namespace: ovn-kubernetes
+data:
+  tls.crt: {{ $crt | b64dec | quote }}
+{{- end }}
 {{- end }}

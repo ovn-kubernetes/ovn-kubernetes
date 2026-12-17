@@ -270,7 +270,7 @@ spec:
           {{- end }}
         terminationMessagePolicy: FallbackToLogsOnError
         volumeMounts:
-        {{- if include "podWatchRelayEnabled" . }}
+        {{- if and (include "podWatchRelayEnabled" .) (ne .Values.global.podRelayMode "aggregate") }}
         - name: pod-watch-relay
           mountPath: /run/ovn-pod-relay
           readOnly: true
@@ -352,6 +352,8 @@ spec:
             {{- end }}
         env:
         {{- if include "podWatchRelayEnabled" . }}
+        - name: OVN_POD_RELAY_MODE
+          value: {{ default "direct" .Values.global.podRelayMode | quote }}
         - name: OVN_POD_WATCH_RELAY
           value: {{ default "auto" .Values.global.podWatchRelayAddress | quote }}
         {{- end }}
@@ -644,13 +646,10 @@ spec:
               - key: k8s.ovn.org/dpu
                 operator: DoesNotExist
       volumes:
-      {{- if include "podWatchRelayEnabled" . }}
+      {{- if and (include "podWatchRelayEnabled" .) (ne .Values.global.podRelayMode "aggregate") }}
       - name: pod-watch-relay
-        secret:
-          secretName: ovn-pod-relay
-          items:
-          - key: tls.crt
-            path: tls.crt
+        configMap:
+          name: ovn-pod-relay-trust
       {{- end }}
       # Common volumes
       - name: host-var-run-dbus

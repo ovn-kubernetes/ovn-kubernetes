@@ -33,6 +33,11 @@ type podStore struct {
 	pods     map[cache.ObjectName]*corev1.Pod
 	history  []*podChange
 	watchers map[chan *podChange]struct{}
+
+	// One encoder per relay. Readers arriving during an encode either share
+	// its revision or wait together for the next snapshot.
+	encodeMu                 sync.Mutex
+	currentList, pendingList func() ([]byte, error)
 }
 
 func newPodStore() *podStore {
@@ -184,6 +189,7 @@ type podChange struct {
 
 func (s *podStore) publish(action watch.EventType, p *corev1.Pod, source string) {
 	s.revision++
+	s.currentList = nil
 	p.ResourceVersion = s.version() + "." + source
 	change := &podChange{
 		kind: action, pod: p,
@@ -207,13 +213,22 @@ func (s *podStore) publish(action watch.EventType, p *corev1.Pod, source string)
 
 func (s *podStore) list() *corev1.PodList {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	list := &corev1.PodList{
-		ListMeta: metav1.ListMeta{ResourceVersion: s.version()},
-		Items:    make([]corev1.Pod, 0, len(s.pods)),
-	}
+	// Capture the revision and immutable Pod pointers together. An update
+	// after this point invalidates the current batch for new readers only.
+	s.currentList, s.pendingList = s.pendingList, nil
+	rv := s.version()
+	pods := make([]*corev1.Pod, 0, len(s.pods))
 	for _, p := range s.pods {
-		list.Items = append(list.Items, *p)
+		pods = append(pods, p)
+	}
+	s.mu.Unlock()
+
+	list := &corev1.PodList{
+		ListMeta: metav1.ListMeta{ResourceVersion: rv},
+		Items:    make([]corev1.Pod, len(pods)),
+	}
+	for i, p := range pods {
+		list.Items[i] = *p
 	}
 	return list
 }

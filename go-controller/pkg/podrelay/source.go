@@ -16,16 +16,20 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/resourceversion"
 	"k8s.io/apimachinery/pkg/watch"
-	typed "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 )
 
+type podReader interface {
+	List(context.Context, metav1.ListOptions) (*corev1.PodList, error)
+	Watch(context.Context, metav1.ListOptions) (watch.Interface, error)
+}
+
 // NewListWatch feeds a single Pod informer. Local Pods always come directly
 // from Kubernetes. Pending and remote Pods come from the cluster manager.
-func NewListWatch(core, relay typed.PodInterface, nodeName string) cache.ListerWatcher {
+func NewListWatch(core, relay podReader, nodeName, mode string) cache.ListerWatcher {
 	s := &source{
-		core: core, relay: relay, node: nodeName,
+		core: core, relay: relay, node: nodeName, mode: mode,
 		selector: fields.OneTermEqualSelector("spec.nodeName", nodeName).String(),
 	}
 	return cache.ToListWatcherWithWatchListSemantics(&cache.ListWatch{
@@ -35,11 +39,11 @@ func NewListWatch(core, relay typed.PodInterface, nodeName string) cache.ListerW
 }
 
 type source struct {
-	core, relay    typed.PodInterface
-	node, selector string
-	next           atomic.Pointer[session]
-	fallback       bool
-	recovered      *corev1.PodList
+	core, relay          podReader
+	node, selector, mode string
+	next                 atomic.Pointer[session]
+	fallback             bool
+	recovered            *corev1.PodList
 }
 
 // The initial snapshot joins two lists. There is no single upstream
@@ -164,7 +168,7 @@ func (s *source) watch(ctx context.Context, opts metav1.ListOptions) (watch.Inte
 		return nil, err
 	}
 
-	klog.Infof("Watching local Pods from Kubernetes and remote Pods from relay on %s", s.node)
+	klog.Infof("Watching local Pods from Kubernetes and remote Pods from relay on %s mode=%s", s.node, s.mode)
 	out := make(chan watch.Event)
 	w := watch.NewProxyWatcher(out)
 	go func() {

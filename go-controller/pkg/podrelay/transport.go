@@ -6,17 +6,22 @@ package podrelay
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/kubernetes/scheme"
 	typed "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
@@ -27,19 +32,22 @@ import (
 )
 
 const (
-	certDir        = "/run/ovn-pod-relay/"
-	connectTimeout = 5 * time.Second
+	certDir            = "/run/ovn-pod-relay/"
+	connectTimeout     = 5 * time.Second
+	relayGroupVersion  = "relay.k8s.ovn.org/v1alpha1"
+	relayDiscoveryPath = "/apis/" + relayGroupVersion
+	relayResourcePath  = relayDiscoveryPath + "/projectedpods"
 )
 
 // Start publishes the cluster manager's existing Pod informer. A new handler
 // on a running informer has its own initial delivery queue to drain before
 // any worker may use the snapshot.
-func Start(ctx context.Context, address string, clientCA []byte, informer cache.SharedIndexInformer) error {
+func Start(ctx context.Context, address, mode string, clientCA []byte, informer cache.SharedIndexInformer) error {
 	pair, err := tls.LoadX509KeyPair(certDir+"tls.crt", certDir+"tls.key")
 	if err != nil {
 		return err
 	}
-	ca, err := cert.NewPoolFromBytes(clientCA)
+	tlsConfig, err := serverTLSConfig(certDir, mode, pair, clientCA)
 	if err != nil {
 		return err
 	}
@@ -56,19 +64,15 @@ func Start(ctx context.Context, address string, clientCA []byte, informer cache.
 		return err
 	}
 	server := &http.Server{
-		Handler:           podAPI(store),
+		Handler:           podAPI(store, mode),
 		ReadHeaderTimeout: connectTimeout,
 		IdleTimeout:       time.Minute,
-		WriteTimeout:      12 * time.Minute,
-		TLSConfig: &tls.Config{
-			MinVersion:       tls.VersionTLS12,
-			Certificates:     []tls.Certificate{pair},
-			ClientCAs:        ca,
-			ClientAuth:       tls.RequireAndVerifyClientCert,
-			VerifyConnection: verifyNode,
-		},
+		TLSConfig:         tlsConfig,
+		// Keep the server deadline beyond the two-hour synthetic watches.
+		// Otherwise all 577 connections turn over together during the burst.
+		WriteTimeout: 125 * time.Minute,
 	}
-	klog.Infof("Serving Pod watch relay on %s", address)
+	klog.Infof("Serving Pod watch relay on %s mode=%s", address, mode)
 	context.AfterFunc(ctx, func() { _ = server.Close() })
 	go func() {
 		if err := server.ServeTLS(listener, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -76,6 +80,55 @@ func Start(ctx context.Context, address string, clientCA []byte, informer cache.
 		}
 	}()
 	return nil
+}
+
+// Only the API server's front proxy may assert a caller's identity in headers.
+// Keep its trust roots separate from the direct clients' node certificates.
+func serverTLSConfig(dir, mode string, pair tls.Certificate, clientCA []byte) (*tls.Config, error) {
+	verify := verifyNode
+	if mode == "aggregate" {
+		ca, err := os.ReadFile(filepath.Join(dir, "requestheader-client-ca-file"))
+		if err != nil {
+			return nil, err
+		}
+		clientCA = ca
+		data, err := os.ReadFile(filepath.Join(dir, "requestheader-allowed-names"))
+		if err != nil {
+			return nil, err
+		}
+		var names []string
+		if err := json.Unmarshal(data, &names); err != nil {
+			return nil, fmt.Errorf("decoding requestheader-allowed-names: %w", err)
+		}
+		verify = func(conn tls.ConnectionState) error {
+			if !slices.Contains(names, conn.VerifiedChains[0][0].Subject.CommonName) {
+				return errors.New("expected a trusted Kubernetes front proxy")
+			}
+			return nil
+		}
+	}
+	ca, err := cert.NewPoolFromBytes(clientCA)
+	if err != nil {
+		return nil, err
+	}
+	if mode == "direct" {
+		// The benchmark uses a dedicated signer so simulated workers never
+		// need access to a real node's private key.
+		data, err := os.ReadFile(filepath.Join(dir, "benchmark-ca.crt"))
+		if err == nil && !ca.AppendCertsFromPEM(data) {
+			return nil, errors.New("invalid Pod relay benchmark CA")
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return &tls.Config{
+		MinVersion:       tls.VersionTLS12,
+		Certificates:     []tls.Certificate{pair},
+		ClientCAs:        ca,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		VerifyConnection: verify,
+	}, nil
 }
 
 // The KinD client CA also signs credentials for other components. Admit
@@ -89,9 +142,12 @@ func verifyNode(conn tls.ConnectionState) error {
 	return nil
 }
 
-// NewClient uses the node's existing rotating certificate and pins the
-// relay's public certificate. It never forwards the API bearer token.
-func NewClient(address, nodeCertDir string) (typed.PodInterface, error) {
+// NewClient reuses the worker's Kubernetes transport for aggregation. Direct
+// connections use the rotating OVN node identity and no API bearer token.
+func NewClient(address, nodeCertDir, mode string, core rest.Interface) (podReader, error) {
+	if mode == "aggregate" {
+		return aggregatedPods{core}, nil
+	}
 	if nodeCertDir == "" {
 		return nil, errors.New("pod watch relay requires ovnkube-identity")
 	}
@@ -122,4 +178,25 @@ func NewClient(address, nodeCertDir string) (typed.PodInterface, error) {
 		return nil, err
 	}
 	return client.Pods(corev1.NamespaceAll), nil
+}
+
+// Aggregation changes the request path. Use the core client's decoder since
+// both transports return the same protobuf PodList and watch frames.
+type aggregatedPods struct{ core rest.Interface }
+
+func (a aggregatedPods) request(opts metav1.ListOptions) *rest.Request {
+	return a.core.Get().AbsPath(relayResourcePath).
+		SetHeader("Accept", runtime.ContentTypeProtobuf).
+		VersionedParams(&opts, scheme.ParameterCodec)
+}
+
+func (a aggregatedPods) List(ctx context.Context, opts metav1.ListOptions) (*corev1.PodList, error) {
+	out := &corev1.PodList{}
+	err := a.request(opts).Do(ctx).Into(out)
+	return out, err
+}
+
+func (a aggregatedPods) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+	opts.Watch = true
+	return a.request(opts).Watch(ctx)
 }

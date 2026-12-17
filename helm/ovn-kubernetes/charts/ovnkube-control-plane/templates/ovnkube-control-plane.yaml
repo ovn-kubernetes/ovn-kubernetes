@@ -80,6 +80,8 @@ spec:
             memory: 300Mi
         env:
         {{- if include "podWatchRelayEnabled" . }}
+        - name: OVN_POD_RELAY_MODE
+          value: {{ default "direct" .Values.global.podRelayMode | quote }}
         - name: OVN_POD_WATCH_RELAY
           value: {{ default "auto" .Values.global.podWatchRelayAddress | quote }}
         {{- end }}

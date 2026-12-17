@@ -10,6 +10,8 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"slices"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -21,6 +23,8 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	restwatch "k8s.io/client-go/rest/watch"
 	"k8s.io/klog/v2"
+
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
 var (
@@ -39,17 +43,60 @@ func encodeFrame(action watch.EventType, pod corev1.Pod) ([]byte, error) {
 	return buf.Bytes(), err
 }
 
+// encodedList shares one protobuf response until the projected Pod set
+// changes. Neither encoding nor writing to a client blocks watch publication.
+func (s *podStore) encodedList() ([]byte, error) {
+	s.mu.Lock()
+	frame := s.currentList
+	if frame == nil {
+		if s.pendingList == nil {
+			s.pendingList = sync.OnceValues(func() ([]byte, error) {
+				s.encodeMu.Lock()
+				defer s.encodeMu.Unlock()
+				var buf bytes.Buffer
+				err := podEncoder.Encode(s.list(), &buf)
+				return buf.Bytes(), err
+			})
+		}
+		frame = s.pendingList
+	}
+	s.mu.Unlock()
+	return frame()
+}
+
 // podAPI serves the subset of the Pod API used by the relay's typed client.
 // Each LIST gives a complete snapshot. WATCH resumes from a relay revision.
-func podAPI(store *podStore) http.Handler {
+func podAPI(store *podStore, mode string) http.Handler {
+	path := "/api/v1/pods"
+	if mode == "aggregate" {
+		path = relayResourcePath
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/pods" {
+		// The aggregator probes group discovery before it forwards any watch.
+		if mode == "aggregate" && r.Method == http.MethodGet && r.URL.Path == relayDiscoveryPath {
+			w.Header().Set("Content-Type", runtime.ContentTypeJSON)
+			_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+				TypeMeta:     metav1.TypeMeta{Kind: "APIResourceList", APIVersion: "v1"},
+				GroupVersion: relayGroupVersion,
+				APIResources: []metav1.APIResource{{
+					Name: "projectedpods", SingularName: "projectedpod", Kind: "Pod",
+					Namespaced: true, Verbs: metav1.Verbs{"list", "watch"},
+				}},
+			})
+			return
+		}
+		if r.URL.Path != path {
 			http.NotFound(w, r)
 			return
 		}
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			http.Error(w, "read only", http.StatusMethodNotAllowed)
+			return
+		}
+		if mode == "aggregate" && !slices.Contains(r.Header.Values("X-Remote-Group"), types.OVNNodeCertOrganization) &&
+			r.Header.Get("X-Remote-User") != "system:serviceaccount:ovn-kubernetes:fanout-reader" {
+			http.Error(w, "expected a Pod relay reader", http.StatusForbidden)
 			return
 		}
 		var opts metav1.ListOptions
@@ -63,8 +110,13 @@ func podAPI(store *podStore) http.Handler {
 			return
 		}
 		if !opts.Watch {
+			data, err := store.encodedList()
+			if err != nil {
+				writeStatus(w, err)
+				return
+			}
 			w.Header().Set("Content-Type", protobuf.MediaType)
-			if err := podEncoder.Encode(store.list(), w); err != nil {
+			if _, err := w.Write(data); err != nil {
 				klog.V(4).Infof("Failed to send relay Pod list: %v", err)
 			}
 			return

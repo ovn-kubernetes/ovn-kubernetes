@@ -434,12 +434,13 @@ func NewOVNKubeControllerWatchFactory(ovnClientset *util.OVNKubeControllerClient
 	// Register before the first Pods().Informer() call so the queued handlers,
 	// indexes and typed listers all see the same local and remote Pods.
 	if addr := config.Kubernetes.PodWatchRelay; addr != "" {
-		remote, err := podrelay.NewClient(addr, config.Kubernetes.CertDir)
+		mode := config.Kubernetes.PodRelayMode
+		remote, err := podrelay.NewClient(addr, config.Kubernetes.CertDir, mode, ovnClientset.KubeClient.CoreV1().RESTClient())
 		if err != nil {
 			return nil, fmt.Errorf("creating Pod relay client: %w", err)
 		}
 		wf.iFactory.InformerFor(&corev1.Pod{}, func(c kubernetes.Interface, resync time.Duration) cache.SharedIndexInformer {
-			source := podrelay.NewListWatch(c.CoreV1().Pods(corev1.NamespaceAll), remote, nodeName)
+			source := podrelay.NewListWatch(c.CoreV1().Pods(corev1.NamespaceAll), remote, nodeName, mode)
 			return cache.NewSharedIndexInformer(source, &corev1.Pod{}, resync,
 				cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 		})

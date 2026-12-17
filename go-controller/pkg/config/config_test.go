@@ -757,6 +757,7 @@ routing-table-id-start=2002
 			gomega.Expect(Kubernetes.TokenFile).To(gomega.Equal("/new/path/to/token"))
 			gomega.Expect(Kubernetes.APIServer).To(gomega.Equal("https://4.4.3.2:8080"))
 			gomega.Expect(Kubernetes.PodWatchRelay).To(gomega.Equal("4.4.3.2:10443"))
+			gomega.Expect(Kubernetes.PodRelayMode).To(gomega.Equal("aggregate"))
 			gomega.Expect(Kubernetes.RawServiceCIDRs).To(gomega.Equal("172.15.0.0/24"))
 			gomega.Expect(Kubernetes.RawNoHostSubnetNodes).To(gomega.Equal("test=pass"))
 			gomega.Expect(Kubernetes.HealthzBindAddress).To(gomega.Equal("0.0.0.0:4321"))
@@ -848,6 +849,7 @@ routing-table-id-start=2002
 			"-cert-duration=999s",
 			"-k8s-apiserver=https://4.4.3.2:8080",
 			"-k8s-pod-watch-relay=auto",
+			"-k8s-pod-relay-mode=aggregate",
 			"-k8s-cacert=" + kubeCAFile,
 			"-k8s-token=asdfasdfasdfasfd",
 			"-k8s-token-file=/new/path/to/token",

@@ -456,6 +456,7 @@ type KubernetesConfig struct {
 	CAData                  []byte
 	APIServer               string `gcfg:"apiserver"`
 	PodWatchRelay           string `gcfg:"pod-watch-relay"`
+	PodRelayMode            string `gcfg:"pod-relay-mode"`
 	Token                   string `gcfg:"token"`
 	TokenFile               string `gcfg:"tokenFile"`
 	CompatServiceCIDR       string `gcfg:"service-cidr"`
@@ -1506,6 +1507,12 @@ var K8sFlags = []cli.Flag{
 		Destination: &cliConfig.Kubernetes.PodWatchRelay,
 	},
 	&cli.StringFlag{
+		Name:        "k8s-pod-relay-mode",
+		EnvVars:     []string{"OVN_POD_RELAY_MODE"},
+		Usage:       "Pod relay transport: direct or aggregate",
+		Destination: &cliConfig.Kubernetes.PodRelayMode,
+	},
+	&cli.StringFlag{
 		Name:        "cert-dir",
 		Usage:       "absolute path to the directory of the client key and certificate (not required if --k8s-kubeconfig or --k8s-apiserver, --k8s-ca-cert, and --k8s-token are given)",
 		Destination: &cliConfig.Kubernetes.CertDir,
@@ -2229,6 +2236,13 @@ func buildKubernetesConfig(exec kexec.Interface, cli, file *config, saPath strin
 		Kubernetes.PodWatchRelay = net.JoinHostPort(url.Hostname(), "10443")
 	}
 	if Kubernetes.PodWatchRelay != "" {
+		switch Kubernetes.PodRelayMode {
+		case "":
+			Kubernetes.PodRelayMode = "direct"
+		case "direct", "aggregate":
+		default:
+			return fmt.Errorf("invalid pod-relay-mode %q, expected direct or aggregate", Kubernetes.PodRelayMode)
+		}
 		addr, err := netip.ParseAddrPort(Kubernetes.PodWatchRelay)
 		if err != nil || addr.Port() == 0 || addr.Addr().IsUnspecified() {
 			return fmt.Errorf("pod-watch-relay requires a concrete IP:port, got %q", Kubernetes.PodWatchRelay)

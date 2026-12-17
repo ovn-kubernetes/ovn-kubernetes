@@ -252,7 +252,7 @@ func (cm *ClusterManager) Start(ctx context.Context) error {
 	}
 
 	if addr := config.Kubernetes.PodWatchRelay; addr != "" {
-		if err := podrelay.Start(ctx, addr, config.Kubernetes.CAData, cm.wf.PodCoreInformer().Informer()); err != nil {
+		if err := podrelay.Start(ctx, addr, config.Kubernetes.PodRelayMode, config.Kubernetes.CAData, cm.wf.PodCoreInformer().Informer()); err != nil {
 			return fmt.Errorf("starting Pod watch relay: %w", err)
 		}
 	}
