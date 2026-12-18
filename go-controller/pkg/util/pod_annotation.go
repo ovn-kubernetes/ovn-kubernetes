@@ -166,7 +166,7 @@ type OpenPort struct {
 	Port     *int   `json:"port,omitempty"`
 }
 
-// MarshalPodAnnotation adds the pod's network details of the specified network to the corresponding pod annotation.
+// MarshalPodAnnotation updates the specified network's details while preserving other network entries.
 func MarshalPodAnnotation(annotations map[string]string, podInfo *PodAnnotation, nadKey string) (map[string]string, error) {
 	if annotations == nil {
 		annotations = make(map[string]string)
@@ -234,10 +234,21 @@ func MarshalPodAnnotation(annotations map[string]string, podInfo *PodAnnotation,
 		pa.GatewayIPv6LLA = podInfo.GatewayIPv6LLA.String()
 	}
 
-	podNetworks[nadKey] = pa
-	bytes, err := json.Marshal(podNetworks)
+	// Preserve fields written by newer components in other network entries.
+	// Updating a DHCP attachment must not rewrite the default network's data.
+	entries := make(map[string]json.RawMessage, len(podNetworks)+1)
+	if len(podNetworks) > 0 {
+		if err = json.Unmarshal([]byte(annotations[types.OvnPodAnnotationName]), &entries); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal pod networks: %w", err)
+		}
+	}
+	entries[nadKey], err = json.Marshal(pa)
 	if err != nil {
-		return nil, fmt.Errorf("failed marshaling podNetworks map %v", podNetworks)
+		return nil, fmt.Errorf("failed to marshal pod network %q: %w", nadKey, err)
+	}
+	bytes, err := json.Marshal(entries)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal pod networks: %w", err)
 	}
 	annotations[types.OvnPodAnnotationName] = string(bytes)
 	return annotations, nil
