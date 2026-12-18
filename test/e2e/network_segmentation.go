@@ -2820,16 +2820,25 @@ spec:
 		}, 120*time.Second, 5*time.Second).Should(Succeed())
 		framework.Logf("default ofport: %s, CUDN ofport: %s", defaultOfport, cudnOfport)
 
-		By("verifying NO_FLOOD is set on the CUDN patch port")
-		Eventually(func() bool {
-			cmd := fmt.Sprintf("ovs-ofctl dump-ports-desc %s %s", bridgeName, cudnOfport)
-			output, err := e2epodoutput.RunHostCmdWithRetries(ovnkPod.Namespace, ovnkPod.Name, cmd, framework.Poll, 30*time.Second)
-			if err != nil {
-				return false
-			}
-			return strings.Contains(output, "NO_FLOOD")
-		}, 120*time.Second, 5*time.Second).Should(BeTrue(),
-			"NO_FLOOD must be set on CUDN patch port %s (ofport %s)", cudnPatchPort, cudnOfport)
+		checkNoFlood := func(ofport string) {
+			ginkgo.GinkgoHelper()
+			Eventually(ctx, func() (bool, error) {
+				cmd := fmt.Sprintf("ovs-ofctl --timeout=15 dump-ports-desc %s", bridgeName)
+				out, err := e2epodoutput.RunHostCmd(ovnkPod.Namespace, ovnkPod.Name, cmd)
+				return ovnkubeutil.ParseNoFloodPorts(out)[ofport], err
+			}, 120*time.Second, 5*time.Second).Should(BeTrue(),
+				"NO_FLOOD must be set on CUDN patch port %s (ofport %s)", cudnPatchPort, ofport)
+		}
+		By("verifying NO_FLOOD on the original CUDN patch port")
+		checkNoFlood(cudnOfport)
+
+		By("renumbering the CUDN patch on the shared bridge without restarting ovnkube-node")
+		cudnOfport = renumberTestPatch(ctx, ovnkPod, cudnPatchPort)
+		checkNoFlood(cudnOfport)
+		before := map[string]ovnkubeNodeRestart{
+			targetNode.Name: {podUID: ovnkPod.UID, restarts: podTotalRestarts(&ovnkPod)},
+		}
+		Expect(expectSameOvnkubeNodeRestarts(ctx, f, before)).To(Succeed(), "recover the shared patch without replacing the node agent")
 
 		By("resolving the physical (uplink) ofport on the bridge")
 		var physOfport string
@@ -3117,6 +3126,7 @@ spec:
 			}, 2*time.Second, 1*time.Second).Should(BeEmpty(),
 				"ndptool uses link-local source; no MAC_Binding should appear for global %s", senderNodeIPv6)
 		}
+		Expect(expectSameOvnkubeNodeRestarts(ctx, f, before)).To(Succeed(), "complete fanout and neighbor recovery without restarting ovnkube-node")
 	})
 })
 

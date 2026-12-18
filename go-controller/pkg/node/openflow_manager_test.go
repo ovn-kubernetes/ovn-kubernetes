@@ -39,7 +39,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/vswitchd"
 )
 
-type uplinkRefreshFixture struct {
+type bridgeRefreshFixture struct {
 	ofm       *openflowManager
 	bridge    *openflowBridge
 	netInfo   util.NetInfo
@@ -49,7 +49,7 @@ type uplinkRefreshFixture struct {
 	resyncErr error
 }
 
-func newUplinkRefreshFixture(t *testing.T) *uplinkRefreshFixture {
+func newBridgeRefreshFixture(t *testing.T) *bridgeRefreshFixture {
 	t.Helper()
 	g := gomega.NewWithT(t)
 	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "initialize configuration")
@@ -73,7 +73,7 @@ func newUplinkRefreshFixture(t *testing.T) *uplinkRefreshFixture {
 	})
 	g.Expect(err).NotTo(gomega.HaveOccurred(), "create OVS harness")
 	t.Cleanup(cleanup.Cleanup)
-	f := &uplinkRefreshFixture{
+	f := &bridgeRefreshFixture{
 		ips:     ovntest.MustParseIPNets("172.28.0.3/24", "fd28::3/64"),
 		resyncs: map[string]int{},
 	}
@@ -97,13 +97,20 @@ func newUplinkRefreshFixture(t *testing.T) *uplinkRefreshFixture {
 		f.ofm.staticFlowsMu.Unlock()
 		return f.resyncErr
 	}
+	return f
+}
+
+func newUplinkRefreshFixture(t *testing.T) *bridgeRefreshFixture {
+	t.Helper()
+	g := gomega.NewWithT(t)
+	f := newBridgeRefreshFixture(t)
 	f.bridge, f.netInfo, f.patchName = f.addBridge(t, "br-uplink", "blue", "eth1", f.ips)
 	g.Expect(f.ofm.updateBridgeFlowCache(nil, nil)).To(gomega.Succeed(), "initialize bridge flows")
 	f.ofm.updateBridgePMTUDFlowCache("PMTUD_test-node", []string{"172.28.0.8", "fd28::8"})
 	return f
 }
 
-func (f *uplinkRefreshFixture) addBridge(t *testing.T, bridgeName, network, physical string, ips []*net.IPNet) (*openflowBridge, util.NetInfo, string) {
+func (f *bridgeRefreshFixture) addBridge(t *testing.T, bridgeName, network, physical string, ips []*net.IPNet) (*openflowBridge, util.NetInfo, string) {
 	t.Helper()
 	g := gomega.NewWithT(t)
 	c := f.ofm.ovsClient
@@ -142,7 +149,7 @@ func (f *uplinkRefreshFixture) addBridge(t *testing.T, bridgeName, network, phys
 	return uplink, netInfo, patchName
 }
 
-func (f *uplinkRefreshFixture) serviceWatcher() *nodePortWatcher {
+func (f *bridgeRefreshFixture) serviceWatcher() *nodePortWatcher {
 	npw := initFakeNodePortWatcher()
 	npw.ofm = f.ofm
 	npw.gwBridge = f.ofm.defaultBridge.BridgeConfiguration
@@ -150,7 +157,7 @@ func (f *uplinkRefreshFixture) serviceWatcher() *nodePortWatcher {
 	return npw
 }
 
-func (f *uplinkRefreshFixture) changePort(t *testing.T, patchName string, ofport *int) {
+func (f *bridgeRefreshFixture) changePort(t *testing.T, patchName string, ofport *int) {
 	t.Helper()
 	g := gomega.NewWithT(t)
 	c := f.ofm.ovsClient
@@ -166,6 +173,456 @@ func (f *uplinkRefreshFixture) changePort(t *testing.T, patchName string, ofport
 		g.Expect(err).NotTo(gomega.HaveOccurred(), "read the updated patch interface from OVSDB")
 		g.Expect(current.Ofport).To(gomega.Equal(ofport), "wait for the requested ofport assignment")
 	}, 3*time.Second, 10*time.Millisecond).Should(gomega.Succeed(), "observe the new patch ofport")
+}
+
+func registerSharedPatch(t *testing.T, f *bridgeRefreshFixture) {
+	t.Helper()
+	ni, err := util.ParseNADInfo(generateUplinkNAD("red", "red", "test",
+		types.Layer3Topology, "100.128.0.0/16/24,fd00:100::/48/64", types.NetworkRolePrimary, ""))
+	require.NoError(t, err, "parse the advertised UDN")
+	f.netInfo = ni
+	v4, err := udn.AllocateV4MasqueradeIPs(3)
+	require.NoError(t, err, "allocate IPv4 masquerade addresses for the shared bridge")
+	v6, err := udn.AllocateV6MasqueradeIPs(3)
+	require.NoError(t, err, "allocate IPv6 masquerade addresses for the shared bridge")
+	require.NoError(t, f.bridge.AddNetworkConfig(ni, ovntest.MustParseIPNets("100.128.0.0/24", "fd00:100::/64"),
+		ovntest.MustParseIPNets("100.128.0.2/24", "fd00:100::2/64"), 4, 0x1001, v6, v4), "register the advertised network on breth0")
+	network := f.bridge.GetNetworkConfig(ni.GetNetworkName())
+	network.Advertised.Store(true)
+	f.patchName = network.PatchPort
+	require.NoError(t, ops.CreateOrUpdateOVSPort(f.ofm.ovsClient, "breth0", f.patchName,
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(9)}), "create the original shared bridge patch")
+}
+
+func newSharedRefreshFixture(t *testing.T) (*bridgeRefreshFixture, *ovntest.FakeExec) {
+	t.Helper()
+	f := newBridgeRefreshFixture(t)
+	f.bridge = f.ofm.defaultBridge
+	fexec := ovntest.NewFakeExec()
+	require.NoError(t, util.SetExec(fexec), "install the shared bridge command fake")
+	registerSharedPatch(t, f)
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth0 9 no-flood"})
+	require.NoError(t, f.bridge.SetNetworkOfPatchPort(f.netInfo.GetNetworkName(), false), "record the shared patch and disable flooding")
+	require.NoError(t, f.ofm.updateBridgeFlowCache(nil, nil), "populate the initial shared bridge flows")
+	f.ofm.updateBridgePMTUDFlowCache("PMTUD_test-node", []string{"172.28.0.8", "fd28::8"})
+	return f, fexec
+}
+
+func TestSharedBridgePatchPortAddedAfterStartup(t *testing.T) {
+	f := newBridgeRefreshFixture(t)
+	f.bridge = f.ofm.defaultBridge
+	require.NoError(t, f.ofm.updateBridgeFlowCache(nil, nil), "start with only the default network")
+	f.ofm.patchRefreshRunning.Store(true)
+	npw := f.serviceWatcher()
+	svc := patchRecoveryService("public", 0)
+	svc.Spec.ExternalIPs = []string{"192.0.2.1"}
+	const key = "External_public_web_192.0.2.1_80"
+	fexec := ovntest.NewFakeExec()
+	require.NoError(t, util.SetExec(fexec), "install bridge commands")
+	const local = " LOCAL(breth0): addr:00:00:00:00:00:01\n"
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Output: local})
+	require.NoError(t, npw.updateServiceFlowCache(svc, &util.DefaultNetInfo{}, createServiceFlows, false, nil), "install an existing ExternalIP")
+	registerSharedPatch(t, f)
+	name := f.netInfo.GetNetworkName()
+	require.ErrorContains(t, f.ofm.setNetworkOfPatchPort(defaultOpenFlowBridgeSetName, name), "waiting for patch refresh", "the waiter must not hide the first assignment")
+	require.Len(t, f.ofm.localnetPortChan, 1, "request a refresh even if the OVS event arrived before network registration")
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl -O OpenFlow13 --bundle replace-flows breth0 -"})
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl dump-ports-desc breth0"})
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth0 9 no-flood"})
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Output: " 9(red): addr:00:00:00:00:00:09\n" + local})
+	f.ofm.resyncSharedServices = func(networks, namespaces []string) error {
+		require.Equal(t, []string{name}, networks, "include the new UDN")
+		require.Equal(t, []string{"public"}, namespaces, "replay existing bypasses outside the new network")
+		return npw.updateServiceFlowCache(svc, &util.DefaultNetInfo{}, refreshServiceFlows, false, nil)
+	}
+	require.NoError(t, f.ofm.reconcileFlows(portEventSync), "replay after the patch comes up")
+	require.Contains(t, strings.Join(f.bridge.getFlowsByKey(key), "\n"), "arp_tpa=192.0.2.1, actions=output:9,LOCAL", "deliver existing ARP requests to the new patch")
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth0 9 no-flood"})
+	require.NoError(t, f.ofm.setNetworkOfPatchPort(defaultOpenFlowBridgeSetName, name), "complete setup after refresh")
+	require.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
+}
+
+func TestSharedBridgePatchPortRecreated(t *testing.T) {
+	const ingress = "priority=300, table=0, in_port=1, ip, ip_dst=100.128.0.0/24, actions=output:"
+	for _, tc := range []struct {
+		name     string
+		periodic bool
+		reuse    bool
+	}{
+		{name: "periodic refresh with vacant old port", periodic: true},
+		{name: "requested sync with recycled old port", reuse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, fexec := newSharedRefreshFixture(t)
+			bridge := f.bridge
+			client := f.ofm.ovsClient
+			require.Contains(t, strings.Join(bridge.getFlowsByKey("DEFAULT"), "\n"), ingress+"9", "direct IPv4 subnet traffic to the original patch")
+			// OVN can recreate a localnet patch between two syncs without
+			// removing the network from ovnkube-node's configuration.
+			require.NoError(t, ops.DeletePortWithInterfaces(client, "breth0", f.patchName), "remove the original UDN patch")
+			if tc.reuse {
+				require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth0", "other",
+					&vswitchd.Port{}, &vswitchd.Interface{Ofport: ptr.To(9)}), "reuse the old ofport on an unrelated interface")
+			}
+			require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth0", f.patchName,
+				&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(10)}), "recreate the patch on port 10")
+			nets, phys, port := bridge.GetPortConfigurations()
+			require.NoError(t, checkPorts(client, nets, phys, port), "allow UDN renumbering during the physical and default port checks")
+			_, err := f.ofm.refreshBridgeFlowCache(tc.periodic)
+			require.NoError(t, err, "refresh shared bridge flows after patch replacement")
+			require.Equal(t, "10", bridge.GetNetworkConfig(f.netInfo.GetNetworkName()).OfPortPatch, "publish the replacement ofport")
+			flows := strings.Join(bridge.flows(), "\n")
+			require.Contains(t, flows, ingress+"10", "update IPv4 ingress steering")
+			require.Contains(t, flows, "ipv6_dst=fd00:100::/64, actions=output:10", "update IPv6 ingress steering")
+			require.NotContains(t, flows, "output:9", "remove output to the retired patch")
+			require.NotContains(t, flows, "in_port=9,", "remove matches on the retired patch")
+			require.Contains(t, flows, "in_port=2,", "preserve the default network patch")
+			require.Contains(t, strings.Join(bridge.getFlowsByKey("PMTUD_test-node"), "\n"), "in_port=10,", "move PMTUD checks to the replacement")
+			fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl -O OpenFlow13 --bundle replace-flows breth0 -"})
+			fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl dump-ports-desc breth0"})
+			fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth0 10 no-flood"})
+			require.NoError(t, bridge.syncFlows(), "install the refreshed shared bridge flows")
+			require.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
+		})
+	}
+}
+
+func TestSharedBridgePatchPortSameOfport(t *testing.T) {
+	f, fexec := newSharedRefreshFixture(t)
+	client := f.ofm.ovsClient
+	old, err := ops.GetOVSInterface(client, f.patchName)
+	require.NoError(t, err, "read the original patch identity")
+	require.NoError(t, ops.DeletePortWithInterfaces(client, "breth0", f.patchName), "remove the original patch interface")
+	require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth0", f.patchName,
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(9)}), "recreate the same patch name and ofport")
+	current, err := ops.GetOVSInterface(client, f.patchName)
+	require.NoError(t, err, "read the replacement interface")
+	require.NotEqual(t, old.UUID, current.UUID, "ensure the test replaced the interface")
+
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl dump-ports-desc breth0", Err: errors.New("port lookup failed")})
+	require.ErrorContains(t, f.ofm.reconcileFlows(portEventSync), "failed to check no-flood state", "report the failed lookup without rewriting flows")
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl dump-ports-desc breth0"})
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth0 9 no-flood"})
+	require.NoError(t, f.ofm.reconcileFlows(portEventSync), "restore no-flood on the recreated patch")
+	require.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
+	// Another event for the same interface needs no OVS commands.
+	require.NoError(t, f.ofm.reconcileFlows(portEventSync), "ignore a duplicate event after restoring no-flood")
+	require.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
+}
+
+func TestSharedBridgePatchPortNoFloodFailureAllowsReplay(t *testing.T) {
+	f, fexec := newSharedRefreshFixture(t)
+	f.changePort(t, f.patchName, ptr.To(10))
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl -O OpenFlow13 --bundle replace-flows breth0 -"})
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl dump-ports-desc breth0"})
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth0 10 no-flood", Err: context.DeadlineExceeded})
+	replays := 0
+	f.ofm.resyncSharedServices = func(networks, namespaces []string) error {
+		require.Equal(t, []string{f.netInfo.GetNetworkName()}, networks, "replay the recovered UDN")
+		require.Empty(t, namespaces, "no unrelated Service needs replay")
+		replays++
+		return nil
+	}
+	require.NoError(t, f.ofm.reconcileFlows(portEventSync), "process the accepted replacement")
+	require.Equal(t, 1, replays, "a failed flag repair must not block Service replay")
+	require.True(t, f.bridge.NeedsNoFloodSync(), "remember the failed flag repair")
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl dump-ports-desc breth0"})
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth0 10 no-flood"})
+	require.NoError(t, f.ofm.reconcileFlows(portEventSync), "retry just the flag on an unchanged event")
+	require.False(t, f.bridge.NeedsNoFloodSync(), "complete flag repair")
+	require.Equal(t, 1, replays, "do not repeat Service replay")
+	require.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
+}
+
+func TestSharedBridgePatchPortMissing(t *testing.T) {
+	f, _ := newSharedRefreshFixture(t)
+	client := f.ofm.ovsClient
+	require.NoError(t, ops.DeletePortWithInterfaces(client, "breth0", f.patchName), "remove the patch before the periodic check")
+	nets, phys, port := f.bridge.GetPortConfigurations()
+	require.NoError(t, checkPorts(client, nets, phys, port), "allow the missing UDN patch to reach recovery")
+	changed, err := f.ofm.refreshBridgeFlowCache(true)
+	require.NoError(t, err, "withdraw rules for the missing patch")
+	require.True(t, changed, "flag the withdrawn rules for installation")
+	require.Nil(t, f.ofm.getActiveNetwork(f.netInfo), "exclude the missing patch from active networks")
+	flows := strings.Join(f.bridge.flows(), "\n")
+	require.NotContains(t, flows, "in_port=9,", "retire matches on the missing port")
+	require.NotContains(t, flows, "output:9", "stop forwarding to the missing port")
+	require.Contains(t, flows, "in_port=2,", "preserve default network ingress")
+
+	require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth0", f.patchName,
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(12)}), "restore the patch on port 12")
+	changed, err = f.ofm.refreshBridgeFlowCache(false)
+	require.NoError(t, err, "rebuild flows after the patch returns")
+	require.True(t, changed, "flag restored rules for installation")
+	require.Contains(t, strings.Join(f.bridge.flows(), "\n"), "ip_dst=100.128.0.0/24, actions=output:12", "resume forwarding to the restored patch")
+}
+
+func TestSharedBridgePatchPortServiceReplay(t *testing.T) {
+	f, fexec := newSharedRefreshFixture(t)
+	npw := f.serviceWatcher()
+	tenant := patchRecoveryService("tenant", 30080)
+	other := patchRecoveryService("other", 30081)
+	external := patchRecoveryService("public", 0)
+	external.Spec.Type = corev1.ServiceTypeLoadBalancer
+	external.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "2001:db8::42"}}
+	external.Spec.ExternalIPs = []string{"192.0.2.1"}
+	const tenantKey = "NodePort_tenant_web_tcp_30080"
+	const otherKey = "NodePort_other_web_tcp_30081"
+	keys := []string{"External_public_web_192.0.2.1_80", "Ingress_public_web_2001:db8::42_80"}
+	require.NoError(t, npw.updateServiceFlowCache(tenant, f.netInfo, refreshServiceFlows, false, nil), "cache the tenant NodePort")
+	require.NoError(t, npw.updateServiceFlowCache(other, &util.DefaultNetInfo{}, refreshServiceFlows, false, nil), "cache the unaffected NodePort")
+	// Only the retired patch should disappear from the ARP and ND outputs.
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Output: " 9(patch): addr:00:00:00:00:00:09\n" +
+		" 19(other): addr:00:00:00:00:00:19\n LOCAL(breth0): addr:00:00:00:00:00:03\n"})
+	require.NoError(t, npw.updateServiceFlowCache(external, &util.DefaultNetInfo{}, refreshServiceFlows, false, nil), "cache the public Service and its bypasses")
+	for _, key := range keys {
+		require.Contains(t, strings.Join(f.bridge.getFlowsByKey(key), "\n"), "output:9,19,LOCAL", "include the patch and both healthy destinations")
+		require.Contains(t, strings.Join(f.bridge.getFlowsByKey(key), "\n"), "output:2", "steer the public Service to the default patch")
+		f.bridge.updateGroupCacheEntry(key, []string{"group_id=101,type=select,bucket=actions=output:2"})
+	}
+	require.Contains(t, strings.Join(f.bridge.getFlowsByKey(tenantKey), "\n"), "output:9", "steer the tenant Service to its initial patch")
+	unaffected := f.bridge.getFlowsByKey(otherKey)
+	require.NotEmpty(t, unaffected, "record the unaffected NodePort before replay")
+	f.bridge.updateGroupCacheEntry(tenantKey, []string{"group_id=100,type=select,bucket=actions=output:9"})
+
+	var attempts int
+	replayErr := errors.New("enqueue failed")
+	var installed string
+	observeFlowWrites(t, func(bridge, flows string) error {
+		require.Equal(t, "breth0", bridge, "replace flows on the shared gateway")
+		installed = flows
+		return nil
+	})
+	f.ofm.resyncSharedServices = func(networks, namespaces []string) error {
+		require.True(t, f.ofm.staticFlowsMu.TryLock(), "release the static flow lock before replay")
+		f.ofm.staticFlowsMu.Unlock()
+		require.Contains(t, installed, "ip_dst=100.128.0.0/24, actions=output:10", "install the new patch before enqueueing Services")
+		require.NotContains(t, installed, "output:9", "withdraw the retired output before replay")
+		require.Contains(t, installed, "arp_tpa=192.0.2.1, actions=output:19,LOCAL", "preserve healthy ARP destinations")
+		require.Contains(t, installed, "nd_target=2001:db8::42, actions=output:19,LOCAL", "preserve healthy IPv6 neighbor discovery destinations")
+		require.Equal(t, []string{f.netInfo.GetNetworkName()}, networks, "limit network replay to the recovered UDN")
+		require.Equal(t, []string{"public", "tenant"}, namespaces, "include tenant and bypass dependencies only")
+		attempts++
+		if attempts == 1 {
+			return replayErr
+		}
+		return npw.updateServiceFlowCache(tenant, f.netInfo, refreshServiceFlows, false, nil)
+	}
+	f.changePort(t, f.patchName, ptr.To(10))
+	require.ErrorIs(t, f.ofm.reconcileFlows(requestedSync), replayErr, "report the failed replay enqueue")
+	require.Empty(t, f.bridge.getFlowsByKey(tenantKey), "withdraw stale tenant steering while replay is pending")
+	require.Empty(t, f.bridge.getGroupsByKey(tenantKey), "retire the group associated with the stale rule")
+	for _, key := range keys {
+		require.NotContains(t, strings.Join(f.bridge.getFlowsByKey(key), "\n"), "output:9", "prune the retired patch from the cached bypass")
+		require.Contains(t, strings.Join(f.bridge.getFlowsByKey(key), "\n"), "output:2", "preserve public Service steering")
+		require.NotEmpty(t, f.bridge.getGroupsByKey(key), "keep the unaffected Service group")
+	}
+	require.Equal(t, unaffected, f.bridge.getFlowsByKey(otherKey), "leave the unrelated NodePort unchanged")
+	require.NoError(t, f.ofm.reconcileFlows(requestedSync), "retry the failed Service enqueue")
+	require.NoError(t, f.ofm.reconcileFlows(periodicSync), "install replayed rules on the periodic sync")
+	require.Equal(t, 2, attempts, "stop retrying after successful replay")
+	require.Contains(t, installed, "tp_dst=30080, actions=output:10", "forward the replayed NodePort to port 10")
+	require.NoError(t, npw.updateServiceFlowCache(external, nil, deleteServiceFlows, false, nil), "delete the public Service")
+	for _, key := range keys {
+		require.Empty(t, f.bridge.getFlowsByKey(key), "remove deleted public Service flows")
+		require.NotContains(t, f.bridge.serviceFlows, key, "forget deleted bypass dependencies")
+	}
+	require.NoError(t, npw.updateServiceFlowCache(tenant, nil, deleteServiceFlows, false, nil), "delete the tenant Service")
+	require.NotContains(t, f.bridge.serviceFlows, tenantKey, "forget the deleted tenant dependency")
+}
+
+func TestSharedBridgePatchPortNewServiceDuringOutage(t *testing.T) {
+	f, _ := newSharedRefreshFixture(t)
+	npw := f.serviceWatcher()
+	svc := patchRecoveryService("tenant", 30080)
+	var installed string
+	var installErr error
+	observeFlowWrites(t, func(bridge, flows string) error {
+		require.Equal(t, "breth0", bridge, "write the recovered rules to breth0")
+		if installErr == nil {
+			installed = flows
+		}
+		return installErr
+	})
+	var attempts int
+	f.ofm.resyncSharedServices = func(networks, namespaces []string) error {
+		require.Equal(t, []string{f.netInfo.GetNetworkName()}, networks, "replay the restored network despite an empty cache")
+		require.Empty(t, namespaces, "no cached Service should contribute a namespace")
+		require.Contains(t, installed, "ip_dst=100.128.0.0/24, actions=output:10", "install the restored subnet route before replay")
+		attempts++
+		return npw.updateServiceFlowCache(svc, f.netInfo, refreshServiceFlows, false, nil)
+	}
+	f.changePort(t, f.patchName, nil)
+	require.NoError(t, f.ofm.reconcileFlows(requestedSync), "reconcile the missing patch")
+	require.ErrorContains(t, npw.updateServiceFlowCache(svc, f.netInfo, refreshServiceFlows, false, nil), "failed to get active network", "reject a new Service while its network is unavailable")
+	require.Empty(t, f.bridge.serviceFlows, "leave the failed Service out of the flow cache")
+
+	// Simulate exhausted Service retries. Only patch recovery can replay it.
+	f.changePort(t, f.patchName, ptr.To(10))
+	installErr = errors.New("replace-flows failed")
+	require.NoError(t, f.ofm.reconcileFlows(requestedSync), "defer replay when the flow write fails")
+	require.Zero(t, attempts, "do not replay before a successful OVS write")
+	installErr = nil
+	require.NoError(t, f.ofm.reconcileFlows(portEventSync), "retry the shared bridge write on an unchanged port event")
+	require.Equal(t, 1, attempts, "replay immediately on the port event")
+	require.NoError(t, f.ofm.reconcileFlows(requestedSync), "install the replayed Service")
+	require.Equal(t, 1, attempts, "replay the new Service exactly once")
+	require.Contains(t, installed, "tp_dst=30080, actions=output:10", "direct the new NodePort to the restored patch")
+}
+
+func TestSharedBridgePatchPortRetryAfterFlowError(t *testing.T) {
+	f, _ := newSharedRefreshFixture(t)
+	config.Gateway.DisableUDNARPNDPFlood = false
+	require.NoError(t, f.ofm.updateBridgeFlowCache(nil, nil), "populate shared rules before invalidating IPv6 configuration")
+	const (
+		sharedMAC = "dl_dst=62:41:d0:54:3d:64, actions="
+		arp       = "dl_dst=ff:ff:ff:ff:ff:ff, arp, actions="
+		allNodes  = "dl_dst=33:33:00:00:00:01, icmp6, icmpv6_type=136, actions="
+		ra        = "icmpv6_type=134 actions="
+	)
+	flows := strings.Join(f.bridge.flows(), "\n") + "\n"
+	require.Contains(t, flows, sharedMAC+"output:2,output:9,NORMAL\n", "forward shared MAC traffic to both patches initially")
+	require.Contains(t, flows, arp+"NORMAL,output:9\n", "include the original UDN in ARP delivery")
+	require.Contains(t, flows, allNodes+"NORMAL,output:9\n", "include the original UDN in IPv6 neighbor discovery")
+	require.Contains(t, flows, ra+"FLOOD,output:9\n", "include the original UDN in router advertisements")
+
+	f.changePort(t, f.patchName, ptr.To(10))
+	ipv6 := f.ips[1]
+	f.ips[1] = f.ips[0]
+	changed, err := f.ofm.refreshBridgeFlowCache(false)
+	require.ErrorContains(t, err, "unable to determine IPv6 physical IP", "report the missing IPv6 address during rebuild")
+	require.True(t, changed, "publish fallback rules despite the rebuild error")
+	flows = strings.Join(f.bridge.flows(), "\n") + "\n"
+	require.NotContains(t, flows, "output:9", "withdraw every stale output")
+	require.Contains(t, flows, "ip_dst=100.128.0.0/24, actions=drop", "prevent IPv4 traffic from falling through to a lower priority rule")
+	require.Contains(t, flows, "ipv6_dst=fd00:100::/64, actions=drop", "prevent IPv6 traffic from falling through to a lower priority rule")
+	require.Contains(t, flows, "in_port=9, dl_src=62:41:d0:54:3d:64, actions=drop", "reject traffic arriving on the recycled ofport")
+	require.Contains(t, flows, sharedMAC+"output:2,NORMAL\n", "preserve default patch and normal switching")
+	require.Contains(t, flows, arp+"NORMAL\n", "preserve normal ARP delivery")
+	require.Contains(t, flows, allNodes+"NORMAL\n", "preserve normal IPv6 neighbor discovery")
+	require.Contains(t, flows, ra+"FLOOD\n", "keep router advertisements on the remaining ports")
+
+	f.ips[1] = ipv6
+	changed, err = f.ofm.refreshBridgeFlowCache(false)
+	require.NoError(t, err, "retry after restoring the IPv6 address")
+	require.True(t, changed, "replace the temporary drop rules")
+	flows = strings.Join(f.bridge.flows(), "\n") + "\n"
+	require.Contains(t, flows, "ip_dst=100.128.0.0/24, actions=output:10", "resume subnet steering to the new port")
+	require.Contains(t, flows, sharedMAC+"output:2,output:10,NORMAL\n", "restore both shared MAC destinations")
+	require.Contains(t, flows, arp+"NORMAL,output:10\n", "resume ARP delivery on the new patch")
+	require.Contains(t, flows, allNodes+"NORMAL,output:10\n", "resume IPv6 neighbor discovery on the new patch")
+	require.Contains(t, flows, ra+"FLOOD,output:10\n", "resume router advertisements on the new patch")
+}
+
+func TestSharedBridgePatchPortMultipleRetiredPorts(t *testing.T) {
+	bridge := newOpenflowBridge(bridgeconfig.TestDefaultBridgeConfig())
+	bridge.updateFlowCacheEntry("DEFAULT", []string{
+		"priority=10,actions=output:2,output:9,output:90,output:11,NORMAL",
+		"priority=11,in_port=9,actions=output:90,NORMAL",
+		"priority=12,in_port=90,actions=output:9,output:11",
+		"priority=13,actions=set_field:62:41:d0:54:3d:64->eth_dst,output:9",
+		"priority=14,in_port=90,actions=output:110",
+	})
+	bridge.removeStalePatchOutputs(sets.New("9", "11"))
+	require.Equal(t, []string{
+		"priority=10,actions=output:2,output:90,NORMAL",
+		"priority=11,in_port=9,actions=drop",
+		"priority=12,in_port=90,actions=drop",
+		"priority=13,actions=drop",
+		"priority=14,in_port=90,actions=output:110",
+	}, bridge.getFlowsByKey("DEFAULT"), "remove only retired outputs and drop unsafe matches")
+}
+
+func TestSharedBridgePatchPortExternalGateway(t *testing.T) {
+	f, fexec := newSharedRefreshFixture(t)
+	client := f.ofm.ovsClient
+	require.NoError(t, ops.CreateOrUpdateBridge(client, "breth1", vswitchd.BridgeFailModeStandalone, 1400), "create the external gateway bridge")
+	require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth1", "eth1",
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "system", Ofport: ptr.To(1)}), "attach the external physical interface")
+	bc, err := bridgeconfig.NewUnmanagedBridgeConfiguration(client, "breth1", "breth1", "node-a",
+		"physnet-external", f.ips, f.bridge.GetMAC(), nil)
+	require.NoError(t, err, "initialize the external gateway configuration")
+	require.NoError(t, bc.AddNetworkConfig(&util.DefaultNetInfo{}, nil, nil, 1, 0, nil, nil), "register the default network on the external bridge")
+	patch := bc.GetNetworkConfig(types.DefaultNetworkName).PatchPort
+	require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth1", patch,
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(2)}), "attach the default network patch")
+	require.NoError(t, bc.ConfigureBridgePorts(), "resolve external bridge ports")
+	external := newOpenflowBridge(bc)
+	f.ofm.externalGatewayBridge = external
+	network := f.bridge.GetNetworkConfig(f.netInfo.GetNetworkName())
+	require.NoError(t, external.AddNetworkConfig(f.netInfo, network.NodeSubnets, network.ManagementIPs,
+		4, 0x1001, network.V6MasqIPs, network.V4MasqIPs), "register the UDN on the external gateway")
+	externalNet := external.GetNetworkConfig(f.netInfo.GetNetworkName())
+	externalNet.Advertised.Store(true)
+	require.NoError(t, ops.CreateOrUpdateOVSPort(client, "breth1", externalNet.PatchPort,
+		&vswitchd.Port{}, &vswitchd.Interface{Type: "patch", Ofport: ptr.To(9)}), "create the external gateway UDN patch")
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl mod-port breth1 9 no-flood"})
+	require.NoError(t, external.SetNetworkOfPatchPort(f.netInfo.GetNetworkName(), false), "cache the external patch ofport")
+	require.NoError(t, f.ofm.updateBridgeFlowCache(nil, nil), "render both gateway bridges")
+	f.changePort(t, externalNet.PatchPort, ptr.To(11))
+	changed, err := f.ofm.refreshBridgeFlowCache(false)
+	require.NoError(t, err, "refresh the external gateway after renumbering")
+	require.True(t, changed, "schedule a write for the changed external bridge")
+	require.Contains(t, strings.Join(external.flows(), "\n"), "ip_dst=100.128.0.0/24, actions=output:11", "steer external traffic to the replacement patch")
+	require.Contains(t, strings.Join(f.bridge.flows(), "\n"), "ip_dst=100.128.0.0/24, actions=output:9", "keep the original patch on the primary bridge")
+}
+
+func TestSharedBridgePatchPortConcurrentService(t *testing.T) {
+	f, fexec := newSharedRefreshFixture(t)
+	npw := f.serviceWatcher()
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "web"},
+		Spec:       corev1.ServiceSpec{ExternalIPs: []string{"192.0.2.1"}, Ports: []corev1.ServicePort{{Protocol: corev1.ProtocolTCP, Port: 80}}},
+	}
+	// Pause between the Service's port lookup and its cache write.
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		unblock()
+		workers.Wait()
+	})
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Output: " 9(patch): addr:00:00:00:00:00:09\n", Action: func() error {
+		close(entered)
+		<-release
+		return nil
+	}})
+	writerDone := make(chan error, 1)
+	workers.Go(func() {
+		writerDone <- npw.updateServiceFlowCache(svc, &util.DefaultNetInfo{}, refreshServiceFlows, false, nil)
+	})
+	g := gomega.NewWithT(t)
+	g.Eventually(entered, 3*time.Second).Should(gomega.BeClosed(), "wait for the Service port lookup to stall")
+
+	// A second writer for this Service must wait, but a different Service
+	// on the same bridge can publish while the port lookup is stalled.
+	deleteDone := make(chan error, 1)
+	workers.Go(func() { deleteDone <- npw.updateServiceFlowCache(svc, nil, deleteServiceFlows, false, nil) })
+	otherDone := make(chan error, 1)
+	workers.Go(func() {
+		otherDone <- npw.updateServiceFlowCache(patchRecoveryService("other", 30081), &util.DefaultNetInfo{}, refreshServiceFlows, false, nil)
+	})
+	g.Eventually(otherDone, 3*time.Second).Should(gomega.Receive(gomega.BeNil()), "publish an unrelated Service while the lookup is blocked")
+	g.Consistently(deleteDone, 100*time.Millisecond).ShouldNot(gomega.Receive(), "serialize deletion with the outstanding Service update")
+	f.changePort(t, f.patchName, ptr.To(10))
+	refreshDone := make(chan error, 1)
+	workers.Go(func() {
+		_, err := f.ofm.refreshBridgeFlowCache(false)
+		refreshDone <- err
+	})
+	g.Eventually(refreshDone, 3*time.Second).Should(gomega.Receive(gomega.BeNil()), "refresh while ovs-ofctl show is stalled")
+	unblock()
+	g.Eventually(writerDone, 3*time.Second).Should(gomega.Receive(gomega.MatchError(gomega.ContainSubstring("patch ports changed"))), "reject the stale port list when the lookup finishes")
+	g.Eventually(deleteDone, 3*time.Second).Should(gomega.Receive(gomega.BeNil()), "allow deletion after the first writer exits")
+	const key = "External_test_web_192.0.2.1_80"
+	require.Empty(t, f.bridge.getFlowsByKey(key), "keep the stale ExternalIP rule out of the cache")
+	require.NotEmpty(t, f.bridge.getFlowsByKey("NodePort_other_web_tcp_30081"), "preserve the concurrent NodePort")
+	require.NotContains(t, strings.Join(f.bridge.flows(), "\n"), "output:9", "never publish the old bypass destination")
+
+	fexec.AddFakeCmd(&ovntest.ExpectedCmd{Cmd: "ovs-ofctl show breth0", Output: " 10(patch): addr:00:00:00:00:00:10\n"})
+	require.NoError(t, npw.updateServiceFlowCache(svc, &util.DefaultNetInfo{}, refreshServiceFlows, false, nil), "retry with a fresh port list")
+	require.Contains(t, strings.Join(f.bridge.getFlowsByKey(key), "\n"), "arp_tpa=192.0.2.1, actions=output:10", "publish the refreshed ARP bypass")
+	require.True(t, fexec.CalledMatchesExpected(), fexec.ErrorDesc())
 }
 
 func TestOpenFlowManagerRefreshesUplinkPatchPort(t *testing.T) {

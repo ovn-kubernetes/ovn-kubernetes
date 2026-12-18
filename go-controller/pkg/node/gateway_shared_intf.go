@@ -314,6 +314,7 @@ func (npw *nodePortWatcher) updateServiceFlowCache(service *corev1.Service, netI
 	var lookupErr error
 	if add {
 		svc.network = netInfo.GetNetworkName()
+		svc.namespace = service.Namespace
 		bridge = npw.ofm.getBridgeForNetwork(netInfo)
 		// Query OVS once per Service, outside the bridge locks. If a patch
 		// changes during the lookup, retry with a fresh list of outputs.
@@ -1864,6 +1865,15 @@ func newGateway(
 		gw.openflowManager, err = newGatewayOpenFlowManager(gwBridge, exGwBridge, ovsClient)
 		if err != nil {
 			return fmt.Errorf("failed to create gateway OpenFlow manager: %w", err)
+		}
+		gw.openflowManager.resyncSharedServices = func(networks, namespaces []string) error {
+			affected := sets.New(namespaces...)
+			for _, name := range networks {
+				if ni := networkManager.GetNetwork(name); ni != nil {
+					affected.Insert(ni.GetNADNamespaces()...)
+				}
+			}
+			return utilerrors.Join(gw.resyncNamespaceServices(sets.List(affected))...)
 		}
 		gw.openflowManager.resyncServices = func(bridge *bridgeconfig.BridgeConfiguration) error {
 			var namespaces []string

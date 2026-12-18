@@ -389,6 +389,13 @@ Other bridges continue to reconcile.
 After installing the replacement rules, the node queues Service updates
 for networks on the Uplink. Failed updates are retried.
 
+On a shared gateway bridge, the node also refreshes patch ports for
+networks without a dedicated Uplink. ARP and IPv6 neighbor discovery
+rules keep their other destinations while the node updates the affected
+Services. If a replacement patch gets the same port number, the node
+restores its no-flood setting. Changes to the default network patch port
+or the physical port still require a node agent restart.
+
 ### Gateway Lifecycle and Configuration Changes
 
 OVN-Kubernetes keeps gateway programming for active CUDNs synchronized with
