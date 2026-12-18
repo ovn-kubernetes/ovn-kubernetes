@@ -9,54 +9,74 @@ import (
 	"strings"
 	"time"
 
-	"github.com/onsi/ginkgo/v2"
 	deploymentconfigapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig/api"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/container"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/runner"
-	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/engine/testcontext"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/providers/base"
 
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/kubernetes/test/e2e/framework"
 )
 
-type kind struct {
-	base.Provider
-	engine *container.Engine
+// Option replaces one of the parts Kind builds by default.
+type Option func(*base.Provider)
+
+// WithNodeAccess replaces how the provider runs commands on Nodes and looks up
+// their network interfaces.
+func WithNodeAccess(nodeAccess base.NodeAccess) Option {
+	return func(p *base.Provider) { p.NodeAccess = nodeAccess }
 }
 
-// Kind CI runs the node shutdown/startup spec only while kind implements this.
-var _ api.NodeInfrastructure = &kind{}
+// WithNodeInfrastructure replaces how the provider loads images, stops and
+// starts Nodes, and finds underlay networks.
+func WithNodeInfrastructure(nodeInfrastructure base.NodeInfrastructure) Option {
+	return func(p *base.Provider) { p.NodeInfrastructure = nodeInfrastructure }
+}
 
-func New() api.Provider {
+// WithExternalWorkloads replaces where the provider runs external containers.
+func WithExternalWorkloads(externalWorkloads base.ExternalWorkloads) Option {
+	return func(p *base.Provider) { p.ExternalWorkloads = externalWorkloads }
+}
+
+func New(opts ...Option) api.Provider {
 	if !infraprovider.IsKind() {
 		panic("Cluster provider must be KinD type")
 	}
 	ce := getContainerRuntime()
 	cmdRunner := runner.NewDirectRunner()
+	// Kind Nodes and external containers share one engine, so they can be on
+	// the same container networks.
 	engine := container.NewEngine(ce.String(), cmdRunner)
-	return &kind{Provider: base.Provider{ExternalContainerProvider: engine}, engine: engine}
+	p := base.New("kind", nodeAccess{engine: engine}, nodeInfrastructure{engine: engine}, container.NewExternalWorkloads(engine, "kind"))
+	for _, opt := range opts {
+		opt(p)
+	}
+	return p
 }
 
-func (k *kind) Name() string {
-	return "kind"
+type nodeAccess struct {
+	engine *container.Engine
 }
 
-func (k *kind) PrimaryNetwork() (api.Network, error) {
-	return k.GetNetwork("kind")
+func (n nodeAccess) GetK8NodeNetworkInterface(container string, network api.Network) (api.NetworkInterface, error) {
+	return n.engine.GetNetworkInterface(container, network.Name())
 }
 
-func (k *kind) GetK8NodeNetworkInterface(container string, network api.Network) (api.NetworkInterface, error) {
-	return k.engine.GetNetworkInterface(container, network.Name())
+func (n nodeAccess) ExecK8NodeCommand(nodeName string, cmd []string) (string, error) {
+	return n.engine.ExecContainerCommand(nodeName, cmd)
 }
 
-func (k *kind) ExecK8NodeCommand(nodeName string, cmd []string) (string, error) {
-	return k.engine.ExecContainerCommand(nodeName, cmd)
+type nodeInfrastructure struct {
+	engine *container.Engine
 }
 
-func (k *kind) PreloadImages(imgs []deploymentconfigapi.ImageConfig) {
+func (n nodeInfrastructure) UnderlayNetwork(name string) (api.Network, error) {
+	return n.engine.GetNetwork(name)
+}
+
+func (nodeInfrastructure) PreloadImages(imgs []deploymentconfigapi.ImageConfig) {
 	clusterName := kindClusterName()
 	if clusterName == "" {
 		framework.Logf("Warning: could not determine KIND cluster name, skipping image preload")
@@ -111,20 +131,10 @@ func kindClusterName() string {
 	return ""
 }
 
-func (k *kind) ShutdownNode(nodeName string) error {
-	return k.engine.StopContainer(nodeName)
+func (n nodeInfrastructure) ShutdownNode(nodeName string) error {
+	return n.engine.StopContainer(nodeName)
 }
 
-func (k *kind) StartNode(nodeName string) error {
-	return k.engine.StartContainer(nodeName)
-}
-
-func (k *kind) NewTestContext() api.Context {
-	context := &testcontext.TestContext{}
-	ginkgo.DeferCleanup(context.CleanUp)
-	return &base.Context{
-		TestContext:                      context,
-		ExternalContainerContextProvider: k.engine.WithTestContext(context),
-		Provider:                         k,
-	}
+func (n nodeInfrastructure) StartNode(nodeName string) error {
+	return n.engine.StartContainer(nodeName)
 }
