@@ -848,25 +848,23 @@ func (oc *Layer2UserDefinedNetworkController) addRouterSetupForRemoteNodeGR(node
 		},
 	}
 	transitRouter := nbdb.LogicalRouter{Name: oc.GetNetworkScopedClusterRouterName()}
-	if err := libovsdbops.CreateOrUpdateLogicalRouterPort(oc.nbClient, &transitRouter,
+	// Publish the remote port and its routes together so a failed route
+	// update cannot leave a partially configured transit router.
+	ops, err := libovsdbops.CreateOrUpdateLogicalRouterPortOps(oc.nbClient, nil, &transitRouter,
 		&transitPort, nil, &transitPort.MAC, &transitPort.Networks,
-		&transitPort.Options, &transitPort.ExternalIDs); err != nil {
-		return fmt.Errorf("failed to create remote port %+v on router %+v: %v", transitPort, transitRouter, err)
+		&transitPort.Options, &transitPort.ExternalIDs)
+	if err != nil {
+		return fmt.Errorf("failed to build operations for remote port %s: %w", transitPort.Name, err)
 	}
-	return oc.addTransitRouterRoutes(node, transitRouterInfo.gatewayRouterNets)
-}
 
-func (oc *Layer2UserDefinedNetworkController) addTransitRouterRoutes(node *corev1.Node, nextHops []*net.IPNet) error {
 	gwRouterJoinIPs, err := udn.GetGWRouterIPs(node, oc.GetNetInfo())
 	if err != nil {
 		return err
 	}
-	for _, nextHop := range nextHops {
+	for _, nextHop := range transitRouterInfo.gatewayRouterNets {
 		gwRouterJoinIP, err := util.MatchFirstIPNetFamily(utilnet.IsIPv6CIDR(nextHop), gwRouterJoinIPs)
 		if err != nil {
-			return fmt.Errorf("failed to add remote node join ip based "+
-				"routes in distributed router %s: %v",
-				oc.GetNetworkScopedClusterRouterName(), err)
+			return fmt.Errorf("failed to find gateway join IP for next hop %s on router %s: %w", nextHop, transitRouter.Name, err)
 		}
 		lrsr := nbdb.LogicalRouterStaticRoute{
 			ExternalIDs: map[string]string{
@@ -882,10 +880,15 @@ func (oc *Layer2UserDefinedNetworkController) addTransitRouterRoutes(node *corev
 				libovsdbops.PolicyEqualPredicate(lrsr.Policy, item.Policy)
 		}
 
-		if err := libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicate(oc.nbClient,
-			oc.GetNetworkScopedClusterRouterName(), &lrsr, p, &lrsr.Nexthop); err != nil {
-			return fmt.Errorf("error creating static route %+v in %s: %v", lrsr, oc.GetNetworkScopedClusterRouterName(), err)
+		ops, err = libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicateOps(
+			oc.nbClient, ops, transitRouter.Name, &lrsr, p, &lrsr.Nexthop)
+		if err != nil {
+			return fmt.Errorf("failed to build operations for route %s on router %s: %w", lrsr.IPPrefix, transitRouter.Name, err)
 		}
+	}
+
+	if _, err := libovsdbops.TransactAndCheck(oc.nbClient, ops); err != nil {
+		return fmt.Errorf("failed to configure port %s and routes on router %s: %w", transitPort.Name, transitRouter.Name, err)
 	}
 	return nil
 }

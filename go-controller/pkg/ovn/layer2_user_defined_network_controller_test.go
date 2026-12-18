@@ -543,6 +543,32 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 		Expect(app.Run([]string{app.Name})).To(Succeed())
 	})
 
+	It("installs a remote port and both transit routes in one transaction", func() {
+		config.IPv4Mode, config.IPv6Mode = true, true
+		network := dummyLayer2PrimaryUserDefinedNetwork("192.168.0.0/16,fd00:10::/64")
+		info, err := util.NewNetInfo(network.netconf())
+		Expect(err).NotTo(HaveOccurred())
+		node, err := newNodeWithUserDefinedNetworks("remote", "192.168.127.202/24")
+		Expect(err).NotTo(HaveOccurred())
+
+		router := &nbdb.LogicalRouter{Name: info.GetNetworkScopedClusterRouterName()}
+		initialDB.NBData = append(initialDB.NBData, router)
+		fakeOvn.startWithDBSetup(initialDB)
+		client := libovsdbtest.NewRecordingClient(fakeOvn.nbClient)
+		oc := &Layer2UserDefinedNetworkController{}
+		oc.ReconcilableNetInfo = util.NewReconcilableNetInfo(info)
+		oc.nbClient = client
+
+		Expect(oc.addRouterSetupForRemoteNodeGR(node)).To(Succeed())
+		Expect(client.Transactions).To(HaveLen(1))
+		Eventually(func(g Gomega) {
+			stored, err := libovsdbops.GetLogicalRouter(client, router)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(stored.Ports).To(HaveLen(1))
+			g.Expect(stored.StaticRoutes).To(HaveLen(2))
+		}).Should(Succeed())
+	})
+
 	It("retries a repaired transit router tunnel key after a database failure", func() {
 		config.OVNKubernetesFeature.EnableMultiNetwork = true
 		setupConfig(dummyLayer2PrimaryUserDefinedNetwork("192.168.0.0/16"), testConfiguration{}, config.GatewayModeShared)
