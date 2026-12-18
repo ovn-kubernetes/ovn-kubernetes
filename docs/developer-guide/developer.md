@@ -241,3 +241,22 @@ Removing a NAD from that annotation does not prove that its interface or port
 has been removed. If the pod remains eligible and still matches the policy,
 removing the NAD selection alone does not remove protection from its recorded
 LSP. This does not provide hot-unplug or change CNI/IPAM ownership.
+
+### Node controller selective dispatch
+
+`go-controller/pkg/controllers/node` is a shared, UDN-aware controller that
+fans node add/update/delete events out to every registered per-network
+`NodeHandler`. To avoid reconciling every network on every node event,
+`networkNeedsReconcile` compares the incoming node against the baseline this
+controller last applied for a given network, and only dispatches to that
+network's handler when something relevant changed. Node deletes skip this
+filter and always fan out to every registered handler, since there's no new
+object to diff against.
+
+This selective dispatch is a contract: if a `NodeHandler`'s `ReconcileNode`
+reads a node field (an annotation, label, status condition, or spec field)
+that `networkNeedsReconcile` doesn't already account for, that field's
+changes won't reliably trigger reconciliation. When adding a handler that
+consumes additional node state, extend `networkNeedsReconcile` (or its
+helpers) to cover it, rather than relying on the handler being invoked on
+unrelated events.
