@@ -17,6 +17,9 @@ on:
   issue_comment:
     types: [created]
 
+# The default token is not used. All API calls use the app token.
+permissions: {}
+
 jobs:
   request-reviewer:
     # React only to /assign-reviewer in a human comment on a PR. The exact
