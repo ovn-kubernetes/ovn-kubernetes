@@ -774,7 +774,6 @@ func init() {
 	// cannot stop the NAD informer properly (the api we use was generated with
 	// an old codegen and the informer has no shutdown method)
 	config.IPv4Mode = true
-	config.Layer2UsesTransitRouter = true
 
 	// Set feature flags before any test calls RegisterClusterManagerFunctional().
 	// The sync.Once in registration captures whichever flags are set on the first call.
@@ -801,7 +800,7 @@ func TestController_reconcile(t *testing.T) {
 		cfg.Routers[0].Neighbors[0].Advertise = []string{prefix}
 		return cfg
 	}
-	tests := []struct {
+	type reconcileCase struct {
 		name                 string
 		ra                   *testRA
 		otherRAs             []*testRA
@@ -827,7 +826,592 @@ func TestController_reconcile(t *testing.T) {
 		expectDegradedMessageContains string
 		expectFRRConfigs              []*testFRRConfig
 		expectNADAnnotations          map[string]map[string]string
-	}{
+	}
+
+	defaultVRFCase := reconcileCase{
+		name: "reconciles pod+eip RouteAdvertisement for a single FRR config, node and default network and target VRF",
+		ra:   &testRA{Name: "ra", AdvertisePods: true, AdvertiseEgressIPs: true, SelectsDefault: true},
+		frrConfigs: []*testFRRConfig{
+			{
+				Name:      "frrConfig",
+				Namespace: frrNamespace,
+				Routers: []*testRouter{
+					{ASN: 1, Prefixes: []string{"1.1.1.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100"},
+					}},
+				},
+			},
+		},
+		nodes:                []*testNode{{Name: "node", SubnetsAnnotation: "{\"default\":\"1.1.0.0/24\"}"}},
+		eips:                 []*testEIP{{Name: "eip", EIPs: map[string]string{"node": "1.0.1.1"}}},
+		reconcile:            "ra",
+		expectAcceptedStatus: metav1.ConditionTrue,
+		expectDegradedStatus: metav1.ConditionFalse,
+		expectFRRConfigs: []*testFRRConfig{
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
+				Routers: []*testRouter{
+					{ASN: 1, Prefixes: []string{"1.0.1.1/32", "1.1.0.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.0.1.1/32", "1.1.0.0/24"}},
+					}},
+				}},
+		},
+		expectNADAnnotations: map[string]map[string]string{"default": {types.OvnRouteAdvertisementsKey: "[\"ra\"]", types.OvnRouteAdvertisementsIntentKey: `{"ra":{"targetVRF":"","egressIP":true}}`}},
+	}
+
+	tenantVRFCase := reconcileCase{
+		name: "(layer3) reconciles eip RouteAdvertisement for a single FRR config, node, non default network and non default target VRF",
+		ra:   &testRA{Name: "ra", TargetVRF: "red", AdvertiseEgressIPs: true, NetworkSelector: map[string]string{"selected": "true"}},
+		frrConfigs: []*testFRRConfig{
+			{
+				Name:      "frrConfig",
+				Namespace: frrNamespace,
+				Routers: []*testRouter{
+					{ASN: 1, VRF: "red", Prefixes: []string{"1.1.1.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100"},
+					}},
+				},
+			},
+		},
+		nads: []*testNAD{
+			{Name: "default", Namespace: "ovn-kubernetes", Network: "default"},
+			{Name: "red", Namespace: "red", Network: "cluster_udn_red", Topology: "layer3", Subnet: "1.2.0.0/16"},
+			{Name: "blue", Namespace: "blue", Network: "cluster_udn_blue", Topology: "layer3", Subnet: "1.3.0.0/16", Labels: map[string]string{"selected": "true"}},
+		},
+		nodes: []*testNode{
+			{Name: "node", SubnetsAnnotation: "{\"default\":\"1.1.1.0/24\", \"cluster_udn_red\":\"1.2.1.0/24\", \"cluster_udn_blue\":\"1.3.1.0/24\"}"},
+		},
+		namespaces: []*testNamespace{
+			{Name: "default", Labels: map[string]string{"selected": "default"}},
+			{Name: "red", Labels: map[string]string{"selected": "red"}},
+			{Name: "blue", Labels: map[string]string{"selected": "blue"}},
+		},
+		eips: []*testEIP{
+			{Name: "eip1", EIPs: map[string]string{"node": "172.100.0.16"}, NamespaceSelector: map[string]string{"selected": "blue"}}, // secondary interface EIP also advertised
+			{Name: "eip2", EIPs: map[string]string{"node": "1.0.1.2"}, NamespaceSelector: map[string]string{"selected": "red"}},       // namespace served by unselected network, ignored
+			{Name: "eip3", EIPs: map[string]string{"node": "1.0.1.3"}, NamespaceSelector: map[string]string{"selected": "blue"}},
+		},
+		reconcile:            "ra",
+		expectAcceptedStatus: metav1.ConditionTrue,
+		expectDegradedStatus: metav1.ConditionFalse,
+		expectFRRConfigs: []*testFRRConfig{
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
+				Routers: []*testRouter{
+					{ASN: 1, VRF: "red", Prefixes: []string{"1.0.1.3/32", "172.100.0.16/32"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.0.1.3/32", "172.100.0.16/32"}},
+					}, Imports: []string{"blue"}},
+					{ASN: 1, VRF: "blue", Imports: []string{"red"}},
+				}},
+		},
+		expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
+	}
+
+	autoVRFCase := reconcileCase{
+		name: "reconciles a RouteAdvertisement for multiple selected FRR configs, nodes and networks on auto target VRF",
+		ra: &testRA{
+			Name:                     "ra",
+			AdvertisePods:            true,
+			TargetVRF:                "auto",
+			FRRConfigurationSelector: map[string]string{"selected": "true"},
+			NetworkSelector:          map[string]string{"selected": "true"},
+			SelectsDefault:           true,
+		},
+		nads: []*testNAD{
+			{Name: "default", Namespace: "ovn-kubernetes", Network: "default", Labels: map[string]string{"selected": "true"}},
+			{Name: "red", Namespace: "red", Network: util.GenerateCUDNNetworkName("red"), Topology: "layer3", Subnet: "1.2.0.0/16", Labels: map[string]string{"selected": "true"}},
+			{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"), Topology: "layer3"}, // not selected
+			{Name: "green", Namespace: "green", Network: util.GenerateCUDNNetworkName("green"), Topology: "layer2", Subnet: "1.4.0.0/16", Labels: map[string]string{"selected": "true"}},
+			{Name: "black", Namespace: "black", Network: util.GenerateCUDNNetworkName("black"), Topology: "layer2"}, // not selected
+		},
+		frrConfigs: []*testFRRConfig{
+			{
+				Name:         "frrConfig-node1",
+				Namespace:    frrNamespace,
+				Labels:       map[string]string{"selected": "true"},
+				NodeSelector: map[string]string{"node": "node1"},
+				Routers: []*testRouter{
+					{ASN: 1, Prefixes: []string{"1.0.1.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100"},
+					}},
+					{ASN: 1, VRF: "red", Prefixes: []string{"1.0.2.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100"},
+					}},
+					{ASN: 1, VRF: "green", Prefixes: []string{"1.2.0.0/16"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100"},
+					}},
+				},
+			},
+			{
+				Name:         "frrConfig-node2",
+				Namespace:    frrNamespace,
+				Labels:       map[string]string{"selected": "true"},
+				NodeSelector: map[string]string{"node": "node2"},
+				Routers: []*testRouter{
+					{ASN: 1, Prefixes: []string{"1.0.1.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100"},
+					}},
+				},
+			},
+			{
+				Name:         "another-frrConfig-node2",
+				Namespace:    frrNamespace,
+				Labels:       map[string]string{"selected": "true"},
+				NodeSelector: map[string]string{"node": "node2"},
+				Routers: []*testRouter{
+					{ASN: 1, VRF: "red", Prefixes: []string{"1.0.2.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100"},
+					}},
+					{ASN: 1, VRF: "green", Prefixes: []string{"1.2.0.0/16"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100"},
+					}},
+				},
+			},
+			{ // not selected
+				Name:      "another-frrConfig",
+				Namespace: frrNamespace,
+				Routers: []*testRouter{
+					{ASN: 3, VRF: "blue", Prefixes: []string{"3.0.1.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 3, Address: "3.0.0.100"},
+					}},
+				},
+			},
+		},
+		nodes: []*testNode{
+			{Name: "node1", Labels: map[string]string{"selected": "true", "node": "node1"}, SubnetsAnnotation: "{\"default\":\"1.1.1.0/24\", \"cluster_udn_red\":\"1.2.1.0/24\", \"cluster_udn_blue\":\"1.3.1.0/24\"}"},
+			{Name: "node2", Labels: map[string]string{"selected": "true", "node": "node2"}, SubnetsAnnotation: "{\"default\":\"1.1.2.0/24\", \"cluster_udn_red\":\"1.2.2.0/24\", \"cluster_udn_blue\":\"1.3.2.0/24\"}"},
+		},
+		reconcile:            "ra",
+		expectAcceptedStatus: metav1.ConditionTrue,
+		expectDegradedStatus: metav1.ConditionFalse,
+		expectFRRConfigs: []*testFRRConfig{
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig-node1/node1"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node1"},
+				Routers: []*testRouter{
+					{ASN: 1, Prefixes: []string{"1.1.1.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.1.1.0/24"}},
+					}},
+					{ASN: 1, VRF: "red", Prefixes: []string{"1.2.1.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.2.1.0/24"}},
+					}},
+					{ASN: 1, VRF: "green", Prefixes: []string{"1.4.0.0/16"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.4.0.0/16"}},
+					}},
+				},
+			},
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig-node2/node2"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node2"},
+				Routers: []*testRouter{
+					{ASN: 1, Prefixes: []string{"1.1.2.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.1.2.0/24"}},
+					}},
+				},
+			},
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/another-frrConfig-node2/node2"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node2"},
+				Routers: []*testRouter{
+					{ASN: 1, VRF: "red", Prefixes: []string{"1.2.2.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.2.2.0/24"}},
+					}},
+					{ASN: 1, VRF: "green", Prefixes: []string{"1.4.0.0/16"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.4.0.0/16"}},
+					}},
+				},
+			},
+		},
+		expectNADAnnotations: map[string]map[string]string{"default": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}, "red": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
+	}
+
+	missingInternalIPCase := reconcileCase{
+		name: "rejects invalid peers even while nodes lack InternalIP addresses",
+		ra:   &testRA{Name: "ra", AdvertisePods: true, SelectsDefault: true},
+		frrConfigs: []*testFRRConfig{{Name: types.ManagedBGPConfigurationName, Namespace: frrNamespace,
+			Routers: []*testRouter{{ASN: 1, Neighbors: []*testNeighbor{{ASN: 1, Address: "10.0.0.2", DualStackAddressFamily: ptr.To(true)}}}},
+		}},
+		nodes:                         []*testNode{{Name: "node", SubnetsAnnotation: `{ "default": "1.1.0.0/24" }`}},
+		reconcile:                     "ra",
+		expectAcceptedStatus:          metav1.ConditionTrue,
+		expectDegradedStatus:          metav1.ConditionTrue,
+		expectDegradedMessageContains: "DualStackAddressFamily",
+	}
+
+	evpnAutoVRFCase := reconcileCase{
+		name: "reconciles EVPN IP-VRF network with auto target and creates a router",
+		ra:   &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
+		frrConfigs: []*testFRRConfig{
+			{
+				Name:      "frrConfig",
+				Namespace: frrNamespace,
+				Routers: []*testRouter{
+					{ASN: 65000, Neighbors: []*testNeighbor{
+						{ASN: 65000, Address: "192.168.1.1"},
+					}},
+				},
+			},
+		},
+		nads: []*testNAD{
+			{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"),
+				Topology: "layer3", Subnet: "10.2.0.0/16", Labels: map[string]string{"selected": "true"},
+				EVPNIPVRFVNI: 2000, EVPNIPVRFRouteTarget: "65000:2000"},
+		},
+		nodes:                []*testNode{{Name: "node", SubnetsAnnotation: "{\"cluster_udn_blue\":\"10.2.1.0/24\"}"}},
+		reconcile:            "ra",
+		expectAcceptedStatus: metav1.ConditionTrue,
+		expectDegradedStatus: metav1.ConditionFalse,
+		expectFRRConfigs: []*testFRRConfig{
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
+				RawConfig: `router bgp 65000
+ address-family ipv4 unicast
+  neighbor 192.168.1.1 allowas-in origin
+ exit-address-family
+ address-family l2vpn evpn
+  neighbor 192.168.1.1 activate
+  neighbor 192.168.1.1 allowas-in origin
+  advertise-all-vni
+ exit-address-family
+exit
+!
+vrf blue
+ vni 2000
+exit-vrf
+!
+router bgp 65000 vrf blue
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target import 65000:2000
+  route-target export 65000:2000
+ exit-address-family
+exit
+!
+`,
+				Routers: []*testRouter{
+					{ASN: 65000, VRF: "blue", Prefixes: []string{"10.2.1.0/24"}},
+				},
+			},
+		},
+		expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
+	}
+
+	evpnInheritedASNCase := reconcileCase{
+		name: "reconciles EVPN IP-VRF with router ASN from another FRRConfiguration",
+		ra:   &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, SelectsDefault: true, NetworkSelector: map[string]string{"selected": "true"}},
+		frrConfigs: []*testFRRConfig{
+			{
+				Name:      "frrConfigGlobal",
+				Namespace: frrNamespace,
+				Routers: []*testRouter{
+					{ASN: 65000, Neighbors: []*testNeighbor{
+						{ASN: 65000, Address: "192.168.1.1"},
+					}},
+				},
+			},
+			{
+				Name:      "frrConfigVRF",
+				Namespace: frrNamespace,
+				Routers: []*testRouter{
+					{ASN: 65100, VRF: "blue"},
+				},
+			},
+		},
+		nads: []*testNAD{
+			{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"),
+				Topology: "layer3", Subnet: "10.2.0.0/16", Labels: map[string]string{"selected": "true"},
+				EVPNIPVRFVNI: 2000, EVPNIPVRFRouteTarget: "65000:2000"},
+		},
+		nodes:                []*testNode{{Name: "node", SubnetsAnnotation: "{\"default\":\"1.1.0.0/24\",\"cluster_udn_blue\":\"10.2.1.0/24\"}"}},
+		reconcile:            "ra",
+		expectAcceptedStatus: metav1.ConditionTrue,
+		expectDegradedStatus: metav1.ConditionFalse,
+		expectFRRConfigs: []*testFRRConfig{
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfigGlobal/node"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
+				RawConfig: `router bgp 65000
+ address-family ipv4 unicast
+  neighbor 192.168.1.1 allowas-in origin
+ exit-address-family
+ address-family l2vpn evpn
+  neighbor 192.168.1.1 activate
+  neighbor 192.168.1.1 allowas-in origin
+  advertise-all-vni
+ exit-address-family
+exit
+!
+vrf blue
+ vni 2000
+exit-vrf
+!
+`,
+				Routers: []*testRouter{
+					{ASN: 65000, Prefixes: []string{"1.1.0.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 65000, Address: "192.168.1.1", Advertise: []string{"1.1.0.0/24"}},
+					}},
+				},
+			},
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfigVRF/node"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
+				RawConfig: `vrf blue
+ vni 2000
+exit-vrf
+!
+router bgp 65100 vrf blue
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target import 65000:2000
+  route-target export 65000:2000
+ exit-address-family
+exit
+!
+`,
+				Routers: []*testRouter{
+					{ASN: 65100, VRF: "blue", Prefixes: []string{"10.2.1.0/24"}},
+				},
+			},
+		},
+		expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
+	}
+
+	evpnUnderlayCase := reconcileCase{
+		name: "advertises VTEP IP /32 in default-VRF router prefixes for EVPN IP-VRF",
+		ra:   &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
+		frrConfigs: []*testFRRConfig{
+			{
+				Name:      "frrConfig",
+				Namespace: frrNamespace,
+				Routers: []*testRouter{
+					{ASN: 65000, Neighbors: []*testNeighbor{
+						{ASN: 65000, Address: "192.168.1.1"},
+					}},
+				},
+			},
+		},
+		nads: []*testNAD{
+			{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"),
+				Topology: "layer3", Subnet: "10.2.0.0/16", Labels: map[string]string{"selected": "true"},
+				EVPNVTEPName: "my-vtep", EVPNIPVRFVNI: 2000, EVPNIPVRFRouteTarget: "65000:2000"},
+		},
+		vteps: []*vtepv1.VTEP{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "my-vtep"},
+				Spec:       vtepv1.VTEPSpec{CIDRs: []vtepv1.CIDR{"100.64.0.0/16"}},
+			},
+		},
+		nodes:                []*testNode{{Name: "node", SubnetsAnnotation: "{\"cluster_udn_blue\":\"10.2.1.0/24\"}", VTEPIPs: map[string][]string{"my-vtep": {"100.64.0.1"}}}},
+		reconcile:            "ra",
+		expectAcceptedStatus: metav1.ConditionTrue,
+		expectDegradedStatus: metav1.ConditionFalse,
+		expectFRRConfigs: []*testFRRConfig{
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
+				RawConfig: `router bgp 65000
+ address-family ipv4 unicast
+  neighbor 192.168.1.1 allowas-in origin
+ exit-address-family
+ address-family l2vpn evpn
+  neighbor 192.168.1.1 activate
+  neighbor 192.168.1.1 allowas-in origin
+  advertise-all-vni
+ exit-address-family
+exit
+!
+vrf blue
+ vni 2000
+exit-vrf
+!
+router bgp 65000 vrf blue
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target import 65000:2000
+  route-target export 65000:2000
+ exit-address-family
+exit
+!
+`,
+				Routers: []*testRouter{
+					{ASN: 65000, VRF: "blue", Prefixes: []string{"10.2.1.0/24"}},
+					{ASN: 65000, Prefixes: []string{"100.64.0.1/32"}, Neighbors: []*testNeighbor{
+						{ASN: 65000, Address: "192.168.1.1", Advertise: []string{"100.64.0.1/32"}, Receive: []testPrefixSelector{{Prefix: "100.64.0.0/16", LE: 32, GE: 32}}},
+					}},
+				},
+			},
+		},
+		expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
+	}
+
+	multiNodeVTEPCase := reconcileCase{
+		name: "advertises VTEP IPs per node across multiple nodes",
+		ra:   &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
+		frrConfigs: []*testFRRConfig{
+			{
+				Name:      "frrConfig",
+				Namespace: frrNamespace,
+				Routers: []*testRouter{
+					{ASN: 65000, Neighbors: []*testNeighbor{
+						{ASN: 65000, Address: "192.168.1.1"},
+					}},
+				},
+			},
+		},
+		nads: []*testNAD{
+			{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"),
+				Topology: "layer3", Subnet: "10.2.0.0/16", Labels: map[string]string{"selected": "true"},
+				EVPNVTEPName: "my-vtep", EVPNIPVRFVNI: 2000, EVPNIPVRFRouteTarget: "65000:2000"},
+		},
+		vteps: []*vtepv1.VTEP{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "my-vtep"},
+				Spec:       vtepv1.VTEPSpec{CIDRs: []vtepv1.CIDR{"100.64.0.0/16"}},
+			},
+		},
+		nodes: []*testNode{
+			{Name: "node1", SubnetsAnnotation: "{\"cluster_udn_blue\":\"10.2.1.0/24\"}", VTEPIPs: map[string][]string{"my-vtep": {"100.64.0.1"}}},
+			{Name: "node2", SubnetsAnnotation: "{\"cluster_udn_blue\":\"10.2.2.0/24\"}", VTEPIPs: map[string][]string{"my-vtep": {"100.64.0.2"}}},
+		},
+		reconcile:            "ra",
+		expectAcceptedStatus: metav1.ConditionTrue,
+		expectDegradedStatus: metav1.ConditionFalse,
+		expectFRRConfigs: []*testFRRConfig{
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node1"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node1"},
+				RawConfig: `router bgp 65000
+ address-family ipv4 unicast
+  neighbor 192.168.1.1 allowas-in origin
+ exit-address-family
+ address-family l2vpn evpn
+  neighbor 192.168.1.1 activate
+  neighbor 192.168.1.1 allowas-in origin
+  advertise-all-vni
+ exit-address-family
+exit
+!
+vrf blue
+ vni 2000
+exit-vrf
+!
+router bgp 65000 vrf blue
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target import 65000:2000
+  route-target export 65000:2000
+ exit-address-family
+exit
+!
+`,
+				Routers: []*testRouter{
+					{ASN: 65000, VRF: "blue", Prefixes: []string{"10.2.1.0/24"}},
+					{ASN: 65000, Prefixes: []string{"100.64.0.1/32"}, Neighbors: []*testNeighbor{
+						{ASN: 65000, Address: "192.168.1.1", Advertise: []string{"100.64.0.1/32"}, Receive: []testPrefixSelector{{Prefix: "100.64.0.0/16", LE: 32, GE: 32}}},
+					}},
+				},
+			},
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node2"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node2"},
+				RawConfig: `router bgp 65000
+ address-family ipv4 unicast
+  neighbor 192.168.1.1 allowas-in origin
+ exit-address-family
+ address-family l2vpn evpn
+  neighbor 192.168.1.1 activate
+  neighbor 192.168.1.1 allowas-in origin
+  advertise-all-vni
+ exit-address-family
+exit
+!
+vrf blue
+ vni 2000
+exit-vrf
+!
+router bgp 65000 vrf blue
+ address-family l2vpn evpn
+  advertise ipv4 unicast
+  route-target import 65000:2000
+  route-target export 65000:2000
+ exit-address-family
+exit
+!
+`,
+				Routers: []*testRouter{
+					{ASN: 65000, VRF: "blue", Prefixes: []string{"10.2.2.0/24"}},
+					{ASN: 65000, Prefixes: []string{"100.64.0.2/32"}, Neighbors: []*testNeighbor{
+						{ASN: 65000, Address: "192.168.1.1", Advertise: []string{"100.64.0.2/32"}, Receive: []testPrefixSelector{{Prefix: "100.64.0.0/16", LE: 32, GE: 32}}},
+					}},
+				},
+			},
+		},
+		expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
+	}
+
+	dynamicUDNCase := reconcileCase{
+		name:       "with dynamic UDN allocation and 'auto' target VRF, only requires matching the networks allocated on each node",
+		dynamicUDN: true,
+		ra:         &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
+		frrConfigs: []*testFRRConfig{
+			{
+				Name:      "frrConfig",
+				Namespace: frrNamespace,
+				Routers: []*testRouter{
+					{ASN: 1, VRF: "blue", Prefixes: []string{"1.1.1.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100"},
+					}},
+					{ASN: 1, VRF: "red", Prefixes: []string{"1.1.1.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100"},
+					}},
+				},
+			},
+		},
+		nads: []*testNAD{
+			{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"), Topology: "layer3", Subnet: "1.3.0.0/16", Labels: map[string]string{"selected": "true"}},
+			{Name: "red", Namespace: "red", Network: util.GenerateCUDNNetworkName("red"), Topology: "layer3", Subnet: "1.2.0.0/16", Labels: map[string]string{"selected": "true"}},
+		},
+		namespaces: []*testNamespace{{Name: "blue"}, {Name: "red"}},
+		pods:       []*testPod{{Name: "pod", Namespace: "blue", Node: "node"}},
+		nodes: []*testNode{
+			// "node" is only active for network blue: with 'auto' target
+			// VRF, network red not matching any router VRF on it must not
+			// block the RouteAdvertisements from being accepted
+			{Name: "node", SubnetsAnnotation: "{\"default\":\"1.1.0.0/24\", \"cluster_udn_blue\":\"1.3.0.0/24\"}"},
+			{Name: "node2", SubnetsAnnotation: "{\"default\":\"1.1.1.0/24\"}"},
+		},
+		reconcile:            "ra",
+		expectAcceptedStatus: metav1.ConditionTrue,
+		expectDegradedStatus: metav1.ConditionFalse,
+		expectFRRConfigs: []*testFRRConfig{
+			{
+				Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
+				Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node"},
+				NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
+				Routers: []*testRouter{
+					{ASN: 1, VRF: "blue", Prefixes: []string{"1.3.0.0/24"}, Neighbors: []*testNeighbor{
+						{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.3.0.0/24"}},
+					}},
+				}},
+		},
+		expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}, "red": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
+	}
+
+	tests := []reconcileCase{
 		{
 			name: "adds the validated marker to a generated FRRConfiguration that predates input validation",
 			ra:   &testRA{Name: "ra", AdvertisePods: true, SelectsDefault: true},
@@ -870,38 +1454,7 @@ func TestController_reconcile(t *testing.T) {
 					}},
 			},
 		},
-		{
-			name: "reconciles pod+eip RouteAdvertisement for a single FRR config, node and default network and target VRF",
-			ra:   &testRA{Name: "ra", AdvertisePods: true, AdvertiseEgressIPs: true, SelectsDefault: true},
-			frrConfigs: []*testFRRConfig{
-				{
-					Name:      "frrConfig",
-					Namespace: frrNamespace,
-					Routers: []*testRouter{
-						{ASN: 1, Prefixes: []string{"1.1.1.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100"},
-						}},
-					},
-				},
-			},
-			nodes:                []*testNode{{Name: "node", SubnetsAnnotation: "{\"default\":\"1.1.0.0/24\"}"}},
-			eips:                 []*testEIP{{Name: "eip", EIPs: map[string]string{"node": "1.0.1.1"}}},
-			reconcile:            "ra",
-			expectAcceptedStatus: metav1.ConditionTrue,
-			expectDegradedStatus: metav1.ConditionFalse,
-			expectFRRConfigs: []*testFRRConfig{
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
-					Routers: []*testRouter{
-						{ASN: 1, Prefixes: []string{"1.0.1.1/32", "1.1.0.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.0.1.1/32", "1.1.0.0/24"}},
-						}},
-					}},
-			},
-			expectNADAnnotations: map[string]map[string]string{"default": {types.OvnRouteAdvertisementsKey: "[\"ra\"]", types.OvnRouteAdvertisementsIntentKey: `{"ra":{"targetVRF":"","egressIP":true}}`}},
-		},
+		defaultVRFCase,
 		{
 			name: "reconciles pod RouteAdvertisement with an unnumbered interface neighbor",
 			ra:   &testRA{Name: "ra", AdvertisePods: true, SelectsDefault: true},
@@ -1114,55 +1667,7 @@ func TestController_reconcile(t *testing.T) {
 			},
 			expectNADAnnotations: map[string]map[string]string{"red": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}, "blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}, "green": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}, "black": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
 		},
-		{
-			name: "(layer3) reconciles eip RouteAdvertisement for a single FRR config, node, non default network and non default target VRF",
-			ra:   &testRA{Name: "ra", TargetVRF: "red", AdvertiseEgressIPs: true, NetworkSelector: map[string]string{"selected": "true"}},
-			frrConfigs: []*testFRRConfig{
-				{
-					Name:      "frrConfig",
-					Namespace: frrNamespace,
-					Routers: []*testRouter{
-						{ASN: 1, VRF: "red", Prefixes: []string{"1.1.1.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100"},
-						}},
-					},
-				},
-			},
-			nads: []*testNAD{
-				{Name: "default", Namespace: "ovn-kubernetes", Network: "default"},
-				{Name: "red", Namespace: "red", Network: "cluster_udn_red", Topology: "layer3", Subnet: "1.2.0.0/16"},
-				{Name: "blue", Namespace: "blue", Network: "cluster_udn_blue", Topology: "layer3", Subnet: "1.3.0.0/16", Labels: map[string]string{"selected": "true"}},
-			},
-			nodes: []*testNode{
-				{Name: "node", SubnetsAnnotation: "{\"default\":\"1.1.1.0/24\", \"cluster_udn_red\":\"1.2.1.0/24\", \"cluster_udn_blue\":\"1.3.1.0/24\"}"},
-			},
-			namespaces: []*testNamespace{
-				{Name: "default", Labels: map[string]string{"selected": "default"}},
-				{Name: "red", Labels: map[string]string{"selected": "red"}},
-				{Name: "blue", Labels: map[string]string{"selected": "blue"}},
-			},
-			eips: []*testEIP{
-				{Name: "eip1", EIPs: map[string]string{"node": "172.100.0.16"}, NamespaceSelector: map[string]string{"selected": "blue"}}, // secondary interface EIP also advertised
-				{Name: "eip2", EIPs: map[string]string{"node": "1.0.1.2"}, NamespaceSelector: map[string]string{"selected": "red"}},       // namespace served by unselected network, ignored
-				{Name: "eip3", EIPs: map[string]string{"node": "1.0.1.3"}, NamespaceSelector: map[string]string{"selected": "blue"}},
-			},
-			reconcile:            "ra",
-			expectAcceptedStatus: metav1.ConditionTrue,
-			expectDegradedStatus: metav1.ConditionFalse,
-			expectFRRConfigs: []*testFRRConfig{
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
-					Routers: []*testRouter{
-						{ASN: 1, VRF: "red", Prefixes: []string{"1.0.1.3/32", "172.100.0.16/32"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.0.1.3/32", "172.100.0.16/32"}},
-						}, Imports: []string{"blue"}},
-						{ASN: 1, VRF: "blue", Imports: []string{"red"}},
-					}},
-			},
-			expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
-		},
+		tenantVRFCase,
 		{
 			name: "(layer2) fails to reconcile eip RouteAdvertisement for a single FRR config, node, non default networks and non default target VRF",
 			ra:   &testRA{Name: "ra", TargetVRF: "green", AdvertiseEgressIPs: true, NetworkSelector: map[string]string{"selected": "true"}},
@@ -1265,126 +1770,7 @@ func TestController_reconcile(t *testing.T) {
 			},
 			reconcile: "ra",
 		},
-		{
-			name: "reconciles a RouteAdvertisement for multiple selected FRR configs, nodes and networks on auto target VRF",
-			ra: &testRA{
-				Name:                     "ra",
-				AdvertisePods:            true,
-				TargetVRF:                "auto",
-				FRRConfigurationSelector: map[string]string{"selected": "true"},
-				NetworkSelector:          map[string]string{"selected": "true"},
-				SelectsDefault:           true,
-			},
-			nads: []*testNAD{
-				{Name: "default", Namespace: "ovn-kubernetes", Network: "default", Labels: map[string]string{"selected": "true"}},
-				{Name: "red", Namespace: "red", Network: util.GenerateCUDNNetworkName("red"), Topology: "layer3", Subnet: "1.2.0.0/16", Labels: map[string]string{"selected": "true"}},
-				{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"), Topology: "layer3"}, // not selected
-				{Name: "green", Namespace: "green", Network: util.GenerateCUDNNetworkName("green"), Topology: "layer2", Subnet: "1.4.0.0/16", Labels: map[string]string{"selected": "true"}},
-				{Name: "black", Namespace: "black", Network: util.GenerateCUDNNetworkName("black"), Topology: "layer2"}, // not selected
-			},
-			frrConfigs: []*testFRRConfig{
-				{
-					Name:         "frrConfig-node1",
-					Namespace:    frrNamespace,
-					Labels:       map[string]string{"selected": "true"},
-					NodeSelector: map[string]string{"node": "node1"},
-					Routers: []*testRouter{
-						{ASN: 1, Prefixes: []string{"1.0.1.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100"},
-						}},
-						{ASN: 1, VRF: "red", Prefixes: []string{"1.0.2.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100"},
-						}},
-						{ASN: 1, VRF: "green", Prefixes: []string{"1.2.0.0/16"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100"},
-						}},
-					},
-				},
-				{
-					Name:         "frrConfig-node2",
-					Namespace:    frrNamespace,
-					Labels:       map[string]string{"selected": "true"},
-					NodeSelector: map[string]string{"node": "node2"},
-					Routers: []*testRouter{
-						{ASN: 1, Prefixes: []string{"1.0.1.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100"},
-						}},
-					},
-				},
-				{
-					Name:         "another-frrConfig-node2",
-					Namespace:    frrNamespace,
-					Labels:       map[string]string{"selected": "true"},
-					NodeSelector: map[string]string{"node": "node2"},
-					Routers: []*testRouter{
-						{ASN: 1, VRF: "red", Prefixes: []string{"1.0.2.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100"},
-						}},
-						{ASN: 1, VRF: "green", Prefixes: []string{"1.2.0.0/16"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100"},
-						}},
-					},
-				},
-				{ // not selected
-					Name:      "another-frrConfig",
-					Namespace: frrNamespace,
-					Routers: []*testRouter{
-						{ASN: 3, VRF: "blue", Prefixes: []string{"3.0.1.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 3, Address: "3.0.0.100"},
-						}},
-					},
-				},
-			},
-			nodes: []*testNode{
-				{Name: "node1", Labels: map[string]string{"selected": "true", "node": "node1"}, SubnetsAnnotation: "{\"default\":\"1.1.1.0/24\", \"cluster_udn_red\":\"1.2.1.0/24\", \"cluster_udn_blue\":\"1.3.1.0/24\"}"},
-				{Name: "node2", Labels: map[string]string{"selected": "true", "node": "node2"}, SubnetsAnnotation: "{\"default\":\"1.1.2.0/24\", \"cluster_udn_red\":\"1.2.2.0/24\", \"cluster_udn_blue\":\"1.3.2.0/24\"}"},
-			},
-			reconcile:            "ra",
-			expectAcceptedStatus: metav1.ConditionTrue,
-			expectDegradedStatus: metav1.ConditionFalse,
-			expectFRRConfigs: []*testFRRConfig{
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig-node1/node1"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node1"},
-					Routers: []*testRouter{
-						{ASN: 1, Prefixes: []string{"1.1.1.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.1.1.0/24"}},
-						}},
-						{ASN: 1, VRF: "red", Prefixes: []string{"1.2.1.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.2.1.0/24"}},
-						}},
-						{ASN: 1, VRF: "green", Prefixes: []string{"1.4.0.0/16"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.4.0.0/16"}},
-						}},
-					},
-				},
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig-node2/node2"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node2"},
-					Routers: []*testRouter{
-						{ASN: 1, Prefixes: []string{"1.1.2.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.1.2.0/24"}},
-						}},
-					},
-				},
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/another-frrConfig-node2/node2"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node2"},
-					Routers: []*testRouter{
-						{ASN: 1, VRF: "red", Prefixes: []string{"1.2.2.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.2.2.0/24"}},
-						}},
-						{ASN: 1, VRF: "green", Prefixes: []string{"1.4.0.0/16"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.4.0.0/16"}},
-						}},
-					},
-				},
-			},
-			expectNADAnnotations: map[string]map[string]string{"default": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}, "red": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
-		},
+		autoVRFCase,
 		{
 			name: "reconciles RouteAdvertisements status even when no other updates are required",
 			ra:   &testRA{Name: "ra", AdvertisePods: true, AdvertiseEgressIPs: true, SelectsDefault: true, Status: ptr.To(metav1.ConditionFalse)},
@@ -1808,18 +2194,7 @@ func TestController_reconcile(t *testing.T) {
 			expectDegradedMessageContains: "has no VRF matching",
 		},
 
-		{
-			name: "rejects invalid peers even while nodes lack InternalIP addresses",
-			ra:   &testRA{Name: "ra", AdvertisePods: true, SelectsDefault: true},
-			frrConfigs: []*testFRRConfig{{Name: types.ManagedBGPConfigurationName, Namespace: frrNamespace,
-				Routers: []*testRouter{{ASN: 1, Neighbors: []*testNeighbor{{ASN: 1, Address: "10.0.0.2", DualStackAddressFamily: ptr.To(true)}}}},
-			}},
-			nodes:                         []*testNode{{Name: "node", SubnetsAnnotation: `{ "default": "1.1.0.0/24" }`}},
-			reconcile:                     "ra",
-			expectAcceptedStatus:          metav1.ConditionTrue,
-			expectDegradedStatus:          metav1.ConditionTrue,
-			expectDegradedMessageContains: "DualStackAddressFamily",
-		},
+		missingInternalIPCase,
 
 		{
 			name: "excludes self-neighbor from per-node FRRConfiguration",
@@ -2247,146 +2622,8 @@ exit
 			},
 			expectNADAnnotations: map[string]map[string]string{"red": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
 		},
-		{
-			name: "reconciles EVPN IP-VRF network with auto target and creates a router",
-			ra:   &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
-			frrConfigs: []*testFRRConfig{
-				{
-					Name:      "frrConfig",
-					Namespace: frrNamespace,
-					Routers: []*testRouter{
-						{ASN: 65000, Neighbors: []*testNeighbor{
-							{ASN: 65000, Address: "192.168.1.1"},
-						}},
-					},
-				},
-			},
-			nads: []*testNAD{
-				{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"),
-					Topology: "layer3", Subnet: "10.2.0.0/16", Labels: map[string]string{"selected": "true"},
-					EVPNIPVRFVNI: 2000, EVPNIPVRFRouteTarget: "65000:2000"},
-			},
-			nodes:                []*testNode{{Name: "node", SubnetsAnnotation: "{\"cluster_udn_blue\":\"10.2.1.0/24\"}"}},
-			reconcile:            "ra",
-			expectAcceptedStatus: metav1.ConditionTrue,
-			expectDegradedStatus: metav1.ConditionFalse,
-			expectFRRConfigs: []*testFRRConfig{
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
-					RawConfig: `router bgp 65000
- address-family ipv4 unicast
-  neighbor 192.168.1.1 allowas-in origin
- exit-address-family
- address-family l2vpn evpn
-  neighbor 192.168.1.1 activate
-  neighbor 192.168.1.1 allowas-in origin
-  advertise-all-vni
- exit-address-family
-exit
-!
-vrf blue
- vni 2000
-exit-vrf
-!
-router bgp 65000 vrf blue
- address-family l2vpn evpn
-  advertise ipv4 unicast
-  route-target import 65000:2000
-  route-target export 65000:2000
- exit-address-family
-exit
-!
-`,
-					Routers: []*testRouter{
-						{ASN: 65000, VRF: "blue", Prefixes: []string{"10.2.1.0/24"}},
-					},
-				},
-			},
-			expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
-		},
-		{
-			name: "reconciles EVPN IP-VRF with router ASN from another FRRConfiguration",
-			ra:   &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, SelectsDefault: true, NetworkSelector: map[string]string{"selected": "true"}},
-			frrConfigs: []*testFRRConfig{
-				{
-					Name:      "frrConfigGlobal",
-					Namespace: frrNamespace,
-					Routers: []*testRouter{
-						{ASN: 65000, Neighbors: []*testNeighbor{
-							{ASN: 65000, Address: "192.168.1.1"},
-						}},
-					},
-				},
-				{
-					Name:      "frrConfigVRF",
-					Namespace: frrNamespace,
-					Routers: []*testRouter{
-						{ASN: 65100, VRF: "blue"},
-					},
-				},
-			},
-			nads: []*testNAD{
-				{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"),
-					Topology: "layer3", Subnet: "10.2.0.0/16", Labels: map[string]string{"selected": "true"},
-					EVPNIPVRFVNI: 2000, EVPNIPVRFRouteTarget: "65000:2000"},
-			},
-			nodes:                []*testNode{{Name: "node", SubnetsAnnotation: "{\"default\":\"1.1.0.0/24\",\"cluster_udn_blue\":\"10.2.1.0/24\"}"}},
-			reconcile:            "ra",
-			expectAcceptedStatus: metav1.ConditionTrue,
-			expectDegradedStatus: metav1.ConditionFalse,
-			expectFRRConfigs: []*testFRRConfig{
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfigGlobal/node"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
-					RawConfig: `router bgp 65000
- address-family ipv4 unicast
-  neighbor 192.168.1.1 allowas-in origin
- exit-address-family
- address-family l2vpn evpn
-  neighbor 192.168.1.1 activate
-  neighbor 192.168.1.1 allowas-in origin
-  advertise-all-vni
- exit-address-family
-exit
-!
-vrf blue
- vni 2000
-exit-vrf
-!
-`,
-					Routers: []*testRouter{
-						{ASN: 65000, Prefixes: []string{"1.1.0.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 65000, Address: "192.168.1.1", Advertise: []string{"1.1.0.0/24"}},
-						}},
-					},
-				},
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfigVRF/node"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
-					RawConfig: `vrf blue
- vni 2000
-exit-vrf
-!
-router bgp 65100 vrf blue
- address-family l2vpn evpn
-  advertise ipv4 unicast
-  route-target import 65000:2000
-  route-target export 65000:2000
- exit-address-family
-exit
-!
-`,
-					Routers: []*testRouter{
-						{ASN: 65100, VRF: "blue", Prefixes: []string{"10.2.1.0/24"}},
-					},
-				},
-			},
-			expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
-		},
+		evpnAutoVRFCase,
+		evpnInheritedASNCase,
 		{
 			name: "fails to reconcile MACVRF EVPN without global router",
 			ra:   &testRA{Name: "ra", TargetVRF: "red", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
@@ -2527,74 +2764,7 @@ exit
 			},
 			expectNADAnnotations: map[string]map[string]string{"red": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
 		},
-		{
-			name: "advertises VTEP IP /32 in default-VRF router prefixes for EVPN IP-VRF",
-			ra:   &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
-			frrConfigs: []*testFRRConfig{
-				{
-					Name:      "frrConfig",
-					Namespace: frrNamespace,
-					Routers: []*testRouter{
-						{ASN: 65000, Neighbors: []*testNeighbor{
-							{ASN: 65000, Address: "192.168.1.1"},
-						}},
-					},
-				},
-			},
-			nads: []*testNAD{
-				{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"),
-					Topology: "layer3", Subnet: "10.2.0.0/16", Labels: map[string]string{"selected": "true"},
-					EVPNVTEPName: "my-vtep", EVPNIPVRFVNI: 2000, EVPNIPVRFRouteTarget: "65000:2000"},
-			},
-			vteps: []*vtepv1.VTEP{
-				{
-					ObjectMeta: metav1.ObjectMeta{Name: "my-vtep"},
-					Spec:       vtepv1.VTEPSpec{CIDRs: []vtepv1.CIDR{"100.64.0.0/16"}},
-				},
-			},
-			nodes:                []*testNode{{Name: "node", SubnetsAnnotation: "{\"cluster_udn_blue\":\"10.2.1.0/24\"}", VTEPIPs: map[string][]string{"my-vtep": {"100.64.0.1"}}}},
-			reconcile:            "ra",
-			expectAcceptedStatus: metav1.ConditionTrue,
-			expectDegradedStatus: metav1.ConditionFalse,
-			expectFRRConfigs: []*testFRRConfig{
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
-					RawConfig: `router bgp 65000
- address-family ipv4 unicast
-  neighbor 192.168.1.1 allowas-in origin
- exit-address-family
- address-family l2vpn evpn
-  neighbor 192.168.1.1 activate
-  neighbor 192.168.1.1 allowas-in origin
-  advertise-all-vni
- exit-address-family
-exit
-!
-vrf blue
- vni 2000
-exit-vrf
-!
-router bgp 65000 vrf blue
- address-family l2vpn evpn
-  advertise ipv4 unicast
-  route-target import 65000:2000
-  route-target export 65000:2000
- exit-address-family
-exit
-!
-`,
-					Routers: []*testRouter{
-						{ASN: 65000, VRF: "blue", Prefixes: []string{"10.2.1.0/24"}},
-						{ASN: 65000, Prefixes: []string{"100.64.0.1/32"}, Neighbors: []*testNeighbor{
-							{ASN: 65000, Address: "192.168.1.1", Advertise: []string{"100.64.0.1/32"}, Receive: []testPrefixSelector{{Prefix: "100.64.0.0/16", LE: 32, GE: 32}}},
-						}},
-					},
-				},
-			},
-			expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
-		},
+		evpnUnderlayCase,
 		{
 			name: "advertises dual-stack VTEP IPs to an unnumbered interface neighbor for EVPN IP-VRF",
 			ra:   &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
@@ -2928,112 +3098,7 @@ exit
 				"green": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"},
 			},
 		},
-		{
-			name: "advertises VTEP IPs per node across multiple nodes",
-			ra:   &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
-			frrConfigs: []*testFRRConfig{
-				{
-					Name:      "frrConfig",
-					Namespace: frrNamespace,
-					Routers: []*testRouter{
-						{ASN: 65000, Neighbors: []*testNeighbor{
-							{ASN: 65000, Address: "192.168.1.1"},
-						}},
-					},
-				},
-			},
-			nads: []*testNAD{
-				{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"),
-					Topology: "layer3", Subnet: "10.2.0.0/16", Labels: map[string]string{"selected": "true"},
-					EVPNVTEPName: "my-vtep", EVPNIPVRFVNI: 2000, EVPNIPVRFRouteTarget: "65000:2000"},
-			},
-			vteps: []*vtepv1.VTEP{
-				{
-					ObjectMeta: metav1.ObjectMeta{Name: "my-vtep"},
-					Spec:       vtepv1.VTEPSpec{CIDRs: []vtepv1.CIDR{"100.64.0.0/16"}},
-				},
-			},
-			nodes: []*testNode{
-				{Name: "node1", SubnetsAnnotation: "{\"cluster_udn_blue\":\"10.2.1.0/24\"}", VTEPIPs: map[string][]string{"my-vtep": {"100.64.0.1"}}},
-				{Name: "node2", SubnetsAnnotation: "{\"cluster_udn_blue\":\"10.2.2.0/24\"}", VTEPIPs: map[string][]string{"my-vtep": {"100.64.0.2"}}},
-			},
-			reconcile:            "ra",
-			expectAcceptedStatus: metav1.ConditionTrue,
-			expectDegradedStatus: metav1.ConditionFalse,
-			expectFRRConfigs: []*testFRRConfig{
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node1"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node1"},
-					RawConfig: `router bgp 65000
- address-family ipv4 unicast
-  neighbor 192.168.1.1 allowas-in origin
- exit-address-family
- address-family l2vpn evpn
-  neighbor 192.168.1.1 activate
-  neighbor 192.168.1.1 allowas-in origin
-  advertise-all-vni
- exit-address-family
-exit
-!
-vrf blue
- vni 2000
-exit-vrf
-!
-router bgp 65000 vrf blue
- address-family l2vpn evpn
-  advertise ipv4 unicast
-  route-target import 65000:2000
-  route-target export 65000:2000
- exit-address-family
-exit
-!
-`,
-					Routers: []*testRouter{
-						{ASN: 65000, VRF: "blue", Prefixes: []string{"10.2.1.0/24"}},
-						{ASN: 65000, Prefixes: []string{"100.64.0.1/32"}, Neighbors: []*testNeighbor{
-							{ASN: 65000, Address: "192.168.1.1", Advertise: []string{"100.64.0.1/32"}, Receive: []testPrefixSelector{{Prefix: "100.64.0.0/16", LE: 32, GE: 32}}},
-						}},
-					},
-				},
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node2"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node2"},
-					RawConfig: `router bgp 65000
- address-family ipv4 unicast
-  neighbor 192.168.1.1 allowas-in origin
- exit-address-family
- address-family l2vpn evpn
-  neighbor 192.168.1.1 activate
-  neighbor 192.168.1.1 allowas-in origin
-  advertise-all-vni
- exit-address-family
-exit
-!
-vrf blue
- vni 2000
-exit-vrf
-!
-router bgp 65000 vrf blue
- address-family l2vpn evpn
-  advertise ipv4 unicast
-  route-target import 65000:2000
-  route-target export 65000:2000
- exit-address-family
-exit
-!
-`,
-					Routers: []*testRouter{
-						{ASN: 65000, VRF: "blue", Prefixes: []string{"10.2.2.0/24"}},
-						{ASN: 65000, Prefixes: []string{"100.64.0.2/32"}, Neighbors: []*testNeighbor{
-							{ASN: 65000, Address: "192.168.1.1", Advertise: []string{"100.64.0.2/32"}, Receive: []testPrefixSelector{{Prefix: "100.64.0.0/16", LE: 32, GE: 32}}},
-						}},
-					},
-				},
-			},
-			expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
-		},
+		multiNodeVTEPCase,
 		{
 			name: "advertises both VTEP IPs when EVPN networks reference different VTEPs",
 			ra:   &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
@@ -3310,53 +3375,7 @@ exit
 			},
 			expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
 		},
-		{
-			name:       "with dynamic UDN allocation and 'auto' target VRF, only requires matching the networks allocated on each node",
-			dynamicUDN: true,
-			ra:         &testRA{Name: "ra", TargetVRF: "auto", AdvertisePods: true, NetworkSelector: map[string]string{"selected": "true"}},
-			frrConfigs: []*testFRRConfig{
-				{
-					Name:      "frrConfig",
-					Namespace: frrNamespace,
-					Routers: []*testRouter{
-						{ASN: 1, VRF: "blue", Prefixes: []string{"1.1.1.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100"},
-						}},
-						{ASN: 1, VRF: "red", Prefixes: []string{"1.1.1.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100"},
-						}},
-					},
-				},
-			},
-			nads: []*testNAD{
-				{Name: "blue", Namespace: "blue", Network: util.GenerateCUDNNetworkName("blue"), Topology: "layer3", Subnet: "1.3.0.0/16", Labels: map[string]string{"selected": "true"}},
-				{Name: "red", Namespace: "red", Network: util.GenerateCUDNNetworkName("red"), Topology: "layer3", Subnet: "1.2.0.0/16", Labels: map[string]string{"selected": "true"}},
-			},
-			namespaces: []*testNamespace{{Name: "blue"}, {Name: "red"}},
-			pods:       []*testPod{{Name: "pod", Namespace: "blue", Node: "node"}},
-			nodes: []*testNode{
-				// "node" is only active for network blue: with 'auto' target
-				// VRF, network red not matching any router VRF on it must not
-				// block the RouteAdvertisements from being accepted
-				{Name: "node", SubnetsAnnotation: "{\"default\":\"1.1.0.0/24\", \"cluster_udn_blue\":\"1.3.0.0/24\"}"},
-				{Name: "node2", SubnetsAnnotation: "{\"default\":\"1.1.1.0/24\"}"},
-			},
-			reconcile:            "ra",
-			expectAcceptedStatus: metav1.ConditionTrue,
-			expectDegradedStatus: metav1.ConditionFalse,
-			expectFRRConfigs: []*testFRRConfig{
-				{
-					Labels:       map[string]string{types.OvnRouteAdvertisementsKey: "ra"},
-					Annotations:  map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfig/node"},
-					NodeSelector: map[string]string{"kubernetes.io/hostname": "node"},
-					Routers: []*testRouter{
-						{ASN: 1, VRF: "blue", Prefixes: []string{"1.3.0.0/24"}, Neighbors: []*testNeighbor{
-							{ASN: 1, Address: "1.0.0.100", Advertise: []string{"1.3.0.0/24"}},
-						}},
-					}},
-			},
-			expectNADAnnotations: map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}, "red": {types.OvnRouteAdvertisementsKey: "[\"ra\"]"}},
-		},
+		dynamicUDNCase,
 		{
 			name:       "with dynamic UDN allocation, removes network configuration from nodes where it is no longer active even if still allocated",
 			dynamicUDN: true,
@@ -3504,10 +3523,8 @@ exit
 	}
 	// Seed generated configurations to verify that invalid updates remove
 	// existing advertisements while preserving configurations for valid nodes.
-	for _, base := range slices.Clone(tests) {
-		if base.name != "advertises VTEP IPs per node across multiple nodes" {
-			continue
-		}
+	{
+		base := multiNodeVTEPCase
 		movingEIP := base
 		movingEIP.name = "removes moved EgressIP prefixes with unchanged networks while another node has invalid VTEP"
 		movingRA := *base.ra
@@ -3652,114 +3669,117 @@ exit
 		crossSubset.expectFRRConfigs = nil
 		crossSubset.expectNADAnnotations = map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: ""}}
 		tests = append(tests, crossSubset)
-		for _, invalid := range []struct {
-			name             string
-			annotation       string
-			generationError  bool
-			operationalError bool
-			noExisting       bool
-			ambiguous        bool
-			unsafeInput      bool
-		}{
-			{name: "removes invalid VTEP configuration and unvalidated configurations on unsafe input", annotation: `{"my-vtep":{"ips":["not-an-ip"]}}`, unsafeInput: true},
-			{name: "removes malformed VTEP advertisements", annotation: "not-json"},
-			{name: "removes invalid node configuration and retries operational generation failure", annotation: "not-json", operationalError: true},
-			{name: "withdraws both invalid VTEP and unavailable node configurations", annotation: `{"my-vtep":{"ips":["not-an-ip"]}}`, generationError: true},
-			{name: "removes extra same-family advertisements", annotation: `{"my-vtep":{"ips":["100.64.0.1","100.64.0.99"]}}`},
-			{name: "removes invalid IP advertisements", annotation: `{"my-vtep":{"ips":["not-an-ip"]}}`},
-			{name: "removes injected prefix advertisements", annotation: `{"my-vtep":{"ips":["100.64.0.1/24"]}}`},
-			{name: "removes out-of-range advertisements", annotation: `{"my-vtep":{"ips":["192.0.2.1"]}}`},
-			{name: "bootstrap collision excludes both nodes", annotation: `{"my-vtep":{"ips":["100.64.0.2"]}}`, noExisting: true},
-			{name: "ambiguous established collision removes configurations for both nodes", annotation: `{"my-vtep":{"ips":["100.64.0.1"]}}`, ambiguous: true},
-			{name: "preserves established advertiser on duplicate VTEP", annotation: `{"my-vtep":{"ips":["100.64.0.2"]}}`},
-		} {
-			tt := base
-			tt.name = invalid.name
-			tt.expectAcceptedStatus = metav1.ConditionFalse
-			tt.expectDegradedStatus = metav1.ConditionTrue
-			tt.expectNADAnnotations = map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: ""}}
-			tt.nodes = nil
-			for _, node := range base.nodes {
-				copy := *node
-				tt.nodes = append(tt.nodes, &copy)
-			}
-			tt.nodes[0].RawVTEPAnnotation = ptr.To(invalid.annotation)
-			tt.expectFRRConfigs = base.expectFRRConfigs[1:]
-			if invalid.operationalError {
-				ra := *base.ra
-				ra.AdvertiseEgressIPs = true
-				ra.TargetVRF = "blue"
-				tt.ra = &ra
-				tt.eipListError = errors.New("EgressIP cache lookup failed")
-				tt.wantErr = true
-			}
-			// Seed the references that existed before the failing update.
-			if invalid.generationError || invalid.unsafeInput || invalid.operationalError || (!invalid.noExisting && !invalid.ambiguous) {
-				tt.expectNADAnnotations = base.expectNADAnnotations
-				if invalid.generationError {
-					tt.nodes[1].SubnetsAnnotation = "not-json"
-				}
-				tt.expectFRRConfigs = base.expectFRRConfigs[1:]
-				tt.nads = nil
-				for _, nad := range base.nads {
-					copy := *nad
-					copy.Annotations = map[string]string{types.OvnRouteAdvertisementsKey: `["ra"]`}
-					tt.nads = append(tt.nads, &copy)
-				}
-			}
-			if invalid.generationError {
-				tt.expectFRRConfigs = nil
-				tt.expectNADAnnotations = map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: `[]`}}
-			}
-			if strings.Contains(invalid.name, "preserves established advertiser") {
-				tt.expectAcceptedMessageContains = "preserving established advertiser node2, excluding nodes [node1]"
-			}
-			if invalid.noExisting || invalid.ambiguous {
-				tt.expectFRRConfigs = nil
-				tt.expectAcceptedMessageContains = "no unique established advertiser"
-			}
-			if invalid.ambiguous {
-				tt.nodes[1].RawVTEPAnnotation = ptr.To(`{"my-vtep":{"ips":["100.64.0.1"]}}`)
-			}
-			tt.frrConfigs = slices.Clone(base.frrConfigs)
-			if invalid.unsafeInput {
-				source := *base.frrConfigs[0]
-				source.Routers = []*testRouter{{ASN: 65000, Neighbors: []*testNeighbor{{ASN: 65000, Interface: unsafeInputValue}}}}
-				tt.frrConfigs[0] = &source
-				unvalidated := *base.expectFRRConfigs[1]
-				unvalidated.Name = generateName + "unvalidated"
-				unvalidated.Namespace = frrNamespace
-				unvalidated.Annotations = map[string]string{types.OvnRouteAdvertisementsKey: "ra/old-source/node2"}
-				tt.frrConfigs = append(tt.frrConfigs, &unvalidated)
-				tt.expectAcceptedMessageContains = "invalid neighbor"
-				tt.expectFRRConfigs = nil
-				tt.expectNADAnnotations = map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: `[]`}}
-			}
-			for i, generated := range base.expectFRRConfigs {
-				if invalid.noExisting {
-					continue
-				}
-				copy := *generated
-				if invalid.ambiguous && i == 1 {
-					copy.Routers = slices.Clone(generated.Routers)
-					router := *copy.Routers[1]
-					router.Prefixes = []string{"100.64.0.1/32"}
-					copy.Routers[1] = &router
-				}
-				copy.Annotations = maps.Clone(copy.Annotations)
-				copy.Annotations[types.OvnRouteAdvertisementsValidatedKey] = "true"
-				copy.Name = fmt.Sprintf("%sexisting-%d", generateName, i)
-				copy.Namespace = frrNamespace
-				tt.frrConfigs = append(tt.frrConfigs, &copy)
-			}
-			tests = append(tests, tt)
-		}
 	}
 
-	for _, base := range tests {
-		if base.name != "with dynamic UDN allocation and 'auto' target VRF, only requires matching the networks allocated on each node" {
-			continue
+	type invalidVTEPInput struct {
+		name             string
+		annotation       string
+		generationError  bool
+		operationalError bool
+		noExisting       bool
+		ambiguous        bool
+		unsafeInput      bool
+	}
+	makeInvalidVTEPCase := func(invalid invalidVTEPInput) reconcileCase {
+		base := multiNodeVTEPCase
+		tt := base
+		tt.name = invalid.name
+		tt.expectAcceptedStatus = metav1.ConditionFalse
+		tt.expectDegradedStatus = metav1.ConditionTrue
+		tt.expectNADAnnotations = map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: ""}}
+		tt.nodes = nil
+		for _, node := range base.nodes {
+			copy := *node
+			tt.nodes = append(tt.nodes, &copy)
 		}
+		tt.nodes[0].RawVTEPAnnotation = ptr.To(invalid.annotation)
+		tt.expectFRRConfigs = base.expectFRRConfigs[1:]
+		if invalid.operationalError {
+			ra := *base.ra
+			ra.AdvertiseEgressIPs = true
+			ra.TargetVRF = "blue"
+			tt.ra = &ra
+			tt.eipListError = errors.New("EgressIP cache lookup failed")
+			tt.wantErr = true
+		}
+		// Seed the references that existed before the failing update.
+		if invalid.generationError || invalid.unsafeInput || invalid.operationalError || (!invalid.noExisting && !invalid.ambiguous) {
+			tt.expectNADAnnotations = base.expectNADAnnotations
+			if invalid.generationError {
+				tt.nodes[1].SubnetsAnnotation = "not-json"
+			}
+			tt.expectFRRConfigs = base.expectFRRConfigs[1:]
+			tt.nads = nil
+			for _, nad := range base.nads {
+				copy := *nad
+				copy.Annotations = map[string]string{types.OvnRouteAdvertisementsKey: `["ra"]`}
+				tt.nads = append(tt.nads, &copy)
+			}
+		}
+		if invalid.generationError {
+			tt.expectFRRConfigs = nil
+			tt.expectNADAnnotations = map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: `[]`}}
+		}
+		if invalid.noExisting || invalid.ambiguous {
+			tt.expectFRRConfigs = nil
+			tt.expectAcceptedMessageContains = "no unique established advertiser"
+		}
+		if invalid.ambiguous {
+			tt.nodes[1].RawVTEPAnnotation = ptr.To(`{"my-vtep":{"ips":["100.64.0.1"]}}`)
+		}
+		tt.frrConfigs = slices.Clone(base.frrConfigs)
+		if invalid.unsafeInput {
+			source := *base.frrConfigs[0]
+			source.Routers = []*testRouter{{ASN: 65000, Neighbors: []*testNeighbor{{ASN: 65000, Interface: unsafeInputValue}}}}
+			tt.frrConfigs[0] = &source
+			unvalidated := *base.expectFRRConfigs[1]
+			unvalidated.Name = generateName + "unvalidated"
+			unvalidated.Namespace = frrNamespace
+			unvalidated.Annotations = map[string]string{types.OvnRouteAdvertisementsKey: "ra/old-source/node2"}
+			tt.frrConfigs = append(tt.frrConfigs, &unvalidated)
+			tt.expectAcceptedMessageContains = "invalid neighbor"
+			tt.expectFRRConfigs = nil
+			tt.expectNADAnnotations = map[string]map[string]string{"blue": {types.OvnRouteAdvertisementsKey: `[]`}}
+		}
+		for i, generated := range base.expectFRRConfigs {
+			if invalid.noExisting {
+				continue
+			}
+			copy := *generated
+			if invalid.ambiguous && i == 1 {
+				copy.Routers = slices.Clone(generated.Routers)
+				router := *copy.Routers[1]
+				router.Prefixes = []string{"100.64.0.1/32"}
+				copy.Routers[1] = &router
+			}
+			copy.Annotations = maps.Clone(copy.Annotations)
+			copy.Annotations[types.OvnRouteAdvertisementsValidatedKey] = "true"
+			copy.Name = fmt.Sprintf("%sexisting-%d", generateName, i)
+			copy.Namespace = frrNamespace
+			tt.frrConfigs = append(tt.frrConfigs, &copy)
+		}
+		return tt
+	}
+	unsafeVTEPCase := makeInvalidVTEPCase(invalidVTEPInput{name: "removes invalid VTEP configuration and unvalidated configurations on unsafe input", annotation: `{"my-vtep":{"ips":["not-an-ip"]}}`, unsafeInput: true})
+	vtepLookupFailureCase := makeInvalidVTEPCase(invalidVTEPInput{name: "removes invalid node configuration and retries operational generation failure", annotation: "not-json", operationalError: true})
+	duplicateVTEPCase := makeInvalidVTEPCase(invalidVTEPInput{name: "preserves established advertiser on duplicate VTEP", annotation: `{"my-vtep":{"ips":["100.64.0.2"]}}`})
+	duplicateVTEPCase.expectAcceptedMessageContains = "preserving established advertiser node2, excluding nodes [node1]"
+	tests = append(tests,
+		unsafeVTEPCase,
+		makeInvalidVTEPCase(invalidVTEPInput{name: "removes malformed VTEP advertisements", annotation: "not-json"}),
+		vtepLookupFailureCase,
+		makeInvalidVTEPCase(invalidVTEPInput{name: "withdraws both invalid VTEP and unavailable node configurations", annotation: `{"my-vtep":{"ips":["not-an-ip"]}}`, generationError: true}),
+		makeInvalidVTEPCase(invalidVTEPInput{name: "removes extra same-family advertisements", annotation: `{"my-vtep":{"ips":["100.64.0.1","100.64.0.99"]}}`}),
+		makeInvalidVTEPCase(invalidVTEPInput{name: "removes invalid IP advertisements", annotation: `{"my-vtep":{"ips":["not-an-ip"]}}`}),
+		makeInvalidVTEPCase(invalidVTEPInput{name: "removes injected prefix advertisements", annotation: `{"my-vtep":{"ips":["100.64.0.1/24"]}}`}),
+		makeInvalidVTEPCase(invalidVTEPInput{name: "removes out-of-range advertisements", annotation: `{"my-vtep":{"ips":["192.0.2.1"]}}`}),
+		makeInvalidVTEPCase(invalidVTEPInput{name: "bootstrap collision excludes both nodes", annotation: `{"my-vtep":{"ips":["100.64.0.2"]}}`, noExisting: true}),
+		makeInvalidVTEPCase(invalidVTEPInput{name: "ambiguous established collision removes configurations for both nodes", annotation: `{"my-vtep":{"ips":["100.64.0.1"]}}`, ambiguous: true}),
+		duplicateVTEPCase,
+	)
+
+	{
+		base := dynamicUDNCase
 		for _, invalid := range []struct {
 			name, message string
 			neighbor      *testNeighbor
@@ -3806,10 +3826,8 @@ exit
 		}
 	}
 
-	for _, base := range tests {
-		if base.name != "advertises VTEP IP /32 in default-VRF router prefixes for EVPN IP-VRF" {
-			continue
-		}
+	{
+		base := evpnUnderlayCase
 		invalid := base
 		invalid.name = "invalid explicit VRF template leaves the underlay template's inherited ASN in use"
 		invalid.frrConfigs = append(slices.Clone(base.frrConfigs), &testFRRConfig{
@@ -3836,15 +3854,7 @@ exit
 
 	// Unused peers must not invalidate the generated configuration. Exercise
 	// each target VRF mode with the same invalid inputs as the early validator.
-	for _, base := range tests {
-		switch base.name {
-		case "reconciles pod+eip RouteAdvertisement for a single FRR config, node and default network and target VRF",
-			"(layer3) reconciles eip RouteAdvertisement for a single FRR config, node, non default network and non default target VRF",
-			"reconciles a RouteAdvertisement for multiple selected FRR configs, nodes and networks on auto target VRF",
-			"with dynamic UDN allocation and 'auto' target VRF, only requires matching the networks allocated on each node":
-		default:
-			continue
-		}
+	for _, base := range []reconcileCase{defaultVRFCase, tenantVRFCase, autoVRFCase, dynamicUDNCase} {
 		for _, invalid := range []struct {
 			name     string
 			neighbor *testNeighbor
@@ -3881,13 +3891,7 @@ exit
 		}
 	}
 
-	for _, base := range tests {
-		switch base.name {
-		case "rejects invalid peers even while nodes lack InternalIP addresses",
-			"reconciles EVPN IP-VRF network with auto target and creates a router":
-		default:
-			continue
-		}
+	for _, base := range []reconcileCase{missingInternalIPCase, evpnAutoVRFCase} {
 		tt := base
 		tt.name = "rejects used dual-stack peers before subnet allocation: " + base.name
 		source := *base.frrConfigs[0]
@@ -3911,43 +3915,35 @@ exit
 
 	// Hostname labels select the FRR daemon, but VTEP ownership and cleanup
 	// must use the node API name stored in the generated annotation.
-	for _, tt := range tests {
-		switch tt.name {
-		case "reconciles EVPN IP-VRF network with auto target and creates a router",
-			"preserves established advertiser on duplicate VTEP",
-			"removes invalid node configuration and retries operational generation failure",
-			"removes invalid VTEP configuration and unvalidated configurations on unsafe input":
-			tt.name += " with distinct hostname labels"
-			tt.nodes = slices.Clone(tt.nodes)
-			for i, node := range tt.nodes {
-				copy := *node
-				copy.Labels = map[string]string{}
-				maps.Copy(copy.Labels, node.Labels)
-				copy.Labels[corev1.LabelHostname] = "host-" + node.Name
-				tt.nodes[i] = &copy
-			}
-			withHostnames := func(configs []*testFRRConfig) []*testFRRConfig {
-				configs = slices.Clone(configs)
-				for i, cfg := range configs {
-					copy := *cfg
-					copy.NodeSelector = maps.Clone(cfg.NodeSelector)
-					if node := copy.NodeSelector[corev1.LabelHostname]; node != "" {
-						copy.NodeSelector[corev1.LabelHostname] = "host-" + node
-					}
-					configs[i] = &copy
-				}
-				return configs
-			}
-			tt.frrConfigs = withHostnames(tt.frrConfigs)
-			tt.expectFRRConfigs = withHostnames(tt.expectFRRConfigs)
-			tests = append(tests, tt)
+	for _, tt := range []reconcileCase{evpnAutoVRFCase, duplicateVTEPCase, vtepLookupFailureCase, unsafeVTEPCase} {
+		tt.name += " with distinct hostname labels"
+		tt.nodes = slices.Clone(tt.nodes)
+		for i, node := range tt.nodes {
+			copy := *node
+			copy.Labels = map[string]string{}
+			maps.Copy(copy.Labels, node.Labels)
+			copy.Labels[corev1.LabelHostname] = "host-" + node.Name
+			tt.nodes[i] = &copy
 		}
+		withHostnames := func(configs []*testFRRConfig) []*testFRRConfig {
+			configs = slices.Clone(configs)
+			for i, cfg := range configs {
+				copy := *cfg
+				copy.NodeSelector = maps.Clone(cfg.NodeSelector)
+				if node := copy.NodeSelector[corev1.LabelHostname]; node != "" {
+					copy.NodeSelector[corev1.LabelHostname] = "host-" + node
+				}
+				configs[i] = &copy
+			}
+			return configs
+		}
+		tt.frrConfigs = withHostnames(tt.frrConfigs)
+		tt.expectFRRConfigs = withHostnames(tt.expectFRRConfigs)
+		tests = append(tests, tt)
 	}
 
-	for _, tt := range tests {
-		if tt.name != "removes invalid VTEP configuration and unvalidated configurations on unsafe input" {
-			continue
-		}
+	{
+		tt := unsafeVTEPCase
 		tt.name = "cleans up deselected network with invalid VTEP and unsafe input"
 		tt.nads = append(slices.Clone(tt.nads), &testNAD{
 			Name: "red", Namespace: "red", Network: util.GenerateCUDNNetworkName("red"), Topology: types.Layer3Topology, Subnet: "10.200.0.0/16",
@@ -3965,12 +3961,8 @@ exit
 			tt.frrConfigs[i] = &copy
 		}
 		tests = append(tests, tt)
-	}
 
-	for _, base := range tests {
-		if base.name != "cleans up deselected network with invalid VTEP and unsafe input" {
-			continue
-		}
+		base := tt
 		for _, invalid := range []struct {
 			name, message string
 			peer          *testNeighbor
@@ -3998,35 +3990,32 @@ exit
 		}
 	}
 
-	for _, tt := range tests {
-		if tt.name == "reconciles EVPN IP-VRF with router ASN from another FRRConfiguration" {
-			// The first node has both templates. Its peers cannot carry blue's routes for node2.
-			split := tt
-			split.name = "degrades an active EVPN IP-VRF whose default router selects another node"
-			split.nodes = append(slices.Clone(tt.nodes), &testNode{Name: "node2", SubnetsAnnotation: `{"default":"1.1.1.0/24","cluster_udn_blue":"10.2.2.0/24"}`})
-			global := *tt.frrConfigs[0]
-			global.NodeSelector = map[string]string{corev1.LabelHostname: "node"}
-			split.frrConfigs = []*testFRRConfig{&global, tt.frrConfigs[1]}
-			tenant := *tt.expectFRRConfigs[1]
-			tenant.NodeSelector = map[string]string{corev1.LabelHostname: "node2"}
-			tenant.Annotations = map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfigVRF/node2"}
-			tenant.Routers = []*testRouter{{ASN: 65100, VRF: "blue", Prefixes: []string{"10.2.2.0/24"}}}
-			split.expectFRRConfigs = append(slices.Clone(tt.expectFRRConfigs), &tenant)
-			split.expectDegradedStatus = metav1.ConditionTrue
-			split.expectDegradedMessageContains = `node "node2": configuration error: EVPN IP-VRF requires a default-VRF router with EVPN peers`
-			tests = append(tests, split)
-		}
-		// Exercise EVPN coverage before prefixes are available, keeping the
-		// expected configuration for the healthy node.
-		switch tt.name {
-		case "reconciles EVPN IP-VRF network with auto target and creates a router",
-			"reconciles EVPN IP-VRF with router ASN from another FRRConfiguration":
-			tt.name += " with a node missing subnets"
-			tt.nodes = append(slices.Clone(tt.nodes), &testNode{Name: "node1"})
-			tt.expectDegradedStatus = metav1.ConditionTrue
-			tt.expectDegradedMessageContains = "node1"
-			tests = append(tests, tt)
-		}
+	{
+		tt := evpnInheritedASNCase
+		// The first node has both templates. Its peers cannot carry blue's routes for node2.
+		split := tt
+		split.name = "degrades an active EVPN IP-VRF whose default router selects another node"
+		split.nodes = append(slices.Clone(tt.nodes), &testNode{Name: "node2", SubnetsAnnotation: `{"default":"1.1.1.0/24","cluster_udn_blue":"10.2.2.0/24"}`})
+		global := *tt.frrConfigs[0]
+		global.NodeSelector = map[string]string{corev1.LabelHostname: "node"}
+		split.frrConfigs = []*testFRRConfig{&global, tt.frrConfigs[1]}
+		tenant := *tt.expectFRRConfigs[1]
+		tenant.NodeSelector = map[string]string{corev1.LabelHostname: "node2"}
+		tenant.Annotations = map[string]string{types.OvnRouteAdvertisementsKey: "ra/frrConfigVRF/node2"}
+		tenant.Routers = []*testRouter{{ASN: 65100, VRF: "blue", Prefixes: []string{"10.2.2.0/24"}}}
+		split.expectFRRConfigs = append(slices.Clone(tt.expectFRRConfigs), &tenant)
+		split.expectDegradedStatus = metav1.ConditionTrue
+		split.expectDegradedMessageContains = `node "node2": configuration error: EVPN IP-VRF requires a default-VRF router with EVPN peers`
+		tests = append(tests, split)
+	}
+	// Exercise EVPN coverage before prefixes are available, keeping the
+	// expected configuration for the healthy node.
+	for _, tt := range []reconcileCase{evpnAutoVRFCase, evpnInheritedASNCase} {
+		tt.name += " with a node missing subnets"
+		tt.nodes = append(slices.Clone(tt.nodes), &testNode{Name: "node1"})
+		tt.expectDegradedStatus = metav1.ConditionTrue
+		tt.expectDegradedMessageContains = "node1"
+		tests = append(tests, tt)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -5859,9 +5848,13 @@ func TestController_reconcileEgressIPLookupFailure(t *testing.T) {
 			g.Expect(current.Status).To(gomega.Equal(published.Status), "shared lookup failure must preserve the published status")
 
 			tt.c.eipLister, tt.c.namespaceLister = eipLister, namespaceLister
+			tt.waitForFRRCache()
 			g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed(), "retry succeeds after the shared lookup recovers")
-			updated, err := frr.Get(ctx, owner.Name, metav1.GetOptions{})
-			g.Expect(err).NotTo(gomega.HaveOccurred())
+			recovered := tt.generatedConfigs("ra")
+			g.Expect(slices.Sorted(maps.Keys(recovered))).To(gomega.Equal(slices.Sorted(maps.Keys(configs))), "recovery must retain both nodes' exports")
+			g.Expect(recovered["ra/frrConfig/node1"].Spec).To(gomega.Equal(configs["ra/frrConfig/node1"].Spec), "assigning the EgressIP to node must leave node1's export unchanged")
+			updated := recovered["ra/frrConfig/node"]
+			g.Expect(updated.Name).To(gomega.Equal(owner.Name), "update the original owner's export in place")
 			g.Expect(updated.Spec.BGP.Routers[0].Prefixes).To(gomega.ConsistOf("1.1.0.0/24", "192.0.2.10/32"))
 		})
 	}
@@ -6171,6 +6164,26 @@ func TestSharedNADRetainsBothAdvertisements(t *testing.T) {
 	egressOnly.Annotations[types.OvnRouteAdvertisementsIntentKey] = nad.Annotations[types.OvnRouteAdvertisementsIntentKey]
 	checkEvent(changedVRF, egressOnly) // West keeps its reference after dropping pod advertisement.
 	checkEvent(egressOnly, nad)
+}
+
+func TestNADReplacementPreservesOtherUpdates(t *testing.T) {
+	g := gomega.NewWithT(t)
+	blue := &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: "blue", Name: "blue", UID: "original"}}
+	green := &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{Namespace: "green", Name: "green", UID: "green"}}
+	selected := []*nadtypes.NetworkAttachmentDefinition{blue, green}
+
+	replacement := blue.DeepCopy()
+	replacement.UID = "replacement"
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	g.Expect(indexer.Add(replacement)).To(gomega.Succeed(), "cache the replacement for blue")
+	g.Expect(indexer.Add(green)).To(gomega.Succeed(), "cache the unchanged green NAD")
+	c := Controller{nadLister: nadlisters.NewNetworkAttachmentDefinitionLister(indexer)}
+
+	updates, err := c.getNADUpdates("west", &util.RouteAdvertisementsIntent{TargetVRF: "red"}, selected)
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("blue/blue")), "retry selection against the replacement")
+	g.Expect(updates).To(gomega.HaveLen(1), "only the unchanged NAD should receive a patch")
+	g.Expect(updates[0].nad).To(gomega.Equal(green), "the replacement must not inherit west's selection")
+	g.Expect(updates[0].annotations[types.OvnRouteAdvertisementsIntentKey]).To(gomega.MatchJSON(`{"west":{"targetVRF":"red"}}`), "retain west's intent for green")
 }
 
 func TestController_rejectedUpdateWithdrawsConfigurations(t *testing.T) {
@@ -6844,6 +6857,70 @@ func TestPendingWritesHoldReconcile(t *testing.T) {
 	g.Expect(c.pendingFRR.waiting("ra")).To(gomega.BeTrue(), "absence in an older cache must not release the RA")
 	g.Expect(indexer.Replace(nil, "13")).To(gomega.Succeed(), "relist without the created object")
 	g.Expect(c.pendingFRR.waiting("ra")).To(gomega.BeFalse(), "a newer relist confirms the object is gone")
+	g.Expect(c.pendingFRR.byKey).To(gomega.BeEmpty(), "all write and deletion expectations are satisfied")
+	g.Expect(c.pendingFRR.held).To(gomega.BeEmpty(), "the final cache check releases the RA")
+}
+
+// TestPendingWritePreservesNewerWriterAfterDelayedResponse checks that a delayed
+// API response from one RA cannot clear another RA's newer, unseen NAD write.
+// The test orders cache updates and response recording explicitly to reproduce
+// the race without relying on goroutine scheduling.
+func TestPendingWritePreservesNewerWriterAfterDelayedResponse(t *testing.T) {
+	const (
+		earlierWriter = "earlier-writer"
+		laterWriter   = "later-writer"
+	)
+	g := gomega.NewWithT(t)
+	store := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	pending := newPendingWrites(store)
+	earlierPatch := &nadtypes.NetworkAttachmentDefinition{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default", Name: "shared", ResourceVersion: "2",
+	}}
+	laterPatch := earlierPatch.DeepCopy()
+	laterPatch.ResourceVersion = "3"
+
+	// 1. The earlier writer patches the shared NAD from resource version 1 to
+	// resource version 2. The informer caches resource version 2 before that
+	// writer's API response arrives.
+	g.Expect(store.Add(earlierPatch)).To(gomega.Succeed())
+
+	// 2. The later writer uses cached resource version 2 as its patch
+	// precondition and writes resource version 3. Its response arrives first,
+	// but the cache still has resource version 2, so this writer must wait.
+	pending.written(laterWriter, laterPatch)
+	g.Expect(pending.waiting(laterWriter)).To(gomega.BeTrue(), "the later writer's patch is not cached yet")
+
+	// 3. The earlier writer's delayed response for resource version 2 arrives.
+	// Its patch is already cached, but recording that response must preserve
+	// the later writer's pending expectation for resource version 3.
+	pending.written(earlierWriter, earlierPatch)
+	g.Expect(pending.waiting(earlierWriter)).To(gomega.BeFalse(), "the earlier writer's patch is already cached")
+	g.Expect(pending.waiting(laterWriter)).To(gomega.BeTrue(), "the delayed response must preserve the later writer's unseen patch")
+	g.Expect(pending.byKey).To(gomega.Equal(map[string]pendingWrite{
+		"default/shared": {ra: laterWriter, version: "3"},
+	}), "only the later writer's expectation remains")
+	g.Expect(pending.held).To(gomega.Equal(map[string]bool{laterWriter: true}))
+
+	// 4. Process the older watch event for resource version 2. It cannot
+	// confirm the later writer's write at resource version 3 or identify that
+	// writer as ready to resume reconciliation.
+	ra, held, own := pending.observed(earlierPatch)
+	g.Expect(ra).To(gomega.BeEmpty(), "an older event must not release the later writer")
+	g.Expect(held).To(gomega.BeFalse(), "the older event must not wake a waiting writer")
+	g.Expect(own).To(gomega.BeFalse(), "the older event must not be mistaken for the later writer's write")
+
+	// 5. Deliver resource version 3 to the cache and handler. The tracker must
+	// identify the later writer for wakeup and allow it to reconcile using the
+	// NAD that includes its patch.
+	g.Expect(store.Update(laterPatch)).To(gomega.Succeed())
+	ra, held, own = pending.observed(laterPatch)
+	g.Expect(ra).To(gomega.Equal(laterWriter))
+	g.Expect(held).To(gomega.BeTrue(), "wake the later writer when its patch reaches the cache")
+	g.Expect(own).To(gomega.BeTrue(), "recognize the later writer's exact patch for event suppression")
+	g.Expect(pending.waiting(laterWriter)).To(gomega.BeFalse())
+	g.Expect(pending.byKey).To(gomega.BeEmpty(), "observing the write removes its expectation")
+	g.Expect(pending.held).To(gomega.BeEmpty(), "the resumed reconciliation clears the held RA")
+	g.Expect(store.List()).To(gomega.ConsistOf(laterPatch), "the cache retains the updated NAD")
 }
 
 type replacingNetworkManager struct {
@@ -7106,6 +7183,7 @@ func TestCleanupFailureStatusAtRetryExhaustion(t *testing.T) {
 
 	// Missing allocations must still reach withdrawal.
 	g.Expect(tt.generatedConfigs("ra")).To(gomega.HaveLen(1))
+	tt.waitForFRRCache()
 	tt.updateNodeSubnets("node", `{}`)
 	ra := previous.DeepCopy()
 	ra.Generation++

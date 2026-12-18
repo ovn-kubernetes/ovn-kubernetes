@@ -277,7 +277,6 @@ func (c *Controller) repair(ctx context.Context) error {
 			continue
 		}
 
-		nodeSelector := &es.Spec.NodeSelector
 		svcHost := es.Status.Host
 
 		if svcHost == "" {
@@ -305,6 +304,7 @@ func (c *Controller) repair(ctx context.Context) error {
 			continue
 		}
 
+		nodeSelector := &es.Spec.NodeSelector
 		if len(epsNodes) != 0 && svc.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyTypeLocal {
 			// If the service is ETP=Local only a node with local eps can be used.
 			// We want to verify that the current selected node has a local ep.
@@ -313,12 +313,13 @@ func (c *Controller) repair(ctx context.Context) error {
 				Operator: metav1.LabelSelectorOpIn,
 				Values:   epsNodes,
 			}
+			nodeSelector = nodeSelector.DeepCopy()
 			nodeSelector.MatchExpressions = append(nodeSelector.MatchExpressions, matchEpsNodes)
 		}
 
 		selector, err := metav1.LabelSelectorAsSelector(nodeSelector)
 		if err != nil {
-			klog.Errorf("Selector %s is invalid for EgressService %s, err: %v", selector.String(), key, err)
+			klog.Errorf("Node selector %v is invalid for EgressService %s, err: %v", nodeSelector, key, err)
 			continue
 		}
 
@@ -560,12 +561,12 @@ func (c *Controller) syncEgressService(ctx context.Context, key string) error {
 		return c.clearServiceResourcesAndRequeue(ctx, key, state, noHost)
 	}
 
-	nodeSelector := es.Spec.NodeSelector
 	epsNodes, err := c.backendNodesFor(svc)
 	if err != nil {
 		return err
 	}
 
+	nodeSelector := &es.Spec.NodeSelector
 	// If the service is ETP=Local we'd like to add an additional constraint to the selector
 	// that only a node with local eps can be selected. Otherwise new ingress traffic will break.
 	if len(epsNodes) != 0 && svc.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyTypeLocal {
@@ -574,9 +575,10 @@ func (c *Controller) syncEgressService(ctx context.Context, key string) error {
 			Operator: metav1.LabelSelectorOpIn,
 			Values:   epsNodes,
 		}
+		nodeSelector = nodeSelector.DeepCopy()
 		nodeSelector.MatchExpressions = append(nodeSelector.MatchExpressions, matchEpsNodes)
 	}
-	selector, err := metav1.LabelSelectorAsSelector(&nodeSelector)
+	selector, err := metav1.LabelSelectorAsSelector(nodeSelector)
 	if err != nil {
 		return err
 	}

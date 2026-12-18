@@ -21,7 +21,7 @@ annotations, permitting only `ovnkube-cluster-manager` to add, change, or remove
 - `k8s.ovn.org/node-id`: node IDs used to derive network resources.
 - `k8s.ovn.org/node-transit-switch-port-ifaddr`: transit switch port addresses that other zones use to reach the node.
 - `k8s.ovn.org/network-ids`: per-network IDs, from which the ID of a network is recovered when its NetworkAttachmentDefinition carries none.
-- `k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids`: per-network router port tunnel IDs.
+- `k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids`: legacy gateway port tunnel IDs. Old entries remain protected until cleanup; new nodes do not need them.
 
 When hybrid overlay is enabled, the policy also protects
 `k8s.ovn.org/hybrid-overlay-node-subnet`, allowing configured additional writers.
