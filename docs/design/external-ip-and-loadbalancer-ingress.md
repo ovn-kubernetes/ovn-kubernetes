@@ -30,6 +30,17 @@ For implementation details, see:
 * [https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2540](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2540)
 * [https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2394](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/2394)
 
+#### Port claims on the node
+
+A NodePort or an External IP port of a service must not be taken by another process on the node, otherwise that process and the service would compete for the same traffic. For this reason ovnkube-node claims these ports: it opens a socket on the port and keeps it open, without ever reading from it. A claim only reserves the port. Service traffic is forwarded by the OVN load balancers and by the node's nftables rules, and it never reaches that socket.
+
+* A NodePort is claimed on all the node addresses for as long as the port of a `NodePort` or `LoadBalancer` service has a `nodePort`. A `LoadBalancer` service with `allocateLoadBalancerNodePorts: false` keeps the claims of the node ports that are still in its spec, and releases the claim of a port once its `nodePort` is removed.
+* An External IP port is claimed on the External IP, and only on the nodes that had that IP among their addresses when ovnkube-node started. An External IP that is added to a node later is not claimed until ovnkube-node restarts.
+* An External IP port with the same number and protocol as a NodePort of the same service is not claimed: the NodePort claim, which is on all the node addresses, already covers it, and the same port cannot be opened twice. This holds also when the NodePort claim itself fails.
+* Only TCP and UDP ports are claimed.
+
+Claims are released when the service is deleted. When a port cannot be claimed, because another process on the node is already using it, a `PortClaim` warning event is emitted for the service.
+
 #### Guidance for administrators
 
 This absence of ARP replies from OVN-Kubernetes means that administrators must take extra actions to make External IPs and LoadBalancer Ingress VIPs work, even when these VIPs reside on one of the node local subnets.

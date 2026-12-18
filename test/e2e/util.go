@@ -43,6 +43,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/kubernetes/test/e2e/framework"
 	"k8s.io/kubernetes/test/e2e/framework/debug"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
@@ -976,6 +977,25 @@ func patchServiceBoolValue(c kubernetes.Interface, serviceName, serviceNamespace
 	patchBytes, _ := json.Marshal(patch)
 
 	return patchService(c, serviceName, serviceNamespace, jsonPath, patchBytes)
+}
+
+// clearServiceNodePorts removes the node ports of service serviceName in
+// namespace serviceNamespace. A LoadBalancer service keeps its node ports when
+// allocateLoadBalancerNodePorts is set to false, until they are removed.
+func clearServiceNodePorts(c kubernetes.Interface, serviceName, serviceNamespace string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		service, err := c.CoreV1().Services(serviceNamespace).Get(ctx, serviceName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		for i := range service.Spec.Ports {
+			service.Spec.Ports[i].NodePort = 0
+		}
+		_, err = c.CoreV1().Services(serviceNamespace).Update(ctx, service, metav1.UpdateOptions{})
+		return err
+	})
 }
 
 // patchService patches service serviceName in namespace serviceNamespace.

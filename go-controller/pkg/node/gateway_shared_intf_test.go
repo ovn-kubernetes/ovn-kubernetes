@@ -1424,3 +1424,84 @@ var _ = Describe("masqueradeReconciler", func() {
 		Expect(r.lastLinkIndex).To(Equal(10))
 	})
 })
+
+var _ = Describe("NodePort conntrack cleanup of a LoadBalancer service without node port allocation", func() {
+	var (
+		npw            *nodePortWatcher
+		mockNetLinkOps *utilMocks.NetLinkOps
+	)
+
+	// newUDPService returns a LoadBalancer service without node port
+	// allocation that has one UDP port, one ClusterIP and one ingress IP.
+	newUDPService := func(nodePort int32, etpLocal bool) *corev1.Service {
+		service := newService("service1", "namespace1", "10.96.0.2",
+			[]corev1.ServicePort{{Protocol: corev1.ProtocolUDP, Port: 53, TargetPort: intstr.FromInt32(5353), NodePort: nodePort}},
+			corev1.ServiceTypeLoadBalancer, nil,
+			corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{Ingress: []corev1.LoadBalancerIngress{{IP: "5.5.5.5"}}}},
+			etpLocal, false)
+		service.Spec.AllocateLoadBalancerNodePorts = ptr.To(false)
+		return service
+	}
+
+	BeforeEach(func() {
+		mockNetLinkOps = new(utilMocks.NetLinkOps)
+		util.SetNetLinkOpMockInst(mockNetLinkOps)
+		DeferCleanup(util.ResetNetLinkOpMockInst)
+		mockNetLinkOps.On("ConntrackDeleteFilters",
+			mock.AnythingOfType("netlink.ConntrackTableType"),
+			mock.AnythingOfType("netlink.InetFamily"),
+			mock.AnythingOfType("*netlink.ConntrackFilter")).
+			Return(uint(1), nil).Maybe()
+
+		Expect(config.PrepareTestConfig()).To(Succeed(), "failed to reset the configuration")
+		fakeClient := &util.OVNNodeClientset{
+			KubeClient:               fake.NewSimpleClientset(),
+			AdminPolicyRouteClient:   adminpolicybasedrouteclient.NewSimpleClientset(),
+			NetworkAttchDefClient:    nadfake.NewSimpleClientset(),
+			UserDefinedNetworkClient: udnfakeclient.NewSimpleClientset(),
+		}
+		watcher, err := factory.NewNodeWatchFactory(fakeClient, "test-node")
+		Expect(err).NotTo(HaveOccurred(), "failed to create the watch factory")
+		Expect(watcher.Start()).To(Succeed(), "failed to start the watch factory")
+		DeferCleanup(watcher.Shutdown)
+
+		npw = initFakeNodePortWatcher()
+		npw.watchFactory = watcher
+		npw.nodeIPManager = newAddressManagerInternal("test-node", &kube.Kube{KClient: fakeClient.KubeClient}, nil, watcher, nil, nil, false)
+		npw.nodeIPManager.cidrs.Insert("192.168.18.15/32")
+	})
+
+	DescribeTable("on service delete",
+		func(nodePort int32, expectedConntrackCalls int) {
+			Expect(npw.deleteConntrackForService(newUDPService(nodePort, false))).To(Succeed(),
+				"failed to delete the conntrack entries of the service")
+			mockNetLinkOps.AssertNumberOfCalls(GinkgoT(), "ConntrackDeleteFilters", expectedConntrackCalls)
+		},
+		// ingress IP, node IP and ClusterIP
+		Entry("should delete the NodePort entries when the NodePort is set", int32(30053), 3),
+		// ingress IP and ClusterIP
+		Entry("should not delete NodePort entries when there is no NodePort", int32(0), 2),
+	)
+
+	DescribeTable("on service update",
+		func(oldNodePort, newNodePort int32, oldETPLocal, newETPLocal bool, expectedConntrackCalls int) {
+			Expect(npw.deleteConntrackForUpdatedUDPServiceIPPorts(newUDPService(oldNodePort, oldETPLocal), newUDPService(newNodePort, newETPLocal))).To(Succeed(),
+				"failed to delete the stale conntrack entries of the service")
+			mockNetLinkOps.AssertNumberOfCalls(GinkgoT(), "ConntrackDeleteFilters", expectedConntrackCalls)
+		},
+		// node IP
+		Entry("should delete the entries of a NodePort that is cleared", int32(30053), int32(0), false, false, 1),
+		Entry("should delete the entries of a NodePort that changes", int32(30053), int32(30054), false, false, 1),
+		Entry("should not delete the entries of a NodePort that stays", int32(30053), int32(30053), false, false, 0),
+		// node IP and ingress IP: with ETP=Local the ingress IP is DNATed to the NodePort
+		Entry("should also delete the ingress IP entries of a NodePort that is cleared with ETP=Local", int32(30053), int32(0), true, true, 2),
+		Entry("should also delete the ingress IP entries of a NodePort that changes with ETP=Local", int32(30053), int32(30054), true, true, 2),
+		Entry("should also delete the ingress IP entries of a NodePort that changes when ETP=Local is removed", int32(30053), int32(30054), true, false, 2),
+		Entry("should also delete the ingress IP entries of a NodePort that changes when ETP=Local is set", int32(30053), int32(30054), false, true, 2),
+		Entry("should not delete the entries of a NodePort that stays with ETP=Local", int32(30053), int32(30053), true, true, 0),
+		// A NodePort that is added has no node IP entries to delete
+		Entry("should not delete node IP entries when a NodePort is added", int32(0), int32(30053), false, false, 0),
+		// ingress IP: with ETP=Local it stops being DNATed to the local endpoints
+		Entry("should delete the ingress IP entries when a NodePort is added with ETP=Local", int32(0), int32(30053), true, true, 1),
+	)
+})
