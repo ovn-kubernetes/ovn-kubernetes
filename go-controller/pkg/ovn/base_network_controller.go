@@ -309,6 +309,12 @@ type BaseUserDefinedNetworkController struct {
 	netPolicyHandler *factory.Handler
 	// multi-network policy events factory handler
 	multiNetPolicyHandler *factory.Handler
+
+	// programmedMultiPolicies holds the keys of the multi-network policies this controller has
+	// programmed, so the multi_network_policies metric counts each policy once per network.
+	// Protected by programmedMultiPoliciesLock.
+	programmedMultiPolicies     map[string]struct{}
+	programmedMultiPoliciesLock sync.Mutex
 }
 
 func (oc *BaseUserDefinedNetworkController) FilterOutResource(objType reflect.Type, obj interface{}) bool {

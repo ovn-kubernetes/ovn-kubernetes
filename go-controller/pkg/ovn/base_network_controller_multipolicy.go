@@ -14,10 +14,52 @@ import (
 	knet "k8s.io/api/networking/v1"
 	"k8s.io/klog/v2"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
 const PolicyForAnnotation = "k8s.v1.cni.cncf.io/policy-for"
+
+// recordMultiPolicyProgrammed counts a multi-network policy that this controller has just
+// programmed. A retried or repeated add of the same policy is counted once.
+func (bsnc *BaseUserDefinedNetworkController) recordMultiPolicyProgrammed(policyKey string) {
+	bsnc.programmedMultiPoliciesLock.Lock()
+	defer bsnc.programmedMultiPoliciesLock.Unlock()
+	if _, ok := bsnc.programmedMultiPolicies[policyKey]; ok {
+		return
+	}
+	if bsnc.programmedMultiPolicies == nil {
+		bsnc.programmedMultiPolicies = map[string]struct{}{}
+	}
+	bsnc.programmedMultiPolicies[policyKey] = struct{}{}
+	metrics.UpdateMultiNetworkPolicyCount(1)
+}
+
+// recordMultiPolicyRemoved uncounts a multi-network policy that this controller has just
+// removed. Deletes run on every network controller, including those that never programmed the
+// policy, so only a policy counted here is uncounted.
+func (bsnc *BaseUserDefinedNetworkController) recordMultiPolicyRemoved(policyKey string) {
+	bsnc.programmedMultiPoliciesLock.Lock()
+	defer bsnc.programmedMultiPoliciesLock.Unlock()
+	if _, ok := bsnc.programmedMultiPolicies[policyKey]; !ok {
+		return
+	}
+	delete(bsnc.programmedMultiPolicies, policyKey)
+	metrics.UpdateMultiNetworkPolicyCount(-1)
+}
+
+// forgetProgrammedMultiPolicies uncounts every multi-network policy this controller still holds.
+// Network cleanup removes the policies' OVN entities in bulk, without a delete event per policy,
+// so without this a deleted network would stay in the count.
+func (bsnc *BaseUserDefinedNetworkController) forgetProgrammedMultiPolicies() {
+	bsnc.programmedMultiPoliciesLock.Lock()
+	defer bsnc.programmedMultiPoliciesLock.Unlock()
+	if len(bsnc.programmedMultiPolicies) == 0 {
+		return
+	}
+	metrics.UpdateMultiNetworkPolicyCount(-float64(len(bsnc.programmedMultiPolicies)))
+	bsnc.programmedMultiPolicies = nil
+}
 
 func (bsnc *BaseUserDefinedNetworkController) syncMultiNetworkPolicies(_ context.Context, multiPolicies []interface{}) error {
 	expectedPolicies := make(map[string]map[string]bool)

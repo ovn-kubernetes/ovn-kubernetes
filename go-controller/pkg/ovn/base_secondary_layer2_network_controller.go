@@ -108,6 +108,8 @@ func (oc *BaseLayer2UserDefinedNetworkController) cleanup() error {
 	if err != nil {
 		return fmt.Errorf("failed to deleting switches of network %s: %v", netName, err)
 	}
+	// The transaction above removed this network's policies in bulk.
+	oc.forgetProgrammedMultiPolicies()
 
 	return nil
 }
