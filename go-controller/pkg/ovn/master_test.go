@@ -1638,6 +1638,7 @@ func TestController_syncNodes(t *testing.T) {
 
 	tests := []struct {
 		name         string
+		templatesOff bool
 		initialNBDB  []libovsdbtest.TestData
 		expectedNBDB []libovsdbtest.TestData
 		initialSBDB  []libovsdbtest.TestData
@@ -1750,7 +1751,16 @@ func TestController_syncNodes(t *testing.T) {
 			expectedSBDB: []libovsdbtest.TestData{remoteChassis},
 		},
 		{
-			name: "removes stale chassis and chassis private",
+			name:         "removes stale chassis, chassis private and template variables with service templates disabled",
+			templatesOff: true,
+			initialNBDB: []libovsdbtest.TestData{
+				&nbdb.LogicalRouter{Name: types.GWRouterPrefix + nodeRmName},
+				&nbdb.ChassisTemplateVar{Chassis: chassisIDForNode(nodeRmName)},
+				&nbdb.ChassisTemplateVar{Chassis: chassisIDForNode(node1Name)},
+			},
+			expectedNBDB: []libovsdbtest.TestData{
+				&nbdb.ChassisTemplateVar{Chassis: chassisIDForNode(node1Name)},
+			},
 			initialSBDB: []libovsdbtest.TestData{
 				&sbdb.Chassis{Name: chassisIDForNode(node1Name), Hostname: node1Name},
 				&sbdb.ChassisPrivate{Name: chassisIDForNode(node1Name)},
@@ -1822,6 +1832,7 @@ func TestController_syncNodes(t *testing.T) {
 				node1Name,
 			)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			controller.svcTemplateSupport = !tt.templatesOff
 			err = controller.syncNodes(context.Background(), []interface{}{&testNode, remoteNode})
 			if err != nil {
 				t.Fatalf("%s: Error on syncNodes: %v", tt.name, err)

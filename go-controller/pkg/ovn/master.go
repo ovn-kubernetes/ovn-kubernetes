@@ -434,7 +434,8 @@ func (oc *DefaultNetworkController) syncChassis(localNode *corev1.Node, remoteZo
 
 	templateVarList := []*nbdb.ChassisTemplateVar{}
 
-	if oc.svcTemplateSupport {
+	// Service templates may have been disabled since these rows were created.
+	if oc.nbClient.Schema().Table(nbdb.ChassisTemplateVarTable) != nil {
 		templateVarList, err = libovsdbops.ListTemplateVar(oc.nbClient)
 		if err != nil {
 			return fmt.Errorf("failed to get template var list: error: %w", err)
