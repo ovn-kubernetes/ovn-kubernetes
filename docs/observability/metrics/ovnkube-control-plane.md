@@ -65,7 +65,9 @@ The `name` label on UDN histograms identifies the network.
 These metrics are registered only when both route advertisements and
 `--metrics-enable-scale` are enabled. Except where noted, the `name` label is
 the RouteAdvertisements resource name, and its series are removed when the
-resource is deleted.
+resource is deleted. The `route_advertisement_controller_*` metrics have no
+`name` label and are never removed: use them for totals, because summing the
+per-resource series leaves out the work done for deleted resources.
 
 | Name | Type | Labels | Description |
 | --- | --- | --- | --- |
@@ -74,6 +76,9 @@ resource is deleted.
 | `route_advertisement_frr_configuration_processed_total` | Counter | `name`, `op` | Generated FRRConfigurations processed by a reconcile. The `op` label is `create`, `update`, `delete`, or `unchanged`, where `unchanged` counts objects that were compared and found up to date. |
 | `route_advertisement_advertised_prefixes` | Gauge | `name`, `family` | Number of distinct prefixes in the resource's generated FRRConfigurations. The `family` label is `ipv4` or `ipv6`. |
 | `route_advertisement_nad_updates_total` | Counter | `name` | NetworkAttachmentDefinition annotation updates issued by a RouteAdvertisements reconcile. |
+| `route_advertisement_controller_reconcile_duration_seconds` | Histogram | `result` | Time in seconds spent reconciling RouteAdvertisements, over all resources. Includes the reconciles that clean up after a deleted resource. The `result` label is the same as above. |
+| `route_advertisement_controller_frr_configuration_processed_total` | Counter | `op` | Generated FRRConfigurations processed, over all resources. The `op` label is the same as above. |
+| `route_advertisement_controller_nad_updates_total` | Counter | None | NetworkAttachmentDefinition annotation updates issued, over all resources. |
 
 After a failed FRRConfiguration write, cluster manager counts the generated
 objects and prefixes in its informer cache. The gauges can lag behind successful

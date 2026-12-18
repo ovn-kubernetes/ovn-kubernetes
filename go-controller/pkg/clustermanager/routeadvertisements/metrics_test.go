@@ -4,11 +4,18 @@
 package routeadvertisements
 
 import (
+	"context"
 	"maps"
 	"testing"
+	"time"
 
 	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
+	"github.com/onsi/gomega"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
@@ -32,6 +39,61 @@ func expectFRRMetrics(t *testing.T, ra string, configs, ipv4, ipv6 float64) {
 		if !maps.Equal(got, want) {
 			t.Errorf("%s for RA %s: got %v, want %v", metric, ra, got, want)
 		}
+	}
+}
+
+// controllerTotals returns the reconciles that succeeded, the FRRConfigurations
+// deleted and the NADs updated by the controller over all RouteAdvertisements.
+func controllerTotals(t *testing.T) (reconciles, deletes, nadUpdates float64) {
+	t.Helper()
+	metrics.RegisterClusterManagerFunctional()
+	family := func(metric string) []*dto.Metric {
+		return ovntest.FindMetricFamily(prometheus.BuildFQName(
+			types.MetricOvnkubeNamespace, types.MetricOvnkubeSubsystemClusterManager, metric)).GetMetric()
+	}
+	for _, sample := range family("route_advertisement_controller_reconcile_duration_seconds") {
+		if ovntest.MetricLabelValue(sample.Label, "result") == reconcileResultSuccess {
+			reconciles = float64(sample.GetHistogram().GetSampleCount())
+		}
+	}
+	for _, sample := range family("route_advertisement_controller_frr_configuration_processed_total") {
+		if ovntest.MetricLabelValue(sample.Label, "op") == frrConfigOpDelete {
+			deletes = sample.GetCounter().GetValue()
+		}
+	}
+	for _, sample := range family("route_advertisement_controller_nad_updates_total") {
+		nadUpdates = sample.GetCounter().GetValue()
+	}
+	return reconciles, deletes, nadUpdates
+}
+
+// Cleaning up after a deleted RouteAdvertisements is work too. It must show in
+// the controller totals even though the resource's own series are removed.
+func TestDeletedRouteAdvertisementCountsInControllerTotals(t *testing.T) {
+	g := gomega.NewWithT(t)
+	ctx := context.Background()
+	tt := newFRRReconcileTest(t, g, "eth0", generatedFRRConfig("ovnk-generated-old", "node", true))
+	err := tt.fakeClientset.RouteAdvertisementsClient.K8sV1().RouteAdvertisements().Delete(ctx, "ra", metav1.DeleteOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Eventually(func() bool {
+		_, err := tt.c.raLister.Get("ra")
+		return apierrors.IsNotFound(err)
+	}, 5*time.Second).Should(gomega.BeTrue(), "the RouteAdvertisements must leave the cache")
+
+	reconciles, deletes, nadUpdates := controllerTotals(t)
+	g.Expect(tt.c.reconcile(ctx, "ra")).To(gomega.Succeed())
+	gotReconciles, gotDeletes, gotNADUpdates := controllerTotals(t)
+
+	g.Expect(tt.generatedConfigs("ra")).To(gomega.BeEmpty())
+	g.Expect(gotReconciles-reconciles).To(gomega.BeEquivalentTo(1), "reconciles")
+	g.Expect(gotDeletes-deletes).To(gomega.BeEquivalentTo(1), "deleted FRRConfigurations")
+	g.Expect(gotNADUpdates-nadUpdates).To(gomega.BeEquivalentTo(1), "NAD updates")
+
+	name := prometheus.BuildFQName(types.MetricOvnkubeNamespace, types.MetricOvnkubeSubsystemClusterManager,
+		"route_advertisement_reconcile_duration_seconds")
+	for _, sample := range ovntest.FindMetricFamily(name).GetMetric() {
+		g.Expect(ovntest.MetricLabelValue(sample.Label, "name")).NotTo(gomega.Equal("ra"),
+			"the deleted resource must not keep its own series")
 	}
 }
 

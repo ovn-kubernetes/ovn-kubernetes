@@ -427,12 +427,12 @@ func (c *Controller) reconcile(ctx context.Context, name string) error {
 	deleted := false
 	klog.V(5).Infof("Syncing routeadvertisements %q", name)
 	defer func() {
+		metrics.RecordRouteAdvertisementReconcile(name, result, time.Since(startTime))
 		if deleted {
 			// drop the per-resource timeseries last: the cleanup reconcile
-			// below still records against them
+			// below still records against them, and recording it above keeps
+			// it in the controller totals
 			metrics.DeleteRouteAdvertisementMetrics(name)
-		} else {
-			metrics.RecordRouteAdvertisementReconcile(name, result, time.Since(startTime))
 		}
 		klog.V(4).Infof("Finished syncing routeadvertisements %q, took %v", name, time.Since(startTime))
 	}()

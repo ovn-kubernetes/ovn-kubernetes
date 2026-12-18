@@ -184,6 +184,35 @@ var metricRANADUpdates = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Help:      "NetworkAttachmentDefinition annotation updates issued by a RouteAdvertisements reconcile.",
 }, []string{"name"})
 
+// The series above go away with their RouteAdvertisements, so summing them
+// loses the work done for deleted resources. The metrics below count that work
+// for the whole controller and are never deleted: a RouteAdvertisements that is
+// deleted and recreated keeps adding to the same totals.
+var metricRAControllerReconcileDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+	Namespace: types.MetricOvnkubeNamespace,
+	Subsystem: types.MetricOvnkubeSubsystemClusterManager,
+	Name:      "route_advertisement_controller_reconcile_duration_seconds",
+	Help: "Time spent reconciling RouteAdvertisements resources, over all resources. " +
+		"Includes the reconciles that clean up after a deleted resource.",
+	Buckets: prometheus.ExponentialBuckets(.005, 2, 14), // 5ms to ~40s
+}, []string{"result"})
+
+var metricRAControllerFRRConfigurationProcessed = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Namespace: types.MetricOvnkubeNamespace,
+	Subsystem: types.MetricOvnkubeSubsystemClusterManager,
+	Name:      "route_advertisement_controller_frr_configuration_processed_total",
+	Help: "Generated FRRConfigurations processed by RouteAdvertisements reconciles, by operation, " +
+		"over all resources, deleted ones included.",
+}, []string{"op"})
+
+var metricRAControllerNADUpdates = prometheus.NewCounter(prometheus.CounterOpts{
+	Namespace: types.MetricOvnkubeNamespace,
+	Subsystem: types.MetricOvnkubeSubsystemClusterManager,
+	Name:      "route_advertisement_controller_nad_updates_total",
+	Help: "NetworkAttachmentDefinition annotation updates issued by RouteAdvertisements reconciles, " +
+		"over all resources, deleted ones included.",
+})
+
 var metricCUDNCondition = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Namespace: types.MetricOvnkubeNamespace,
 	Subsystem: types.MetricOvnkubeSubsystemClusterManager,
@@ -279,6 +308,9 @@ func RegisterClusterManagerFunctional() {
 				prometheus.MustRegister(metricRAFRRConfigurationProcessed)
 				prometheus.MustRegister(metricRAAdvertisedPrefixes)
 				prometheus.MustRegister(metricRANADUpdates)
+				prometheus.MustRegister(metricRAControllerReconcileDuration)
+				prometheus.MustRegister(metricRAControllerFRRConfigurationProcessed)
+				prometheus.MustRegister(metricRAControllerNADUpdates)
 			}
 		}
 		if config.OVNKubernetesFeature.EnableEVPN {
@@ -384,6 +416,7 @@ func DeleteRouteAdvertisementCondition(name string) {
 // RouteAdvertisements reconcile.
 func RecordRouteAdvertisementReconcile(name, result string, duration time.Duration) {
 	metricRAReconcileDuration.WithLabelValues(name, result).Observe(duration.Seconds())
+	metricRAControllerReconcileDuration.WithLabelValues(result).Observe(duration.Seconds())
 }
 
 // RecordRouteAdvertisementFRRConfigurations records how many FRRConfigurations a
@@ -396,6 +429,7 @@ func RecordRouteAdvertisementFRRConfigurations(name string, count int) {
 // processed by a reconcile. Valid operations are create, update, delete and unchanged.
 func RecordRouteAdvertisementFRRConfigurationProcess(name, op string) {
 	metricRAFRRConfigurationProcessed.WithLabelValues(name, op).Inc()
+	metricRAControllerFRRConfigurationProcessed.WithLabelValues(op).Inc()
 }
 
 // RecordRouteAdvertisementAdvertisedPrefixes records the number of distinct prefixes
@@ -408,10 +442,11 @@ func RecordRouteAdvertisementAdvertisedPrefixes(name, family string, count int) 
 // RouteAdvertisements.
 func RecordRouteAdvertisementNADUpdate(name string) {
 	metricRANADUpdates.WithLabelValues(name).Inc()
+	metricRAControllerNADUpdates.Inc()
 }
 
 // DeleteRouteAdvertisementMetrics removes all per-resource timeseries for a deleted
-// RouteAdvertisements.
+// RouteAdvertisements. The controller totals keep what it had counted.
 func DeleteRouteAdvertisementMetrics(name string) {
 	labels := prometheus.Labels{"name": name}
 	metricRouteAdvertisementCondition.DeletePartialMatch(labels)
