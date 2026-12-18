@@ -43,6 +43,7 @@ var bridgeMappingsMutex sync.Mutex
 type BridgeUDNConfiguration struct {
 	PatchPort     string
 	OfPortPatch   string
+	patchUUID     string
 	MasqCTMark    string
 	PktMark       string
 	V4MasqIPs     *udn.MasqueradeIPs
@@ -63,6 +64,7 @@ func (netConfig *BridgeUDNConfiguration) ShallowCopy() *BridgeUDNConfiguration {
 	copy := &BridgeUDNConfiguration{
 		PatchPort:    netConfig.PatchPort,
 		OfPortPatch:  netConfig.OfPortPatch,
+		patchUUID:    netConfig.patchUUID,
 		MasqCTMark:   netConfig.MasqCTMark,
 		PktMark:      netConfig.PktMark,
 		V4MasqIPs:    netConfig.V4MasqIPs,
@@ -115,6 +117,7 @@ func (netConfig *BridgeUDNConfiguration) setOfPatchPort(ovsClient libovsdbclient
 			netConfig.PatchPort, err)
 	}
 	netConfig.OfPortPatch = patch.ofport
+	netConfig.patchUUID = patch.uuid
 	return nil
 }
 
@@ -196,6 +199,7 @@ type BridgeConfiguration struct {
 	netConfig           map[string]*BridgeUDNConfiguration
 	eipMarkIPs          *egressip.MarkIPsCache
 	dropGARP            bool
+	noFloodPending      bool
 }
 
 // IsLocalnetTopologyPort reports whether port is an OVN patch port for a
@@ -792,6 +796,7 @@ func (b *BridgeConfiguration) SetNetworkOfPatchPort(netName string, refreshRunni
 		return fmt.Errorf("%w on %s for network %s", ErrPatchRefreshPending, b.bridgeName, netName)
 	}
 	netConfig.OfPortPatch = patch.ofport
+	netConfig.patchUUID = patch.uuid
 
 	// Only set no-flood on bridges that also carry the default network.
 	// The ARP storm occurs because CUDNs share the node IP with the
@@ -870,6 +875,12 @@ func (b *BridgeConfiguration) RefreshUDNPatchPorts() (map[string]string, error) 
 			errs = append(errs, fmt.Errorf("duplicate ofport %s for patch %s on bridge %s", patch.ofport, netConfig.PatchPort, b.bridgeName))
 			patch = patchPortIdentity{}
 		}
+		if netConfig.OfPortPatch == patch.ofport && patch.uuid != "" && netConfig.patchUUID != patch.uuid {
+			// Port flags belong to the old interface even when the new
+			// one gets the same ofport and all forwarding rules still match.
+			b.noFloodPending = true
+		}
+		netConfig.patchUUID = patch.uuid
 		if netConfig.OfPortPatch != patch.ofport {
 			klog.Infof("Updating patch port %s on bridge %s from ofport %q to %q", netConfig.PatchPort, b.bridgeName, netConfig.OfPortPatch, patch.ofport)
 			if changed == nil {
@@ -880,6 +891,13 @@ func (b *BridgeConfiguration) RefreshUDNPatchPorts() (map[string]string, error) 
 		}
 	}
 	return changed, errors.Join(errs...)
+}
+
+// NeedsNoFloodSync reports a replacement interface or a failed flag repair.
+func (b *BridgeConfiguration) NeedsNoFloodSync() bool {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	return b.noFloodPending
 }
 
 // SyncNoFlood ensures OFPPC_NO_FLOOD is set on every non-default patch port
@@ -901,6 +919,7 @@ func (b *BridgeConfiguration) SyncNoFlood() error {
 		return nil
 	}
 
+	b.noFloodPending = true
 	alreadyNoFlood, err := util.GetNoFloodPorts(b.bridgeName)
 	if err != nil {
 		return fmt.Errorf("failed to check no-flood state on bridge %s: %w", b.bridgeName, err)
@@ -918,6 +937,7 @@ func (b *BridgeConfiguration) SyncNoFlood() error {
 				netConfig.PatchPort, b.bridgeName, err)
 		}
 	}
+	b.noFloodPending = false
 	return nil
 }
 

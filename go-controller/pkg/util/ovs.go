@@ -293,7 +293,7 @@ func RunOVSOfctl(args ...string) (string, string, error) {
 // because ovs-ofctl uses OpenFlow to map names to numbers and OpenFlow
 // limits port names to 15 bytes (see ovs-ofctl(8) --names documentation).
 func SetPortNoFlood(bridgeName, ofport string) error {
-	_, stderr, err := RunOVSOfctl("mod-port", bridgeName, ofport, "no-flood")
+	_, stderr, err := runOVSOfctlWithTimeout("mod-port", bridgeName, ofport, "no-flood")
 	if err != nil {
 		return fmt.Errorf("failed to set no-flood on ofport %s of bridge %s: stderr: %s, error: %w",
 			ofport, bridgeName, stderr, err)
@@ -305,11 +305,17 @@ func SetPortNoFlood(bridgeName, ofport string) error {
 // already have OFPPC_NO_FLOOD set, by parsing "ovs-ofctl dump-ports-desc".
 // The returned map keys are ofport number strings (e.g. "42").
 func GetNoFloodPorts(bridgeName string) (map[string]bool, error) {
-	stdout, stderr, err := RunOVSOfctl("dump-ports-desc", bridgeName)
+	stdout, stderr, err := runOVSOfctlWithTimeout("dump-ports-desc", bridgeName)
 	if err != nil {
 		return nil, fmt.Errorf("dump-ports-desc on %s failed: stderr: %s, error: %w",
 			bridgeName, stderr, err)
 	}
+	return ParseNoFloodPorts(stdout.String()), nil
+}
+
+// ParseNoFloodPorts reports NO_FLOOD per ofport even when dump-ports-desc
+// returns descriptors for the entire bridge.
+func ParseNoFloodPorts(stdout string) map[string]bool {
 	// Output format (one block per port):
 	//  1(eth0): addr:...
 	//      config:     NO_FLOOD
@@ -321,6 +327,7 @@ func GetNoFloodPorts(bridgeName string) (map[string]bool, error) {
 		// Port header, e.g.:
 		//  1(eth0): addr:...
 		if idx := strings.IndexByte(trimmed, '('); idx > 0 {
+			currentOfport = ""
 			port := strings.TrimSpace(trimmed[:idx])
 			if _, err := strconv.ParseUint(port, 10, 32); err == nil {
 				currentOfport = port
@@ -338,7 +345,7 @@ func GetNoFloodPorts(bridgeName string) (map[string]bool, error) {
 			}
 		}
 	}
-	return result, nil
+	return result
 }
 
 // RunOVSAppctlWithTimeout runs a command via ovs-appctl.
@@ -714,8 +721,8 @@ func GetOFFlows(bridgeName string) ([]string, error) {
 	return flows, nil
 }
 
-// Bound queries that can hold up Service replay or patch recovery.
-func queryOVSOfctl(args ...string) (*bytes.Buffer, *bytes.Buffer, error) {
+// Bound port and group commands that can hold up Service replay or patch recovery.
+func runOVSOfctlWithTimeout(args ...string) (*bytes.Buffer, *bytes.Buffer, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), ovsCommandTimeout*time.Second)
 	defer cancel()
 	cmd := runner.exec.CommandContext(ctx, runner.ofctlPath, args...)
@@ -724,7 +731,7 @@ func queryOVSOfctl(args ...string) (*bytes.Buffer, *bytes.Buffer, error) {
 
 // GetOpenFlowGroups returns the current group descriptions on a bridge.
 func GetOpenFlowGroups(bridgeName string) ([]string, error) {
-	stdout, stderr, err := queryOVSOfctl("-O", "OpenFlow13", "dump-groups", bridgeName)
+	stdout, stderr, err := runOVSOfctlWithTimeout("-O", "OpenFlow13", "dump-groups", bridgeName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get groups on bridge %q, stderr: %s: %w", bridgeName, stderr, err)
 	}
@@ -733,7 +740,7 @@ func GetOpenFlowGroups(bridgeName string) ([]string, error) {
 
 // GetOpenFlowPorts returns port names or numbers for a given bridge.
 func GetOpenFlowPorts(bridgeName string, namedPorts bool) ([]string, error) {
-	stdout, stderr, err := queryOVSOfctl("show", bridgeName)
+	stdout, stderr, err := runOVSOfctlWithTimeout("show", bridgeName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ports on bridge %q, stderr: %s: %w", bridgeName, stderr, err)
 	}
