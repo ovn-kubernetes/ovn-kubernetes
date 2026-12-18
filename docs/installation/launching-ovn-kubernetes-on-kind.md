@@ -219,6 +219,9 @@ usage: kind-helm.sh [--delete]
 -ep  | --experimental-provider                Use an experimental OCI provider such as podman instead of docker.
 --deploy                                      Deploy ovn-kubernetes without restarting kind
 --add-nodes                                   Adds nodes to an existing cluster. Number of nodes set by --num-workers.
+--add-control-planes                          Adds control-plane nodes sequentially. Number set by --num-control-planes.
+--num-control-planes <count>                  Number of control-plane nodes to add with --add-control-planes.
+-p                                             Add workers in parallel batches of two. Use only with --add-nodes.
 --isolated                                    After cluster creation, remove default route from nodes and publish kind node IPs as /etc/hosts entries for DNS-less isolation.
 -ml  | --master-loglevel                      Log level for ovnkube-control-plane/cluster-manager pods (0..5). DEFAULT: 4
 -nl  | --node-loglevel                        Log level for ovnkube-node pods (0..5). DEFAULT: 4
@@ -236,6 +239,8 @@ usage: kind-helm.sh [--delete]
 -nokvipam | --opt-out-kv-ipam                 Skip installing the KubeVirt IPAM controller (requires --install-kubevirt).
 --package-chart <dir>                         Build the image and package the chart into <dir> with it as the default image. Creates no cluster.
 ```
+
+Each scaling request can add at most 100 nodes.
 
 As seen above, if you do not specify any options the script will assume the default values.
 
@@ -561,7 +566,20 @@ A local registry can be made available to the cluster if started with:
 ```
 This is useful if you want to make your own local images available to the 
 cluster. These images can be pushed, fetched or used 
-in manifests using the prefix `localhost:5000`.
+in manifests using the default prefix `localhost:5000`. If you set `KIND_LOCAL_REGISTRY_PORT`, use `localhost:<port>` instead.
+
+When scaling a cluster that uses the local registry, pass `--local-kind-registry` again so the script configures each new node to use it. If you changed `KIND_LOCAL_REGISTRY_NAME` or `KIND_LOCAL_REGISTRY_PORT`, pass the same values when scaling:
+
+```bash
+KIND_LOCAL_REGISTRY_NAME=dev-registry KIND_LOCAL_REGISTRY_PORT=5001 \
+  ./kind.sh --add-nodes --num-workers 1 --local-kind-registry
+```
+
+Omit either environment variable when using its default value.
+
+For Docker clusters, set `KIND_EXPERIMENTAL_DOCKER_NETWORK` to the same value if the cluster uses a custom OCI network. Kind's Podman provider uses its default `kind` network and ignores this Docker-specific override, so the script rejects a custom value with Podman. A registry container left over from an older Podman setup may use pasta networking; recreate it on Podman's `podman` bridge before creating a cluster. Repeat any creation options that configure node networking when scaling, including `--isolated`, `-eb`, `-mne`, and `-ub` when applicable. These settings are not stored in the cluster. Adding a control-plane node does not create an API load balancer or change the cluster API endpoint.
+
+Worker additions are sequential by default. Add `-p` to run worker joins in parallel batches of two. Control-plane nodes are always added sequentially. See the [contrib scaling examples](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/contrib/README.md#scaling-kind-clusters) for more commands and readiness checks.
 
 ### Loading ovn-kubernetes changes without restarting KinD
 

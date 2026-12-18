@@ -61,6 +61,7 @@ usage() {
     echo "       [ -n4  | --no-ipv4 ]"
     echo "       [ -i6  | --ipv6 ]"
     echo "       [ -wk  | --num-workers <num> ]"
+    echo "       [ --num-control-planes <num> ]"
     echo "       [ -ov  | --ovn-image <image> ]"
     echo "       [ -ovr | --ovn-repo <repo> ]"
     echo "       [ -ovg | --ovn-gitref <ref> ]"
@@ -146,7 +147,10 @@ usage() {
     echo "-lr  | --local-kind-registry                  Configure kind to use a local container registry for images."
     echo "-ep  | --experimental-provider                Use an experimental OCI provider such as podman instead of docker."
     echo "--deploy                                      Deploy ovn-kubernetes without restarting kind"
-    echo "--add-nodes                                   Adds nodes to an existing cluster. Number of nodes set by --num-workers."
+    echo "--add-nodes                                   Add workers to an existing cluster. Count comes from --num-workers; use -p for parallel batches."
+    echo "--add-control-planes                          Add control-plane nodes sequentially to an existing cluster."
+    echo "--num-control-planes                          Number of control-plane nodes to add. DEFAULT: 1"
+    echo "-p                                            Add workers in parallel batches of two with --add-nodes."
     echo "--isolated                                    After cluster creation, remove default route from nodes and publish kind node IPs as /etc/hosts entries for DNS-less isolation."
     echo "-ml  | --master-loglevel                      Log level for ovnkube-control-plane pods (0..5). DEFAULT: 4"
     echo "-nl  | --node-loglevel                        Log level for ovnkube-node pods (0..5). DEFAULT: 4"
@@ -287,6 +291,15 @@ parse_args() {
                                                   fi
                                                   KIND_NUM_WORKER=$1
                                                   ;;
+            --num-control-planes )                shift
+                                                  if ! [[ "$1" =~ ^[0-9]+$ ]]; then
+                                                      echo "Invalid num-control-planes: $1"
+                                                      usage
+                                                      exit 1
+                                                  fi
+                                                  KIND_NUM_CONTROL_PLANES=$1
+                                                  KIND_NUM_CONTROL_PLANES_SET=true
+                                                  ;;
             -ov | --ovn-image )                   shift
                                                   OVN_IMAGE=$1
                                                   ;;
@@ -364,6 +377,12 @@ parse_args() {
                                                   ;;
             --add-nodes )                         KIND_ADD_NODES=true
                                                   KIND_CREATE=false
+                                                  ;;
+            --add-control-planes )                KIND_ADD_CONTROL_PLANES=true
+                                                  KIND_CREATE=false
+                                                  ;;
+            -p )                                  KIND_SCALE_PARALLEL_SWITCH=true
+                                                  KIND_SCALE_PARALLEL=true
                                                   ;;
             --isolated )                          OVN_ISOLATED=true
                                                   ;;
@@ -587,6 +606,9 @@ print_params() {
      echo "LIBOVSDB_CLIENT_LOGFILE = $LIBOVSDB_CLIENT_LOGFILE"
      echo "OVN_ISOLATED = $OVN_ISOLATED"
      echo "KIND_ADD_NODES = $KIND_ADD_NODES"
+     echo "KIND_SCALE_PARALLEL = $KIND_SCALE_PARALLEL"
+     echo "KIND_ADD_CONTROL_PLANES = $KIND_ADD_CONTROL_PLANES"
+     echo "KIND_NUM_CONTROL_PLANES = $KIND_NUM_CONTROL_PLANES"
      echo "KIND_CREATE = $KIND_CREATE"
      echo "KIND_LOCAL_REGISTRY = $KIND_LOCAL_REGISTRY"
      echo "KIND_DNS_DOMAIN = $KIND_DNS_DOMAIN"
@@ -807,6 +829,22 @@ if [ -n "${PACKAGE_CHART_DIR}" ]; then
   exit
 fi
 check_dependencies
+if [ "${KIND_ADD_NODES:-false}" == true ] && [ "${KIND_ADD_CONTROL_PLANES:-false}" == true ]; then
+  echo "Choose either --add-nodes or --add-control-planes" >&2
+  exit 1
+fi
+if [ "${KIND_NUM_CONTROL_PLANES_SET:-false}" == true ] && [ "${KIND_ADD_CONTROL_PLANES:-false}" != true ]; then
+  echo "--num-control-planes requires --add-control-planes" >&2
+  exit 1
+fi
+if [ "${KIND_SCALE_PARALLEL_SWITCH:-false}" == true ] && [ "${KIND_ADD_CONTROL_PLANES:-false}" == true ]; then
+  echo "Control-plane nodes must be added sequentially; omit -p" >&2
+  exit 1
+fi
+if [ "${KIND_SCALE_PARALLEL_SWITCH:-false}" == true ] && [ "${KIND_ADD_NODES:-false}" != true ]; then
+  echo "-p can only be used with --add-nodes" >&2
+  exit 1
+fi
 set_default_params
 check_ipv6
 # --delete runs only after all arguments are parsed and defaults are set, so
@@ -826,20 +864,58 @@ fi
 print_params
 helm_prereqs
 
-# --add-nodes: scale an existing cluster and exit without touching the helm release
-if [ "$KIND_ADD_NODES" == true ]; then
-  scale_kind_cluster
-  if [[ "${KIND_LOCAL_REGISTRY}" == true ]]; then
-    connect_local_registry
+# --add-nodes and --add-control-planes scale an existing cluster without redeploying the Helm release
+if [ "$KIND_ADD_NODES" == true ] || [ "$KIND_ADD_CONTROL_PLANES" == true ]; then
+  if (
+    scale_kubeconfig_temp=""
+    trap 'if [ -n "$scale_kubeconfig_temp" ]; then rm -f "$scale_kubeconfig_temp"; fi' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    KIND_SCALED_NODES=()
+    KIND_SCALE_NEW_NODES=()
+    KIND_SCALE_SETUP_REQUIRED=false
+    if [ "$RUN_IN_CONTAINER" == true ]; then
+      # Keep the rewritten kubeconfig private and leave the user's file intact.
+      scale_kubeconfig_temp=$(mktemp) || exit 1
+      if ! kubectl config view --raw --minify > "$scale_kubeconfig_temp"; then
+        echo "Failed to create a temporary kubeconfig for in-container scaling" >&2
+        exit 1
+      fi
+      KUBECONFIG=$scale_kubeconfig_temp
+      export KUBECONFIG
+      if ! run_script_in_container; then
+        echo "Failed to configure the temporary kubeconfig for in-container scaling" >&2
+        exit 1
+      fi
+    fi
+
+    scale_status=0
+    if ! scale_kind_cluster; then
+      scale_status=1
+    fi
+    if [ "$KIND_SCALE_SETUP_REQUIRED" == true ] && [ "${#KIND_SCALED_NODES[@]}" -gt 0 ]; then
+      if [[ "${KIND_LOCAL_REGISTRY}" == true ]] && ! connect_local_registry; then
+        scale_status=1
+      fi
+      if [ "$OVN_UPLINK_BRIDGE" == true ]; then
+        if ! docker_create_uplink_interface; then
+          scale_status=1
+        fi
+      fi
+      if ! kubectl_wait_pods; then
+        scale_status=1
+      fi
+      if [ "$OVN_UPLINK_BRIDGE" == true ] && ! configure_kind_uplink_bridge; then
+        scale_status=1
+      fi
+    fi
+    exit "$scale_status"
+  ); then
+    exit 0
+  else
+    exit "$?"
   fi
-  if [ "$OVN_UPLINK_BRIDGE" == true ]; then
-    docker_create_uplink_interface
-  fi
-  kubectl_wait_pods
-  if [ "$OVN_UPLINK_BRIDGE" == true ]; then
-    configure_kind_uplink_bridge
-  fi
-  exit 0
 fi
 
 if [ "$KIND_CREATE" == true ]; then

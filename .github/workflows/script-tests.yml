@@ -5,11 +5,21 @@ on:
     paths:
     - '.github/scripts/**'
     - '.github/workflows/script-tests.yml'
+    - 'contrib/kind.sh'
+    - 'contrib/kind-common.sh'
+    - 'contrib/kind-dpu-sim-lib.sh'
+    - 'contrib/kind-helm.sh'
+    - 'contrib/test-kind-scaler.sh'
   push:
     branches: [master, release-*]
     paths:
     - '.github/scripts/**'
     - '.github/workflows/script-tests.yml'
+    - 'contrib/kind.sh'
+    - 'contrib/kind-common.sh'
+    - 'contrib/kind-dpu-sim-lib.sh'
+    - 'contrib/kind-helm.sh'
+    - 'contrib/test-kind-scaler.sh'
   merge_group:
   workflow_dispatch:
 
@@ -28,3 +38,11 @@ jobs:
         node-version: '24'
     - name: Test scripts
       run: node --test .github/scripts/*.test.js
+    - name: Test KIND scaler
+      run: |
+        bash -n contrib/kind.sh
+        bash -n contrib/kind-common.sh
+        bash -n contrib/kind-dpu-sim-lib.sh
+        bash -n contrib/kind-helm.sh
+        bash -n contrib/test-kind-scaler.sh
+        ./contrib/test-kind-scaler.sh
