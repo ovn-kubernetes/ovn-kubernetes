@@ -229,9 +229,13 @@ fi
 
 # Network Segmentation suite selection uses a feature label and removes the
 # suite prefix from the positional arguments. Keep any text after that prefix
-# as a narrower Ginkgo focus.
-if [[ "${WHAT}" == "${NETWORK_SEGMENTATION_TESTS} "* ]]; then
-  set -- "${WHAT#"${NETWORK_SEGMENTATION_TESTS} "}"
+# as a narrower Ginkgo focus, without the space separating it from the prefix.
+# Match any prefix continuation (e.g. both "Network Segmentation UDN Pod ..."
+# and "Network Segmentation: services"), not just a space, so a suite named
+# with a colon does not silently fall back to running the whole label.
+if [[ "${WHAT}" == "${NETWORK_SEGMENTATION_TESTS}"* && "${WHAT}" != "${NETWORK_SEGMENTATION_TESTS}" ]]; then
+  focus="${WHAT#"${NETWORK_SEGMENTATION_TESTS}"}"
+  set -- "${focus# }"
 fi
 
 # Only run cluster network connect tests if they are explicitly requested
