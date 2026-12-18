@@ -839,6 +839,43 @@ unreachable default metric 4278198272
 
 #### CUDN isolation
 
+Advertising a network makes its pods reachable through the node uplink and lets
+them leave it without SNAT. If the provider network routes between two
+advertised networks, a pod of one could then reach a pod of the other, which
+networks that are not advertised never allow. OVN-Kubernetes prevents that in
+one of two ways.
+
+A CUDN advertised into the default VRF and nowhere else exchanges all such
+traffic through the external bridge. For these networks the bridge checks a
+packet before the flows that admit it to the network or let it leave: it is
+dropped when the other end belongs to a different advertised network. The cost
+is a few flows per advertised subnet on each node, regardless of how many
+networks there are.
+
+```shell
+❯ kubectl exec -n ovn-kubernetes ovnkube-node-q76br -c ovnkube-controller -- ovs-ofctl dump-flows breth0
+...
+ # check traffic entering and leaving the network 22.100.0.0/16, identified by 0x4
+ table=0, priority=700,ip,reg7=0/0x1,in_port=1,nw_dst=22.100.0.0/16 actions=load:0x1->NXM_NX_REG7[0],load:0x4->NXM_NX_REG5[],resubmit(,20)
+ table=0, priority=700,ip,reg7=0/0x1,in_port=3,nw_src=22.100.0.0/16 actions=load:0x1->NXM_NX_REG7[0],load:0x4->NXM_NX_REG5[],resubmit(,21)
+ # entering: the same network passes, sources in any other advertised network are dropped
+ table=20, priority=200,ip,reg5=0x4,nw_src=22.100.0.0/16 actions=resubmit(,0)
+ table=20, priority=100,ip,nw_src=22.100.0.0/16 actions=drop
+ table=20, priority=100,ip,nw_src=22.200.0.0/16 actions=drop
+ table=20, priority=0 actions=resubmit(,0)
+ # leaving: the same for destinations
+ table=21, priority=200,ip,reg5=0x4,nw_dst=22.100.0.0/16 actions=resubmit(,0)
+ table=21, priority=100,ip,nw_dst=22.100.0.0/16 actions=drop
+ table=21, priority=100,ip,nw_dst=22.200.0.0/16 actions=drop
+ table=21, priority=0 actions=resubmit(,0)
+```
+
+Every other advertised network, including the default network and CUDNs that
+are also reachable over their own VRF, EVPN or a dedicated uplink, is isolated
+with OVN ACLs on its logical switches instead: a drop ACL for traffic between
+the subnets of any two advertised networks, and a pass ACL for traffic within
+the network.
+
 To ensure CUDN isolation in local gateway mode filtering rules are added to the host configuration
 
 ```shell
