@@ -147,6 +147,12 @@ type DeviceConfig struct {
 	// All other type-specific fields are unsupported and must remain at zero values.
 	Link netlink.Link
 
+	// OnLinkReady runs after the first successful apply of a configuration
+	// and when the link is replaced. Repeating EnsureLink with the same
+	// settings updates the callback without triggering another notification.
+	// Only enqueue work here, since this runs on the device worker.
+	OnLinkReady func()
+
 	// Master is the name of the master device (e.g., bridge name for VXLAN, VRF name for SVI)
 	// If the master doesn't exist yet, config is stored as pending and retried on netlink events.
 	Master string
