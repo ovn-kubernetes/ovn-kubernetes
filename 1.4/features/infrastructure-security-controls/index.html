@@ -20,7 +20,7 @@
       
       
       <link rel="icon" href="../../images/ovn-inside-k8s.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -52,7 +52,7 @@
     
       <link rel="stylesheet" href="../../stylesheets/extra.css">
     
-    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -4778,6 +4778,7 @@ annotations, permitting only <code>ovnkube-cluster-manager</code> to add, change
 <li><code>k8s.ovn.org/node-subnets</code>: pod subnet allocations.</li>
 <li><code>k8s.ovn.org/node-id</code>: node IDs used to derive network resources.</li>
 <li><code>k8s.ovn.org/node-transit-switch-port-ifaddr</code>: transit switch port addresses that other zones use to reach the node.</li>
+<li><code>k8s.ovn.org/network-ids</code>: per-network IDs, from which the ID of a network is recovered when its NetworkAttachmentDefinition carries none.</li>
 <li><code>k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids</code>: per-network router port tunnel IDs.</li>
 </ul>
 <p>When hybrid overlay is enabled, the policy also protects

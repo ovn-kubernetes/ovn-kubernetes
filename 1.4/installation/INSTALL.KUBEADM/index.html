@@ -20,7 +20,7 @@
       
       
       <link rel="icon" href="../../images/ovn-inside-k8s.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -52,7 +52,7 @@
     
       <link rel="stylesheet" href="../../stylesheets/extra.css">
     
-    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -5677,7 +5677,7 @@ kube-system   kube-scheduler-node1            1/1     Running             3     
 </code></pre></div><p></p>
 <p>Now, deploy OVN-Kubernetes - see below.</p>
 <h3 id="deploying-ovn-kubernetes-on-node1">Deploying OVN-Kubernetes on node1<a class="headerlink" href="#deploying-ovn-kubernetes-on-node1" title="Permanent link">¶</a></h3>
-<p>Several of the next sub-steps — <strong>install build dependencies, install Go, build the OVN-Kubernetes image, and push it to the local registry</strong> — are <strong>optional</strong>: they're only needed if you want to build a custom OVN-Kubernetes image and serve it from <code>gw1</code>'s registry. The <strong>clone step in between is required either way</strong>, because <code>helm install</code> runs from the chart directory inside the clone. If you're happy using the public <code>ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu:master</code> image, run only the clone step below, then jump to the <code>helm install</code> step further down and adjust <code>--set global.image.repository</code> / <code>--set global.image.tag</code> accordingly.</p>
+<p>Several of the next sub-steps — <strong>install build dependencies, install Go, build the OVN-Kubernetes image, and push it to the local registry</strong> — are <strong>optional</strong>: they're only needed if you want to build a custom OVN-Kubernetes image and serve it from <code>gw1</code>'s registry. The <strong>clone step in between is required either way</strong>, because <code>helm install</code> runs from the chart directory inside the clone. If you're happy using the public <code>ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu:release-1.4</code> image, run only the clone step below, then jump to the <code>helm install</code> step further down and adjust <code>--set global.image.repository</code> / <code>--set global.image.tag</code> accordingly.</p>
 <p>Install build dependencies and create a softlink for <code>pip</code> to <code>pip3</code>:
 </p><div class="highlight"><pre><span></span><code>yum install git python3-pip make podman buildah -y
 ln -s $(which pip3) /usr/local/bin/pip
@@ -5693,7 +5693,7 @@ go version
 </p><div class="highlight"><pre><span></span><code>yum install -y git
 mkdir -p $HOME/work/src/github.com/ovn-kubernetes
 cd $HOME/work/src/github.com/ovn-kubernetes
-git clone https://github.com/ovn-kubernetes/ovn-kubernetes
+git clone -b release-1.4 https://github.com/ovn-kubernetes/ovn-kubernetes
 cd $HOME/work/src/github.com/ovn-kubernetes/ovn-kubernetes/dist/images
 </code></pre></div><p></p>
 <p>Build the latest ovn-daemonset image and push it to the registry. Prepare the binaries:

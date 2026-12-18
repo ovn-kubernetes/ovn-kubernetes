@@ -18,7 +18,7 @@
       
       
       <link rel="icon" href="../../../images/ovn-inside-k8s.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
     
     
       
@@ -50,7 +50,7 @@
     
       <link rel="stylesheet" href="../../../stylesheets/extra.css">
     
-    <script>__md_scope=new URL("../../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    <script>__md_scope=new URL("../../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
       
 
@@ -4995,7 +4995,7 @@ condition along with the expanded resource rules.</p>
 <li>When <code>enable-multi-network</code> parameter is provided the webhook will validate the user defined network entries that the ovnkube-node component writes to the pod network annotation, see <a href="../security/#pod-network-entries-written-by-a-node">Pod network entries written by a node</a>.</li>
 </ul>
 <p>Cluster-manager's allocation annotations, including <code>k8s.ovn.org/node-id</code>,
-<code>k8s.ovn.org/node-transit-switch-port-ifaddr</code> and
+<code>k8s.ovn.org/node-transit-switch-port-ifaddr</code>, <code>k8s.ovn.org/network-ids</code> and
 <code>k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids</code>, are protected by a
 separate <a href="../#controller-owned-node-annotations">admission policy</a>.
 That protection remains active when NodeIdentity is disabled and authorizes

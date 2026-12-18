@@ -5,7 +5,7 @@
 <link href="../" rel="prev">
 <link href="../no-overlay/" rel="next">
 <link href="../../../images/ovn-inside-k8s.png" rel="icon">
-<meta content="mkdocs-1.6.1, mkdocs-material-9.8.2" name="generator">
+<meta content="mkdocs-1.6.1, mkdocs-material-9.8.3" name="generator">
 <title>Route Advertisements - OVN-Kubernetes</title>
 <link href="../../../assets/stylesheets/main.57a0d79d.min.css" rel="stylesheet">
 <link href="../../../assets/stylesheets/palette.fb2fffe2.min.css" rel="stylesheet">
@@ -13,7 +13,7 @@
 <link href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&amp;display=fallback" rel="stylesheet">
 <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
 <link href="../../../stylesheets/extra.css" rel="stylesheet">
-<script>__md_scope=new URL("../../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+<script>__md_scope=new URL("../../..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
 <link href="../../../assets/stylesheets/glightbox.min.css" rel="stylesheet"><script src="../../../assets/javascripts/glightbox.min.js"></script><style id="glightbox-style">
             html.glightbox-open { overflow: initial; height: 100%; }
             .gslide-title { margin-top: 0px; user-select: text; }
@@ -3492,8 +3492,8 @@ applies when red changes target VRF or stops advertising EgressIPs. If any of
 red's namespaces still records the previous intent, all of red's NADs wait for
 the old export to be withdrawn. Newly selected networks can receive their own
 intent even if deleting an obsolete configuration on one node fails.</p>
-<p>When an EgressIP moves, the controller removes it from the old owner's generated
-configurations before publishing it on the new owner. If both nodes keep
+<p>When an EgressIP moves, the controller withdraws any known exports from the
+old owner before publishing it on the new owner. If both nodes keep
 advertising pod routes, those routes stay in place even when the nodes swap
 EgressIPs. While the RA has EgressIPs to publish, a failed withdrawal delays
 replacements across the RA. When the last assignment is removed, there is no
@@ -3570,10 +3570,12 @@ NAD references are removed only after deletion succeeds. A failure to read the
 inputs or write the API is retried; it is not itself evidence of invalid input.
 FRR applies changes asynchronously, so API deletion does not confirm BGP withdrawal.</p>
 <p>Before reconciling an RA again, the controller waits for its informer caches to
-reflect the FRR configurations and NAD annotations it wrote. For example, if an
-EgressIP moves while the old owner's configuration is still arriving in the
-cache, reconciliation waits so it can withdraw that route first. Other RAs can
-continue reconciling.</p>
+reflect the FRR configuration and NAD writes the API acknowledged. Other RAs
+can continue reconciling. If the API created the old owner's FRRConfiguration
+but the create response was lost, an EgressIP can move before that configuration
+reaches the cache. Both nodes' configurations can then contain the EgressIP.
+When the informer observes the old configuration, it requeues the RA to withdraw
+the stale export.</p>
 <p>Node-specific VTEP validation continues to exclude invalid nodes while applying
 configurations generated for the other nodes. If another input error prevents a
 complete result, known invalid VTEP configurations are still withdrawn. A failure
