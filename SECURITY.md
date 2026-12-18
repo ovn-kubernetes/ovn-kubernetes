@@ -41,6 +41,16 @@ Fixes are prepared for `master` and for every supported release branch, and are 
 with the advisory. Before publishing, we may allow extra time for [adopters](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/ADOPTERS.md) that ship
 OVN-Kubernetes to prepare their own releases, so that users are not left exposed once the details become public.
 
+## Security Response Team
+
+The [Maintainers](MAINTAINERS.md) currently act as the Security Response Team described in the
+[governance](GOVERNANCE.md#security-response-team). They are responsible for triaging and responding
+to vulnerability reports, as described below.
+
+If a report is not acknowledged within 48 hours, contact any Maintainer directly on the
+[CNCF Slack](https://cloud-native.slack.com/archives/C08452HR8V6), without sharing the details of
+the vulnerability.
+
 ## Handling a Vulnerability
 
 Vulnerabilities are handled following the GitHub
