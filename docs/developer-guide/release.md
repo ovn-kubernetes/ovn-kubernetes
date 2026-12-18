@@ -16,6 +16,45 @@ Each new release of OVN-Kubernetes is defined with a "version" that represents t
 * scripts used to deploy OVN-Kubernetes including helm charts
 * Images for [fedora](https://github.com/ovn-kubernetes/ovn-kubernetes/pkgs/container/ovn-kubernetes%2Fovn-kube-fedora) and [ubuntu](https://github.com/ovn-kubernetes/ovn-kubernetes/pkgs/container/ovn-kubernetes%2Fovn-kube-ubuntu)
 
+## Roadmap
+
+The [public roadmap board](https://github.com/orgs/ovn-kubernetes/projects/1/views/4)
+tracks the features and other significant work planned for upcoming releases.
+Together with the release [milestones](https://github.com/ovn-kubernetes/ovn-kubernetes/milestones)
+and the [enhancement proposals (OKEPs)](../okeps/index.md), it is how the project
+plans its direction in the open.
+
+### Adding work to the roadmap
+
+1. Open a GitHub issue that describes the feature or change.
+2. For a new feature or another significant change, propose an OKEP, using the
+   [OKEP template](../okeps/okep-4368-template.md) and the issue number.
+3. To get the request added to the roadmap, bring it up at a
+   [community meeting](../governance/MEETINGS.md), or in a thread in the
+   [#ovn-kubernetes Slack channel](https://cloud-native.slack.com/archives/C08452HR8V6)
+   that tags the maintainers. Do this while the OKEP is still in review, so
+   that it can be prioritized early. The maintainers then add the issue to
+   the roadmap board and to the milestone of the release it targets.
+
+### Prioritization
+
+The maintainers prioritize roadmap items based on their impact on users and
+adopters, their feasibility, whether there are contributors to implement and
+maintain them, and how well they fit the project's goals. Priorities are
+discussed in the open: in GitHub issues and OKEPs, at the
+[community meetings](../governance/MEETINGS.md) and in the
+[#ovn-kubernetes Slack channel](https://cloud-native.slack.com/archives/C08452HR8V6).
+
+### Changing the roadmap
+
+Anyone can propose adding, re-prioritizing, moving or removing a roadmap item,
+by commenting on its issue, opening a new issue, or raising it at a community
+meeting. The maintainers decide, following the
+[governance](../governance/GOVERNANCE.md). Changes can be proposed and made
+at the community meetings. When a release is cut, items that
+did not make it into the release move to a later release milestone or to the
+[Unplanned Backlog](https://github.com/ovn-kubernetes/ovn-kubernetes/milestone/9).
+
 ## Release Planning
 
 * OVN-Kubernetes uses [milestones](https://github.com/ovn-kubernetes/ovn-kubernetes/milestones) to track release planning
@@ -25,7 +64,7 @@ Each new release of OVN-Kubernetes is defined with a "version" that represents t
 * If you are unsure which release a feature or fix will land in, tag it under the
   [Unplanned Backlog](https://github.com/ovn-kubernetes/ovn-kubernetes/milestone/9) milestone — a maintainer
   will triage and assign it to the correct release
-* Please check our [roadmap](https://github.com/orgs/ovn-kubernetes/projects/5/views/4) for more details on our release tracking process
+* See the [Roadmap](#roadmap) section for how work is planned across releases
 
 ## Release Cadence
 
