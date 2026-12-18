@@ -468,6 +468,25 @@ docker_disable_ipv6() {
   done
 }
 
+# kind_keep_node_ip_on_restart makes a Kind node keep its node IP when its
+# container restarts with extra networks attached.
+# Patch the entrypoint to prefer the
+# address saved on the previous boot while the node still has it.
+# Remove once the Kind node image includes
+# https://github.com/kubernetes-sigs/kind/pull/4332.
+kind_keep_node_ip_on_restart() {
+  local node=$1
+  local entrypoint=/usr/local/bin/entrypoint
+  # shellcheck disable=SC2016
+  "$OCI_BIN" exec "$node" sed -i -E \
+    's#head -n1 <\(timeout 5 getent ahosts(v[46]) "\$\(hostname\)"\)#head -n1 <(timeout 5 getent ahosts\1 "$(hostname)" | grep -wF "$(cat /kind/old-ip\1 2>/dev/null || echo .)" || timeout 5 getent ahosts\1 "$(hostname)")#' \
+    "$entrypoint"
+  if ! "$OCI_BIN" exec "$node" grep -q -e '/kind/old-ipv4 2>/dev/null' -e 'detect_node_ip' "$entrypoint"; then
+    echo "failed to patch the Kind entrypoint on node $node: node IP detection not found"
+    return 1
+  fi
+}
+
 kind_connect_extra_network() {
   local network=$1 node=$2 endpoints index
   local -a args=()
@@ -475,6 +494,7 @@ kind_connect_extra_network() {
   if jq -e --arg network "$network" 'has($network)' <<< "$endpoints" >/dev/null; then
     return 0
   fi
+  kind_keep_node_ip_on_restart "$node"
   if [ "$OCI_BIN" = docker ]; then
     # Docker 28+ can reorder endpoints on restart. Pin all extra networks
     # to eth1 and above, leaving the primary Kind network as the only
