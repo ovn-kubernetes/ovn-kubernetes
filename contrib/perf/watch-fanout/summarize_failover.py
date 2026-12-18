@@ -53,7 +53,7 @@ def resources(samples, names, start, end):
 
     result = {
         "samples": len(rss),
-        "rss_mib": {"median": statistics.median(rss), "peak": max(rss)},
+        "rss_mib": {"mean": statistics.mean(rss), "median": statistics.median(rss), "peak": max(rss)},
         "anon_rss_mib": {"median": statistics.median(anon), "peak": max(anon)},
     }
     grid = [start+i for i in range(int(end-start)+1)]
@@ -140,12 +140,15 @@ def summarize(directory):
         "max_sample_gap_seconds": max(b-a for a, b in zip(times, times[1:])),
         "windows": {},
     }
-    # The control job only measures memory before and after seeding resident Pods.
-    if victim:
-        kill = seconds(timeline["kill"])
+    if "listeners" in windows:
         jobs = read("metrics/jobSummary.json")
         burst, = (j for j in jobs if j["jobConfig"]["name"] == "udn-density-l2-pods-netpol")
         windows["burst"] = [seconds(burst["timestamp"]), seconds(burst["endTimestamp"])]
+        pods = read("metrics/podLatencyMeasurement-udn-density-l2-pods-netpol.json")
+        created = [seconds(p["timestamp"]) for p in pods]
+        windows["creation"] = [min(created), max(created)]
+    if victim:
+        kill = seconds(timeline["kill"])
         if not windows["burst"][0] <= kill < windows["burst"][1]:
             raise ValueError("Termination did not occur during the launch job")
         windows["after_kill"] = [kill, min(kill+60, times[-1])]
@@ -165,6 +168,12 @@ def summarize(directory):
             "manager_total": resources(rows, nodes, start, end),
             "combined": resources(rows, ["kube_apiserver", *nodes], start, end),
         }
+        workers = [k for k in rows[0]["processes"] if k.startswith("worker/")]
+        groups = {"worker_total": workers, "etcd": ["etcd"]}
+        for name, keys in groups.items():
+            if (name != "worker_total" or len(keys) == 23) and all(
+                    row["processes"].keys() >= set(keys) for row in rows):
+                result["windows"][phase][name] = resources(rows, keys, start, end)
         if victim:
             result["windows"][phase]["survivor_total"] = resources(rows, survivors, start, end)
     return result

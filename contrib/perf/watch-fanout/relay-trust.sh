@@ -25,7 +25,8 @@ case "$1" in
     # Keep one kube-apiserver and place two more managers on existing workers.
     # The chart's required Pod anti-affinity keeps the replicas on distinct hosts.
     jq -n --rawfile ca ca.crt --arg mode "$1" --arg cluster "${KIND_CLUSTER_NAME:-ovn}" '{
-      global: {enablePodWatchRelay: ($mode == "direct"), podRelayMode: "direct", podWatchRelayAddress: "discover", relayBenchmarkCA: $ca},
+      global: {enableOptimizedWatches: ($mode == "direct"), enablePodWatchRelay: ($mode == "direct"),
+               podRelayMode: "direct", podWatchRelayAddress: "discover", relayBenchmarkCA: $ca},
       "ovnkube-control-plane": {replicas: 3, affinity: {
         nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {
           nodeSelectorTerms: [{matchExpressions: [{key: "kubernetes.io/hostname", operator: "In",

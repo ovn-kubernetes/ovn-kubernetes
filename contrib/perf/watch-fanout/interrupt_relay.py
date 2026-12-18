@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright The OVN-Kubernetes Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Interrupt one nonleader in a disposable KinD cluster during the real Pod launch."""
+"""Launch real Pods with all listeners connected, optionally interrupting a relay."""
+import argparse
 import concurrent.futures
 import json
 import os
@@ -37,18 +38,23 @@ def worker_sources(stage, since=None):
         args = [] if since is None else ["--since-time=" + since]
         log = kubectl("logs", pod, "-c", "ovnkube-controller", "--timestamps=true", *args)
         events = []
+        nodes = []
         for line in log.splitlines():
-            if "Watching local Pods from Kubernetes and remote Pods from relay" in line:
+            if "Watching *v1.NodeList on " in line and "with remote peers enabled=" in line:
+                nodes.append([line.split()[0], line.endswith("enabled=true")])
+            elif "Watching local Pods from Kubernetes and remote Pods from relay" in line:
                 ip = re.search(r"endpoint=([0-9.]+):10443 mode=direct resumed=(true|false)", line)
                 if not ip:
                     raise ValueError(f"Unexpected worker source for {pod}")
                 events.append([line.split()[0], ip[1], ip[2] == "true"])
             elif "reverting to cluster-wide Kubernetes Pod watch" in line:
                 events.append([line.split()[0], "fallback", False])
-        return events
+        return events, nodes
 
     with concurrent.futures.ThreadPoolExecutor(5) as pool:
-        logs = dict(zip(workers, pool.map(sources, workers)))
+        pods, nodes = zip(*pool.map(sources, workers))
+    logs = dict(zip(workers, pods))
+    Path(f"fanout-nodes-{stage}.json").write_text(json.dumps(dict(zip(workers, nodes)), indent=2))
     Path(f"fanout-sources-{stage}.json").write_text(json.dumps(logs, indent=2))
     return logs
 
@@ -79,8 +85,7 @@ def interrupt(sources, count):
     return victim
 
 
-def burst():
-    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+def interrupt_during_burst(since):
     victim = None
     while workload.poll() is None:
         names = command("kubectl", "get", "pods", "-A", "-l", "app in (client,nginx)",
@@ -104,15 +109,15 @@ def burst():
             break
         time.sleep(2)
     worker_sources("early", since)
-    if workload.wait():
-        raise RuntimeError("Pod burst failed")
-    start = time.time()
-    time.sleep(60)
-    record(recovered=[start, time.time()])
-    worker_sources("end", since)
 
 
+parser = argparse.ArgumentParser()
+parser.add_argument("--no-disruption", action="store_true")
+args = parser.parse_args()
 # The synthetic clients are all connected when they start this subprocess.
+if args.no_disruption:
+    worker_sources("before")
+since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 time.sleep(30)
 begin = time.time()
 time.sleep(60)
@@ -120,7 +125,14 @@ record(listeners=[begin, time.time()])
 with subprocess.Popen(["kube-burner", "init", "--config", "workloads/udn-density-l2-pods-netpol.yml",
                        "-e", "metric-endpoint-local.yml", "--user-metadata", "perf-meta.yml"]) as workload:
     try:
-        burst()
+        if not args.no_disruption:
+            interrupt_during_burst(since)
+        if workload.wait():
+            raise RuntimeError("Pod burst failed")
+        start = time.time()
+        time.sleep(60)
+        record(recovered=[start, time.time()])
+        worker_sources("end", since)
     finally:
         if workload.poll() is None:
             workload.terminate()

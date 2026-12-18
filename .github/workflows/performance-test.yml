@@ -1,4 +1,4 @@
-name: Pod relay memory and failover
+name: Combined Node and Pod watch burst
 on:
   pull_request:
     branches: [master]
@@ -293,21 +293,19 @@ jobs:
         go build -mod=vendor -o /tmp/resident ../contrib/perf/watch-fanout/resident/main.go
         go build -mod=vendor -o /tmp/watch-fanout ../contrib/perf/watch-fanout/main.go
 
-    - name: Measure managers with 20,000 resident Pods
+    - name: Measure 600 listeners during a 3,000 Pod burst with 20,000 resident Pods
       timeout-minutes: 120
       run: |
         set -euo pipefail
         export KUBECONFIG="$PWD/kconfig"
-        if [[ "$RELAY_MODE" == direct ]]; then
-          kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090:9090 &
-          sleep 30
-        fi
+        kubectl port-forward -n monitoring svc/kube-prometheus-stack-prometheus 9090:9090 &
+        sleep 30
         cd contrib/perf
         envsubst < performance-meta.yml > perf-meta.yml
         bash watch-fanout/resident.sh
 
-    - name: Verify and summarize failover during the burst
-      if: always() && matrix.relay == 'direct'
+    - name: Verify the workload and summarize CPU, memory and watch delivery
+      if: always()
       run: |
         set -euo pipefail
         export KUBECONFIG="$PWD/kconfig"
@@ -316,8 +314,8 @@ jobs:
           jq '[.items[] | select(.metadata.namespace | test("^udn-density-l2-pods-netpol-[0-9]+$"))] |
             {total: length, ready: ([.[] | select(.metadata.deletionTimestamp == null and
              .status.phase == "Running" and any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length)}' > fanout-inventory.json
-        python3 watch-fanout/summarize_failover.py . | tee fanout-failover-summary.json
-        python3 watch-fanout/check_recovery.py | tee fanout-summary.json
+        python3 watch-fanout/summarize_failover.py . | tee fanout-resource-summary.json
+        python3 watch-fanout/summarize.py . | tee fanout-summary.json
 
     - name: Upload watch counters
       if: always()

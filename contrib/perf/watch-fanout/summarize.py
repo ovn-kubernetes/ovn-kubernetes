@@ -52,35 +52,48 @@ def cpu_samples(directory, start, end, server_cpu, managers):
     return result
 
 
-def relay_distribution(directory, samples, delta):
-    metadata = json.loads((directory / "fanout-managers.json").read_text())
-    hosts = {manager["node"]: manager["ip"] for manager in metadata["managers"]}
-    workers = samples[0]["syntheticRelayWorkers"]
-    if (len(hosts) != 3 or metadata["leader"] not in hosts or set(workers) != set(hosts.values())
-            or min(workers.values()) < 1 or sum(workers.values()) != 577
-            or any(row["syntheticRelayWorkers"] != workers for row in samples)):
-        raise ValueError(f"Expected 577 synthetic workers distributed over three managers: {workers}")
+def verify_sources(directory, samples, direct):
+    def read(name):
+        return json.loads((directory / f"fanout-{name}.json").read_text())
 
-    # A worker with no reconnects stays on its original relay throughout the burst.
-    def endpoints(filename):
-        return dict(line.split() for line in (directory / filename).read_text().splitlines())
+    ips = {m["ip"] for m in read("managers")["managers"]}
+    workers = {w[0] for w in read("workers")}
+    if len(workers) != 23:
+        raise ValueError("Expected 23 real workers")
+    for kind in ("nodes", "sources"):
+        before, end = read(kind + "-before"), read(kind + "-end")
+        for pod in workers:
+            # A worker may open core watches while waiting for cutover during startup.
+            # During the experiment a fallback would invalidate this comparison.
+            log = before[pod][-1:] + end[pod]
+            if direct:
+                valid = {True} if kind == "nodes" else ips
+                if not before[pod] or any(e[1] not in valid for e in log):
+                    raise ValueError(f"Missing optimized {kind} watch or fallback on {pod}: {log}")
+            elif log:
+                raise ValueError(f"Unexpected optimization in control: {pod} {log}")
 
-    before = endpoints("fanout-endpoints-start.txt")
-    after = before | endpoints("fanout-endpoint-changes.txt")
-    if len(before) != 23 or len(after) != 23 or not (set(before.values()) | set(after.values())) <= set(workers):
-        raise ValueError(f"Expected 23 real workers connected to known relay IPs: {before}, {after}")
-    managers = {}
-    for node, ip in hosts.items():
-        byte_count = round(delta("syntheticRelayBytes", ip))
-        if byte_count <= 0:
-            raise ValueError(f"No projected Pod bytes received from {node}")
-        managers[node] = {
-            "ip": ip, "leader": node == metadata["leader"],
-            "synthetic_workers": workers[ip], "synthetic_projected_bytes": byte_count,
-            "workers_before": workers[ip] + list(before.values()).count(ip),
-            "workers_after": workers[ip] + list(after.values()).count(ip),
-        }
-    return managers
+    expected = {"/api/v1/pods": 577, "/api/v1/nodes": 577}
+    if direct:
+        expected["/apis/k8s.ovn.org/v1alpha1/icnodepeers"] = 577
+        if set(samples[-1]["syntheticRelayBackground"].values()) != {20000}:
+            raise ValueError("Missing resident Pods from a relay")
+        digests = samples[-1]["syntheticBurstDigests"]
+        if len(digests) != 577 or len(set(digests.values())) != 1:
+            raise ValueError("Projected Pod streams did not match")
+    last_complete = seconds(samples[0]["time"])
+    for row in samples:
+        counts = row["syntheticRelayWorkers"]
+        if direct and (set(counts) != ips or min(counts.values()) < 1):
+            raise ValueError(f"Missing relay listeners: {counts}")
+        if not direct and counts:
+            raise ValueError("Unexpected relay listeners in control")
+        complete = row["coreWatchers"] == expected and (not direct or sum(counts.values()) == 577)
+        # A slow watch can be reopening at a sample boundary.
+        if not complete and (row["phase"] in ("start", "end") or seconds(row["time"]) - last_complete > 30):
+            raise ValueError(f"Missing listeners at {row['time']}: {row['coreWatchers']}, {counts}")
+        if complete:
+            last_complete = seconds(row["time"])
 
 
 def summarize(directory):
@@ -101,7 +114,7 @@ def summarize(directory):
     first = samples[0]
     if first["phase"] != "start" or samples[-1]["phase"] != "end":
         raise ValueError("Incomplete watch measurement")
-    if first["mode"] != "direct" or first["target"] != 600 or first["real"] != 23:
+    if first["mode"] not in ("direct", "control") or first["target"] != 600 or first["real"] != 23:
         raise ValueError("Expected a 23-node cluster with 600 total worker listeners")
     if len({row["server"]["process_start_time_seconds"] for row in samples}) != 1:
         raise ValueError("API server restarted")
@@ -114,12 +127,15 @@ def summarize(directory):
         values = [sample[category].get(key, 0) for sample in samples]
         return interpolate(times, values, end) - interpolate(times, values, start)
 
-    managers = relay_distribution(directory, samples, delta)
+    direct = first["mode"] == "direct"
+    verify_sources(directory, samples, direct)
+    info = json.loads((directory / "fanout-managers.json").read_text())
+    managers = {m["node"]: {"ip": m["ip"], "leader": m["node"] == info["leader"]} for m in info["managers"]}
     cpu = cpu_samples(directory, start, end, delta("server", "process_cpu_seconds_total"), managers)
     # The Kubernetes watch-cache size counter excludes relay frames.
     synthetic = {key: round(delta("syntheticResponseBytes", key)) for key in first["syntheticResponseBytes"]}
-    if synthetic.get("projectedpods", 0) <= 0:
-        raise ValueError("No projected Pod bytes received")
+    if synthetic.get("projectedpods" if direct else "/api/v1/pods", 0) <= 0:
+        raise ValueError("No remote Pod bytes received")
     return {
         "mode": first["mode"], "worker_total": first["target"], "real": first["real"],
         "pods": len(latencies), "nodes": job["totalNodes"], "uuid": job["uuid"],
@@ -127,7 +143,9 @@ def summarize(directory):
         "cpu": cpu, "cluster_managers": managers,
         "inventory": inventory,
         "synthetic_response_bytes": synthetic,
-        "core_watch_bytes": {key: round(delta("server", key)) for key in ("nodes", "pods")},
+        "core_watch_bytes": {key: round(delta("server", key)) for key in ("nodes", "pods", "icnodepeers")},
+        "core_watchers": samples[-1]["coreWatchers"],
+        "relay_watchers": samples[-1]["syntheticRelayWorkers"],
         "reopened_streams": samples[-1]["watchReopens"],
         "relists": samples[-1].get("watchRelists", {}),
     }

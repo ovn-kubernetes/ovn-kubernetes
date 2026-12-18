@@ -51,6 +51,22 @@ targets["kube_apiserver"] = (sys.argv[1], "kube-apiserver")
 pids = {key: find_process(*target) for key, target in targets.items()}
 if None in pids.values() or len(set(pids.values())) != 4:
     raise SystemExit(f"Expected one API server and three separate managers, found {pids}")
+# Worker and etcd counters provide context for the control-plane measurements.
+# Skip a whole group if any process is missing rather than undercounting it.
+if len(sys.argv) > 3:
+    workers = json.loads(Path(sys.argv[3]).read_text())
+    extra = {"worker/" + w[3]: (w[3], "ovnkube", "--init-ovnkube-controller") for w in workers}
+    for group in (extra, {"etcd": (sys.argv[1], "etcd")}):
+        try:
+            found = {key: find_process(*target) for key, target in group.items()}
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            print(f"Could not sample additional processes: {exc}", file=sys.stderr)
+            continue
+        if len(set(found.values())) == len(group) and None not in found.values():
+            targets.update(group)
+            pids.update(found)
+        else:
+            print(f"Skipping incomplete process group: {found}", file=sys.stderr)
 ticks = os.sysconf("SC_CLK_TCK")
 deadline = time.monotonic()
 while True:

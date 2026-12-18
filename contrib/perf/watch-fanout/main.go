@@ -43,6 +43,7 @@ import (
 )
 
 const connectTimeout = 5 * time.Second
+const nodePeerPath = "/apis/k8s.ovn.org/v1alpha1/icnodepeers"
 const projectedPath = "/apis/relay.k8s.ovn.org/v1alpha1/projectedpods"
 const protobuf = "application/vnd.kubernetes.protobuf"
 
@@ -51,6 +52,7 @@ type resource struct {
 	relayBase, relayIP       string
 	background               int
 	workers, reconnecting    int // guarded by relayPool.mu
+	active                   atomic.Int64
 	relistBytes              atomic.Int64
 	bytes                    atomic.Int64
 	reopens                  atomic.Int64
@@ -339,11 +341,15 @@ func (r *resource) relist(ctx context.Context, client *http.Client, event *recov
 }
 
 func watchResponse(ctx context.Context, client *http.Client, host string, r *resource, opts url.Values) (*http.Response, error) {
-	resp, err := request(ctx, client, host+r.path+"?"+opts.Encode(), protobuf)
+	encoding := protobuf
+	if r.path == nodePeerPath {
+		encoding = "application/json"
+	}
+	resp, err := request(ctx, client, host+r.path+"?"+opts.Encode(), encoding)
 	if err != nil {
 		return nil, err
 	}
-	if !strings.HasPrefix(resp.Header.Get("Content-Type"), protobuf) {
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), encoding) {
 		resp.Body.Close()
 		return nil, fmt.Errorf("%s: unexpected watch encoding %q", r.path, resp.Header.Get("Content-Type"))
 	}
@@ -412,6 +418,28 @@ func (pool *relayPool) recoverWatch(ctx context.Context, client *http.Client, en
 	return nil, nil, lastErr
 }
 
+// A CRD streams JSON. Keep the last complete event's version if a
+// disconnect splits the next event, just as for the protobuf watches.
+func drainNodePeers(input io.Reader) (string, error) {
+	dec := json.NewDecoder(input)
+	var rv string
+	for {
+		var event struct {
+			Type   string
+			Object struct {
+				Metadata struct{ ResourceVersion string }
+			}
+		}
+		if err := dec.Decode(&event); err != nil {
+			return rv, err
+		}
+		if event.Type == "ERROR" || event.Object.Metadata.ResourceVersion == "" {
+			return "", fmt.Errorf("%w: unexpected Node peer event %q", errInvalidFrame, event.Type)
+		}
+		rv = event.Object.Metadata.ResourceVersion
+	}
+}
+
 func openWatch(ctx context.Context, client *http.Client, host, node string, r *resource, group *errgroup.Group, pool *relayPool, endpoints discovery.EndpointSliceInterface) error {
 	opts := url.Values{"watch": {"true"}, "allowWatchBookmarks": {"true"}, "resourceVersion": {r.revision}, "timeoutSeconds": {"7200"}}
 	if r.selector != "" {
@@ -421,6 +449,7 @@ func openWatch(ctx context.Context, client *http.Client, host, node string, r *r
 	if err != nil {
 		return err
 	}
+	r.active.Add(1)
 	if pool != nil {
 		pool.mu.Lock()
 		r.workers++
@@ -433,7 +462,19 @@ func openWatch(ctx context.Context, client *http.Client, host, node string, r *r
 			observe = pool.burstDigest(node)
 		}
 		for {
-			last, readErr := lastFrame(io.TeeReader(resp.Body, counter{&r.bytes}), first, observe)
+			input := io.TeeReader(resp.Body, counter{&r.bytes})
+			var last []byte
+			var readErr error
+			if r.path == nodePeerPath {
+				var rv string
+				rv, readErr = drainNodePeers(input)
+				if rv != "" {
+					opts.Set("resourceVersion", rv)
+				}
+			} else {
+				last, readErr = lastFrame(input, first, observe)
+			}
+			r.active.Add(-1)
 			disconnected := time.Now().UTC()
 			resp.Body.Close()
 			if ctx.Err() != nil {
@@ -489,6 +530,7 @@ func openWatch(ctx context.Context, client *http.Client, host, node string, r *r
 				}
 				return fmt.Errorf("%s: reopen %s: %w", node, r.path, err)
 			}
+			r.active.Add(1)
 			r.reopens.Add(1)
 		}
 	})
@@ -558,7 +600,7 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 			values[f[0]] = val
 			continue
 		}
-		for _, kind := range []string{"pods", "nodes", "projectedpods"} {
+		for _, kind := range []string{"pods", "nodes", "icnodepeers", "projectedpods"} {
 			if strings.Contains(f[0], `resource="`+kind+`"`) {
 				if strings.HasPrefix(f[0], "apiserver_longrunning_requests{") {
 					if strings.Contains(f[0], `verb="WATCH"`) {
@@ -576,6 +618,7 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 	if _, ok := values["pods"]; !ok || values["process_start_time_seconds"] == 0 {
 		return errors.New("missing API server metrics")
 	}
+	coreWatchers := map[string]int64{}
 	read := map[string]int64{}
 	reopens := map[string]int64{}
 	relists := map[string]int64{}
@@ -591,6 +634,8 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 		if r.relayBase != "" {
 			// The direct endpoint has the same path as the local Pod watch.
 			key = "projectedpods"
+		} else {
+			coreWatchers[key] = r.active.Load()
 		}
 		n := r.bytes.Load()
 		if r.relayIP != "" {
@@ -611,8 +656,8 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 		digests = pool.digests
 	}
 	return enc.Encode(map[string]any{
-		"time": time.Now().UTC(), "phase": phase, "target": target, "real": real, "optimized": true, "mode": mode,
-		"server": values, "syntheticResponseBytes": read, "watchReopens": reopens, "watchRelists": relists,
+		"time": time.Now().UTC(), "phase": phase, "target": target, "real": real, "optimized": mode != "control", "mode": mode,
+		"coreWatchers": coreWatchers, "server": values, "syntheticResponseBytes": read, "watchReopens": reopens, "watchRelists": relists,
 		"syntheticRelayWorkers": relayWorkers, "syntheticRelayBytes": relayBytes,
 		"syntheticRelayBackground": relayBackground, "syntheticRelayReconnecting": relayReconnecting,
 		"syntheticRelayRelistBytes": relistBytes, "syntheticRelayRecoveries": records,
@@ -620,19 +665,31 @@ func sample(ctx context.Context, client *http.Client, host string, resources []*
 	})
 }
 
+func workerResources(mode string) []*resource {
+	core := []*resource{{path: "/api/v1/pods"}, {path: "/api/v1/nodes"}}
+	if mode != "control" {
+		core[0].selector = "spec.nodeName"
+	}
+	if mode == "direct" {
+		core[1].selector = "metadata.name"
+		core = append(core, &resource{path: nodePeerPath})
+	}
+	return core
+}
+
 func run() (runErr error) {
 	background := flag.Int("background-pods", 0, "required relay-resident Pod count per relay")
 	target := flag.Int("target", 0, "total real and simulated OVN workers")
 	real := flag.Int("real", 0, "number of real OVN workers")
-	mode := flag.String("relay-mode", "", "direct or aggregate")
+	mode := flag.String("relay-mode", "", "control, direct or aggregate")
 	tokenFile := flag.String("worker-token-file", "", "service account token for simulated workers")
 	out := flag.String("out", "fanout.jsonl", "counter samples")
 	flag.Parse()
 	if *target < *real || *target < 1 || *target > 600 || *real < 0 || flag.NArg() == 0 {
 		return errors.New("expected 1..600 total workers, a valid real-worker count and a workload command")
 	}
-	if *mode != "direct" && *mode != "aggregate" {
-		return errors.New("-relay-mode must be direct or aggregate")
+	if *mode != "control" && *mode != "direct" && *mode != "aggregate" {
+		return errors.New("-relay-mode must be control, direct or aggregate")
 	}
 	config, err := clientcmd.BuildConfigFromFlags("", os.Getenv("KUBECONFIG"))
 	if err != nil {
@@ -646,7 +703,7 @@ func run() (runErr error) {
 	defer cancel()
 	group, ctx := errgroup.WithContext(ctx)
 	base := strings.TrimRight(config.Host, "/")
-	core := []*resource{{path: "/api/v1/pods", selector: "spec.nodeName"}, {path: "/api/v1/nodes"}}
+	core := workerResources(*mode)
 	for _, r := range core {
 		resp, err := request(ctx, metricsClient, base+r.path+"?limit=1", "application/json")
 		if err != nil {
@@ -669,7 +726,9 @@ func run() (runErr error) {
 	}
 	addresses := []string{""} // Aggregation uses the worker's API server.
 	relayConfig := workerConfig
-	if *mode == "direct" {
+	if *mode == "control" {
+		addresses = nil
+	} else if *mode == "direct" {
 		client, err := discovery.NewForConfig(config)
 		if err != nil {
 			return err
@@ -693,7 +752,7 @@ func run() (runErr error) {
 		return err
 	}
 	pool := &relayPool{byAddress: relays, recoveries: []*recovery{}}
-	if *background == 20000 {
+	if *background == 20000 && *mode == "direct" {
 		pool.digests = make(map[string]string)
 	}
 	var setup errgroup.Group
@@ -713,6 +772,9 @@ func run() (runErr error) {
 				if err = openWatch(ctx, client, base, node, r, group, nil, nil); err != nil {
 					return fmt.Errorf("worker %d %s: %w", i, r.path, err)
 				}
+			}
+			if *mode == "control" {
+				return nil
 			}
 			var endpoints discovery.EndpointSliceInterface
 			if *mode == "direct" {

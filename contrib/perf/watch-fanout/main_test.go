@@ -240,3 +240,52 @@ func TestResumeFromLastCompleteEvent(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerNodeWatch(t *testing.T) {
+	// The control has no local selectors. With peers enabled, a simulated
+	// worker must keep its local streams and resume the JSON peer stream.
+	control := workerResources("control")
+	if len(control) != 2 || control[0].selector != "" || control[1].selector != "" {
+		t.Fatal("expected cluster-wide Pod and Node watches")
+	}
+	combined := workerResources("direct")
+	if len(combined) != 3 || combined[0].selector != "spec.nodeName" || combined[1].selector != "metadata.name" {
+		t.Fatal("expected local Pod and Node watches alongside remote peers")
+	}
+	resumed := make(chan string, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != nodePeerPath || req.Header.Get("Accept") != "application/json" || req.URL.Query().Has("fieldSelector") {
+			t.Errorf("unexpected peer request %s", req.URL)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.(http.Flusher).Flush()
+		rv := req.URL.Query().Get("resourceVersion")
+		if rv == "1" {
+			fmt.Fprint(w, `{"type":"ADDED","object":{"metadata":{"resourceVersion":"3"}}}{"type":`)
+			return
+		}
+		resumed <- rv
+		<-req.Context().Done()
+	}))
+	defer srv.Close()
+	group, ctx := errgroup.WithContext(ctx)
+	r := combined[2]
+	r.revision = "1"
+	if err := openWatch(ctx, srv.Client(), srv.URL, "empty", r, group, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-resumed:
+		if got != "3" {
+			t.Errorf("resumed from %s, expected last complete peer event at 3", got)
+		}
+	case <-ctx.Done():
+		t.Error("peer watch did not resume")
+	}
+	cancel()
+	if err := group.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
