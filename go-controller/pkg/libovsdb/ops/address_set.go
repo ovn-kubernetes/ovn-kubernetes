@@ -227,7 +227,7 @@ func DeleteAddressSetsWithPredicateOps(nbClient libovsdbclient.Client, ops []ovs
 func DeleteAddressSetsWithPredicate(nbClient libovsdbclient.Client, p addressSetPredicate) error {
 	ops, err := DeleteAddressSetsWithPredicateOps(nbClient, nil, p)
 	if err != nil {
-		return nil
+		return err
 	}
 	_, err = TransactAndCheck(nbClient, ops)
 	return err
