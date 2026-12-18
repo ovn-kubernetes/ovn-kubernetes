@@ -218,7 +218,9 @@ func NewDefaultNodeNetworkController(ctx context.Context, cnnci *CommonNodeNetwo
 			return nil, fmt.Errorf("failed to setup PMTUD nftables chain: %w", err)
 		}
 
-		if util.IsRouteAdvertisementsEnabled() {
+		// The advertised-UDN isolation chain and sets are consumed by every
+		// network that IsPodNetworkAdvertisedAtNode considers advertised.
+		if util.MayAdvertisePodNetworks() {
 			err = configureAdvertisedUDNIsolationNFTables(ctx)
 			if err != nil {
 				return nil, fmt.Errorf("failed to setup advertised UDN isolation nftables: %w", err)

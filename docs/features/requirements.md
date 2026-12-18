@@ -34,6 +34,9 @@ For kubelet network probes to work with UDN pods, the following are required:
 - [Route Advertisements feature link](bgp-integration/route-advertisements.md)
 - [No-overlay feature link](bgp-integration/no-overlay.md)
 
+No-overlay with unmanaged routing and no RouteAdvertisements needs neither
+`ENABLE_ROUTE_ADVERTISEMENTS` nor the components below.
+
 | OVN-Kubernetes release | frr-k8s                            | frr  |
 |------------------------|------------------------------------|------|
 | master                 | v0.0.0-20260603082256-b43efcb206be | 10.6 |
