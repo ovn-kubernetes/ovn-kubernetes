@@ -5,6 +5,7 @@ The ovn-kubernetes project is dedicated to creating a robust Kubernetes Networki
 This governance explains how the project is run.
 
 - [Values](#values)
+- [Vendor Neutrality](#vendor-neutrality)
 - [Maintainers](#maintainers)
     - [Becoming a Maintainer](#becoming-a-maintainer)
     - [Removing a Maintainer](#removing-a-maintainer)
@@ -19,6 +20,7 @@ This governance explains how the project is run.
 - [Code of Conduct](#code-of-conduct)
 - [Security Response Team](#security-response-team)
 - [Voting](#voting)
+    - [Organization Vote Limit](#organization-vote-limit)
 - [Modifying this Charter](#modifying-this-charter)
 
 ## Values
@@ -34,7 +36,11 @@ The ovn-kubernetes and its leadership embrace the following values:
 
 - Community over Product or Company: Sustaining and growing our community takes
   priority over shipping code or sponsors' organizational goals.  Each
-  contributor participates in the project as an individual.
+  contributor participates in the project as an individual. OVN-Kubernetes is
+  vendor-neutral: no company, including the employers of its Maintainers,
+  controls the project or its direction, and every decision is made in the
+  interest of the community as a whole. See
+  [Vendor Neutrality](#vendor-neutrality).
 
 - Inclusivity: We innovate through different perspectives and skill sets, which
   can only be accomplished in a welcoming and respectful environment.
@@ -42,6 +48,97 @@ The ovn-kubernetes and its leadership embrace the following values:
 - Participation: Responsibilities within the project are earned through
   participation, and there is a clear path up the contributor ladder into leadership
   positions.
+
+## Vendor Neutrality
+
+OVN-Kubernetes is a vendor-neutral project hosted by the
+[Cloud Native Computing Foundation](https://www.cncf.io/) (CNCF). It follows
+the CNCF guidance on
+[vendor neutrality](https://contribute.cncf.io/projects/best-practices/community/vendor-neutrality/):
+the project is run for the benefit of its whole community, and no single
+organization controls it.
+
+### Project direction and roadmap
+
+- No single vendor controls the project's features or roadmap, and the
+  project is not driven primarily by the needs of any one organization.
+- Features and the roadmap are discussed and decided in public: in GitHub
+  issues and pull requests, in OVN-Kubernetes Enhancement Proposals (OKEPs),
+  on the [public roadmap](https://github.com/orgs/ovn-kubernetes/projects/1/views/4),
+  in [community meetings](./MEETINGS.md) and on the
+  [developer mailing list](https://groups.google.com/g/ovn-kubernetes).
+  Everyone has an equal opportunity to give input.
+- Contributions are considered on their merits, whoever makes them. No
+  organization may block reasonable contributions from other organizations.
+- When the project declines a feature, it does so in good faith and explains
+  why in public, for example because no one is available to implement or
+  maintain it, it conflicts with the project's design, it is out of scope,
+  or other work has priority.
+- Vendors are welcome to build commercial offerings on top of
+  OVN-Kubernetes, but the project does not withhold features that are
+  essential to its users in order to favor a commercial offering.
+
+### Leadership and decision making
+
+- Following the project's "Community over Product or Company" value (see
+  [Values](#values)), Maintainers and other contributors participate as
+  individuals and act in the best interest of the project and its
+  community, not of their employer.
+- No single organization is the deciding authority in the project.
+  Decisions follow the [Voting](#voting) rules, and no organization may hold
+  more than half of the votes in any vote (see
+  [Organization Vote Limit](#organization-vote-limit)). The project aims to
+  keep Maintainers from multiple organizations, growing new Maintainers from
+  any organization through the contributor ladder.
+- Maintainers are listed with their affiliation in
+  [MAINTAINERS.md](./MAINTAINERS.md), and must update their affiliation
+  within 30 days of a change of employer.
+
+### Communication
+
+- The project website, blog, documentation and social media do not favor
+  or advertise any vendor. Vendors are only named when it relates to the
+  project, for example in adopter stories, adoption, events or community
+  participation, and such content must not read as an advertisement.
+  Organizations that use or offer OVN-Kubernetes are listed equally in
+  [ADOPTERS.md](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/ADOPTERS.md).
+- The same rules apply to all vendors on Slack, the mailing list and in
+  meetings. Vendors must not spam channels or solicit people, including
+  through private messages.
+- Project channels do not disparage any vendor or other CNCF project.
+
+### Project assets
+
+Project assets are held by the project, not by any single vendor:
+
+- Code, issues, the roadmap, the website (served by GitHub Pages) and
+  container images (GitHub Container Registry) are in the
+  [ovn-kubernetes GitHub organization](https://github.com/ovn-kubernetes).
+- The project website is published on the project's own domain,
+  [ovn-kubernetes.io](https://ovn-kubernetes.io).
+- Chat uses the [#ovn-kubernetes](https://cloud-native.slack.com/archives/C08452HR8V6)
+  channel on the CNCF Slack workspace.
+- The project's
+  [developer mailing list](https://groups.google.com/g/ovn-kubernetes) is a
+  Google Group owned by the project.
+- Meetings use CNCF Zoom and the project's LFX community calendar.
+- CI runs on GitHub Actions, including runners provided by the CNCF.
+
+New project resources should use CNCF-provided or other neutral services. If
+an organization has to host something for the project, it must be kept
+separate from that organization's product resources.
+
+### Events
+
+Project events give all vendors an equal opportunity to sponsor and
+participate, and follow the CNCF guidelines for community events.
+
+### Resolving disagreements
+
+Disagreements about project direction are discussed in public and, if
+needed, decided by a vote of the Maintainers (see [Voting](#voting)). If a
+conflict cannot be resolved within the project, the Maintainers may ask the
+CNCF Technical Oversight Committee for help.
 
 ## Maintainers
 
@@ -141,7 +238,8 @@ To become a Member, you need to demonstrate the following:
 
 A new Member must be proposed by an existing maintainer by sending a message to
 the developer mailing list. The application is approved with two affirmative
-votes from current maintainers.
+votes from current maintainers affiliated with at least two different
+organizations (see [Organization Vote Limit](#organization-vote-limit)).
 
 ### Removing a Member
 
@@ -283,6 +381,27 @@ demand a vote be taken.
 Most votes require a simple majority of all Maintainers to succeed, except where
 otherwise noted.  Two-thirds majority votes mean at least two-thirds of all 
 existing maintainers.
+
+### Organization Vote Limit
+
+To keep the project [vendor-neutral](#vendor-neutrality), no single
+organization may hold more than half (50%) of the votes in any vote, so that
+no organization can pass a decision on its own. Because a decision needs more
+than half of the votes, every decision needs the support of Maintainers from
+at least one other organization, however many organizations the Maintainers
+come from.
+
+If more than half of all Maintainers are affiliated with the same
+organization, that organization's votes together count the same as the votes
+of all other Maintainers combined, and voting thresholds are calculated
+against that total.
+
+In a vote to remove a Maintainer, that Maintainer does not vote, and the
+limit and thresholds are applied to the remaining Maintainers only.
+
+If all Maintainers are affiliated with the same organization, this limit
+cannot be applied, and votes are counted normally. Affiliations are those
+listed in [MAINTAINERS.md](./MAINTAINERS.md).
 
 ## Modifying this Charter
 
