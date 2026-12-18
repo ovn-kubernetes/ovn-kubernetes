@@ -1715,7 +1715,7 @@ func (udng *UserDefinedNetworkGateway) syncUplinkBridgeFlows() error {
 	}
 	if !found {
 		return newUplinkGatewayError(uplinkv1alpha1.UplinkStateReasonGatewayProgrammingFailed,
-			fmt.Errorf("uplink bridge %s not found or failing its port check", udng.openflowBridgeName))
+			fmt.Errorf("uplink bridge %s not found or awaiting port or flow recovery", udng.openflowBridgeName))
 	}
 	return nil
 }

@@ -44,6 +44,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/routemanager"
 	nodetypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/types"
 	nodeutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/util"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/syncmap"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	utilerrors "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/errors"
@@ -205,16 +206,17 @@ type nodePortWatcher struct {
 	dpuMode       bool
 	gatewayIPv4   string
 	gatewayIPv6   string
-	gatewayIPLock sync.Mutex
+	gatewayIPLock sync.RWMutex
 	ofportPhys    string
 	gwBridge      *bridgeconfig.BridgeConfiguration
 	// Map of service name to programmed nftables/OF rules
-	serviceInfo     map[ktypes.NamespacedName]*serviceConfig
-	serviceInfoLock sync.Mutex
-	ofm             *openflowManager
-	nodeIPManager   *addressManager
-	networkManager  networkmanager.Interface
-	watchFactory    factory.NodeWatchFactory
+	serviceInfo      map[ktypes.NamespacedName]*serviceConfig
+	serviceInfoLock  sync.Mutex
+	serviceFlowLocks *syncmap.SyncMapComparableKey[ktypes.NamespacedName, struct{}]
+	ofm              *openflowManager
+	nodeIPManager    *addressManager
+	networkManager   networkmanager.Interface
+	watchFactory     factory.NodeWatchFactory
 }
 
 type serviceConfig struct {
@@ -268,35 +270,83 @@ func (npw *nodePortWatcher) updateServiceFlowCache(service *corev1.Service, netI
 		return nil
 	}
 
-	var netConfig *bridgeconfig.BridgeUDNConfiguration
-	var actions string
-	ofPortPhys := npw.ofportPhys
-	bridgeMAC := npw.ofm.getDefaultBridgeMAC()
-	bridgeName := npw.gwBridge.GetBridgeName()
+	// Service and EndpointSlice callbacks can update the same rules. Keep
+	// them in order across the port lookup without blocking other Services
+	// or patch recovery.
+	name := ktypes.NamespacedName{Namespace: service.Namespace, Name: service.Name}
+	npw.serviceFlowLocks.LockKey(name)
+	defer npw.serviceFlowLocks.UnlockKey(name)
 
-	if add {
-		netConfig = npw.ofm.getActiveNetwork(netInfo)
-		if netConfig == nil {
-			return fmt.Errorf("failed to get active network config for network %s", netInfo.GetNetworkName())
+	var cookie, key string
+	var err error
+	var errors []error
+	// Flows for cloud load balancers on Azure/GCP
+	// Established traffic is handled by default conntrack rules
+	// NodePort/Ingress access in the OVS bridge will only ever come from outside of the host
+	ingParsedIPs := make([]string, 0, len(service.Status.LoadBalancer.Ingress))
+	for _, ing := range service.Status.LoadBalancer.Ingress {
+		if len(ing.IP) > 0 {
+			ip := utilnet.ParseIPSloppy(ing.IP)
+			if ip == nil {
+				errors = append(errors, fmt.Errorf("failed to parse Ingress IP: %q", ing.IP))
+			} else {
+				ingParsedIPs = append(ingParsedIPs, ip.String())
+			}
 		}
-		bridge := npw.ofm.getBridgeForNetwork(netInfo)
-		if bridge == nil {
-			return fmt.Errorf("failed to get bridge config for network %s", netInfo.GetNetworkName())
+	}
+
+	// flows for externalIPs
+	extParsedIPs := make([]string, 0, len(service.Spec.ExternalIPs))
+	for _, externalIP := range service.Spec.ExternalIPs {
+		ip := utilnet.ParseIPSloppy(externalIP)
+		if ip == nil {
+			errors = append(errors, fmt.Errorf("failed to parse External IP: %q", externalIP))
+		} else {
+			extParsedIPs = append(extParsedIPs, ip.String())
+		}
+	}
+
+	var bridge *openflowBridge
+	var netConfig *bridgeconfig.BridgeUDNConfiguration
+	var svc serviceFlow
+	var actions, ofPortPhys string
+	var bridgeMAC net.HardwareAddr
+	var ofPorts []string
+	if add {
+		svc.network = netInfo.GetNetworkName()
+		svc.namespace = service.Namespace
+		bridge = npw.ofm.getBridgeForNetwork(netInfo)
+		// Query OVS once per Service, outside the bridge locks. If a patch
+		// changes during the lookup, retry with a fresh list of outputs.
+		generation := bridge.patchGeneration.Load()
+		if len(extParsedIPs) > 0 || len(ingParsedIPs) > 0 {
+			ofPorts, err = util.GetOpenFlowPorts(bridge.GetBridgeName(), false)
+			if err != nil {
+				klog.Warningf("Unable to get port list from bridge. Using OvsLocalPort as output only: error: %v", err)
+			}
+		}
+		bridge.syncMutex.Lock()
+		defer bridge.syncMutex.Unlock()
+		if len(ofPorts) > 0 && generation != bridge.patchGeneration.Load() {
+			return fmt.Errorf("patch ports changed on bridge %s during Service update", bridge.GetBridgeName())
+		}
+		if bridge != npw.ofm.defaultBridge && bridge.patchFlowsNeedRefresh {
+			return fmt.Errorf("waiting for Uplink bridge %s to rebuild its flows", bridge.GetBridgeName())
+		}
+		netConfig = bridge.GetActiveNetworkBridgeConfigCopy(svc.network)
+		if netConfig == nil {
+			return fmt.Errorf("failed to get active network config for network %s", svc.network)
 		}
 		_, _, ofPortPhys = bridge.GetPortConfigurations()
 		bridgeMAC = bridge.GetMAC()
-		bridgeName = bridge.GetBridgeName()
 		actions = fmt.Sprintf("output:%s", netConfig.OfPortPatch)
+
+		npw.gatewayIPLock.RLock()
+		defer npw.gatewayIPLock.RUnlock()
 	}
 
 	// CAUTION: when adding new flows where the in_port is ofPortPatch and the out_port is ofPortPhys, ensure
 	// that dl_src is included in match criteria!
-
-	npw.gatewayIPLock.Lock()
-	defer npw.gatewayIPLock.Unlock()
-	var cookie, key string
-	var err error
-	var errors []error
 
 	isServiceTypeETPLocal := util.ServiceExternalTrafficPolicyLocal(service)
 
@@ -355,14 +405,13 @@ func (npw *nodePortWatcher) updateServiceFlowCache(service *corev1.Service, netI
 						fmt.Sprintf("in_port=%s, %s, tp_dst=%d", ofPortPhys, flowProtocol, svcPort.NodePort),
 						gatewayAddress, lbe, nodeIPs, ofPortPhys)
 					if len(nodeportFlows) > 0 {
-						npw.ofm.updateNetworkFlowCacheEntry(netInfo, key, nodeportFlows)
-						npw.ofm.updateNetworkGroupCacheEntry(netInfo, key, nodeportGroups)
+						bridge.updateServiceFlowsLocked(key, svc, nodeportFlows, nodeportGroups)
 						continue
 					}
 				}
 				if config.Gateway.Mode == config.GatewayModeShared {
 					// case2 (see function description for details)
-					npw.ofm.updateNetworkFlowCacheEntry(netInfo, key, []string{
+					bridge.updateServiceFlowsLocked(key, svc, []string{
 						// table=0, matches on service traffic towards nodePort and sends it to OVN pipeline
 						fmt.Sprintf("cookie=%s, priority=110, in_port=%s, %s, tp_dst=%d, "+
 							"actions=%s",
@@ -370,61 +419,23 @@ func (npw *nodePortWatcher) updateServiceFlowCache(service *corev1.Service, netI
 						// table=0, matches on return traffic from service nodePort and sends it out to primary node interface (br-ex)
 						fmt.Sprintf("cookie=%s, priority=110, in_port=%s, dl_src=%s, %s, tp_src=%d, "+
 							"actions=output:%s",
-							cookie, netConfig.OfPortPatch, bridgeMAC, flowProtocol, svcPort.NodePort, ofPortPhys)})
-					npw.ofm.updateNetworkGroupCacheEntry(netInfo, key, nil)
+							cookie, netConfig.OfPortPatch, bridgeMAC, flowProtocol, svcPort.NodePort, ofPortPhys)}, nil)
 				} else {
 					// LGW uses its default host path when this IP family has no
 					// local host backend. Remove any previous direct-host rule.
-					npw.ofm.updateNetworkFlowCacheEntry(netInfo, key, nil)
-					npw.ofm.updateNetworkGroupCacheEntry(netInfo, key, nil)
+					bridge.deleteServiceFlowsLocked(key)
 				}
 			}
 		}
 
-		// Flows for cloud load balancers on Azure/GCP
-		// Established traffic is handled by default conntrack rules
-		// NodePort/Ingress access in the OVS bridge will only ever come from outside of the host
-		ingParsedIPs := make([]string, 0, len(service.Status.LoadBalancer.Ingress))
-		for _, ing := range service.Status.LoadBalancer.Ingress {
-			if len(ing.IP) > 0 {
-				ip := utilnet.ParseIPSloppy(ing.IP)
-				if ip == nil {
-					errors = append(errors, fmt.Errorf("failed to parse Ingress IP: %q", ing.IP))
-				} else {
-					ingParsedIPs = append(ingParsedIPs, ip.String())
-				}
-			}
-		}
-
-		// flows for externalIPs
-		extParsedIPs := make([]string, 0, len(service.Spec.ExternalIPs))
-		for _, externalIP := range service.Spec.ExternalIPs {
-			ip := utilnet.ParseIPSloppy(externalIP)
-			if ip == nil {
-				errors = append(errors, fmt.Errorf("failed to parse External IP: %q", externalIP))
-			} else {
-				extParsedIPs = append(extParsedIPs, ip.String())
-			}
-		}
-		var ofPorts []string
-		// don't get the ports unless we need to as it is a costly operation
-		if (len(extParsedIPs) > 0 || len(ingParsedIPs) > 0) && add {
-			ofPorts, err = util.GetOpenFlowPorts(bridgeName, false)
-			if err != nil {
-				// in the odd case that getting all ports from the bridge should not work,
-				// simply output to LOCAL (this should work well in the vast majority of cases, anyway)
-				klog.Warningf("Unable to get port list from bridge. Using OvsLocalPort as output only: error: %v",
-					err)
-			}
-		}
 		if err = npw.createLbAndExternalSvcFlows(service, netConfig, &svcPort, add, hasLocalHostNetworkEp,
-			localEndpoints, protocol, actions, ingParsedIPs, "Ingress", ofPorts, netInfo, ofPortPhys,
+			localEndpoints, protocol, actions, ingParsedIPs, "Ingress", ofPorts, bridge, svc, ofPortPhys,
 			bridgeMAC); err != nil {
 			errors = append(errors, err)
 		}
 
 		if err = npw.createLbAndExternalSvcFlows(service, netConfig, &svcPort, add, hasLocalHostNetworkEp,
-			localEndpoints, protocol, actions, extParsedIPs, "External", ofPorts, netInfo, ofPortPhys,
+			localEndpoints, protocol, actions, extParsedIPs, "External", ofPorts, bridge, svc, ofPortPhys,
 			bridgeMAC); err != nil {
 			errors = append(errors, err)
 		}
@@ -508,7 +519,7 @@ func (npw *nodePortWatcher) updateServiceFlowCache(service *corev1.Service, netI
 func (npw *nodePortWatcher) createLbAndExternalSvcFlows(service *corev1.Service, netConfig *bridgeconfig.BridgeUDNConfiguration,
 	svcPort *corev1.ServicePort, add bool, hasLocalHostNetworkEp bool, localEndpoints util.PortToLBEndpoints,
 	protocol string, actions string, externalIPOrLBIngressIPs []string, ipType string, ofPorts []string,
-	netInfo util.NetInfo, ofPortPhys string, bridgeMAC net.HardwareAddr) error {
+	bridge *openflowBridge, svc serviceFlow, ofPortPhys string, bridgeMAC net.HardwareAddr) error {
 	var errors []error
 
 	for _, externalIPOrLBIngressIP := range externalIPOrLBIngressIPs {
@@ -539,8 +550,8 @@ func (npw *nodePortWatcher) createLbAndExternalSvcFlows(service *corev1.Service,
 			continue
 		}
 		// add the ARP bypass flow regardless of service type or gateway modes since its applicable in all scenarios.
-		arpFlow := npw.generateARPBypassFlow(ofPorts, netConfig.OfPortPatch, externalIPOrLBIngressIP, cookie, ofPortPhys)
-		externalIPFlows = append(externalIPFlows, arpFlow)
+		svc.bypass = generateARPBypass(ofPorts, netConfig.OfPortPatch, externalIPOrLBIngressIP, cookie, ofPortPhys)
+		externalIPFlows = append(externalIPFlows, svc.bypass.flow())
 		// This allows external traffic ingress when the svc's ExternalTrafficPolicy is
 		// set to Local, and the backend pod is HostNetworked. We need to add
 		// Flows that will DNAT all external traffic destined for the lb/externalIP service
@@ -548,7 +559,7 @@ func (npw *nodePortWatcher) createLbAndExternalSvcFlows(service *corev1.Service,
 		// And then ensure that return traffic is UnDNATed correctly back
 		// to the ingress / external IP
 		isServiceTypeETPLocal := util.ServiceExternalTrafficPolicyLocal(service)
-		hasHostNetworkFlows := false
+		var hostNetworkFlows, groups []string
 		svcPortKey := util.GetServicePortKey(svcPort.Protocol, svcPort.Name)
 		// A missing port is an empty backend set, even if another port keeps
 		// the Service-wide host-network flag true. Replace its stale rules.
@@ -572,19 +583,13 @@ func (npw *nodePortWatcher) createLbAndExternalSvcFlows(service *corev1.Service,
 			// case1 (see function description for details)
 			klog.V(5).Infof("Adding flows on breth0 for %s Service %s in Namespace: %s since ExternalTrafficPolicy=local", ipType, service.Name, service.Namespace)
 			nodeIPs, _ := npw.nodeIPManager.ListAddresses()
-			hostNetworkFlows, hostNetworkGroups := npw.hostNetworkServiceOpenFlows(
+			hostNetworkFlows, groups = npw.hostNetworkServiceOpenFlows(
 				service, key, cookie, flowProtocol,
 				fmt.Sprintf("in_port=%s, %s, %s=%s, tp_dst=%d", ofPortPhys, flowProtocol, nwDst, externalIPOrLBIngressIP, svcPort.Port),
 				gatewayAddress, lbe, nodeIPs, ofPortPhys)
 			externalIPFlows = append(externalIPFlows, hostNetworkFlows...)
-			if len(hostNetworkFlows) > 0 {
-				hasHostNetworkFlows = true
-				npw.ofm.updateNetworkGroupCacheEntry(netInfo, key, hostNetworkGroups)
-			} else {
-				npw.ofm.updateNetworkGroupCacheEntry(netInfo, key, nil)
-			}
 		}
-		if !hasHostNetworkFlows && config.Gateway.Mode == config.GatewayModeShared {
+		if len(hostNetworkFlows) == 0 && config.Gateway.Mode == config.GatewayModeShared {
 			// add the ICMP Fragmentation flow for shared gateway mode.
 			icmpFlow := nodeutil.GenerateICMPFragmentationFlow(externalIPOrLBIngressIP, netConfig.OfPortPatch, ofPortPhys, cookie, 110)
 			externalIPFlows = append(externalIPFlows, icmpFlow)
@@ -598,11 +603,8 @@ func (npw *nodePortWatcher) createLbAndExternalSvcFlows(service *corev1.Service,
 				fmt.Sprintf("cookie=%s, priority=110, in_port=%s, dl_src=%s, %s, %s=%s, tp_src=%d, "+
 					"actions=output:%s",
 					cookie, netConfig.OfPortPatch, bridgeMAC, flowProtocol, nwSrc, externalIPOrLBIngressIP, svcPort.Port, ofPortPhys))
-			npw.ofm.updateNetworkGroupCacheEntry(netInfo, key, nil)
-		} else if !hasHostNetworkFlows {
-			npw.ofm.updateNetworkGroupCacheEntry(netInfo, key, nil)
 		}
-		npw.ofm.updateNetworkFlowCacheEntry(netInfo, key, externalIPFlows)
+		bridge.updateServiceFlowsLocked(key, svc, externalIPFlows, groups)
 	}
 
 	return utilerrors.Join(errors...)
@@ -697,9 +699,26 @@ func hostNetworkServiceGroupID(key string) uint32 {
 	return groupID
 }
 
-// generate ARP/NS bypass flow which will send the ARP/NS request everywhere *but* to OVN
-// OpenFlow will not do hairpin switching, so we can safely add the origin port to the list of ports, too
-func (npw *nodePortWatcher) generateARPBypassFlow(ofPorts []string, ofPortPatch, ipAddr string, cookie string, ofPortPhys string) string {
+// Keep the destinations separate so recovery can withdraw an individual
+// patch port without parsing the rendered OpenFlow rule.
+type serviceBypass struct {
+	match     string
+	stripVLAN bool
+	outputs   string
+}
+
+func (b *serviceBypass) flow() string {
+	if b.outputs == "" {
+		return b.match + "drop"
+	}
+	actions := "output:" + b.outputs
+	if b.stripVLAN {
+		actions = "strip_vlan," + actions
+	}
+	return b.match + actions
+}
+
+func generateARPBypass(ofPorts []string, ofPortPatch, ipAddr, cookie, ofPortPhys string) *serviceBypass {
 	addrResDst := "arp_tpa"
 	addrResProto := "arp, arp_op=1"
 	if utilnet.IsIPv6String(ipAddr) {
@@ -707,41 +726,31 @@ func (npw *nodePortWatcher) generateARPBypassFlow(ofPorts []string, ofPortPatch,
 		addrResProto = "icmp6, icmp_type=135, icmp_code=0"
 	}
 
-	var arpFlow string
-	var arpPortsFiltered []string
+	bypass := &serviceBypass{}
+	match := ""
 	if len(ofPorts) == 0 {
-		// in the odd case that getting all ports from the bridge should not work,
-		// simply output to LOCAL (this should work well in the vast majority of cases, anyway)
-		arpFlow = fmt.Sprintf("cookie=%s, priority=110, in_port=%s, %s, %s=%s, "+
-			"actions=output:%s",
-			cookie, ofPortPhys, addrResProto, addrResDst, ipAddr, nodetypes.OvsLocalPort)
+		// Fall back to the host when the port lookup fails.
+		bypass.outputs = nodetypes.OvsLocalPort
 	} else {
-		// cover the case where breth0 has more than 3 ports, e.g. if an admin adds a 4th port
-		// and the ExternalIP would be on that port
-		// Use all ports except for ofPortPhys and the ofportPatch
-		// Filtering ofPortPhys is for consistency / readability only, OpenFlow will not send
-		// out the in_port normally (see man 7 ovs-actions)
+		// Forward neighbor requests to every port except the ingress
+		// port and the Service network's own patch to OVN.
+		var outputs []string
 		for _, port := range ofPorts {
-			if port == ofPortPatch || port == ofPortPhys {
-				continue
+			if port != ofPortPatch && port != ofPortPhys {
+				outputs = append(outputs, port)
 			}
-			arpPortsFiltered = append(arpPortsFiltered, port)
 		}
-
-		// If vlan tagged traffic is received from physical interface, it has to be untagged before sending to access ports
+		// The port names are substrings of the full ovs-ofctl response.
+		// Cache only the list used by this rule.
+		bypass.outputs = strings.Join(outputs, ",")
 		if config.Gateway.VLANID != 0 {
-			match_vlan := fmt.Sprintf("dl_vlan=%d,", config.Gateway.VLANID)
-			arpFlow = fmt.Sprintf("cookie=%s, priority=110, in_port=%s, %s, %s, %s=%s, "+
-				"actions=strip_vlan,output:%s",
-				cookie, ofPortPhys, match_vlan, addrResProto, addrResDst, ipAddr, strings.Join(arpPortsFiltered, ","))
-		} else {
-			arpFlow = fmt.Sprintf("cookie=%s, priority=110, in_port=%s, %s, %s=%s, "+
-				"actions=output:%s",
-				cookie, ofPortPhys, addrResProto, addrResDst, ipAddr, strings.Join(arpPortsFiltered, ","))
+			match = fmt.Sprintf("dl_vlan=%d, ", config.Gateway.VLANID)
+			bypass.stripVLAN = true
 		}
 	}
-
-	return arpFlow
+	bypass.match = fmt.Sprintf("cookie=%s, priority=110, in_port=%s, %s%s, %s=%s, actions=",
+		cookie, ofPortPhys, match, addrResProto, addrResDst, ipAddr)
+	return bypass
 }
 
 // getAndDeleteServiceInfo returns the serviceConfig for a service and if it exists and then deletes the entry
@@ -1780,6 +1789,27 @@ func newGateway(
 		if err != nil {
 			return fmt.Errorf("failed to create gateway OpenFlow manager: %w", err)
 		}
+		gw.openflowManager.resyncSharedServices = func(networks, namespaces []string) error {
+			affected := sets.New(namespaces...)
+			for _, name := range networks {
+				if ni := networkManager.GetNetwork(name); ni != nil {
+					affected.Insert(ni.GetNADNamespaces()...)
+				}
+			}
+			return utilerrors.Join(gw.resyncNamespaceServices(sets.List(affected))...)
+		}
+		gw.openflowManager.resyncServices = func(bridge *bridgeconfig.BridgeConfiguration) error {
+			var namespaces []string
+			if err := networkManager.DoWithLock(func(netInfo util.NetInfo) error {
+				if bridge.GetNetworkConfig(netInfo.GetNetworkName()) != nil {
+					namespaces = append(namespaces, netInfo.GetNADNamespaces()...)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			return utilerrors.Join(gw.resyncNamespaceServices(namespaces)...)
+		}
 
 		// resync flows on IP change
 		gw.nodeIPManager.AddOnAddressesChangedHandler(func() {
@@ -1876,16 +1906,17 @@ func newNodePortWatcher(ctx context.Context,
 	gatewayIPv4, gatewayIPv6 := getGatewayFamilyAddrs(gwBridge.GetIPs())
 
 	npw := &nodePortWatcher{
-		dpuMode:        dpuMode,
-		gatewayIPv4:    gatewayIPv4,
-		gatewayIPv6:    gatewayIPv6,
-		ofportPhys:     ofportPhys,
-		gwBridge:       gwBridge,
-		serviceInfo:    make(map[ktypes.NamespacedName]*serviceConfig),
-		nodeIPManager:  nodeIPManager,
-		ofm:            ofm,
-		watchFactory:   watchFactory,
-		networkManager: networkManager,
+		dpuMode:          dpuMode,
+		gatewayIPv4:      gatewayIPv4,
+		gatewayIPv6:      gatewayIPv6,
+		ofportPhys:       ofportPhys,
+		gwBridge:         gwBridge,
+		serviceInfo:      make(map[ktypes.NamespacedName]*serviceConfig),
+		serviceFlowLocks: syncmap.NewSyncMapComparableKey[ktypes.NamespacedName, struct{}](),
+		nodeIPManager:    nodeIPManager,
+		ofm:              ofm,
+		watchFactory:     watchFactory,
+		networkManager:   networkManager,
 	}
 	return npw, nil
 }
