@@ -1622,6 +1622,13 @@ func TestController_syncNodes(t *testing.T) {
 
 	node1Name := "node1"
 	nodeRmName := "deleteMeNode"
+	remoteNode := newNode("remote-node", "192.168.1.2/24")
+	remoteChassis := &sbdb.Chassis{
+		Name:        chassisIDForNode(remoteNode.Name),
+		Hostname:    remoteNode.Name,
+		ExternalIDs: map[string]string{libovsdbops.ChassisNodeNameExternalID: remoteNode.Name},
+		OtherConfig: map[string]string{"is-remote": "true"},
+	}
 
 	transitSwitch := nbdb.LogicalSwitch{
 		Name:        types.TransitSwitch,
@@ -1732,6 +1739,17 @@ func TestController_syncNodes(t *testing.T) {
 			},
 		},
 		{
+			name: "keeps the remote chassis when removing leftover local topology",
+			initialNBDB: []libovsdbtest.TestData{
+				&nbdb.LogicalSwitch{Name: remoteNode.Name, OtherConfig: map[string]string{"subnet": "10.1.0.0/24"}},
+				&nbdb.LogicalRouter{Name: types.GWRouterPrefix + remoteNode.Name},
+				&nbdb.ChassisTemplateVar{Chassis: remoteChassis.Name},
+			},
+			expectedNBDB: []libovsdbtest.TestData{},
+			initialSBDB:  []libovsdbtest.TestData{remoteChassis},
+			expectedSBDB: []libovsdbtest.TestData{remoteChassis},
+		},
+		{
 			name: "removes stale chassis and chassis private",
 			initialSBDB: []libovsdbtest.TestData{
 				&sbdb.Chassis{Name: chassisIDForNode(node1Name), Hostname: node1Name},
@@ -1804,7 +1822,7 @@ func TestController_syncNodes(t *testing.T) {
 				node1Name,
 			)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
-			err = controller.syncNodes(context.Background(), []interface{}{&testNode})
+			err = controller.syncNodes(context.Background(), []interface{}{&testNode, remoteNode})
 			if err != nil {
 				t.Fatalf("%s: Error on syncNodes: %v", tt.name, err)
 			}
