@@ -543,7 +543,7 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 		Expect(app.Run([]string{app.Name})).To(Succeed())
 	})
 
-	It("installs a remote port and both transit routes in one transaction", func() {
+	DescribeTable("remote Layer 2 transit router transactions", func(portAlreadyDeleted bool) {
 		config.IPv4Mode, config.IPv6Mode = true, true
 		network := dummyLayer2PrimaryUserDefinedNetwork("192.168.0.0/16,fd00:10::/64")
 		info, err := util.NewNetInfo(network.netconf())
@@ -561,13 +561,31 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 
 		Expect(oc.addRouterSetupForRemoteNodeGR(node)).To(Succeed())
 		Expect(client.Transactions).To(HaveLen(1))
-		Eventually(func(g Gomega) {
-			stored, err := libovsdbops.GetLogicalRouter(client, router)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(stored.Ports).To(HaveLen(1))
-			g.Expect(stored.StaticRoutes).To(HaveLen(2))
-		}).Should(Succeed())
-	})
+		expectRouter := func(ports, routes int) {
+			Eventually(func(g Gomega) {
+				stored, err := libovsdbops.GetLogicalRouter(client, router)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(stored.Ports).To(HaveLen(ports))
+				g.Expect(stored.StaticRoutes).To(HaveLen(routes))
+			}).Should(Succeed())
+		}
+		expectRouter(1, 2)
+
+		if portAlreadyDeleted {
+			By("simulating an interrupted cleanup that left both routes behind")
+			port := &nbdb.LogicalRouterPort{Name: ovntypes.TransitRouterToRouterPrefix + oc.GetNetworkScopedGWRouterName(node.Name)}
+			Expect(libovsdbops.DeleteLogicalRouterPorts(client, router, port)).To(Succeed())
+			expectRouter(0, 2)
+		}
+
+		client.Transactions = nil
+		Expect(oc.cleanupRouterSetupForRemoteNodeGR(node.Name)).To(Succeed())
+		Expect(client.Transactions).To(HaveLen(1))
+		expectRouter(0, 0)
+	},
+		Entry("installs and removes the port and both routes in one transaction each", false),
+		Entry("removes both routes when the port is already gone", true),
+	)
 
 	It("retries a repaired transit router tunnel key after a database failure", func() {
 		config.OVNKubernetesFeature.EnableMultiNetwork = true

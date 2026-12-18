@@ -897,30 +897,24 @@ func (oc *Layer2UserDefinedNetworkController) cleanupRouterSetupForRemoteNodeGR(
 	transitPort := &nbdb.LogicalRouterPort{
 		Name: types.TransitRouterToRouterPrefix + oc.GetNetworkScopedGWRouterName(nodeName),
 	}
-	var err error
-	transitPort, err = libovsdbops.GetLogicalRouterPort(oc.nbClient, transitPort)
+	transitRouter := &nbdb.LogicalRouter{Name: oc.GetNetworkScopedClusterRouterName()}
+	ops, err := libovsdbops.DeleteLogicalRouterPortsOps(oc.nbClient, nil, transitRouter, transitPort)
 	if err != nil {
-		// logical router port doesn't exist. So nothing to cleanup.
-		return nil
+		return fmt.Errorf("failed to build operations to delete port %s: %w", transitPort.Name, err)
 	}
 
-	transitRouter := nbdb.LogicalRouter{
-		Name: oc.GetNetworkScopedClusterRouterName(),
-	}
-
-	if err = libovsdbops.DeleteLogicalRouterPorts(oc.nbClient, &transitRouter, transitPort); err != nil {
-		return fmt.Errorf("failed to delete logical router port %s from router %s for the node %s, error: %w",
-			transitPort.Name, transitRouter.Name, nodeName, err)
-	}
-
-	// Delete any static routes in the transit router for this node.
+	// Older controllers deleted the port first, so a retry may find only routes.
 	p := func(lrsr *nbdb.LogicalRouterStaticRoute) bool {
 		return lrsr.ExternalIDs[types.NetworkExternalID] == oc.GetNetworkName() && lrsr.ExternalIDs[types.NodeExternalID] == nodeName
 	}
-	if err := libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicate(oc.nbClient, oc.GetNetworkScopedClusterRouterName(), p); err != nil {
-		return fmt.Errorf("failed to cleanup static routes for the node %s: %w", nodeName, err)
+	ops, err = libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicateOps(oc.nbClient, ops, transitRouter.Name, p)
+	if err != nil {
+		return fmt.Errorf("failed to build operations to delete routes for node %s: %w", nodeName, err)
 	}
 
+	if _, err := libovsdbops.TransactAndCheck(oc.nbClient, ops); err != nil {
+		return fmt.Errorf("failed to remove port %s and routes from router %s: %w", transitPort.Name, transitRouter.Name, err)
+	}
 	return nil
 }
 
