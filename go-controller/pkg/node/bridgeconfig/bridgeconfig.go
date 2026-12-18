@@ -42,6 +42,7 @@ var bridgeMappingsMutex sync.Mutex
 type BridgeUDNConfiguration struct {
 	PatchPort     string
 	OfPortPatch   string
+	patchUUID     string
 	MasqCTMark    string
 	PktMark       string
 	V4MasqIPs     *udn.MasqueradeIPs
@@ -62,6 +63,7 @@ func (netConfig *BridgeUDNConfiguration) ShallowCopy() *BridgeUDNConfiguration {
 	copy := &BridgeUDNConfiguration{
 		PatchPort:    netConfig.PatchPort,
 		OfPortPatch:  netConfig.OfPortPatch,
+		patchUUID:    netConfig.patchUUID,
 		MasqCTMark:   netConfig.MasqCTMark,
 		PktMark:      netConfig.PktMark,
 		V4MasqIPs:    netConfig.V4MasqIPs,
@@ -108,59 +110,65 @@ func getInterfaceMACAddress(ovsClient libovsdbclient.Client, ifaceName string) (
 }
 
 func (netConfig *BridgeUDNConfiguration) setOfPatchPort(ovsClient libovsdbclient.Client, bridgeName string) error {
-	ofportPatch, err := getPatchPortOfport(ovsClient, bridgeName, netConfig.PatchPort)
+	patch, err := getReadyPatchPort(ovsClient, bridgeName, netConfig.PatchPort)
 	if err != nil {
 		return fmt.Errorf("failed while waiting on patch port %q to be created by ovn-controller and while getting ofport: %w",
 			netConfig.PatchPort, err)
 	}
-	netConfig.OfPortPatch = ofportPatch
+	netConfig.OfPortPatch = patch.ofport
+	netConfig.patchUUID = patch.uuid
 	return nil
+}
+
+type patchPortIdentity struct {
+	ofport string
+	uuid   string
 }
 
 // A renamed localnet port can appear on the old bridge before its bridge
 // mapping changes. Wait for the exact interface to belong to the target
 // bridge before using its ofport in that bridge's flows.
-func getPatchPortOfport(ovsClient libovsdbclient.Client, bridgeName, patchPort string) (string, error) {
-	ofport, err := lookupPatchPortOfport(ovsClient, bridgeName, patchPort)
-	if err == nil && ofport == "" {
-		return "", fmt.Errorf("patch interface %s is not ready on bridge %s", patchPort, bridgeName)
+func getReadyPatchPort(ovsClient libovsdbclient.Client, bridgeName, patchPort string) (patchPortIdentity, error) {
+	patch, err := lookupPatchPort(ovsClient, bridgeName, patchPort)
+	if err == nil && patch.ofport == "" {
+		return patchPortIdentity{}, fmt.Errorf("patch interface %s is not ready on bridge %s", patchPort, bridgeName)
 	}
-	return ofport, err
+	return patch, err
 }
 
 // An empty result means OVN is still moving or recreating the patch port.
-func lookupPatchPortOfport(ovsClient libovsdbclient.Client, bridgeName, patchPort string) (string, error) {
+func lookupPatchPort(ovsClient libovsdbclient.Client, bridgeName, patchPort string) (patchPortIdentity, error) {
 	iface, err := ovsops.GetOVSInterface(ovsClient, patchPort)
 	if errors.Is(err, libovsdbclient.ErrNotFound) {
-		return "", nil
+		return patchPortIdentity{}, nil
 	}
 	if err != nil {
-		return "", err
+		return patchPortIdentity{}, err
 	}
 	if iface.Ofport == nil || *iface.Ofport == -1 {
-		return "", nil
+		return patchPortIdentity{}, nil
 	}
 	port, err := ovsops.GetOVSPort(ovsClient, patchPort)
 	if errors.Is(err, libovsdbclient.ErrNotFound) {
-		return "", nil
+		return patchPortIdentity{}, nil
 	}
 	if err != nil {
-		return "", err
+		return patchPortIdentity{}, err
 	}
 	if !slices.Contains(port.Interfaces, iface.UUID) {
-		return "", nil
+		return patchPortIdentity{}, nil
 	}
 	bridge, err := ovsops.GetBridge(ovsClient, bridgeName)
 	if errors.Is(err, libovsdbclient.ErrNotFound) {
-		return "", nil
+		return patchPortIdentity{}, nil
 	}
 	if err != nil {
-		return "", err
+		return patchPortIdentity{}, err
 	}
 	if !slices.Contains(bridge.Ports, port.UUID) {
-		return "", nil
+		return patchPortIdentity{}, nil
 	}
-	return strconv.Itoa(*iface.Ofport), nil
+	return patchPortIdentity{ofport: strconv.Itoa(*iface.Ofport), uuid: iface.UUID}, nil
 }
 
 type BridgeConfiguration struct {
@@ -191,6 +199,7 @@ type BridgeConfiguration struct {
 	netConfig           map[string]*BridgeUDNConfiguration
 	eipMarkIPs          *egressip.MarkIPsCache
 	dropGARP            bool
+	patchRecreated      bool
 }
 
 // IsLocalnetTopologyPort reports whether port is an OVN patch port for a
@@ -665,7 +674,7 @@ func (b *BridgeConfiguration) IsGatewayReady() bool {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 	for _, netConfig := range b.netConfig {
-		if _, err := getPatchPortOfport(b.ovsClient, b.bridgeName, netConfig.PatchPort); err != nil {
+		if _, err := getReadyPatchPort(b.ovsClient, b.bridgeName, netConfig.PatchPort); err != nil {
 			return false
 		}
 	}
@@ -803,23 +812,35 @@ func (b *BridgeConfiguration) RefreshUDNPatchPorts() (map[string]string, error) 
 		if netName == types.DefaultNetworkName {
 			continue
 		}
-		ofport, err := lookupPatchPortOfport(b.ovsClient, b.bridgeName, netConfig.PatchPort)
+		patch, err := lookupPatchPort(b.ovsClient, b.bridgeName, netConfig.PatchPort)
 		if err != nil {
 			// An unverifiable port is unsafe to use. Withdraw it and
 			// continue so other retired ports are handled in this pass.
 			errs = append(errs, fmt.Errorf("failed to refresh patch port %s on bridge %s: %w", netConfig.PatchPort, b.bridgeName, err))
-			ofport = ""
 		}
-		if netConfig.OfPortPatch != ofport {
-			klog.Infof("Updating patch port %s on bridge %s from ofport %q to %q", netConfig.PatchPort, b.bridgeName, netConfig.OfPortPatch, ofport)
+		if netConfig.OfPortPatch == patch.ofport && patch.uuid != "" && netConfig.patchUUID != patch.uuid {
+			// Port flags belong to the old interface even when the new
+			// one gets the same ofport and all forwarding rules still match.
+			b.patchRecreated = true
+		}
+		netConfig.patchUUID = patch.uuid
+		if netConfig.OfPortPatch != patch.ofport {
+			klog.Infof("Updating patch port %s on bridge %s from ofport %q to %q", netConfig.PatchPort, b.bridgeName, netConfig.OfPortPatch, patch.ofport)
 			if changed == nil {
 				changed = make(map[string]string)
 			}
 			changed[netName] = netConfig.OfPortPatch
-			netConfig.OfPortPatch = ofport
+			netConfig.OfPortPatch = patch.ofport
 		}
 	}
 	return changed, errors.Join(errs...)
+}
+
+// NeedsNoFloodSync reports a recreated patch that kept its port number.
+func (b *BridgeConfiguration) NeedsNoFloodSync() bool {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	return b.patchRecreated
 }
 
 // SyncNoFlood ensures OFPPC_NO_FLOOD is set on every non-default patch port
@@ -858,6 +879,7 @@ func (b *BridgeConfiguration) SyncNoFlood() error {
 				netConfig.PatchPort, b.bridgeName, err)
 		}
 	}
+	b.patchRecreated = false
 	return nil
 }
 
