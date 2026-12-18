@@ -99,7 +99,7 @@ usage() {
     echo "-ikv | --install-kubevirt                     Install kubevirt"
     echo "-mne | --multi-network-enable                 Enable multi networks. DEFAULT: Disabled"
     echo "-nse | --network-segmentation-enable          Enable network segmentation. DEFAULT: Disabled"
-    echo "-duanf | --disable-udn-arp-ndp-flood          Disable UDN ARP/NDP Flood. DEFAULT: Enabled"
+    echo "-duanf | --disable-udn-arp-ndp-flood          Disable ARP/NDP flooding to UDN gateway routers (requires network segmentation). DEFAULT: flooding enabled"
     echo "-nce | --network-connect-enable               Enable network connect (requires network segmentation). DEFAULT: Disabled"
     echo "-ue  | --uplink-enable                        Enable uplink (requires network segmentation). DEFAULT: Disabled"
     echo "-uae | --preconfigured-udn-addresses-enable   Enable connecting workloads with preconfigured network to user-defined networks. DEFAULT: Disabled"

@@ -174,6 +174,7 @@ usage: kind-helm.sh [--delete]
 -ikv | --install-kubevirt                     Install kubevirt
 -mne | --multi-network-enable                 Enable multi networks. DEFAULT: Disabled
 -nse | --network-segmentation-enable          Enable network segmentation. DEFAULT: Disabled
+-duanf | --disable-udn-arp-ndp-flood          Disable ARP/NDP flooding to UDN gateway routers (requires network segmentation). DEFAULT: flooding enabled
 -nce | --network-connect-enable               Enable network connect (requires network segmentation). DEFAULT: Disabled
 -uae | --preconfigured-udn-addresses-enable   Enable connecting workloads with preconfigured network to user-defined networks. DEFAULT: Disabled
 -rae | --route-advertisements-enable          Enable route advertisements
