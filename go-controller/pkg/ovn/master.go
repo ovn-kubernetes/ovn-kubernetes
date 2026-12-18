@@ -432,14 +432,10 @@ func (oc *DefaultNetworkController) syncChassis(localNode *corev1.Node, remoteZo
 		return fmt.Errorf("failed to get chassis private list: %v", err)
 	}
 
-	templateVarList := []*nbdb.ChassisTemplateVar{}
-
 	// Service templates may have been disabled since these rows were created.
-	if oc.nbClient.Schema().Table(nbdb.ChassisTemplateVarTable) != nil {
-		templateVarList, err = libovsdbops.ListTemplateVar(oc.nbClient)
-		if err != nil {
-			return fmt.Errorf("failed to get template var list: error: %w", err)
-		}
+	templateVarList, err := libovsdbops.ListTemplateVar(oc.nbClient)
+	if err != nil {
+		return fmt.Errorf("failed to list chassis template variables: %w", err)
 	}
 
 	chassisNameMap := map[string]*sbdb.Chassis{}
