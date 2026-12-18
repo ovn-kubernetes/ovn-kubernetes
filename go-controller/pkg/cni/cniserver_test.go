@@ -335,6 +335,17 @@ func TestCNIServer(t *testing.T) {
 			},
 			result: nil,
 		},
+		{
+			name: "DEL_WITHOUT_NETNS",
+			request: &Request{
+				Env: map[string]string{
+					"CNI_COMMAND":     string(CNIDel),
+					"CNI_CONTAINERID": sandboxID,
+					"CNI_ARGS":        makeCNIArgs(namespace, name),
+				},
+				Config: []byte(cniConfig),
+			},
+		},
 		// Normal UPDATE request
 		{
 			name: "UPDATE",

@@ -131,11 +131,11 @@ func BenchmarkShimOVSOperations(b *testing.B) {
 						ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
 						c, err = libovsdb.NewOVSClientWithEndpoint(server.CurrentEndpoint(), ctx.Done(), shimOVSMonitorOptions(CNIDel)...)
 						require.NoError(b, err)
-						names, err := findInterfacesWithSandbox(c, "bench-sandbox")
+						ifaces, err := findInterfacesWithSandbox(c, "bench-sandbox")
 						require.NoError(b, err)
-						require.Len(b, names, attachments)
-						for _, name := range names {
-							err = ovsops.DeletePortWithInterfaces(c, "br-int", name)
+						require.Len(b, ifaces, attachments, "find all benchmark sandbox attachments before cleanup")
+						for _, iface := range ifaces {
+							err = ovsops.DeletePortWithInterfaces(c, "br-int", iface.Name)
 							require.NoError(b, err)
 						}
 						require.NoError(b, clearOrphanedPodQoS(c, "bench-sandbox"))

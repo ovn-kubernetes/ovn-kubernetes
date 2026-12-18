@@ -525,6 +525,25 @@ func TestSetupNetwork(t *testing.T) {
 	}
 }
 
+func TestHostVethName(t *testing.T) {
+	for _, tc := range []struct {
+		name, sandboxID string
+		ifIndex         int
+		want            string
+	}{
+		{"default", "0123456789abcdef", 0, "0123456789abcde"},
+		{"secondary", "0123456789abcdef", 42, "0123456789ab_42"},
+		{"exact secondary prefix", "0123456789ab", 42, "0123456789ab_42"},
+		{"short default", "0123456789abcd", 0, ""},
+		{"short secondary", "0123456789a", 42, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, hostVethName(tc.sandboxID, tc.ifIndex),
+				"derive the host veth name for sandbox %q and interface index %d", tc.sandboxID, tc.ifIndex)
+		})
+	}
+}
+
 func TestSetupInterface(t *testing.T) {
 	mockNetLinkOps := new(util_mocks.NetLinkOps)
 	mockNS := new(cni_ns_mocks.NetNS)
