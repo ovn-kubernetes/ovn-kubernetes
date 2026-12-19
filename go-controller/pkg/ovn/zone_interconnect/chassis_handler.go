@@ -92,6 +92,19 @@ func (zch *ZoneChassisHandler) AddRemoteZoneNode(node *corev1.Node) error {
 	return nil
 }
 
+// DeleteStaleRemoteChassis removes remote chassis owned by the node except
+// the one it currently advertises. A missing ID cannot identify a replacement.
+func (zch *ZoneChassisHandler) DeleteStaleRemoteChassis(node *corev1.Node) error {
+	chassisID, err := util.ParseNodeChassisIDAnnotation(node)
+	if err != nil || strings.TrimSpace(chassisID) == "" {
+		return nil
+	}
+	return libovsdbops.DeleteChassisWithPredicate(zch.sbClient, func(chassis *sbdb.Chassis) bool {
+		return chassis.Name != chassisID && libovsdbops.ChassisOwnedByNode(chassis, node.Name) &&
+			strings.EqualFold(chassis.OtherConfig["is-remote"], "true")
+	})
+}
+
 // DeleteRemoteZoneNode deletes the remote chassis (if it exists) for the node.
 func (zch *ZoneChassisHandler) DeleteRemoteZoneNode(node *corev1.Node) error {
 	chassisID, err := util.ParseNodeChassisIDAnnotation(node)

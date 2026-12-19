@@ -151,6 +151,30 @@ func TestParseSubnetMapValueRejectsEmptySubnetEntry(t *testing.T) {
 	}
 }
 
+func TestSubnetComparisonAcrossMalformedAttempts(t *testing.T) {
+	for _, malformed := range []string{`{invalid`, `{"default":["invalid-cidr"]}`} {
+		t.Run(malformed, func(t *testing.T) {
+			cache := NewNodeAnnotationCache()
+			oldNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+				Name: "node-a", Annotations: map[string]string{
+					types.NodeSubnetsAnnotation: `{"default":["10.1.0.0/24"]}`,
+				},
+			}}
+			for i, raw := range []string{malformed, malformed + " ", `{"default":["10.2.0.0/24"]}`, `{"default":["10.2.0.0/24"]}`} {
+				newNode := oldNode.DeepCopy()
+				newNode.Annotations[types.NodeSubnetsAnnotation] = raw
+				oldState := cache.UpdateNodeAnnotationState(oldNode, false)
+				newState := cache.UpdateNodeAnnotationState(newNode, true)
+				wantChanged := i == 2
+				if got := NodeSubnetAnnotationChangedForNetworkWithState(oldState, newState, types.DefaultNetworkName); got != wantChanged {
+					t.Errorf("attempt %d: parsed comparison = %t, want %t", i, got, wantChanged)
+				}
+				oldNode = newNode
+			}
+		})
+	}
+}
+
 func TestGatewayAnnotationChangedForNetworkWithState(t *testing.T) {
 	cache := NewNodeAnnotationCache()
 
@@ -179,5 +203,51 @@ func TestGatewayAnnotationChangedForNetworkWithState(t *testing.T) {
 	}
 	if !GatewayAnnotationChangedForNetworkWithState(oldState, newState, "blue") {
 		t.Fatal("expected blue network gateway state change to be detected")
+	}
+}
+
+func TestRepairedGatewayAnnotationAfterFailedAttempt(t *testing.T) {
+	cache := NewNodeAnnotationCache()
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "node-a", Annotations: map[string]string{
+			util.OvnNodeL3GatewayConfig: `{"blue":{"mode":"shared","mac-address":"0a:58:0a:01:01:02","ip-address":"10.0.1.2/24","next-hop":"10.0.1.1"}}`,
+		},
+	}}
+	valid := cache.UpdateNodeAnnotationState(node, true)
+	null := node.DeepCopy()
+	null.Annotations[util.OvnNodeL3GatewayConfig] = `{"blue":null}`
+	nullState := cache.UpdateNodeAnnotationState(null, true)
+	disabled := node.DeepCopy()
+	disabled.Annotations[util.OvnNodeL3GatewayConfig] = `{"blue":{"mode":""}}`
+	disabledState := cache.UpdateNodeAnnotationState(disabled, true)
+	for _, raw := range []string{"", "{broken"} {
+		broken := node.DeepCopy()
+		if raw == "" {
+			delete(broken.Annotations, util.OvnNodeL3GatewayConfig)
+		} else {
+			broken.Annotations[util.OvnNodeL3GatewayConfig] = raw
+		}
+		previous := cache.UpdateNodeAnnotationState(broken, true)
+		if GatewayAnnotationChangedForNetworkWithState(valid, previous, "blue") {
+			t.Errorf("invalid gateway value %q triggered a resync", raw)
+		}
+		if GatewayAnnotationChangedForNetworkWithState(previous, nullState, "blue") {
+			t.Errorf("null gateway after %q triggered a resync", raw)
+		}
+		if !GatewayAnnotationChangedForNetworkWithState(previous, disabledState, "blue") {
+			t.Errorf("disabling the gateway after %q did not trigger a resync", raw)
+		}
+		if !GatewayAnnotationChangedForNetworkWithState(previous, valid, "blue") {
+			t.Errorf("repairing the gateway after %q did not trigger a resync", raw)
+		}
+		if GatewayAnnotationChangedForNetworkWithState(previous, valid, "red") {
+			t.Errorf("repairing the gateway after %q triggered a resync for an unrelated network", raw)
+		}
+	}
+	if GatewayAnnotationChangedForNetworkWithState(valid, nullState, "blue") {
+		t.Error("replacing a valid gateway with null triggered a resync")
+	}
+	if !GatewayAnnotationChangedForNetworkWithState(nullState, valid, "blue") {
+		t.Error("repairing a null gateway did not trigger a resync")
 	}
 }
