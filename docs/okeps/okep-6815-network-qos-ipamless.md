@@ -409,8 +409,10 @@ though it is not a schema change.
   selected network and the `NetworkQoS` is accepted for reconciliation.
 - **`status: "False"`** - the `NetworkQoS` contains at least one configuration
   element that is unsupported on a selected network and is rejected in full.
-  Today the only such element is a `classifier.to` entry using `podSelector`
-  and/or `namespaceSelector` on a network without discoverable pod IPs. The
+  Such an element is a `classifier.to` entry using `podSelector` and/or
+  `namespaceSelector` on a network without discoverable pod IPs, or, per
+  [OKEP-4380](okep-4380-network-qos.md#primary-layer2-udn-behavior), such
+  an entry on a primary Layer2 UDN, regardless of pod IP discoverability. The
   controller does not install a source port group, QoS rows, or destination
   address sets for the rejected object, and removes any OVN objects left from a
   previously accepted revision. Supported parts of the specification are not
@@ -423,11 +425,15 @@ though it is not a schema change.
   podSelector/namespaceSelector is not supported on networks without
   discoverable pod IPs; the NetworkQoS is rejected; use ipBlock instead"*).
 - **Scope of emission:** the controller emits `Accepted` for every
-  `NetworkQoS`. `Accepted=False` is possible only when a selected network lacks
+  `NetworkQoS`. `Accepted=False` is possible when a selected network lacks
   discoverable pod IPs and the specification uses a labeled destination
-  selector. On networks where `DoesNetworkHaveDiscoverablePodIPs()` returns
-  true, including subnet-less DHCP IPAM localnet, all classifier forms are
-  supported and the condition is `Accepted=True`.
+  selector, or, per
+  [OKEP-4380](okep-4380-network-qos.md#primary-layer2-udn-behavior), when the
+  specification uses such a selector on a primary Layer2 UDN, regardless of
+  pod IP discoverability. On networks where
+  `DoesNetworkHaveDiscoverablePodIPs()` returns true, including subnet-less
+  DHCP IPAM localnet, all classifier forms are supported and the condition is
+  `Accepted=True`, except for the primary Layer2 UDN case above.
 
 Acceptance is all-or-nothing across the selected networks. If
 `networkSelectors` resolves to multiple networks and even one lacks discoverable
