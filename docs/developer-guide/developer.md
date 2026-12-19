@@ -225,6 +225,17 @@ resources for a reused pod name, the controller checks the current pod UID and
 port ownership. It preserves replacement-owned resources and collects errors
 from independent cleanup steps so a retry can finish the remaining work.
 
+### Gateway reconciliation and effective gateway sources
+
+Gateway change detection is keyed to the effective gateway source consumed by a
+network, not merely to the network name. A primary UDN without a dedicated
+Uplink shares the default network's `default` entry in
+`k8s.ovn.org/l3-gateway-config`, so its controller must compare that entry when
+deciding whether to resync the UDN's gateway router port. A network with a
+dedicated Uplink resolves its gateway configuration from `UplinkState` and is
+reconciled when UplinkState changes rather than when the default gateway
+annotation changes.
+
 Policies record port UUIDs per pod. Reconciliation compares these records with
 selectors, zone placement, and current port state. Temporary cache misses retain
 existing protection and request a retry. Creating a port also adds it to the

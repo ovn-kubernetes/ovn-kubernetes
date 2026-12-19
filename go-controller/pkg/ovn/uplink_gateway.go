@@ -11,10 +11,37 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
 	uplinkv1alpha1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	uplinkutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/uplink"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
+
+// gatewayChanged reports whether the gateway configuration this network
+// actually consumes changed between two node revisions.
+//
+// Networks without a dedicated Uplink share the default network's gateway
+// annotation. That includes primary UDNs, whose gateway ports are scoped to
+// their own network but still derive their bridge, MAC, addresses, and next
+// hops from the default entry. Comparing the UDN's own annotation key misses a
+// default MAC change and leaves its rtoe-GR port stale.
+//
+// Uplink-backed networks resolve gateway configuration from their UplinkState.
+// Those reconciliations are driven by the UplinkState controller, so a node
+// gateway annotation change must not add reconciliation churn for them.
+func (oc *BaseNetworkController) gatewayChanged(
+	oldState, newState *nodecontroller.NodeAnnotationState,
+) bool {
+	if oc.Uplink() != "" {
+		return false
+	}
+	return nodecontroller.GatewayAnnotationChangedForNetworkWithState(
+		oldState,
+		newState,
+		types.DefaultNetworkName,
+	)
+}
 
 func (oc *BaseNetworkController) uplinkGatewayConfig(node *corev1.Node) (*util.L3GatewayConfig, bool, error) {
 	uplinkName := oc.Uplink()
