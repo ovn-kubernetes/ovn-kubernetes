@@ -4,7 +4,7 @@ apiVersion: apps/v1
 metadata:
   name: server-{{.Replica}}
 spec:
-  replicas: 1
+  replicas: {{or (index . "podReplicas") 1}}
   selector:
     matchLabels:
       name: udn-density-{{.Replica}}
