@@ -8,22 +8,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
-	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
-	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
-	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
-	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
-
 	"github.com/google/go-cmp/cmp"
 	nettypes "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -33,6 +29,15 @@ import (
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	"k8s.io/kubernetes/test/e2e/framework/skipper"
+	utilnet "k8s.io/utils/net"
+
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
+	infraapi "github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider/api"
 )
 
 const (
@@ -169,11 +174,12 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 
 					tcpDumpSync := sync.WaitGroup{}
 					tcpDumpSync.Add(len(gwContainers))
-
 					for _, gwContainer := range gwContainers {
-						go checkReceivedPacketsOnExternalContainer(gwContainer, srcPingPodName, anyLink, []string{icmpCommand}, &tcpDumpSync)
+						filter := []string{icmpCommand, "and", "src", "host", addresses.srcPodIP}
+						go checkReceivedPacketsOnExternalContainer(gwContainer, srcPingPodName, anyLink, filter, &tcpDumpSync)
 					}
 
+					capturesDone := make(chan struct{})
 					pingSync := sync.WaitGroup{}
 					// Verify the external gateway loopback address running on the external container is reachable and
 					// that traffic from the source ping pod is proxied through the pod in the serving namespace
@@ -187,10 +193,23 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 								WithArguments(f.Namespace.Name, "exec", srcPingPodName, "--", "ping", "-c1", "-W1", target).
 								WithTimeout(testTimeout).
 								ShouldNot(gomega.BeEmpty(), "Failed to ping remote gateway %s from pod %s", target, srcPingPodName)
+							// The source-only capture needs a request sent after tcpdump
+							// starts. Keep traffic going until every capture finishes.
+							ticker := time.NewTicker(time.Second)
+							defer ticker.Stop()
+							for {
+								select {
+								case <-capturesDone:
+									return
+								case <-ticker.C:
+									_, _ = e2ekubectl.RunKubectl(f.Namespace.Name, "exec", srcPingPodName, "--", "ping", "-c1", "-W1", target)
+								}
+							}
 						}(t)
 					}
-					pingSync.Wait()
 					tcpDumpSync.Wait()
+					close(capturesDone)
+					pingSync.Wait()
 					checkAPBExternalRouteStatus(defaultPolicyName)
 				},
 				ginkgo.Entry("ipv4", &addressesv4, "icmp"),
@@ -201,7 +220,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 						skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 					}
-					createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, false, addressesv4.gatewayIPs)
+					createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, false, addresses.gatewayIPs)
 
 					for _, container := range gwContainers {
 						reachPodFromGateway(container, addresses.srcPodIP, strconv.Itoa(podPort), srcPingPodName, protocol)
@@ -256,7 +275,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 						skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 					}
-					createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, false, addressesv4.gatewayIPs)
+					createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, false, addresses.gatewayIPs)
 
 					ginkgo.By("Checking Ingress connectivity from gateways")
 					// Check Ingress connectivity
@@ -338,7 +357,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 					ginkgo.By("Sending layer 2 advertisement from external gateway")
 					time.Sleep(1 * time.Second)
 
-					if IsIPv6Cluster(f.ClientSet) {
+					if utilnet.IsIPv6String(addresses.srcPodIP) {
 						_, err = infraprovider.Get().ExecExternalContainerCommand(gateway, []string{"ndptool", "-t", "na", "-U",
 							"-i", infraprovider.Get().ExternalContainerPrimaryInterfaceName(), "-T", gatewayContainerNetworkInfo.IPv6, "send"})
 					} else {
@@ -822,7 +841,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 						if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 							skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 						}
-						createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, true, addressesv4.gatewayIPs)
+						createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, true, addresses.gatewayIPs)
 
 						ginkgo.By("Verifying connectivity to the pod from external gateways")
 						for _, gwContainer := range gwContainers {
@@ -910,7 +929,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 						if addresses.srcPodIP == "" || addresses.nodeIP == "" {
 							skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 						}
-						createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, true, addressesv4.gatewayIPs)
+						createAPBExternalRouteCRWithDynamicHop(defaultPolicyName, f.Namespace.Name, servingNamespace, true, addresses.gatewayIPs)
 
 						for _, gwContainer := range gwContainers {
 							gomega.Eventually(infraprovider.Get().ExecExternalContainerCommand).
@@ -1203,8 +1222,8 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 		f := wrappedTestFramework(svcname)
 
 		var (
-			addressesv4 gatewayTestIPs
-			providerCtx infraapi.Context
+			addressesv4, addressesv6 gatewayTestIPs
+			providerCtx              infraapi.Context
 		)
 
 		ginkgo.BeforeEach(func() {
@@ -1226,7 +1245,7 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 			if network.Name() == "host" {
 				skipper.Skipf("Skipping as host network doesn't support multiple external gateways")
 			}
-			_, addressesv4, _ = setupGatewayContainers(f, providerCtx, nodes, network, gwContainer1Template, gwContainer2Template, srcPodName,
+			_, addressesv4, addressesv6 = setupGatewayContainers(f, providerCtx, nodes, network, gwContainer1Template, gwContainer2Template, srcPodName,
 				gwUDPPort, gwTCPPort, podUDPPort, podTCPPort, ecmpRetry, false)
 		})
 
@@ -1235,13 +1254,13 @@ var _ = ginkgo.Describe("External Gateway", feature.ExternalGateway, func() {
 			deleteAPBExternalRouteCR(duplicatedPolicy)
 		})
 
-		ginkgo.It("Should update the status of a successful and failed CRs", func() {
-			if addressesv4.srcPodIP == "" || addressesv4.nodeIP == "" {
-				skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addressesv4.srcPodIP, addressesv4.nodeIP)
+		ginkgo.DescribeTable("Should update the status of a successful and failed CRs", func(addresses *gatewayTestIPs) {
+			if addresses.srcPodIP == "" || addresses.nodeIP == "" {
+				skipper.Skipf("Skipping as pod ip / node ip are not set pod ip %s node ip %s", addresses.srcPodIP, addresses.nodeIP)
 			}
-			createAPBExternalRouteCRWithStaticHopAndStatus(defaultPolicyName, f.Namespace.Name, false, "Success", addressesv4.gatewayIPs...)
-			createAPBExternalRouteCRWithStaticHopAndStatus(duplicatedPolicy, f.Namespace.Name, false, "Fail", addressesv4.gatewayIPs...)
-		})
+			createAPBExternalRouteCRWithStaticHopAndStatus(defaultPolicyName, f.Namespace.Name, false, "Success", addresses.gatewayIPs...)
+			createAPBExternalRouteCRWithStaticHopAndStatus(duplicatedPolicy, f.Namespace.Name, false, "Fail", addresses.gatewayIPs...)
+		}, ginkgo.Entry("ipv4", &addressesv4), ginkgo.Entry("ipv6", &addressesv6))
 	})
 })
 
@@ -1346,18 +1365,20 @@ func setupGatewayContainers(f *framework.Framework, providerCtx infraapi.Context
 	testIPv6 := false
 	testIPv4 := false
 
-	if addressesv6.srcPodIP != "" && addressesv6.nodeIP != "" {
+	if addressesv6.srcPodIP != "" && addressesv6.nodeIP != "" && (network.Name() != "host" || len(addressesv6.gatewayIPs) > 0) {
+		gomega.Expect(addressesv6.gatewayIPs).To(gomega.HaveLen(len(gwContainers)), "missing IPv6 gateway addresses on network %s", network.Name())
 		testIPv6 = true
 	} else {
 		addressesv6 = gatewayTestIPs{}
 	}
-	if addressesv4.srcPodIP != "" && addressesv4.nodeIP != "" {
+	if addressesv4.srcPodIP != "" && addressesv4.nodeIP != "" && (network.Name() != "host" || len(addressesv4.gatewayIPs) > 0) {
+		gomega.Expect(addressesv4.gatewayIPs).To(gomega.HaveLen(len(gwContainers)), "missing IPv4 gateway addresses on network %s", network.Name())
 		testIPv4 = true
 	} else {
 		addressesv4 = gatewayTestIPs{}
 	}
 	if !testIPv4 && !testIPv6 {
-		framework.Fail("No ipv4 nor ipv6 addresses found in nodes and src pod")
+		framework.Fail("No gateway IP family matches the node and source pod addresses")
 	}
 
 	const hostnameFile = "/tmp/ovn-kubernetes-gateway-hostname"
@@ -1429,6 +1450,19 @@ func setupGatewayContainers(f *framework.Framework, providerCtx infraapi.Context
 			ginkgo.By(fmt.Sprintf("Adding a route from %s to the src pod (ipv6)", gwContainer.Name))
 			_, err = infraprovider.Get().ExecExternalContainerCommand(gwContainer, []string{"ip", "-6", "route", "add", addressesv6.srcPodIP, "via", addressesv6.nodeIP})
 			framework.ExpectNoError(err, "ipv6: failed to add the pod host route on the test container %s", gwContainer.Name)
+
+			if network.Name() != "host" {
+				ginkgo.By(fmt.Sprintf("Verifying IPv6 connectivity from gateway %s to node %s", gwContainer.Name, node.Name))
+				gomega.Eventually(func() error {
+					out, err := infraprovider.Get().ExecExternalContainerCommand(gwContainer, []string{
+						"ping", "-6", "-I", gwContainer.GetIPv6(), "-c", "1", "-W", "1", addressesv6.nodeIP,
+					})
+					if err != nil {
+						return fmt.Errorf("ping node %s (%s) from gateway %s using %s: %w; output: %s", node.Name, addressesv6.nodeIP, gwContainer.Name, gwContainer.GetIPv6(), err, out)
+					}
+					return nil
+				}).WithTimeout(time.Minute).WithPolling(2 * time.Second).Should(gomega.Succeed())
+			}
 
 			ginkgo.By("Setting up the listeners on the gateway (v6)")
 			setupListenersOrDie(gwContainer, addressesv6.targetIPs[0])
@@ -1627,12 +1661,7 @@ spec:
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	gomega.Expect(stdout).To(gomega.Equal(fmt.Sprintf("adminpolicybasedexternalroute.k8s.ovn.org/%s created\n", policyName)))
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	gwIPs := sets.List(sets.New(gateways...))
-	gomega.Eventually(func() string {
-		lastMsg, err := e2ekubectl.RunKubectl("", "get", "apbexternalroute", policyName, "-ojsonpath={.status.messages[-1:]}")
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		return lastMsg
-	}, time.Minute, 1).Should(gomega.ContainSubstring(fmt.Sprintf("configured external gateway IPs: %s", strings.Join(gwIPs, ","))))
+	expectAPBExternalRouteConfiguredIPs(policyName, time.Minute, false, gateways...)
 	gomega.Eventually(func() string {
 		status, err := e2ekubectl.RunKubectl("", "get", "apbexternalroute", policyName, "-ojsonpath={.status.status}")
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -1648,12 +1677,7 @@ func checkAPBExternalRouteStatus(policyName string) {
 
 func createAPBExternalRouteCRWithStaticHop(policyName, namespaceName string, bfd bool, gateways ...string) {
 	createAPBExternalRouteCRWithStaticHopAndStatus(policyName, namespaceName, bfd, "Success", gateways...)
-	gwIPs := sets.List(sets.New(gateways...))
-	gomega.Eventually(func() string {
-		lastMsg, err := e2ekubectl.RunKubectl("", "get", "apbexternalroute", policyName, "-ojsonpath={.status.messages[-1:]}")
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		return lastMsg
-	}, time.Minute, 1).Should(gomega.ContainSubstring(fmt.Sprintf("configured external gateway IPs: %s", strings.Join(gwIPs, ","))))
+	expectAPBExternalRouteConfiguredIPs(policyName, time.Minute, true, gateways...)
 }
 
 func createAPBExternalRouteCRWithStaticHopAndStatus(policyName, namespaceName string, bfd bool, status string, gateways ...string) {
@@ -1700,23 +1724,81 @@ spec:
 `, policyName, namespaceName, formatStaticHops(bfd, gateways...))
 	_, err = e2ekubectl.RunKubectlInput(namespaceName, data, "apply", "-f", "-")
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	gomega.Eventually(func() string {
-		lastMsg, err := e2ekubectl.RunKubectl("", "get", "apbexternalroute", policyName, "-ojsonpath={.status.messages[-1:]}")
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		return lastMsg
-	}, 10).Should(gomega.ContainSubstring(fmt.Sprintf("configured external gateway IPs: %s", strings.Join(gateways, ","))))
+	gomega.Eventually(func(g gomega.Gomega) {
+		out, err := e2ekubectl.RunKubectl("", "get", "apbexternalroute", policyName, "-ojson")
+		g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to get APB external route %s", policyName)
+		var policy struct {
+			Status struct {
+				Messages           []string    `json:"messages"`
+				Status             string      `json:"status"`
+				LastTransitionTime metav1.Time `json:"lastTransitionTime"`
+			} `json:"status"`
+		}
+		g.Expect(json.Unmarshal([]byte(out), &policy)).To(gomega.Succeed())
+		checkAPBExternalRouteConfiguredIPs(g, policy.Status.Messages, true, gateways...)
+		g.Expect(policy.Status.Status).To(gomega.Equal("Success"))
+		g.Expect(policy.Status.LastTransitionTime.IsZero()).To(gomega.BeFalse())
+		g.Expect(policy.Status.LastTransitionTime.UTC().Format(time.RFC3339)).NotTo(gomega.Equal(lastUpdatetime))
+	}).WithTimeout(10 * time.Second).WithPolling(time.Second).Should(gomega.Succeed())
 
-	gomega.Eventually(func() string {
-		s, err := e2ekubectl.RunKubectl("", "get", "apbexternalroute", policyName, "-ojsonpath={.status.status}")
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		return s
-	}, 10).Should(gomega.Equal("Success"))
-	gomega.Eventually(func() string {
-		t, err := e2ekubectl.RunKubectl("", "get", "apbexternalroute", policyName, "-ojsonpath={.status.lastTransitionTime}")
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		return t
-	}, 10, 1).ShouldNot(gomega.Equal(lastUpdatetime))
+}
 
+// expectAPBExternalRouteConfiguredIPs compares complete IP list members. Static
+// hops require an exact set so a removed gateway cannot remain in status. Dynamic
+// hops may report both families while a table entry checks only one family.
+func expectAPBExternalRouteConfiguredIPs(policyName string, timeout time.Duration, exact bool, gateways ...string) {
+	gomega.Eventually(func(g gomega.Gomega) {
+		out, err := e2ekubectl.RunKubectl("", "get", "apbexternalroute", policyName, "-ojsonpath={.status.messages}")
+		g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to get APB external route %s status messages", policyName)
+		var messages []string
+		g.Expect(json.Unmarshal([]byte(out), &messages)).To(gomega.Succeed(), "invalid status messages %q", out)
+		checkAPBExternalRouteConfiguredIPs(g, messages, exact, gateways...)
+	}).WithTimeout(timeout).WithPolling(time.Second).Should(gomega.Succeed())
+}
+
+func checkAPBExternalRouteConfiguredIPs(g gomega.Gomega, messages []string, exact bool, gateways ...string) {
+	g.Expect(gateways).NotTo(gomega.BeEmpty(), "gateway status check requires expected IPs")
+	expected := sets.New[netip.Addr]()
+	families := sets.New[bool]()
+	for _, gateway := range gateways {
+		ip, err := netip.ParseAddr(gateway)
+		g.Expect(err).NotTo(gomega.HaveOccurred(), "invalid expected gateway IP %q", gateway)
+		ip = ip.Unmap()
+		expected.Insert(ip)
+		families.Insert(ip.Is6())
+	}
+	g.Expect(messages).NotTo(gomega.BeEmpty(), "missing status messages")
+	if !exact {
+		messages = messages[len(messages)-1:]
+	}
+	checked := 0
+	for _, message := range messages {
+		if exact {
+			g.Expect(message).NotTo(gomega.ContainSubstring(types.APBRouteErrorMsg), "zone reported policy failure")
+		}
+		_, list, found := strings.Cut(message, "configured external gateway IPs:")
+		if !found {
+			continue
+		}
+		checked++
+		configured := sets.New[netip.Addr]()
+		for address := range strings.SplitSeq(list, ",") {
+			address = strings.TrimSpace(address)
+			if address == "" {
+				continue
+			}
+			ip, err := netip.ParseAddr(address)
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "invalid configured gateway IP %q", address)
+			ip = ip.Unmap()
+			if !exact && !families.Has(ip.Is6()) {
+				continue
+			}
+			configured.Insert(ip)
+		}
+		g.Expect(configured.Equal(expected)).To(gomega.BeTrue(),
+			"unexpected gateway IPs in %q; configured=%v expected=%v", message, configured.UnsortedList(), expected.UnsortedList())
+	}
+	g.Expect(checked).To(gomega.BeNumerically(">", 0), "missing configured gateway IPs in %v", messages)
 }
 
 func deleteAPBExternalRouteCR(policyName string) {
@@ -1791,11 +1873,13 @@ func pokeHostnameViaNC(podName, namespace, protocol, target string, port int) st
 
 // pokeConntrackEntries returns the number of conntrack entries that match the provided pattern, protocol and podIP
 func pokeConntrackEntries(nodeName, podIP, protocol string, patterns []string) int {
-	args := []string{"get", "pods", "--selector=app=ovs-node", "--field-selector", fmt.Sprintf("spec.nodeName=%s", nodeName), "-o", "jsonpath={.items..metadata.name}"}
+	args := []string{"get", "pods", "--selector=app=ovnkube-node", "--field-selector", fmt.Sprintf("spec.nodeName=%s", nodeName), "-o", "jsonpath={.items..metadata.name}"}
 	ovnKubernetesNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
-	ovsPodName, err := e2ekubectl.RunKubectl(ovnKubernetesNamespace, args...)
-	framework.ExpectNoError(err, "failed to get the ovs pod on node %s", nodeName)
-	args = []string{"exec", ovsPodName, "--", "ovs-appctl", "dpctl/dump-conntrack"}
+	ovnkubePodName, err := e2ekubectl.RunKubectl(ovnKubernetesNamespace, args...)
+	framework.ExpectNoError(err, "failed to get the ovnkube-node pod on node %s", nodeName)
+	podNames := strings.Fields(ovnkubePodName)
+	gomega.Expect(podNames).To(gomega.HaveLen(1), "expected one ovnkube-node pod on node %s", nodeName)
+	args = []string{"exec", podNames[0], "-c", "ovnkube-controller", "--", "ovs-appctl", "dpctl/dump-conntrack"}
 	conntrackEntries, err := e2ekubectl.RunKubectl(ovnKubernetesNamespace, args...)
 	framework.ExpectNoError(err, "failed to get the conntrack entries from node %s", nodeName)
 	numOfConnEntries := 0
@@ -1940,7 +2024,7 @@ func recreatePodWithReadinessProbe(f *framework.Framework, podName, nodeSelector
 			}
 		}
 		return false
-	}).Should(gomega.Equal(true), fmt.Sprintf("Readiness probe for second external gateway pod %s from ns %s, failed: %v", podName, namespace, err))
+	}).WithTimeout(5*time.Minute).Should(gomega.Equal(true), fmt.Sprintf("Readiness probe for second external gateway pod %s from ns %s, failed: %v", podName, namespace, err))
 }
 
 func handleGatewayPodRemoval(f *framework.Framework, removalType GatewayRemovalType, gatewayPodName, servingNamespace string) func() {
