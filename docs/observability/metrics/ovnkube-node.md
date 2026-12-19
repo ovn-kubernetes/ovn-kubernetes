@@ -26,10 +26,6 @@ All metrics in this section are rooted at `ovnkube_controller_`.
 | Name | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `pod_creation_latency_seconds` | Histogram | None | Time from pod scheduling until logical switch port configuration completes. User-defined network pods are not currently recorded. |
-| `pod_first_seen_lsp_created_duration_seconds` | Histogram | None | Time from first observing a pod until its logical switch port is created. |
-| `pod_lsp_created_port_binding_duration_seconds` | Histogram | None | Time from logical switch port creation until the port binding is observed. |
-| `pod_port_binding_port_binding_chassis_duration_seconds` | Histogram | None | Time from observing the port binding until its chassis assignment is observed. |
-| `pod_port_binding_chassis_port_binding_up_duration_seconds` | Histogram | None | Time from chassis assignment until the port binding is observed as up. |
 | `requeue_service_total` | Counter | None | Service reconciliations requeued after failing to synchronize with OVN. |
 | `sync_service_total` | Counter | None | Service synchronizations with OVN load balancers. |
 | `sync_service_latency_seconds` | Histogram | None | Time to synchronize a service with OVN load balancers. |
@@ -77,6 +73,10 @@ These metrics are registered only when `--metrics-enable-scale` is enabled.
 
 | Name | Type | Labels | Description |
 | --- | --- | --- | --- |
+| `pod_first_seen_lsp_created_duration_seconds` | Histogram | None | Time from first observing a pod until its logical switch port is created. |
+| `pod_lsp_created_port_binding_duration_seconds` | Histogram | None | Time from logical switch port creation until the port binding is observed. |
+| `pod_port_binding_port_binding_chassis_duration_seconds` | Histogram | None | Time from observing the port binding until its chassis assignment is observed. |
+| `pod_port_binding_chassis_port_binding_up_duration_seconds` | Histogram | None | Time from chassis assignment until the port binding is observed as up. |
 | `egress_ips_assign_latency_seconds` | Histogram | None | Time to assign an egress IP in the OVN northbound database. |
 | `egress_ips_unassign_latency_seconds` | Histogram | None | Time to unassign an egress IP from the OVN northbound database. |
 | `network_policy_event_latency_seconds` | Histogram | `event` | Time to handle a complete network policy create or delete event. |

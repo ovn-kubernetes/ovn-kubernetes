@@ -145,8 +145,10 @@ func NewSBClientWithEndpoint(endpoint string, promRegistry prometheus.Registerer
 		client.WithTable(&igmpGroup, &igmpGroup.Chassis),
 		// used for metrics
 		client.WithTable(&sbdb.SBGlobal{}),
-		// used for metrics
-		client.WithTable(&sbdb.PortBinding{}),
+	}
+	if config.Metrics.EnableScaleMetrics || config.Gateway.DisableUDNARPNDPFlood {
+		// Pod latency metrics and the MAC binding controller both use port bindings.
+		monitors = append(monitors, client.WithTable(&sbdb.PortBinding{}))
 	}
 	if config.Gateway.DisableUDNARPNDPFlood {
 		// used by the MAC binding controller
