@@ -31,6 +31,9 @@ For kubelet network probes to work with UDN pods, the following are required:
 
 ## BGP, EVPN, and No-Overlay (ENABLE_ROUTE_ADVERTISEMENTS)
 
+BGP route import requires Linux 5.7 or later, or an older kernel
+with backports for strict checking of netlink route dumps.
+
 - [Route Advertisements feature link](bgp-integration/route-advertisements.md)
 - [No-overlay feature link](bgp-integration/no-overlay.md)
 
