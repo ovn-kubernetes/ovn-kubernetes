@@ -68,6 +68,8 @@ jobs:
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha,scope=fedora-${{ env.PLATFORM_PAIR }}
         cache-to: type=gha,mode=max,scope=fedora-${{ env.PLATFORM_PAIR }}
+        sbom: true
+        provenance: mode=max
         outputs: type=image,name=${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.REPOSITORY }}/${{ env.FEDORA_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
 
     - name: Export digest
@@ -176,6 +178,8 @@ jobs:
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha,scope=ubuntu-${{ env.PLATFORM_PAIR }}
         cache-to: type=gha,mode=max,scope=ubuntu-${{ env.PLATFORM_PAIR }}
+        sbom: true
+        provenance: mode=max
         outputs: type=image,name=${{ env.REGISTRY }}/${{ env.OWNER }}/${{ env.REPOSITORY }}/${{ env.UBUNTU_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
 
     - name: Export digest
