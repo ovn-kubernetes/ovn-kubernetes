@@ -4,6 +4,9 @@
 package addressset
 
 import (
+	"context"
+	"errors"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"github.com/urfave/cli/v2"
@@ -16,6 +19,21 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
 )
+
+type failFirstAddressSetDelete struct {
+	libovsdbclient.Client
+	failed bool
+}
+
+func (c *failFirstAddressSetDelete) Transact(ctx context.Context, ops ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	for _, op := range ops {
+		if !c.failed && op.Table == nbdb.AddressSetTable && op.Op == ovsdb.OperationDelete {
+			c.failed = true
+			return nil, errors.New("injected address set deletion failure")
+		}
+	}
+	return c.Client.Transact(ctx, ops...)
+}
 
 func getDbAddrSets(dbIDs *libovsdbops.DbObjectIDs, ipFamily string, ips []string) *nbdb.AddressSet {
 	asv4, asv6 := GetTestDbAddrSets(dbIDs, ips)
@@ -332,8 +350,9 @@ var _ = ginkgo.Describe("OVN Address Set operations", func() {
 			err = as.Destroy()
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			expectedDatabaseState := []libovsdbtest.TestData{}
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(expectedDatabaseState))
+			_, _, err = as.GetAddressesWithContext(context.Background())
+			gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound), "distinguish a missing set from an empty one")
 			return nil
 		}
 
@@ -617,7 +636,22 @@ var _ = ginkgo.Describe("OVN Address Set operations", func() {
 		})
 	})
 
-	ginkgo.It("destroys an dual stack address set", func() {
+	ginkgo.It("deletes the IPv6 set when IPv4 deletion fails and retries IPv4", func() {
+		factory := NewOvnAddressSetFactory(&failFirstAddressSetDelete{Client: nbClient}, true, true)
+		as, err := factory.NewAddressSet(addrsetDbIDs, nil)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		v4 := getDbAddrSets(addrsetDbIDs, ipv4InternalID, nil)
+		v6 := getDbAddrSets(addrsetDbIDs, ipv6InternalID, nil)
+		gomega.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs([]libovsdbtest.TestData{v4, v6}))
+
+		err = as.DestroyWithContext(context.Background())
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("injected address set deletion failure")))
+		gomega.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs([]libovsdbtest.TestData{v4}))
+		gomega.Expect(as.DestroyWithContext(context.Background())).To(gomega.Succeed(), "retry the remaining IPv4 set")
+		gomega.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs([]libovsdbtest.TestData{}))
+	})
+
+	ginkgo.It("destroys a dual stack address set", func() {
 		app.Action = func(ctx *cli.Context) error {
 			const (
 				addr1 string = "1.2.3.4"

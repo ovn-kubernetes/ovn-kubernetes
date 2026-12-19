@@ -4,8 +4,11 @@
 package testing
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"runtime/pprof"
+	"strings"
 
 	nadapi "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 
@@ -350,4 +353,26 @@ func BuildNAD(name, namespace string, network *ovncnitypes.NetConf) (*nadapi.Net
 		return nil, err
 	}
 	return GenerateNADWithConfig(name, namespace, string(config)), nil
+}
+
+// GoroutineHasFrames reports whether one goroutine contains all the given
+// frames. Tests use it to wait until a worker reaches a contested lock.
+func GoroutineHasFrames(frames ...string) bool {
+	var profile bytes.Buffer
+	if err := pprof.Lookup("goroutine").WriteTo(&profile, 1); err != nil {
+		return false
+	}
+	for _, stack := range strings.Split(profile.String(), "\n\n") {
+		matches := true
+		for _, frame := range frames {
+			if !strings.Contains(stack, frame) {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			return true
+		}
+	}
+	return false
 }

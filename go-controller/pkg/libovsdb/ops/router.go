@@ -24,6 +24,10 @@ type logicalRouterPredicate func(*nbdb.LogicalRouter) bool
 
 // GetLogicalRouter looks up a logical router from the cache
 func GetLogicalRouter(nbClient libovsdbclient.Client, router *nbdb.LogicalRouter) (*nbdb.LogicalRouter, error) {
+	return getLogicalRouter(context.Background(), nbClient, router)
+}
+
+func getLogicalRouter(ctx context.Context, nbClient libovsdbclient.Client, router *nbdb.LogicalRouter) (*nbdb.LogicalRouter, error) {
 	found := []*nbdb.LogicalRouter{}
 	opModel := operationModel{
 		Model:          router,
@@ -33,7 +37,7 @@ func GetLogicalRouter(nbClient libovsdbclient.Client, router *nbdb.LogicalRouter
 	}
 
 	m := newModelClient(nbClient)
-	err := m.Lookup(opModel)
+	err := m.lookupWithContext(ctx, opModel)
 	if err != nil {
 		return nil, err
 	}
@@ -300,16 +304,18 @@ func FindLogicalRouterPoliciesWithPredicate(nbClient libovsdbclient.Client, p lo
 // FindALogicalRouterPoliciesWithPredicate looks up a logical router policies from
 // the cache based on a given predicate
 func FindALogicalRouterPoliciesWithPredicate(nbClient libovsdbclient.Client, routerName string, p logicalRouterPolicyPredicate) ([]*nbdb.LogicalRouterPolicy, error) {
+	return findLogicalRouterPolicies(context.Background(), nbClient, routerName, p)
+}
+
+func findLogicalRouterPolicies(ctx context.Context, nbClient libovsdbclient.Client, routerName string, p logicalRouterPolicyPredicate) ([]*nbdb.LogicalRouterPolicy, error) {
 	lr := &nbdb.LogicalRouter{Name: routerName}
-	router, err := GetLogicalRouter(nbClient, lr)
+	router, err := getLogicalRouter(ctx, nbClient, lr)
 	if err != nil {
 		return nil, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
-	defer cancel()
 	found := []*nbdb.LogicalRouterPolicy{}
-	err = nbClient.WhereCacheByUUIDs(p, router.Policies...).List(ctx, &found)
+	err = listWithTimeout(ctx, nbClient.WhereCacheByUUIDs(p, router.Policies...), &found)
 	return found, err
 }
 
@@ -418,7 +424,11 @@ func UpdateLogicalRouterPoliciesOps(nbClient libovsdbclient.Client, ops []ovsdb.
 // corresponding ops to delete them and remove them from that router. Policies
 // matching the predicate on other routers are left untouched.
 func DeleteLogicalRouterPolicyWithPredicateOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, routerName string, p logicalRouterPolicyPredicate) ([]ovsdb.Operation, error) {
-	deleted, err := FindALogicalRouterPoliciesWithPredicate(nbClient, routerName, p)
+	return deleteLogicalRouterPolicyOps(context.Background(), nbClient, ops, routerName, p)
+}
+
+func deleteLogicalRouterPolicyOps(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation, routerName string, p logicalRouterPolicyPredicate) ([]ovsdb.Operation, error) {
+	deleted, err := findLogicalRouterPolicies(ctx, nbClient, routerName, p)
 	if err != nil {
 		if errors.Is(err, libovsdbclient.ErrNotFound) {
 			return ops, nil
@@ -427,19 +437,24 @@ func DeleteLogicalRouterPolicyWithPredicateOps(nbClient libovsdbclient.Client, o
 	}
 
 	m := newModelClient(nbClient)
-	return m.DeleteOps(ops, getDeleteOpModelsForLogicalRouterPolicies(routerName, deleted...)...)
+	return m.deleteOps(ctx, ops, getDeleteOpModelsForLogicalRouterPolicies(routerName, deleted...)...)
 }
 
 // DeleteLogicalRouterPoliciesWithPredicate looks up logical router policies
 // from the cache based on a given predicate, deletes them and removes them from
 // the provided logical router
 func DeleteLogicalRouterPoliciesWithPredicate(nbClient libovsdbclient.Client, routerName string, p logicalRouterPolicyPredicate) error {
-	ops, err := DeleteLogicalRouterPolicyWithPredicateOps(nbClient, nil, routerName, p)
+	return DeleteLogicalRouterPoliciesWithContext(context.Background(), nbClient, routerName, p)
+}
+
+// DeleteLogicalRouterPoliciesWithContext honors cancellation during cache reads and the transaction.
+func DeleteLogicalRouterPoliciesWithContext(ctx context.Context, nbClient libovsdbclient.Client, routerName string, p logicalRouterPolicyPredicate) error {
+	ops, err := deleteLogicalRouterPolicyOps(ctx, nbClient, nil, routerName, p)
 	if err != nil {
 		return err
 	}
 
-	_, err = TransactAndCheck(nbClient, ops)
+	_, err = TransactAndCheckWithContext(ctx, nbClient, ops)
 	return err
 }
 
@@ -627,10 +642,13 @@ type logicalRouterStaticRoutePredicate func(*nbdb.LogicalRouterStaticRoute) bool
 // FindLogicalRouterStaticRoutesWithPredicate looks up logical router static
 // routes from the cache based on a given predicate
 func FindLogicalRouterStaticRoutesWithPredicate(nbClient libovsdbclient.Client, p logicalRouterStaticRoutePredicate) ([]*nbdb.LogicalRouterStaticRoute, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
-	defer cancel()
+	return FindLogicalRouterStaticRoutesWithContext(context.Background(), nbClient, p)
+}
+
+// FindLogicalRouterStaticRoutesWithContext honors cancellation while reading the route cache.
+func FindLogicalRouterStaticRoutesWithContext(ctx context.Context, nbClient libovsdbclient.Client, p logicalRouterStaticRoutePredicate) ([]*nbdb.LogicalRouterStaticRoute, error) {
 	found := []*nbdb.LogicalRouterStaticRoute{}
-	err := nbClient.WhereCache(p).List(ctx, &found)
+	err := listWithTimeout(ctx, nbClient.WhereCache(p), &found)
 	return found, err
 }
 
@@ -638,7 +656,11 @@ func FindLogicalRouterStaticRoutesWithPredicate(nbClient libovsdbclient.Client, 
 // static routes associated to the provided logical router from the cache based
 // on a given predicate
 func GetRouterLogicalRouterStaticRoutesWithPredicate(nbClient libovsdbclient.Client, router *nbdb.LogicalRouter, p logicalRouterStaticRoutePredicate) ([]*nbdb.LogicalRouterStaticRoute, error) {
-	r, err := GetLogicalRouter(nbClient, router)
+	return getRouterStaticRoutes(context.Background(), nbClient, router, p)
+}
+
+func getRouterStaticRoutes(ctx context.Context, nbClient libovsdbclient.Client, router *nbdb.LogicalRouter, p logicalRouterStaticRoutePredicate) ([]*nbdb.LogicalRouterStaticRoute, error) {
+	r, err := getLogicalRouter(ctx, nbClient, router)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get router: %s, error: %w", router.Name, err)
 	}
@@ -655,10 +677,8 @@ func GetRouterLogicalRouterStaticRoutesWithPredicate(nbClient libovsdbclient.Cli
 		foundRoutes++
 		return p(route)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
-	defer cancel()
 	matches := []*nbdb.LogicalRouterStaticRoute{}
-	err = nbClient.WhereCacheByUUIDs(predicate, r.StaticRoutes...).List(ctx, &matches)
+	err = listWithTimeout(ctx, nbClient.WhereCacheByUUIDs(predicate, r.StaticRoutes...), &matches)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list static routes for router %s: %w", router.Name, err)
 	}
@@ -692,6 +712,11 @@ func GetRouterLogicalRouterStaticRoutesWithPredicate(nbClient libovsdbclient.Cli
 // router. Returns the corresponding ops
 func CreateOrUpdateLogicalRouterStaticRoutesWithPredicateOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation,
 	routerName string, lrsr *nbdb.LogicalRouterStaticRoute, p logicalRouterStaticRoutePredicate, fields ...interface{}) ([]ovsdb.Operation, error) {
+	return createOrUpdateStaticRouteOps(context.Background(), nbClient, ops, routerName, lrsr, p, fields...)
+}
+
+func createOrUpdateStaticRouteOps(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation,
+	routerName string, lrsr *nbdb.LogicalRouterStaticRoute, p logicalRouterStaticRoutePredicate, fields ...interface{}) ([]ovsdb.Operation, error) {
 	if len(fields) == 0 {
 		fields = onModelUpdatesAllNonDefault()
 	}
@@ -720,7 +745,8 @@ func CreateOrUpdateLogicalRouterStaticRoutesWithPredicateOps(nbClient libovsdbcl
 	}
 
 	m := newModelClient(nbClient)
-	return m.CreateOrUpdateOps(ops, opModels...)
+	_, ops, err := m.createOrUpdateOps(ctx, ops, opModels...)
+	return ops, err
 }
 
 // CreateLogicalRouterStaticRoutesOps creates new static routes and attaches them
@@ -781,11 +807,17 @@ func CreateOrReplaceLogicalRouterStaticRouteWithPredicate(
 	p logicalRouterStaticRoutePredicate,
 	fields ...interface{},
 ) error {
-	ops, err := CreateOrReplaceLogicalRouterStaticRouteWithPredicateOps(nbClient, nil, routerName, lrsr, p, fields...)
+	return CreateOrReplaceLogicalRouterStaticRouteWithContext(context.Background(), nbClient, routerName, lrsr, p, fields...)
+}
+
+// CreateOrReplaceLogicalRouterStaticRouteWithContext honors cancellation while updating the route.
+func CreateOrReplaceLogicalRouterStaticRouteWithContext(ctx context.Context, nbClient libovsdbclient.Client,
+	routerName string, lrsr *nbdb.LogicalRouterStaticRoute, p logicalRouterStaticRoutePredicate, fields ...interface{}) error {
+	ops, err := createOrReplaceStaticRouteOps(ctx, nbClient, nil, routerName, lrsr, p, fields...)
 	if err != nil {
 		return err
 	}
-	_, err = TransactAndCheck(nbClient, ops)
+	_, err = TransactAndCheckWithContext(ctx, nbClient, ops)
 	return err
 }
 
@@ -806,8 +838,18 @@ func CreateOrReplaceLogicalRouterStaticRouteWithPredicateOps(
 	p logicalRouterStaticRoutePredicate,
 	fields ...interface{},
 ) ([]ovsdb.Operation, error) {
+	return createOrReplaceStaticRouteOps(context.Background(), nbClient, ops, routerName, lrsr, p, fields...)
+}
+
+func createOrReplaceStaticRouteOps(ctx context.Context, nbClient libovsdbclient.Client,
+	ops []ovsdb.Operation,
+	routerName string,
+	lrsr *nbdb.LogicalRouterStaticRoute,
+	p logicalRouterStaticRoutePredicate,
+	fields ...interface{},
+) ([]ovsdb.Operation, error) {
 	lr := &nbdb.LogicalRouter{Name: routerName}
-	routes, err := GetRouterLogicalRouterStaticRoutesWithPredicate(nbClient, lr, p)
+	routes, err := getRouterStaticRoutes(ctx, nbClient, lr, p)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get logical router static routes with predicate on router %s: %w", routerName, err)
 	}
@@ -819,13 +861,13 @@ func CreateOrReplaceLogicalRouterStaticRouteWithPredicateOps(
 	if len(routes) > 1 {
 		// should only be a single route remove all except the first
 		routes = routes[1:]
-		ops, err = DeleteLogicalRouterStaticRoutesOps(nbClient, ops, routerName, routes...)
+		ops, err = deleteStaticRoutesOps(ctx, nbClient, ops, routerName, routes...)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	ops, err = CreateOrUpdateLogicalRouterStaticRoutesWithPredicateOps(nbClient, ops, routerName, lrsr, nil, fields...)
+	ops, err = createOrUpdateStaticRouteOps(ctx, nbClient, ops, routerName, lrsr, nil, fields...)
 	if err != nil {
 		return nil, fmt.Errorf("unable to get create or update logical router static routes on router %s: %w", routerName, err)
 	}
@@ -837,13 +879,16 @@ func CreateOrReplaceLogicalRouterStaticRouteWithPredicateOps(
 // routes from the logical router of the specified name based on a given predicate,
 // deletes them and removes them from the provided logical router
 func DeleteLogicalRouterStaticRoutesWithPredicate(nbClient libovsdbclient.Client, routerName string, p logicalRouterStaticRoutePredicate) error {
-	var ops []ovsdb.Operation
-	var err error
-	ops, err = DeleteLogicalRouterStaticRoutesWithPredicateOps(nbClient, ops, routerName, p)
+	return DeleteLogicalRouterStaticRoutesWithPredicateAndContext(context.Background(), nbClient, routerName, p)
+}
+
+// DeleteLogicalRouterStaticRoutesWithPredicateAndContext honors cancellation during cache reads and the transaction.
+func DeleteLogicalRouterStaticRoutesWithPredicateAndContext(ctx context.Context, nbClient libovsdbclient.Client, routerName string, p logicalRouterStaticRoutePredicate) error {
+	ops, err := deleteStaticRoutesWithPredicateOps(ctx, nbClient, nil, routerName, p)
 	if err != nil {
 		return err
 	}
-	_, err = TransactAndCheck(nbClient, ops)
+	_, err = TransactAndCheckWithContext(ctx, nbClient, ops)
 	return err
 }
 
@@ -851,7 +896,11 @@ func DeleteLogicalRouterStaticRoutesWithPredicate(nbClient libovsdbclient.Client
 // routes from the logical router of the specified name based on a given predicate,
 // and returns the ops to delete them and remove them from the provided logical router
 func DeleteLogicalRouterStaticRoutesWithPredicateOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, routerName string, p logicalRouterStaticRoutePredicate) ([]ovsdb.Operation, error) {
-	lrsrs, err := GetRouterLogicalRouterStaticRoutesWithPredicate(nbClient, &nbdb.LogicalRouter{Name: routerName}, p)
+	return deleteStaticRoutesWithPredicateOps(context.Background(), nbClient, ops, routerName, p)
+}
+
+func deleteStaticRoutesWithPredicateOps(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation, routerName string, p logicalRouterStaticRoutePredicate) ([]ovsdb.Operation, error) {
+	lrsrs, err := getRouterStaticRoutes(ctx, nbClient, &nbdb.LogicalRouter{Name: routerName}, p)
 	if err != nil {
 		if errors.Is(err, libovsdbclient.ErrNotFound) {
 			return ops, nil
@@ -862,12 +911,16 @@ func DeleteLogicalRouterStaticRoutesWithPredicateOps(nbClient libovsdbclient.Cli
 	if len(lrsrs) == 0 {
 		return ops, nil
 	}
-	return DeleteLogicalRouterStaticRoutesOps(nbClient, ops, routerName, lrsrs...)
+	return deleteStaticRoutesOps(ctx, nbClient, ops, routerName, lrsrs...)
 }
 
 // DeleteLogicalRouterStaticRoutesOps deletes the logical router static routes and
 // returns the ops to remove them from the provided logical router
 func DeleteLogicalRouterStaticRoutesOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, routerName string, lrsrs ...*nbdb.LogicalRouterStaticRoute) ([]ovsdb.Operation, error) {
+	return deleteStaticRoutesOps(context.Background(), nbClient, ops, routerName, lrsrs...)
+}
+
+func deleteStaticRoutesOps(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation, routerName string, lrsrs ...*nbdb.LogicalRouterStaticRoute) ([]ovsdb.Operation, error) {
 	router := &nbdb.LogicalRouter{
 		Name:         routerName,
 		StaticRoutes: make([]string, 0, len(lrsrs)),
@@ -888,19 +941,22 @@ func DeleteLogicalRouterStaticRoutesOps(nbClient libovsdbclient.Client, ops []ov
 	opModels = append(opModels, opModel)
 
 	m := newModelClient(nbClient)
-	return m.DeleteOps(ops, opModels...)
+	return m.deleteOps(ctx, ops, opModels...)
 }
 
 // DeleteLogicalRouterStaticRoutes deletes the logical router static routes and
 // removes them from the provided logical router
 func DeleteLogicalRouterStaticRoutes(nbClient libovsdbclient.Client, routerName string, lrsrs ...*nbdb.LogicalRouterStaticRoute) error {
-	var ops []ovsdb.Operation
-	var err error
-	ops, err = DeleteLogicalRouterStaticRoutesOps(nbClient, ops, routerName, lrsrs...)
+	return DeleteLogicalRouterStaticRoutesWithContext(context.Background(), nbClient, routerName, lrsrs...)
+}
+
+// DeleteLogicalRouterStaticRoutesWithContext honors cancellation during cache reads and the transaction.
+func DeleteLogicalRouterStaticRoutesWithContext(ctx context.Context, nbClient libovsdbclient.Client, routerName string, lrsrs ...*nbdb.LogicalRouterStaticRoute) error {
+	ops, err := deleteStaticRoutesOps(ctx, nbClient, nil, routerName, lrsrs...)
 	if err != nil {
 		return err
 	}
-	_, err = TransactAndCheck(nbClient, ops)
+	_, err = TransactAndCheckWithContext(ctx, nbClient, ops)
 	return err
 }
 
@@ -926,7 +982,7 @@ func CreateOrUpdateBFDOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation,
 }
 
 // DeleteBFDs deletes the provided BFDs
-func DeleteBFDs(nbClient libovsdbclient.Client, bfds ...*nbdb.BFD) error {
+func DeleteBFDs(ctx context.Context, nbClient libovsdbclient.Client, bfds ...*nbdb.BFD) error {
 	opModels := make([]operationModel, 0, len(bfds))
 	for i := range bfds {
 		bfd := bfds[i]
@@ -939,7 +995,7 @@ func DeleteBFDs(nbClient libovsdbclient.Client, bfds ...*nbdb.BFD) error {
 	}
 
 	m := newModelClient(nbClient)
-	return m.Delete(opModels...)
+	return m.DeleteWithContext(ctx, opModels...)
 }
 
 func LookupBFD(nbClient libovsdbclient.Client, bfd *nbdb.BFD) (*nbdb.BFD, error) {
@@ -1237,15 +1293,17 @@ func FindNATsWithPredicate(nbClient libovsdbclient.Client, predicate natPredicat
 // GetRouterNATs looks up NATs associated to the provided logical router from
 // the cache
 func GetRouterNATs(nbClient libovsdbclient.Client, router *nbdb.LogicalRouter) ([]*nbdb.NAT, error) {
-	r, err := GetLogicalRouter(nbClient, router)
+	return getRouterNATs(context.Background(), nbClient, router)
+}
+
+func getRouterNATs(ctx context.Context, nbClient libovsdbclient.Client, router *nbdb.LogicalRouter) ([]*nbdb.NAT, error) {
+	r, err := getLogicalRouter(ctx, nbClient, router)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get router: %s, error: %w", router.Name, err)
 	}
 
 	nats := []*nbdb.NAT{}
-	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
-	defer cancel()
-	err = nbClient.WhereCacheByUUIDs(func(*nbdb.NAT) bool { return true }, r.Nat...).List(ctx, &nats)
+	err = listWithTimeout(ctx, nbClient.WhereCacheByUUIDs(func(*nbdb.NAT) bool { return true }, r.Nat...), &nats)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list NAT entries for router %s: %w", router.Name, err)
 	}
@@ -1324,7 +1382,12 @@ func CreateOrUpdateNATs(nbClient libovsdbclient.Client, router *nbdb.LogicalRout
 // DeleteNATsOps deletes the provided NATs, removes them from the provided
 // logical router and returns the corresponding ops
 func DeleteNATsOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, router *nbdb.LogicalRouter, nats ...*nbdb.NAT) ([]ovsdb.Operation, error) {
-	routerNats, err := GetRouterNATs(nbClient, router)
+	return DeleteNATsOpsWithContext(context.Background(), nbClient, ops, router, nats...)
+}
+
+// DeleteNATsOpsWithContext honors cancellation while preparing NAT deletions.
+func DeleteNATsOpsWithContext(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation, router *nbdb.LogicalRouter, nats ...*nbdb.NAT) ([]ovsdb.Operation, error) {
+	routerNats, err := getRouterNATs(ctx, nbClient, router)
 	if errors.Is(err, libovsdbclient.ErrNotFound) {
 		return ops, nil
 	}
@@ -1361,7 +1424,7 @@ func DeleteNATsOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, router
 	opModels = append(opModels, opModel)
 
 	m := newModelClient(nbClient)
-	ops, err = m.DeleteOps(ops, opModels...)
+	ops, err = m.deleteOps(ctx, ops, opModels...)
 	router.Nat = originalNats
 	return ops, err
 }

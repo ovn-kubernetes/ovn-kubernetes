@@ -171,13 +171,10 @@ resource object events. The cost for example of unmarshaling a node
 annotation can be O(n) where n is the number of UDN controllers that are
 parsing the object.
 
-To fix this scale problem, the project has started to move to single
-controller instances that are aware of all UDNs. Therefore, handling and
-parsing of resource objects are done once. A few controllers have
-already moved in this direction, and the remaining components that are
-within a UDN controller (such as pod, node, namespace) will be migrated
-incrementally.
-    
+The project is moving to shared controllers that handle a resource across
+networks. Pods and nodes already use shared controllers. Namespace handling
+is still per network.
+
 Furthermore, as we move to per-resource, multi-network aware
 controllers, each controller type needs to be able to get network
 information. One obvious way to do this is to add a level-driven controller
@@ -210,34 +207,60 @@ We prefer level-driven controllers built with `pkg/controller/controller.go`. Wh
 - RegisterNADReconciler  **before** starting controller workers to avoid missing events during startup.
 - For a concrete example, see `go-controller/pkg/ovn/controller/egressfirewall/egressfirewall.go`.
 
-### Pod reconciliation and applied state
+### Shared pod reconciliation
 
-The default and user-defined network controllers route pod events through
-`ReconcilePod`. The existing event and retry framework still schedules the work;
-this entry point does not introduce a separate pod controller. Add and update
-passes derive required work from the current pod and the controller's applied
-logical-port state, rather than relying only on the preceding event.
+The controller in `pkg/controllers/pod` watches pods once for all registered
+networks. Each event queues a pod key. Workers read the latest informer state,
+so several updates can lead to a single reconcile. The controller queues
+the default network, current attachments and any network with retained state.
+If the primary network lookup or selection parsing fails, all registered
+handlers can check the pod. A NAD change requeues scheduled, non-terminal
+pods on the affected network, including pods that are already running.
 
-`GetPodState` retains an independent snapshot of each applied port's UUID,
-logical switch, addresses, and network ownership for deletion retries. Cleanup
-uses that snapshot, pod annotations, and NBDB when needed. Before deleting UDN
-resources for a reused pod name, the controller checks the current pod UID and
-port ownership. It preserves replacement-owned resources and collects errors
-from independent cleanup steps so a retry can finish the remaining work.
+Networks share the `pod-networks` annotation, so only one worker can reconcile
+a given pod at a time. Work waiting on another network keeps its retry backoff.
+Node reconciliation queues port repairs. The pod worker checks the port's UID
+before marking it for repair.
 
-Policies record port UUIDs per pod. Reconciliation compares these records with
-selectors, zone placement, and current port state. Temporary cache misses retain
-existing protection and request a retry. Creating a port also adds it to the
-already-published policies selecting it, including their default-deny groups, in
-the same NBDB transaction. Policy records and logical-port cache state are
-published only after that transaction succeeds. Policy locks are acquired in
-sorted key order before the shared default-deny lock; the namespace-index lock
-must not be held while acquiring policy locks. Policy creation publishes its
-index entry under its own key lock before bootstrapping existing pods.
+Registration runs `SyncPods` on a snapshot of existing pods and buffers incoming
+keys for that network. Other networks can keep processing pods. Once sync
+succeeds, startup waits for one attempt per listed pod. Transient failures
+remain queued for retry. Shutdown cancels the wait. Deregistration drains
+in-flight calls before discarding the network's state.
 
-Live changes to the network-selection annotation remain unsupported, as described
-in the [multi-homing limitations](../features/multiple-networks/multi-homing.md#limitations).
-Removing a NAD from that annotation does not prove that its interface or port
-has been removed. If the pod remains eligible and still matches the policy,
-removing the NAD selection alone does not remove protection from its recorded
-LSP. This does not provide hot-unplug or change CNI/IPAM ownership.
+Each network stores the last successfully reconciled pod and an independent
+snapshot of its logical ports, including UUIDs, switches, addresses and network
+ownership. Handlers retain partial setup separately. A failed attempt leaves
+the applied snapshot intact so a retry or deletion can finish the work.
+When the cluster manager or CNI allocates a pod's network annotation, the
+controller waits for the pod update. Failures on other attachments still
+trigger retries.
+
+When the pod UID changes under the same name, the controller finishes cleanup
+for the old UID and reads the informer again before setting up the replacement.
+Cleanup checks port and IP ownership against the snapshot, pod annotations and
+NBDB. If looking up related VM launchers fails, the controller retries the
+lookup without repeating successful cleanup.
+
+A nil desired pod in `ReconcilePod` can mean the pod left the network or was
+deleted. Live edits to network selection remain
+[unsupported](../features/multiple-networks/multi-homing.md#limitations).
+Omitting a secondary NAD from the selection leaves its live port, IP reservation
+and policy protection in place. A malformed selection triggers a configuration
+event and preserves the applied state until a later update. At startup, sync
+can still remove ports it cannot identify as expected.
+
+#### Network policy membership
+
+Policies track port UUIDs by pod. Temporary lookup failures preserve existing
+protection and request a retry. Port creation adds the port to published
+policies that select it and to their default-deny groups in the same NBDB
+transaction. The controller records membership only after the transaction
+succeeds.
+
+Policy creation publishes its selector under the policy key lock before
+listing existing pods. It adds ports in batches, keeping each pod's policy
+and default-deny changes together. Concurrent pod updates wait for the
+initial snapshot to finish. Release the namespace index lock before taking
+policy locks. Acquire policy locks in sorted key order before the shared
+default-deny lock.

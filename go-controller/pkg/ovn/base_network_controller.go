@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	ref "k8s.io/client-go/tools/reference"
 	"k8s.io/klog/v2"
@@ -33,6 +34,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/pod"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
+	podcontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/pod"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kubevirt"
@@ -96,8 +98,6 @@ type BaseNetworkController struct {
 	nadKeysLock sync.Mutex
 	lastNADKeys sets.Set[string]
 
-	// retry framework for pods
-	retryPods *ovnretry.RetryFramework
 	// retry framework for namespaces
 	retryNamespaces *ovnretry.RetryFramework
 	// retry framework for network policies
@@ -110,9 +110,14 @@ type BaseNetworkController struct {
 	nodeReconciler *nodecontroller.NodeController
 	// node annotation cache for shared node controllers (optional)
 	nodeAnnotationCache *nodecontroller.NodeAnnotationCache
+	// podReconciler is the shared pod controller used by controllers that
+	// reconcile pod topology through pkg/controllers/pod.
+	podReconciler *podcontroller.Controller
 
-	// pod events factory handler
-	podHandler *factory.Handler
+	// podHandler is the concrete network-specific pod reconciliation handler.
+	podHandler podcontroller.NetworkHandler
+	// podHandlerRegistered tracks registration with the shared pod controller.
+	podHandlerRegistered bool
 	// namespace events factory Handler
 	namespaceHandler *factory.Handler
 
@@ -198,7 +203,7 @@ func (oc *BaseNetworkController) reconcile(_ context.Context, netInfo util.NetIn
 	}
 	reconcileRoutes := oc.routeImportManager != nil && oc.routeImportManager.NeedsReconciliation(netInfo)
 	nadKeys := oc.networkManager.GetNADKeysForNetwork(netInfo.GetNetworkName())
-	reconcilePendingPods := !oc.IsDefault() && oc.updateNADKeysChanged(nadKeys)
+	reconcilePods := !oc.IsDefault() && oc.updateNADKeysChanged(nadKeys)
 	reconcileNamespaces := sets.NewString()
 	if oc.IsPrimaryNetwork() {
 		// since shouldFilterNamespace filters out namespace events for namespaces unknown
@@ -213,7 +218,7 @@ func (oc *BaseNetworkController) reconcile(_ context.Context, netInfo util.NetIn
 	if err != nil {
 		return fmt.Errorf("failed to reconcile network information for network %s: %v", oc.GetNetworkName(), err)
 	}
-	return oc.doReconcile(reconcileRoutes, reconcilePendingPods, reconcileLocalNode, setNodeFailed, reconcileNamespaces.List())
+	return oc.doReconcile(reconcileRoutes, reconcilePods, reconcileLocalNode, setNodeFailed, reconcileNamespaces.List())
 }
 
 func clusterSubnetsChanged(old, new util.NetInfo) bool {
@@ -244,7 +249,7 @@ func (oc *BaseNetworkController) updateNADKeysChanged(nadKeys []string) bool {
 // updated with the changes. What needs to be reconciled should already be known and
 // provided on the arguments of the method. This method returns no error and logs them
 // instead since once the controller NetInfo has been updated there is no point in retrying.
-func (oc *BaseNetworkController) doReconcile(reconcileRoutes, reconcilePendingPods bool,
+func (oc *BaseNetworkController) doReconcile(reconcileRoutes, reconcilePods bool,
 	reconcileLocalNode bool, setNodeFailed func(string), reconcileNamespaces []string,
 ) error {
 	if reconcileRoutes {
@@ -262,9 +267,11 @@ func (oc *BaseNetworkController) doReconcile(reconcileRoutes, reconcilePendingPo
 			func(nodecontroller.NodeHandler) { setNodeFailed(oc.nodeName) })
 	}
 
-	if reconcilePendingPods {
-		if err := ovnretry.RequeuePendingPods(oc.watchFactory, oc.GetNetInfo(), oc.retryPods); err != nil {
-			klog.Errorf("Failed to requeue pending pods for network %s: %v", oc.GetNetworkName(), err)
+	if reconcilePods {
+		if oc.podReconciler == nil {
+			klog.Errorf("Failed to requeue pods for network %s: shared pod reconciler is not configured", oc.GetNetworkName())
+		} else if err := oc.podReconciler.ReconcilePods(oc.GetNetworkName()); err != nil {
+			klog.Errorf("Failed to requeue pods for network %s: %v", oc.GetNetworkName(), err)
 		}
 	}
 
@@ -300,10 +307,24 @@ func (oc *BaseNetworkController) DeregisterNodeHandler() {
 	oc.nodeReconciler.DeregisterNetworkController(oc.GetNetworkName())
 }
 
+// DeregisterPodHandler removes this controller from the shared pod controller.
+func (oc *BaseNetworkController) DeregisterPodHandler() {
+	if oc.podReconciler == nil || !oc.podHandlerRegistered {
+		return
+	}
+	oc.podReconciler.DeregisterNetworkController(oc.GetNetworkName())
+	oc.podHandlerRegistered = false
+}
+
 // BaseUserDefinedNetworkController structure holds per-network fields and network specific
 // configuration for UDN controller
 type BaseUserDefinedNetworkController struct {
 	BaseNetworkController
+
+	// Owned port snapshots from unfinished reconciles, keyed by pod identity.
+	// Unlike the expiring logical-port cache, these survive arbitrarily long
+	// retries; they are retired once the desired state has been applied.
+	incompletePodPorts sync.Map
 
 	// network policy events factory handler
 	netPolicyHandler *factory.Handler
@@ -686,62 +707,59 @@ func (bnc *BaseNetworkController) deleteNodeLogicalNetwork(nodeName string) erro
 }
 
 func (bnc *BaseNetworkController) addAllPodsOnNode(nodeName string) []error {
-	errs := []error{}
+	if bnc.podReconciler == nil {
+		return []error{fmt.Errorf("shared pod reconciler is not configured for network %s", bnc.GetNetworkName())}
+	}
 	pods, err := bnc.watchFactory.GetAllPods()
 	if err != nil {
-		errs = append(errs, err)
-		klog.Errorf("Unable to list existing pods for synchronizing node: %s, existing pods on this node may not function",
-			nodeName)
-	} else {
-		klog.V(5).Infof("When adding node %s for network %s, found %d pods to add to retryPods", nodeName, bnc.GetNetworkName(), len(pods))
-		for _, pod := range pods {
-			pod := *pod
-			if util.PodCompleted(&pod) {
-				continue
-			}
-			if pod.Spec.NodeName != nodeName {
-				continue
-			}
-			klog.V(5).Infof("Adding pod %s/%s to retryPods for network %s", pod.Namespace, pod.Name, bnc.GetNetworkName())
-			err = bnc.retryPods.AddRetryObjWithAddNoBackoff(&pod)
-			if err != nil {
-				errs = append(errs, err)
-				klog.Errorf("Failed to add pod %s/%s to retryPods for network %s: %v", pod.Namespace, pod.Name, bnc.GetNetworkName(), err)
-			}
-		}
+		return []error{fmt.Errorf("failed to list pods for node %s on network %s: %w", nodeName, bnc.GetNetworkName(), err)}
 	}
-	bnc.retryPods.RequestRetryObjs()
+	var errs []error
+	for _, pod := range pods {
+		if pod.Spec.NodeName != nodeName || util.PodCompleted(pod) {
+			continue
+		}
+		podKey, err := cache.MetaNamespaceKeyFunc(pod)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to get key for pod %s/%s on network %s: %w",
+				pod.Namespace, pod.Name, bnc.GetNetworkName(), err))
+			continue
+		}
+		// A node change can invalidate a port without changing its pod.
+		// Serialize with setup and keep the UUID and IPs for teardown.
+		bnc.podReconciler.ReconcileNetworkWithInvalidation(podKey, bnc.GetNetworkName(), pod.UID, func() {
+			bnc.logicalPortCache.markPodForReconcile(pod, bnc.GetNetworkName())
+		})
+	}
 	return errs
 }
 
-// addRemotePodsInNamespace requeues non-terminal remote pods in a namespace once it
-// becomes served by this network. Their Add may have been filtered by shouldFilterNamespace
-// while GetPrimaryNADForNamespace returned InvalidPrimaryNetworkError, and by then they can
-// be past Pending, so RequeuePendingPods misses them. Local pods are skipped: they can't get
-// past Pending without this controller's processing them.
+// addRemotePodsInNamespace requeues remote pods when their namespace joins
+// this network. They can already be Running before this node learns their
+// network, so recovery must not depend on another pod event.
 func (bnc *BaseNetworkController) addRemotePodsInNamespace(namespace string) error {
 	pods, err := bnc.watchFactory.GetPods(namespace)
 	if err != nil {
 		return fmt.Errorf("unable to list pods in namespace %s: %w", namespace, err)
 	}
+	if bnc.podReconciler == nil {
+		return fmt.Errorf("shared pod reconciler is not configured for network %s", bnc.GetNetworkName())
+	}
 
 	var errs []error
-	podsAdded := false
 	for _, pod := range pods {
-		pod := *pod
-		if util.PodCompleted(&pod) || util.PodWantsHostNetwork(&pod) || bnc.isPodScheduledOnLocalNode(&pod) {
+		if util.PodCompleted(pod) || util.PodWantsHostNetwork(pod) || bnc.isPodScheduledOnLocalNode(pod) {
 			continue
 		}
-		klog.V(5).Infof("Adding remote running pod %s/%s to retryPods for network %s",
+		podKey, err := cache.MetaNamespaceKeyFunc(pod)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to get key for pod %s/%s on network %s: %w",
+				pod.Namespace, pod.Name, bnc.GetNetworkName(), err))
+			continue
+		}
+		klog.V(5).Infof("Adding remote running pod %s/%s to the shared pod reconciler for network %s",
 			pod.Namespace, pod.Name, bnc.GetNetworkName())
-		if err := bnc.retryPods.AddRetryObjWithAddNoBackoff(&pod); err != nil {
-			errs = append(errs, fmt.Errorf("failed to add pod %s/%s to retryPods: %w", pod.Namespace, pod.Name, err))
-			continue
-		}
-		podsAdded = true
-	}
-	if podsAdded {
-		bnc.retryPods.RequestRetryObjs()
+		bnc.podReconciler.ReconcileNetwork(podKey, bnc.GetNetworkName())
 	}
 	return utilerrors.Join(errs...)
 }
@@ -915,13 +933,23 @@ func (bnc *BaseNetworkController) recordNodeErrorEvent(node *corev1.Node, nodeEr
 }
 
 func (bnc *BaseNetworkController) recordPodErrorEvent(pod *corev1.Pod, podErr error) {
+	bnc.recordPodErrorEventWithReason(pod, "ErrorReconcilingPod", podErr)
+}
+
+// RecordPodError records a pod reconcile error with the retry-compatible
+// reason emitted by the shared pod controller.
+func (bnc *BaseNetworkController) RecordPodError(pod *corev1.Pod, reason string, podErr error) {
+	bnc.recordPodErrorEventWithReason(pod, reason, podErr)
+}
+
+func (bnc *BaseNetworkController) recordPodErrorEventWithReason(pod *corev1.Pod, reason string, podErr error) {
 	podRef, err := ref.GetReference(scheme.Scheme, pod)
 	if err != nil {
 		klog.Errorf("Couldn't get a reference to pod %s/%s to post an event: '%v'",
 			pod.Namespace, pod.Name, err)
 	} else {
 		klog.V(5).Infof("Posting a %s event for Pod %s/%s", corev1.EventTypeWarning, pod.Namespace, pod.Name)
-		bnc.recorder.Eventf(podRef, corev1.EventTypeWarning, "ErrorReconcilingPod", "%s", podErr.Error())
+		bnc.recorder.Eventf(podRef, corev1.EventTypeWarning, reason, "%s", podErr.Error())
 	}
 }
 
@@ -1250,7 +1278,7 @@ func (bnc *BaseNetworkController) GetSamplingConfig() *libovsdbops.SamplingConfi
 	return nil
 }
 
-func (bnc *BaseNetworkController) ensureDHCP(pod *corev1.Pod, podAnnotation *util.PodAnnotation, lsp *nbdb.LogicalSwitchPort) error {
+func (bnc *BaseNetworkController) ensureDHCP(ctx context.Context, pod *corev1.Pod, podAnnotation *util.PodAnnotation, lsp *nbdb.LogicalSwitchPort) error {
 	opts := []kubevirt.DHCPConfigsOpt{}
 
 	ipv4DNSServer, ipv6DNSServer, err := kubevirt.RetrieveDNSServiceClusterIPs(bnc.watchFactory)
@@ -1269,5 +1297,5 @@ func (bnc *BaseNetworkController) ensureDHCP(pod *corev1.Pod, podAnnotation *uti
 
 	opts = append(opts, kubevirt.WithIPv4DNSServer(ipv4DNSServer), kubevirt.WithIPv6DNSServer(ipv6DNSServer))
 
-	return kubevirt.EnsureDHCPOptionsForLSP(bnc.controllerName, bnc.nbClient, pod, podAnnotation.IPs, lsp, opts...)
+	return kubevirt.EnsureDHCPOptionsForLSP(ctx, bnc.controllerName, bnc.nbClient, pod, podAnnotation.IPs, lsp, opts...)
 }
