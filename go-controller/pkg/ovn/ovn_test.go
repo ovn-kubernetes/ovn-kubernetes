@@ -42,6 +42,8 @@ import (
 	egressqosfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressqos/v1/apis/clientset/versioned/fake"
 	egressservice "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1"
 	egressservicefake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1/apis/clientset/versioned/fake"
+	observabilityconfig "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/observabilityconfig/v1alpha1"
+	observabilityconfigfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/observabilityconfig/v1alpha1/apis/clientset/versioned/fake"
 	uplinkv1alpha1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1"
 	uplinkfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/clientset/versioned/fake"
 	udnclientfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/clientset/versioned/fake"
@@ -180,6 +182,7 @@ func (o *FakeOVN) start(objects ...runtime.Object) {
 	anpObjects := []runtime.Object{}
 	ipamClaimObjects := []runtime.Object{}
 	uplinkObjects := []runtime.Object{}
+	observabilityConfigObjects := []runtime.Object{}
 	v1Objects := []runtime.Object{}
 	nads := []nettypes.NetworkAttachmentDefinition{}
 	nadClient := fakenadclient.NewSimpleClientset()
@@ -221,25 +224,28 @@ func (o *FakeOVN) start(objects ...runtime.Object) {
 			for i := range o.Items {
 				uplinkObjects = append(uplinkObjects, &o.Items[i])
 			}
+		case *observabilityconfig.ObservabilityConfigList:
+			observabilityConfigObjects = append(observabilityConfigObjects, object)
 		default:
 			v1Objects = append(v1Objects, object)
 		}
 	}
 	o.fakeClient = &util.OVNKubeControllerClientset{
-		KubeClient:               fake.NewSimpleClientset(v1Objects...),
-		ANPClient:                anpfake.NewSimpleClientset(anpObjects...),
-		EgressIPClient:           egressipfake.NewSimpleClientset(egressIPObjects...),
-		EgressFirewallClient:     egressfirewallfake.NewSimpleClientset(egressFirewallObjects...),
-		OCPNetworkClient:         ocpnetworkfake.NewSimpleClientset(dnsNameResolverObjects...),
-		EgressQoSClient:          egressqosfake.NewSimpleClientset(egressQoSObjects...),
-		MultiNetworkPolicyClient: mnpfake.NewSimpleClientset(multiNetworkPolicyObjects...),
-		EgressServiceClient:      egressservicefake.NewSimpleClientset(egressServiceObjects...),
-		AdminPolicyRouteClient:   adminpolicybasedroutefake.NewSimpleClientset(apbExternalRouteObjects...),
-		IPAMClaimsClient:         fakeipamclaimclient.NewSimpleClientset(ipamClaimObjects...),
-		NetworkAttchDefClient:    nadClient,
-		UserDefinedNetworkClient: udnclientfake.NewSimpleClientset(),
-		UplinkClient:             uplinkfake.NewSimpleClientset(uplinkObjects...),
-		VTEPClient:               vtepfake.NewSimpleClientset(),
+		KubeClient:                fake.NewSimpleClientset(v1Objects...),
+		ANPClient:                 anpfake.NewSimpleClientset(anpObjects...),
+		EgressIPClient:            egressipfake.NewSimpleClientset(egressIPObjects...),
+		EgressFirewallClient:      egressfirewallfake.NewSimpleClientset(egressFirewallObjects...),
+		OCPNetworkClient:          ocpnetworkfake.NewSimpleClientset(dnsNameResolverObjects...),
+		EgressQoSClient:           egressqosfake.NewSimpleClientset(egressQoSObjects...),
+		MultiNetworkPolicyClient:  mnpfake.NewSimpleClientset(multiNetworkPolicyObjects...),
+		EgressServiceClient:       egressservicefake.NewSimpleClientset(egressServiceObjects...),
+		AdminPolicyRouteClient:    adminpolicybasedroutefake.NewSimpleClientset(apbExternalRouteObjects...),
+		IPAMClaimsClient:          fakeipamclaimclient.NewSimpleClientset(ipamClaimObjects...),
+		NetworkAttchDefClient:     nadClient,
+		UserDefinedNetworkClient:  udnclientfake.NewSimpleClientset(),
+		ObservabilityConfigClient: observabilityconfigfake.NewSimpleClientset(observabilityConfigObjects...),
+		UplinkClient:              uplinkfake.NewSimpleClientset(uplinkObjects...),
+		VTEPClient:                vtepfake.NewSimpleClientset(),
 	}
 	o.init(nads)
 }
