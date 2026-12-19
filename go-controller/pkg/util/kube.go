@@ -54,15 +54,18 @@ import (
 	egressipclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressip/v1/apis/clientset/versioned"
 	egressqosclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressqos/v1/apis/clientset/versioned"
 	egressserviceclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1/apis/clientset/versioned"
+	peerclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1/apis/clientset/versioned"
 	networkqosclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/networkqos/v1alpha1/apis/clientset/versioned"
 	routeadvertisementsclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1/apis/clientset/versioned"
 	uplinkclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/clientset/versioned"
 	userdefinednetworkclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/clientset/versioned"
 	vtepclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1/apis/clientset/versioned"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
 // OVNClientset is a wrapper around all clientsets used by OVN-Kubernetes
 type OVNClientset struct {
+	ICPeerClient              peerclient.Interface
 	KubeClient                kubernetes.Interface
 	ANPClient                 anpclientset.Interface
 	EgressIPClient            egressipclientset.Interface
@@ -86,6 +89,7 @@ type OVNClientset struct {
 
 // OVNKubeControllerClientset
 type OVNKubeControllerClientset struct {
+	ICPeerClient              peerclient.Interface
 	KubeClient                kubernetes.Interface
 	ANPClient                 anpclientset.Interface
 	EgressIPClient            egressipclientset.Interface
@@ -107,6 +111,7 @@ type OVNKubeControllerClientset struct {
 }
 
 type OVNNodeClientset struct {
+	ICPeerClient              peerclient.Interface
 	KubeClient                kubernetes.Interface
 	EgressServiceClient       egressserviceclientset.Interface
 	EgressIPClient            egressipclientset.Interface
@@ -140,18 +145,13 @@ type OVNClusterManagerClientset struct {
 	VTEPClient                vtepclientset.Interface
 }
 
-const (
-	certNamePrefix       = "ovnkube-client"
-	certCommonNamePrefix = "system:ovn-node"
-	certOrganization     = "system:ovn-nodes"
-)
-
 var (
 	certUsages = []certificatesv1.KeyUsage{certificatesv1.UsageDigitalSignature, certificatesv1.UsageClientAuth}
 )
 
 func (cs *OVNClientset) GetOVNKubeControllerClientset() *OVNKubeControllerClientset {
 	return &OVNKubeControllerClientset{
+		ICPeerClient:              cs.ICPeerClient,
 		KubeClient:                cs.KubeClient,
 		ANPClient:                 cs.ANPClient,
 		EgressIPClient:            cs.EgressIPClient,
@@ -198,6 +198,7 @@ func (cs *OVNClientset) GetClusterManagerClientset() *OVNClusterManagerClientset
 
 func (cs *OVNClientset) GetNodeClientset() *OVNNodeClientset {
 	return &OVNNodeClientset{
+		ICPeerClient:              cs.ICPeerClient,
 		KubeClient:                cs.KubeClient,
 		EgressServiceClient:       cs.EgressServiceClient,
 		EgressIPClient:            cs.EgressIPClient,
@@ -253,8 +254,8 @@ func newKubernetesRestConfig(conf *config.KubernetesConfig) (*rest.Config, error
 			kconfig = &rest.Config{
 				Host: conf.APIServer,
 				TLSClientConfig: rest.TLSClientConfig{
-					KeyFile:  filepath.Join(conf.CertDir, certNamePrefix+"-current.pem"),
-					CertFile: filepath.Join(conf.CertDir, certNamePrefix+"-current.pem"),
+					KeyFile:  filepath.Join(conf.CertDir, types.OVNNodeCertNamePrefix+"-current.pem"),
+					CertFile: filepath.Join(conf.CertDir, types.OVNNodeCertNamePrefix+"-current.pem"),
 					CAData:   conf.CAData,
 				},
 			}
@@ -309,7 +310,7 @@ func StartNodeCertificateManager(ctx context.Context, wg *sync.WaitGroup, nodeNa
 		return kubernetes.NewForConfig(cfg)
 	}
 
-	certificateStore, err := certificate.NewFileStore(certNamePrefix, conf.CertDir, conf.CertDir, "", "")
+	certificateStore, err := certificate.NewFileStore(types.OVNNodeCertNamePrefix, conf.CertDir, conf.CertDir, "", "")
 	if err != nil {
 		return fmt.Errorf("failed to initialize the certificate store: %v", err)
 	}
@@ -317,7 +318,7 @@ func StartNodeCertificateManager(ctx context.Context, wg *sync.WaitGroup, nodeNa
 	// The CSR approver only accepts CSRs created by system:ovn-node:nodeName and system:node:nodeName.
 	// If the node name in the existing ovn-node certificate is different from the current node name,
 	// remove the certificate so the CSR will be created using the bootstrap kubeconfig using system:node:nodeName user.
-	certCommonName := fmt.Sprintf("%s:%s", certCommonNamePrefix, nodeName)
+	certCommonName := fmt.Sprintf("%s:%s", types.OVNNodeCertCommonNamePrefix, nodeName)
 	currentCertFromFile, err := certificateStore.Current()
 	if err == nil && currentCertFromFile.Leaf != nil {
 		if currentCertFromFile.Leaf.Subject.CommonName != certCommonName {
@@ -350,7 +351,7 @@ func StartNodeCertificateManager(ctx context.Context, wg *sync.WaitGroup, nodeNa
 		Template: &x509.CertificateRequest{
 			Subject: pkix.Name{
 				CommonName:   certCommonName,
-				Organization: []string{certOrganization},
+				Organization: []string{types.OVNNodeCertOrganization},
 			},
 		},
 		RequestedCertificateLifetime: &conf.CertDuration,
@@ -510,7 +511,15 @@ func NewOVNClientset(conf *config.KubernetesConfig) (*OVNClientset, error) {
 		return nil, err
 	}
 
+	var peers peerclient.Interface
+	if config.OVNKubernetesFeature.EnableOptimizedWatches {
+		peers, err = peerclient.NewForConfig(kconfig)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return &OVNClientset{
+		ICPeerClient:              peers,
 		KubeClient:                kclientset,
 		ANPClient:                 anpClientset,
 		EgressIPClient:            egressIPClientset,

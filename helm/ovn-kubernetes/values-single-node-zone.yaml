@@ -19,6 +19,12 @@ mtu: 1400
 skipCallToK8s: false
 
 global:
+  # -- Publish ICNodePeer and use local Node watches alongside the configured Pod relay.
+  enableOptimizedWatches: false
+  # -- Enable the experimental Pod relay on single-control-plane KinD with ovnkube-identity.
+  enablePodWatchRelay: true
+  # -- Use discover for active relays on all managers, auto for one KinD control plane, or an IP:port.
+  podWatchRelayAddress: auto
   # -- The interface on nodes that will be used for external gateway network traffic
   extGatewayNetworkInterface: ""
   # -- GENEVE UDP port (default 6081)

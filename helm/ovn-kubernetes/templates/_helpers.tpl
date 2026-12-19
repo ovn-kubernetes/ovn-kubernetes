@@ -86,3 +86,10 @@ Create dockerconfigjson to access container registry
 {{- define "dockerconfigjson" -}}
 {{- printf "{\"auths\": {\"%s\": {\"auth\": \"%s\"}}}" .registry .auth }}
 {{- end }}
+
+{{/* The Pod relay uses the rotating OVN node identity. Keep it off on DPUs. */}}
+{{- define "podWatchRelayEnabled" -}}
+{{- if and .Values.global.enableOvnKubeIdentity (hasKey .Values.global "enablePodWatchRelay" | ternary .Values.global.enablePodWatchRelay true) -}}
+true
+{{- end -}}
+{{- end -}}

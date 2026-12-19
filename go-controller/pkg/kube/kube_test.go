@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
@@ -150,6 +152,43 @@ var _ = Describe("Kube", func() {
 			Expect(pod.Annotations).To(HaveKeyWithValue("existing", "value"))
 			Expect(pod.Annotations).To(HaveKeyWithValue("added", "new-value"))
 		})
+
+		DescribeTable("patches based on a projected Pod", func(uid, value string, conflict bool) {
+			ctx := context.Background()
+			pods := kube.KClient.CoreV1().Pods("default")
+			live, err := pods.Create(ctx, &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "default", Name: "my-pod", UID: "current",
+					ResourceVersion: "15",
+					Annotations:     map[string]string{"other": "preserve", "k8s.ovn.org/test": "live"},
+				},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			old := live.DeepCopy()
+			old.UID = types.UID(uid)
+			old.ResourceVersion = "relay.14"
+			old.Annotations = map[string]string{"k8s.ovn.org/test": value}
+			updated := old.DeepCopy()
+			updated.Annotations["k8s.ovn.org/test"] = "updated"
+			updated.Annotations["k8s.ovn.org/added"] = "added"
+
+			err = kube.PatchPodStatusAnnotations(ctx, old, updated)
+			want := live.DeepCopy()
+			if conflict {
+				Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a conflict, got %v", err)
+			} else {
+				Expect(err).NotTo(HaveOccurred())
+				want.Annotations["k8s.ovn.org/test"] = "updated"
+				want.Annotations["k8s.ovn.org/added"] = "added"
+			}
+			actual, err := pods.Get(ctx, live.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(actual.Annotations).To(Equal(want.Annotations))
+		},
+			Entry("retains unrelated annotations", "current", "live", false),
+			Entry("rejects a changed annotation", "current", "stale", true),
+			Entry("rejects a replacement UID", "previous", "live", true),
+		)
 
 		It("can create and remove annotations", func() {
 			_, err := kube.KClient.CoreV1().Pods("default").Create(context.TODO(), &corev1.Pod{

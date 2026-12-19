@@ -681,6 +681,10 @@ create_ovn_kubernetes() {
     echo "value_file=${value_file}"
     local extra_values_args helm_network_args helm_image_args helm_log_args
     extra_values_args="$(helm_extra_values_args)"
+    if [[ -n "${KIND_POD_RELAY_MODE:-}" ]]; then
+      bash "${DIR}/perf/watch-fanout/relay-trust.sh" "${KIND_POD_RELAY_MODE}"
+      extra_values_args+=" -f /tmp/fanout-relay/values.json"
+    fi
     # For multi-pod-subnet case, NET_CIDR_IPV4 is a list of CIDRs separated by comma.
     # When Helm encounters a comma within a string value in a --set argument, it attempts to parse the comma as a separator
     # for multiple values (like a list or a map), not as part of a single string value.
