@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/deviceresource"
@@ -29,6 +30,9 @@ type MgmtPortDeviceManager struct {
 	deviceAllocator *deviceresource.DeviceResourceAllocator
 	mgmtPortMutex   sync.Mutex
 	mgmtPortDetails util.NetworkDeviceDetailsMap
+	// A stale reservation keeps the VF out of the free pool. A new network
+	// with the same name must also be prevented from reusing it directly.
+	unavailableDevices sets.Set[string]
 }
 
 func NewMgmtPortDeviceManager(Kube kube.Interface, wf factory.NodeWatchFactory, nodeName string, deviceAllocator *deviceresource.DeviceResourceAllocator) *MgmtPortDeviceManager {
@@ -124,21 +128,31 @@ func (mpdm *MgmtPortDeviceManager) Init() error {
 	return nil
 }
 
-func (mpdm *MgmtPortDeviceManager) SyncManagementPorts(validNetworks ...util.NetInfo) error {
+// SyncManagementPorts releases stale reservations except for devices that
+// could not be restored and are unsafe to hand to another network.
+// If discovery was incomplete, also keep every stale reservation until
+// the next cleanup can identify the devices.
+func (mpdm *MgmtPortDeviceManager) SyncManagementPorts(retainDevices sets.Set[string], keepStaleReservations bool, validNetworks ...util.NetInfo) error {
 	mpdm.mgmtPortMutex.Lock()
 	defer mpdm.mgmtPortMutex.Unlock()
 	needUpdate := false
-	validPrimaryNetwork := make(map[string]interface{})
+	validPrimaryNetwork := sets.New[string]()
 	for _, validNetwork := range validNetworks {
 		if util.IsNetworkSegmentationSupportEnabled() && validNetwork.IsPrimaryNetwork() {
-			validPrimaryNetwork[validNetwork.GetNetworkName()] = nil
+			validPrimaryNetwork.Insert(validNetwork.GetNetworkName())
 		}
 	}
-	for network := range mpdm.mgmtPortDetails {
+	mpdm.unavailableDevices = sets.New[string]()
+	for network, device := range mpdm.mgmtPortDetails {
 		if network == ovntypes.DefaultNetworkName {
 			continue
 		}
-		if _, ok := validPrimaryNetwork[network]; !ok {
+		stale := !validPrimaryNetwork.Has(network)
+		if retainDevices.Has(device.DeviceId) || (keepStaleReservations && stale) {
+			mpdm.unavailableDevices.Insert(device.DeviceId)
+			continue
+		}
+		if stale {
 			klog.V(5).Infof("Release management port device reserved for stale network %s deleted during reboot", network)
 			mpdm.deviceAllocator.ReleaseResourcesDeviceID(network)
 			delete(mpdm.mgmtPortDetails, network)
@@ -182,6 +196,9 @@ func (mpdm *MgmtPortDeviceManager) AllocateDeviceIDForNetwork(network string) er
 		}
 		klog.V(5).Infof("Management port device %v allocated for network %s", mgmtPortDetails, network)
 	} else {
+		if mpdm.unavailableDevices.Has(mgmtPortDetails.DeviceId) {
+			return fmt.Errorf("management port device %s for network %s is awaiting stale port cleanup", mgmtPortDetails.DeviceId, network)
+		}
 		klog.V(5).Infof("Management port device %v already allocated for network %s", mgmtPortDetails, network)
 	}
 	return nil

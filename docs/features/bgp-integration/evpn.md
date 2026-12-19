@@ -330,6 +330,7 @@ ip link set svl2-blue up
 # Connect OVS to the Linux Bridge
 ovs-vsctl add-port br-int ovl2-blue -- set interface ovl2-blue type=internal
 ip link set ovl2-blue master evbr-evpn-vtep
+bridge link set dev ovl2-blue learning off
 bridge vlan add dev ovl2-blue vid 12 pvid untagged
 ip link set ovl2-blue up
 
@@ -358,6 +359,68 @@ routing. However, FRR depends on the SVI as an IP domain anchor with a neighbor
 table from which it generates Type 2 routes with IP and installs entries from
 learned Type 2 routes with IP for ARP suppression.
 
+#### IPv6 on the management port
+
+On an IPv6-enabled MAC-VRF, every node uses the same management MAC and
+IPv6 link-local address. A peer's duplicate address detection (DAD) probe
+can cross the VXLAN and invalidate that address while it is tentative.
+This prevents the node from resolving local pod neighbors for routed IPv6 traffic.
+
+OVN-Kubernetes sets `accept_dad=0` on the management interface before
+bringing it up. Linux uses the higher of the global and interface settings,
+so this requires `net.ipv6.conf.all.accept_dad=0`. At EVPN startup the node
+warns if the global setting overrides the interface setting. Before releasing a
+reusable management device, ovnkube-node restores a disabled DAD setting to
+`net.ipv6.conf.default.accept_dad`. Startup cleanup also does this for stale
+renamed VFs whose network has already been deleted. If restoration fails,
+the node leaves the VF reserved for the next startup and continues cleaning
+up other devices.
+
+Restarting ovnkube-node leaves an existing `dadfailed` address unusable.
+For both an OVS internal port and a renamed VF, run the following as root
+in the node's network namespace. Substitute the affected network's ID for
+`5`. Verify that both `accept_dad` settings are zero before repairing the
+interface. If the global setting is nonzero, have the node administrator
+resolve that prerequisite first. A global change affects other interfaces.
+
+```sh
+mp=ovn-k8s-mp5
+sysctl net.ipv6.conf.all.accept_dad "net.ipv6.conf.$mp.accept_dad"
+sysctl "net.ipv6.conf.$mp.disable_ipv6"
+ip -6 -o addr show dev "$mp" scope link
+```
+
+With strict DAD (`all.accept_dad=2`), a failed MAC-derived link-local
+address can cause Linux to disable IPv6 on the interface and remove its
+IPv6 addresses and routes. In that case there may be no `dadfailed`
+address to list. If `disable_ipv6=1` as a result of this failure, re-enable
+IPv6 on the affected management port after verifying the prerequisite.
+
+```sh
+sysctl -w "net.ipv6.conf.$mp.disable_ipv6=0"
+ip -6 addr show dev "$mp"
+ip -6 route show table all dev "$mp"
+```
+
+Linux normally regenerates the link-local address. If the UDN management
+address or VRF routes are missing, restart ovnkube-node on the affected
+node to reapply the network configuration. Repeat the address and route
+checks after startup.
+
+If the link-local address is present with `dadfailed`, recreate just that
+address, including its prefix length. Use the address shown on your node
+in place of the example below.
+
+```sh
+addr=fe80::858:aff:fe23:7002/64
+ip -6 addr del "$addr" dev "$mp"
+ip -6 addr add "$addr" dev "$mp" nodad
+ip -6 -o addr show dev "$mp" scope link
+```
+
+Confirm the same address is present without the `dadfailed` or `tentative`
+flags, then retry routed IPv6 traffic to a local pod.
+
 #### Static FDB and Neighbor Entries
 
 For each pod in a MAC-VRF enabled UDN, ovnkube-node creates:
@@ -366,9 +429,18 @@ For each pod in a MAC-VRF enabled UDN, ovnkube-node creates:
 - A **static neighbor entry** on the L2 SVI for each pod IP.
 
 Both entries are needed for FRR to generate Type 2 EVPN routes with IP
-information. Creating the FDB entry statically also avoids depending on
-bootstrap traffic that would otherwise be needed to populate the entry through
-MAC learning.
+information before the pod sends traffic. The Linux bridge disables MAC
+learning on `ovl2-{name}` so traffic from the shared management port cannot
+cause FRR to advertise its MAC as a local host on multiple nodes.
+
+Losing the last VTEP address removes the bridge and its entries. If the
+address returns quickly, the old SVI may still be visible while deletion
+is in progress. Once the Netlink Device Manager finishes configuring the
+replacement L2 SVI, ovnkube-node queues the local pods on that network to
+restore their entries. At startup the pod informer also queues existing
+pods. The SVI can be ready before the OVS port joins the bridge. If a
+write fails, the pod controller retries with exponential backoff up to
+one minute between attempts, even if the pod does not change.
 
 These entries are cleaned up when the pod is deleted. For KubeVirt live
 migration, the source pod's entries are removed when the migration target

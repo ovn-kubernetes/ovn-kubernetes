@@ -134,14 +134,17 @@ var _ = Describe("NetlinkDeviceManager", func() {
 			nlMock.AssertExpectations(GinkgoT())
 		})
 
-		It("creates a VLAN with resolved VLANParent", func() {
-			Expect(controller.EnsureLink(DeviceConfig{
+		It("notifies once per VLAN link after resolving its parent", func() {
+			var notifications int
+			cfg := DeviceConfig{
 				Link: &netlink.Vlan{
 					LinkAttrs: netlink.LinkAttrs{Name: "vlan100"},
 					VlanId:    100,
 				},
-				VLANParent: "br0",
-			})).To(Succeed())
+				VLANParent:  "br0",
+				OnLinkReady: func() { notifications++ },
+			}
+			Expect(controller.EnsureLink(cfg)).To(Succeed(), "request the VLAN")
 
 			linkNotFoundErr := errors.New("link not found")
 			parentBridge := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br0", Index: 10}}
@@ -163,8 +166,18 @@ var _ = Describe("NetlinkDeviceManager", func() {
 			// ensureDeviceUp
 			nlMock.On("LinkSetUp", createdVlan).Return(nil)
 
-			Expect(controller.reconcileDeviceKey("vlan100")).To(Succeed())
+			Expect(controller.reconcileDeviceKey("vlan100")).To(Succeed(), "create the VLAN")
+			Expect(notifications).To(Equal(1), "notify when the VLAN first becomes ready")
 			nlMock.AssertExpectations(GinkgoT())
+
+			createdVlan.Alias = managedAliasPrefix + "vlan:vlan100"
+			Expect(controller.reconcileDeviceKey("vlan100")).To(Succeed(), "reconcile the existing link")
+			Expect(notifications).To(Equal(1), "unchanged links should not trigger a pod replay")
+
+			By("observing a replacement link under the same name")
+			createdVlan.Index = 31
+			Expect(controller.reconcileDeviceKey("vlan100")).To(Succeed(), "reconcile the replacement")
+			Expect(notifications).To(Equal(2), "the new interface needs its own entries")
 		})
 	})
 
@@ -882,8 +895,9 @@ var _ = Describe("NetlinkDeviceManager", func() {
 	Describe("Pointer-swap staleness isolation", func() {
 		It("isolates in-flight reconciler updates when EnsureLink swaps the pointer", func() {
 			Expect(controller.EnsureLink(DeviceConfig{
-				Link:   &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br0"}},
-				Master: "vrf-old",
+				Link:        &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br0"}},
+				Master:      "vrf-old",
+				OnLinkReady: func() { Fail("superseded configuration reported as ready") },
 			})).To(Succeed())
 
 			linkNotFoundErr := errors.New("link not found")

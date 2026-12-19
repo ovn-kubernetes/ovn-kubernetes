@@ -5,8 +5,10 @@ package controllermanager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -201,9 +203,14 @@ func (ncm *NodeControllerManager) syncManagementPorts(validNetworks ...util.NetI
 	}
 
 	// cleanup stale management port netdev
+	var failedVFs []string
+	keepStaleReservations := false
 	if !config.IsModeDPU() {
 		links, err := util.GetNetLinkOps().LinkList()
-		if err == nil {
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to list management ports: %w", err))
+			keepStaleReservations = true
+		} else {
 			for _, link := range links {
 				linkName := link.Attrs().Name
 				if !strings.HasPrefix(linkName, ovntypes.K8sMgmtIntfNamePrefix) {
@@ -212,8 +219,14 @@ func (ncm *NodeControllerManager) syncManagementPorts(validNetworks ...util.NetI
 				if validMpx.Has(linkName) {
 					continue
 				}
-				err = managementport.TearDownManagementPortLink("unknownNetwork", link, "")
+				// The deleted network's configuration is gone. A renamed VF
+				// still has its original name in the alias and keeps its sysctls.
+				restoreDAD := link.Attrs().Alias != ""
+				err = managementport.TearDownManagementPortLink("unknownNetwork", link, "", restoreDAD)
 				if err != nil {
+					if errors.Is(err, managementport.ErrRestoreDAD) {
+						failedVFs = append(failedVFs, linkName)
+					}
 					errs = append(errs, fmt.Errorf("failed to tear down stale management port interface %s for unknown network: %w", linkName, err))
 				}
 			}
@@ -230,7 +243,20 @@ func (ncm *NodeControllerManager) syncManagementPorts(validNetworks ...util.NetI
 		return nil
 	}
 
-	return ncm.mpdm.SyncManagementPorts(validNetworks...)
+	// A recreated network may have the same name but a different mpx
+	// interface. Keep tracking failed devices by ID even if another
+	// lookup fails and we have to retain all stale reservations.
+	retainDevices := sets.New[string]()
+	for _, name := range failedVFs {
+		id, err := util.GetDeviceIDFromNetdevice(name)
+		if err != nil {
+			klog.Errorf("Cannot identify %s, keeping all stale management port reservations: %v", name, err)
+			keepStaleReservations = true
+			continue
+		}
+		retainDevices.Insert(id)
+	}
+	return ncm.mpdm.SyncManagementPorts(retainDevices, keepStaleReservations, validNetworks...)
 }
 
 // CleanupStaleNetworks cleans up all stale entities giving list of all existing node UDN controllers
@@ -525,6 +551,17 @@ func (ncm *NodeControllerManager) Start(ctx context.Context, isOVNKubeController
 	// the node address manager, which is only available after the default node network controller
 	// has been initialized.
 	if util.IsEVPNEnabled() {
+		if config.IPv6Mode {
+			// Linux uses the higher of the global and per-interface values.
+			// Changing the global setting would affect unrelated interfaces.
+			global, readErr := os.ReadFile(util.SysctlNetPath("ipv6/conf/all/accept_dad"))
+			if readErr != nil {
+				klog.Warningf("Could not check net.ipv6.conf.all.accept_dad for EVPN: %v", readErr)
+			} else if value := strings.TrimSpace(string(global)); value == "1" || value == "2" {
+				klog.Warningf("net.ipv6.conf.all.accept_dad=%s overrides accept_dad=0 on EVPN management ports. Their shared IPv6 link-local address may fail duplicate address detection", value)
+			}
+		}
+
 		ncm.ndm = netlinkdevicemanager.NewController()
 
 		ncm.evpnController, err = evpn.NewController(ncm.name, ncm.watchFactory, ncm.Kube, ncm.ndm, ncm.networkManager.Interface(), ncm.ovsClient, ncm.defaultNodeNetworkController.GetNodeAddressManager())

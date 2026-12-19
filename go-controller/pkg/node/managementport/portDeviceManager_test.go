@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/deviceresource"
@@ -20,6 +21,7 @@ import (
 	kubeMocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube/mocks"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	utilMocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/mocks"
+	multinetworkmocks "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/mocks/multinetwork"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -101,6 +103,52 @@ var _ = Describe("MgmtPortDeviceManager tests", func() {
 		util.SetSriovnetOpsInst(origSriovnetOps)
 		sriovnetOpsMock.AssertExpectations(GinkgoT())
 		kubeMock.AssertExpectations(GinkgoT())
+	})
+
+	It("keeps a failed VF reserved while releasing other stale devices", func() {
+		const failed, restored = "0000:03:00.0", "0000:03:00.1"
+		devices := util.NetworkDeviceDetailsMap{
+			"blue": {DeviceId: failed, PfId: 0, FuncId: 4},
+			"red":  {DeviceId: restored, PfId: 0, FuncId: 5},
+		}
+		allocator, wf := setupInitTestEnv("example.com/pool_cleanup", []string{failed, restored}, devices)
+		DeferCleanup(wf.Shutdown)
+		for _, owner := range []string{"blue", "red", "green", "yellow"} {
+			DeferCleanup(allocator.ReleaseResourcesDeviceID, owner)
+		}
+		mockDeviceDetails(sriovnetOpsMock, failed, 0, 4)
+		mockDeviceDetails(sriovnetOpsMock, restored, 0, 5)
+		mpdm := NewMgmtPortDeviceManager(kubeMock, wf, testNodeName, allocator)
+		Expect(mpdm.Init()).To(Succeed(), "reserve both VFs from the node annotation")
+
+		By("keeping the known failure blocked when another device cannot be identified")
+		oldFeatures := config.OVNKubernetesFeature
+		DeferCleanup(func() { config.OVNKubernetesFeature = oldFeatures })
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		blue := &multinetworkmocks.NetInfo{}
+		blue.On("IsPrimaryNetwork").Return(true)
+		blue.On("GetNetworkName").Return("blue")
+		Expect(mpdm.SyncManagementPorts(sets.New(failed), true, blue)).To(Succeed(), "defer cleanup of unidentified devices")
+		Expect(mpdm.AllocateDeviceIDForNetwork("blue")).To(MatchError(ContainSubstring(failed)), "block the identified VF despite the reused name")
+		Expect(mpdm.AllocateDeviceIDForNetwork("red")).To(MatchError(ContainSubstring(restored)), "do not reuse an unverified VF")
+
+		By("returning only the restored device to the free pool")
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, testNodeName, mock.Anything).Return(nil).Once()
+		Expect(mpdm.SyncManagementPorts(sets.New(failed), false)).To(Succeed(), "release only the restored VF")
+		Expect(mpdm.mgmtPortDetails).To(Equal(util.NetworkDeviceDetailsMap{"blue": devices["blue"]}), "retain the failed reservation")
+		Expect(mpdm.AllocateDeviceIDForNetwork("blue")).To(MatchError(ContainSubstring(failed)), "a recreated network cannot reuse the failed VF by name")
+		id, err := allocator.ReserveResourcesDeviceID("green")
+		Expect(err).NotTo(HaveOccurred(), "the restored VF should be available")
+		Expect(id).To(Equal(restored), "a new network should receive the restored VF")
+		_, err = allocator.ReserveResourcesDeviceID("yellow")
+		Expect(err).To(HaveOccurred(), "the failed VF must stay out of the pool")
+
+		By("allowing the same network name after cleanup succeeds")
+		kubeMock.On("SetAnnotationsOnNode", mock.Anything, testNodeName, mock.Anything).Return(nil).Twice()
+		Expect(mpdm.SyncManagementPorts(nil, false)).To(Succeed(), "release the restored VF")
+		Expect(mpdm.AllocateDeviceIDForNetwork("blue")).To(Succeed(), "allocate the available VF")
+		Expect(mpdm.AllocateDeviceIDForNetwork("blue")).To(Succeed(), "reuse the healthy reservation")
 	})
 
 	Context("Init", func() {

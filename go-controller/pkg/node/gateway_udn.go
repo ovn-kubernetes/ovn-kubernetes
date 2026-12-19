@@ -69,6 +69,8 @@ const (
 	dpuUDNVRFRouteTableIDStart = 100000
 )
 
+var errUDNManagementPortDelete = errors.New("failed to delete UDN management port")
+
 // UserDefinedNetworkGateway contains information
 // required to program a UDN at each node's
 // gateway.
@@ -1079,7 +1081,7 @@ func (udng *UserDefinedNetworkGateway) delNetwork(ctx context.Context) error {
 	if udng.mgmtPortController != nil {
 		err := udng.mgmtPortController.Delete()
 		if err != nil {
-			errs = append(errs, fmt.Errorf("failed to delete UDN management port for network %s, err: %w", udng.GetNetworkName(), err))
+			errs = append(errs, fmt.Errorf("%w for network %s, err: %w", errUDNManagementPortDelete, udng.GetNetworkName(), err))
 		}
 	}
 	if len(errs) > 0 {
