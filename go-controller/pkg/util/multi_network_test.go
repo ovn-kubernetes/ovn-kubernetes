@@ -2537,6 +2537,154 @@ func TestNetworkSubnetReconciliation(t *testing.T) {
 	}
 }
 
+func TestNewNetInfoLayer2SubnetInfraAddresses(t *testing.T) {
+	const allOnesV6 = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+	tests := []struct {
+		desc                  string
+		topology              string
+		role                  string
+		subnets               string
+		infrastructureSubnets string
+		expectedError         string
+	}{
+		{
+			desc:          "primary layer2 network with the last IPv4 address as subnet",
+			topology:      ovntypes.Layer2Topology,
+			role:          ovntypes.NetworkRolePrimary,
+			subnets:       "255.255.255.255/32",
+			expectedError: "subnet 255.255.255.255/32 has no room for the gateway and management addresses",
+		},
+		{
+			desc:          "primary layer2 network with an IPv4 /32 subnet",
+			topology:      ovntypes.Layer2Topology,
+			role:          ovntypes.NetworkRolePrimary,
+			subnets:       "192.168.1.1/32",
+			expectedError: "subnet 192.168.1.1/32 has no room for the gateway and management addresses",
+		},
+		{
+			desc:          "primary layer2 network with an IPv4 /31 subnet",
+			topology:      ovntypes.Layer2Topology,
+			role:          ovntypes.NetworkRolePrimary,
+			subnets:       "192.168.1.0/31",
+			expectedError: "subnet 192.168.1.0/31 has no room for the gateway and management addresses",
+		},
+		{
+			desc:          "primary layer2 network with the last IPv6 address as subnet",
+			topology:      ovntypes.Layer2Topology,
+			role:          ovntypes.NetworkRolePrimary,
+			subnets:       allOnesV6 + "/128",
+			expectedError: "subnet " + allOnesV6 + "/128 has no room for the gateway and management addresses",
+		},
+		{
+			desc:          "primary layer2 network with an IPv6 /128 subnet",
+			topology:      ovntypes.Layer2Topology,
+			role:          ovntypes.NetworkRolePrimary,
+			subnets:       "2001:db8::1/128",
+			expectedError: "subnet 2001:db8::1/128 has no room for the gateway and management addresses",
+		},
+		{
+			desc:          "primary layer2 network with an IPv6 /127 subnet",
+			topology:      ovntypes.Layer2Topology,
+			role:          ovntypes.NetworkRolePrimary,
+			subnets:       "2001:db8::/127",
+			expectedError: "subnet 2001:db8::/127 has no room for the gateway and management addresses",
+		},
+		{
+			desc:          "primary layer2 dual-stack network with one subnet too small",
+			topology:      ovntypes.Layer2Topology,
+			role:          ovntypes.NetworkRolePrimary,
+			subnets:       "192.168.1.0/24, 2001:db8::/127",
+			expectedError: "subnet 2001:db8::/127 has no room for the gateway and management addresses",
+		},
+		{
+			desc:     "primary layer2 network with the smallest accepted subnets",
+			topology: ovntypes.Layer2Topology,
+			role:     ovntypes.NetworkRolePrimary,
+			subnets:  "192.168.1.0/30, 2001:db8::/126",
+		},
+		{
+			desc:                  "primary layer2 network with infrastructure subnets ending at the last address",
+			topology:              ovntypes.Layer2Topology,
+			role:                  ovntypes.NetworkRolePrimary,
+			subnets:               "255.255.255.252/30, " + allOnesV6[:len(allOnesV6)-1] + "c/126",
+			infrastructureSubnets: "255.255.255.255/32, " + allOnesV6 + "/128",
+		},
+		{
+			desc:     "secondary layer2 network with small subnets",
+			topology: ovntypes.Layer2Topology,
+			role:     ovntypes.NetworkRoleSecondary,
+			subnets:  "192.168.1.1/32, 2001:db8::/127",
+		},
+		{
+			desc:          "secondary layer2 network with the last IPv4 address as subnet",
+			topology:      ovntypes.Layer2Topology,
+			role:          ovntypes.NetworkRoleSecondary,
+			subnets:       "255.255.255.255/32",
+			expectedError: "subnet 255.255.255.255/32 starts at the last address of its IP family",
+		},
+		{
+			desc:     "localnet network with small subnets",
+			topology: ovntypes.LocalnetTopology,
+			subnets:  "192.168.1.0/31, 2001:db8::1/128",
+		},
+		{
+			desc:          "localnet network with the last IPv6 address as subnet",
+			topology:      ovntypes.LocalnetTopology,
+			subnets:       allOnesV6 + "/128",
+			expectedError: "subnet " + allOnesV6 + "/128 starts at the last address of its IP family",
+		},
+	}
+
+	for _, preconfiguredAddresses := range []bool{false, true} {
+		for _, test := range tests {
+			t.Run(fmt.Sprintf("%s, preconfigured addresses %t", test.desc, preconfiguredAddresses), func(t *testing.T) {
+				g := gomega.NewWithT(t)
+				ipv4Mode, ipv6Mode, features := config.IPv4Mode, config.IPv6Mode, config.OVNKubernetesFeature
+				t.Cleanup(func() {
+					config.IPv4Mode, config.IPv6Mode, config.OVNKubernetesFeature = ipv4Mode, ipv6Mode, features
+				})
+				config.IPv4Mode = true
+				config.IPv6Mode = true
+				config.OVNKubernetesFeature.EnableMultiNetwork = true
+				config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+				config.OVNKubernetesFeature.EnablePreconfiguredUDNAddresses = preconfiguredAddresses
+
+				netConf := &ovncnitypes.NetConf{
+					NetConf:  cnitypes.NetConf{Name: "tenantred"},
+					Topology: test.topology,
+					Role:     test.role,
+					Subnets:  test.subnets,
+				}
+				if preconfiguredAddresses {
+					netConf.InfrastructureSubnets = test.infrastructureSubnets
+				}
+
+				netInfo, err := NewNetInfo(netConf)
+				if test.expectedError != "" {
+					g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(test.expectedError)),
+						"should reject subnets %q", test.subnets)
+					return
+				}
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "should accept subnets %q", test.subnets)
+
+				if test.role != ovntypes.NetworkRolePrimary {
+					return
+				}
+				for _, subnet := range netInfo.Subnets() {
+					gatewayIP := netInfo.GetNodeGatewayIP(subnet.CIDR)
+					managementIP := netInfo.GetNodeManagementIP(subnet.CIDR)
+					g.Expect(subnet.CIDR.Contains(gatewayIP.IP)).To(gomega.BeTrue(),
+						"gateway address %s should be inside subnet %s", gatewayIP.IP, subnet.CIDR)
+					g.Expect(subnet.CIDR.Contains(managementIP.IP)).To(gomega.BeTrue(),
+						"management address %s should be inside subnet %s", managementIP.IP, subnet.CIDR)
+					g.Expect(managementIP.IP.Equal(gatewayIP.IP)).To(gomega.BeFalse(),
+						"gateway and management addresses of subnet %s should differ", subnet.CIDR)
+				}
+			})
+		}
+	}
+}
+
 func applyNADDefaults(nad *nadv1.NetworkAttachmentDefinition) *nadv1.NetworkAttachmentDefinition {
 	const (
 		name      = "nad1"
