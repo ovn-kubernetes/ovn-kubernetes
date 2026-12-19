@@ -29,7 +29,6 @@ import (
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
-	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	controllerutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	egressserviceapi "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1"
 	egressserviceinformer "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1/apis/informers/externalversions/egressservice/v1"
@@ -55,7 +54,6 @@ type InitClusterEgressPoliciesFunc func(client libovsdbclient.Client, addressSet
 type EnsureNoRerouteNodePoliciesFunc func(client libovsdbclient.Client, addressSetFactory addressset.AddressSetFactory,
 	networkName, clusterRouter, controllerName string, clusterNodesAddressSets addressset.AddressSet, v4, v6 bool) error
 type DeleteLegacyDefaultNoRerouteNodePoliciesFunc func(nbClient libovsdbclient.Client, clusterRouter, nodeName string) error
-type CreateDefaultRouteToExternalFunc func(nbClient libovsdbclient.Client, clusterRouter, gwRouterName string, clusterSubnets []config.CIDRNetworkEntry, gatewayIPs []*net.IPNet) error
 
 type Controller struct {
 	// network information
@@ -67,9 +65,8 @@ type Controller struct {
 	stopCh         <-chan struct{}
 	sync.Mutex
 
-	initClusterEgressPolicies         InitClusterEgressPoliciesFunc
-	ensureNoRerouteNodePolicies       EnsureNoRerouteNodePoliciesFunc
-	createDefaultRouteToExternalForIC CreateDefaultRouteToExternalFunc
+	initClusterEgressPolicies   InitClusterEgressPoliciesFunc
+	ensureNoRerouteNodePolicies EnsureNoRerouteNodePoliciesFunc
 
 	services       map[string]*svcState  // svc key -> state, for services that have sourceIPBy LBIP
 	nodes          map[string]*nodeState // node name -> state, contains nodes that host an egress service
@@ -133,7 +130,6 @@ func NewController(
 	addressSetManager *addresssetmanager.AddressSetManager,
 	initClusterEgressPolicies InitClusterEgressPoliciesFunc,
 	ensureNoRerouteNodePolicies EnsureNoRerouteNodePoliciesFunc,
-	createDefaultRouteToExternalForIC CreateDefaultRouteToExternalFunc,
 	stopCh <-chan struct{},
 	esInformer egressserviceinformer.EgressServiceInformer,
 	serviceInformer coreinformers.ServiceInformer,
@@ -144,20 +140,19 @@ func NewController(
 	klog.Info("Setting up event handlers for Egress Services")
 
 	c := &Controller{
-		NetInfo:                           netInfo,
-		controllerName:                    controllerName,
-		client:                            client,
-		nbClient:                          nbClient,
-		addressSetFactory:                 addressSetFactory,
-		addressSetManager:                 addressSetManager,
-		initClusterEgressPolicies:         initClusterEgressPolicies,
-		ensureNoRerouteNodePolicies:       ensureNoRerouteNodePolicies,
-		createDefaultRouteToExternalForIC: createDefaultRouteToExternalForIC,
-		stopCh:                            stopCh,
-		services:                          map[string]*svcState{},
-		nodes:                             map[string]*nodeState{},
-		nodesZoneState:                    map[string]bool{},
-		zone:                              zone,
+		NetInfo:                     netInfo,
+		controllerName:              controllerName,
+		client:                      client,
+		nbClient:                    nbClient,
+		addressSetFactory:           addressSetFactory,
+		addressSetManager:           addressSetManager,
+		initClusterEgressPolicies:   initClusterEgressPolicies,
+		ensureNoRerouteNodePolicies: ensureNoRerouteNodePolicies,
+		stopCh:                      stopCh,
+		services:                    map[string]*svcState{},
+		nodes:                       map[string]*nodeState{},
+		nodesZoneState:              map[string]bool{},
+		zone:                        zone,
 	}
 
 	c.egressServiceLister = esInformer.Lister()
@@ -225,13 +220,12 @@ func NewController(
 	return c, nil
 }
 
-// Run waits for informer caches, repairs stale EgressService state, and starts
-// reconciliation workers that stop when the controller stop channel closes.
-func (c *Controller) Run(wg *sync.WaitGroup, threadiness int) error {
-	defer utilruntime.HandleCrash()
+func (c *Controller) shutdownQueues() {
+	c.egressServiceQueue.ShutDown()
+	c.nodesQueue.ShutDown()
+}
 
-	klog.Infof("Starting Egress Services Controller")
-
+func (c *Controller) initialize() error {
 	if !util.WaitForInformerCacheSyncWithTimeout("egressservices", c.stopCh, c.egressServiceSynced) {
 		return fmt.Errorf("timed out waiting for egress service caches to sync")
 	}
@@ -260,7 +254,21 @@ func (c *Controller) Run(wg *sync.WaitGroup, threadiness int) error {
 	subnets := util.GetAllClusterSubnetsFromEntries(c.Subnets())
 	err = c.initClusterEgressPolicies(c.nbClient, c.addressSetFactory, c, subnets, c.controllerName, c.GetNetworkScopedClusterRouterName())
 	if err != nil {
-		klog.Errorf("Failed to init Egress Services cluster policies: %v", err)
+		return fmt.Errorf("failed to initialize EgressService cluster policies: %w", err)
+	}
+	return nil
+}
+
+// Run waits for informer caches, repairs stale EgressService state, and starts
+// reconciliation workers that stop when the controller stop channel closes.
+func (c *Controller) Run(wg *sync.WaitGroup, threadiness int) error {
+	defer utilruntime.HandleCrash()
+
+	klog.Infof("Starting Egress Services Controller")
+
+	if err := c.initialize(); err != nil {
+		c.shutdownQueues()
+		return err
 	}
 
 	for i := 0; i < threadiness; i++ {
@@ -291,8 +299,7 @@ func (c *Controller) Run(wg *sync.WaitGroup, threadiness int) error {
 		<-c.stopCh
 
 		klog.Infof("Shutting down Egress Services controller")
-		c.egressServiceQueue.ShutDown()
-		c.nodesQueue.ShutDown()
+		c.shutdownQueues()
 	}()
 
 	return nil
@@ -509,7 +516,7 @@ func (c *Controller) repair() error {
 			trimmedKeyValue := strings.TrimSuffix(svcKey, interconnectSuffix)
 			svc, found = c.services[trimmedKeyValue]
 			if !found {
-				klog.Infof("Egress service repair will delete lrsr for service %s because it is no longer a valid egress service: %v", svcKey, item)
+				klog.Infof("Egress service repair will delete router policy for service %s because it is no longer a valid egress service: %v", svcKey, item)
 				return true
 			}
 			klog.Infof("Egress service repair continues with repairing service %s because it is valid: %v", svcKey, item)
@@ -787,13 +794,8 @@ func (c *Controller) syncEgressService(key string) error {
 		return c.clearServiceResourcesAndRequeue(key, state)
 	}
 
-	// At this point the states are valid and we should create the proper logical router policies and static routes.
-	// We reach the desired state by fetching all of the endpoints associated to the service and comparing
-	// to the known state:
-	// We need to create policies for endpoints that were fetched but not found in the cache,
-	// and delete the policies for those which are found in the cache but were not fetched.
-	// We do it in one transaction, if it succeeds we update the cache to reflect the new state.
-
+	// Update the endpoint cache only after the router policies and
+	// address set changes have committed together.
 	v4LocalToAdd := v4LocalEndpoints.Difference(state.v4LocalEndpoints).UnsortedList()
 	v6LocalToAdd := v6LocalEndpoints.Difference(state.v6LocalEndpoints).UnsortedList()
 	v4LocalToRemove := state.v4LocalEndpoints.Difference(v4LocalEndpoints).UnsortedList()
@@ -804,15 +806,8 @@ func (c *Controller) syncEgressService(key string) error {
 	v4RemoteToRemove := state.v4RemoteEndpoints.Difference(v4RemoteEndpoints).UnsortedList()
 	v6RemoteToRemove := state.v6RemoteEndpoints.Difference(v6RemoteEndpoints).UnsortedList()
 
-	// v[4|6]LocalEndpoints represents endpoints local to the current zone.
-	// v[4|6]RemoteEndpoints represents endpoints remote to the current zone.
-	// If a service is hosted in the local zone:
-	//  - create LRPs for local endpoints with mgmt IP as a nextHop
-	//  - create LRSRs for remote endpoints with mgmt IP as a nextHop
-	// If a service is hosted in a remote zone:
-	//  - create LRPs for local endpoints with node router transit IP as a next hop as a nextHop
-	//  - do nothing for remote endpoints
-
+	// In the service node's zone, send traffic from all endpoints to its
+	// management IP. Other zones send local endpoints to its transit IP.
 	nextHopV4 := node.v4MgmtIP.String()
 	nextHopV6 := node.v6MgmtIP.String()
 	svcNodeInLocalZone, zoneKnown := c.nodesZoneState[node.name]
@@ -832,7 +827,6 @@ func (c *Controller) syncEgressService(key string) error {
 	allOps = append(allOps, createOps...)
 
 	if svcNodeInLocalZone && (len(v4RemoteToAdd)+len(v6RemoteToAdd)) > 0 {
-		// When service is hosted in the local zone, create logical router policies for remote endpoints.
 		createOps, err = c.createOrUpdateLogicalRouterPoliciesOps(key+interconnectSuffix, node.v4MgmtIP.String(), node.v6MgmtIP.String(), v4RemoteToAdd, v6RemoteToAdd)
 		if err != nil {
 			return err

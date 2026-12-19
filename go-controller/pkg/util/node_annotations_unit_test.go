@@ -1226,3 +1226,21 @@ func TestParseCloudEgressIPConfigCapacity(t *testing.T) {
 	assert.Equal(t, 15, *parsed.Capacity.IPv6, "IPv6 capacity must not be corrupted by other capacity values")
 	assert.Equal(t, UnlimitedNodeCapacity, *parsed.Capacity.IP, "IP capacity must remain unlimited when unset")
 }
+
+func TestL3GatewayConfigLocalSNATReadiness(t *testing.T) {
+	for _, subnets := range [][]string{nil, {"10.128.0.0/16", "fd00::/48"}} {
+		want := L3GatewayConfig{
+			Mode: config.GatewayModeLocal, InterfaceID: "eth0", MACAddress: ovntest.MustParseMAC("00:00:00:11:22:33"),
+			LocalGatewaySNATSubnets: subnets,
+			IPAddresses:             ovntest.MustParseIPNets("192.0.2.2/24"), NextHops: ovntest.MustParseIPs("192.0.2.1"),
+		}
+		data, err := want.MarshalJSON()
+		require.NoError(t, err, "failed to encode gateway SNAT subnets %v", subnets)
+		var got L3GatewayConfig
+		require.NoError(t, got.UnmarshalJSON(data), "failed to decode gateway annotation %s", data)
+		require.Equal(t, want.LocalGatewaySNATSubnets, got.LocalGatewaySNATSubnets, "gateway annotation must preserve SNAT coverage")
+		if subnets == nil {
+			require.NotContains(t, string(data), "local-gateway-snat-subnets", "omit the readiness marker when host SNAT is unavailable")
+		}
+	}
+}

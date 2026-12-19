@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -546,6 +547,12 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 		Node1GatewayRouterIP        = "172.16.16.2"
 	)
 
+	recordedEvents := func() []string {
+		eventsLock.Lock()
+		defer eventsLock.Unlock()
+		return slices.Clone(events)
+	}
+
 	ginkgo.BeforeEach(func() {
 		// Restore global default values before each testcase
 		gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
@@ -628,6 +635,7 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		nodeAnnotator = kube.NewNodeAnnotator(&kube.Kube{KClient: kubeFakeClient}, testNode.Name)
 		l3GatewayConfig = node1.gatewayConfig(config.GatewayModeLocal, uint(vlanID))
+		l3GatewayConfig.LocalGatewaySNATSubnets = []string{clusterCIDR}
 		err = util.SetL3GatewayConfig(nodeAnnotator, l3GatewayConfig)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		if config.OVNKubernetesFeature.EnableEgressIP {
@@ -714,7 +722,7 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 	ginkgo.It("sets up a local gateway", func() {
 		app.Action = func(ctx *cli.Context) error {
 			_, err := config.InitConfig(ctx, nil, nil)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to initialize gateway configuration")
 			clusterSubnets := startFakeController(oc, wg)
 
 			subnet := ovntest.MustParseIPNet(node1.NodeSubnet)
@@ -727,7 +735,7 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 				[]*net.IPNet{classBIPAddress(node1.LrpIP)}, []*net.IPNet{classBIPAddress(node1.DrLrpIP)},
 				skipSnat, node1.NodeMgmtPortIP, "1400", node1.NodeIP)
 			expectedNBDatabaseState = append(expectedNBDatabaseState, expectedLocalTransitResources(expectedOVNClusterRouter)...)
-			gomega.Eventually(oc.nbClient).Should(libovsdbtest.HaveData(expectedNBDatabaseState))
+			gomega.Eventually(oc.nbClient, 10*time.Second).Should(libovsdbtest.HaveData(expectedNBDatabaseState), "local gateway setup failed")
 
 			return nil
 		}
@@ -739,38 +747,71 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 			"--gateway-local",
 			"--nodeport",
 		})
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to run local gateway setup")
 	})
 
-	ginkgo.It("clears stale ovn_cluster_router routes in local gw", func() {
+	ginkgo.DescribeTable("replaces the legacy source route when local gateway SNAT becomes ready", func(dpuHost bool) {
 		app.Action = func(ctx *cli.Context) error {
 			_, err := config.InitConfig(ctx, nil, nil)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			clusterSubnets := startFakeController(oc, wg)
-			// wait for the controller to finish adding the node, the transit resources are created last
-			gomega.Eventually(oc.nbClient).Should(libovsdbtest.HaveDataSubset(expectedLocalTransitResources(expectedOVNClusterRouter.DeepCopy())...))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to initialize local gateway configuration")
 
+			ginkgo.By("starting with a legacy source route and no host SNAT readiness marker")
 			subnet := ovntest.MustParseIPNet(node1.NodeSubnet)
-			// add stale route
-			badRoute := &nbdb.LogicalRouterStaticRoute{
+			legacy := &nbdb.LogicalRouterStaticRoute{
 				Policy:   &nbdb.LogicalRouterStaticRoutePolicySrcIP,
 				IPPrefix: subnet.String(),
 				Nexthop:  "10.244.0.6",
 			}
-			ginkgo.By("Creating stale route")
-			p := func(*nbdb.LogicalRouterStaticRoute) bool { return false }
-			err = libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicate(nbClient,
-				types.OVNClusterRouter, badRoute, p)
+			ops, err := libovsdbops.CreateLogicalRouterStaticRoutesOps(nbClient, nil, types.OVNClusterRouter, legacy)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build the legacy source route")
+			_, err = libovsdbops.TransactAndCheckAndSetUUIDs(nbClient, legacy, ops)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to install the legacy source route")
 
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			ginkgo.By("Syncing node with OVNK")
-			node, err := oc.kube.GetNodeForWindows(context.Background(), testNode.Name)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			err = oc.syncNodeManagementPortDefault(node, node.Name, []*net.IPNet{subnet})
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			err = oc.syncNodeGateway(node)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			ginkgo.By("Stale route should have been removed")
+			l3GatewayConfig.LocalGatewaySNATSubnets = nil
+			if dpuHost {
+				gomega.Expect(config.IsModeFull()).To(gomega.BeTrue(), "the standalone controller should use full mode")
+				gomega.Expect(util.SetNodePrimaryDPUHostAddr(nodeAnnotator, l3GatewayConfig.IPAddresses)).To(gomega.Succeed(), "failed to set the DPU host address")
+			}
+			gomega.Expect(util.SetL3GatewayConfig(nodeAnnotator, l3GatewayConfig)).To(gomega.Succeed(), "failed to clear the SNAT readiness marker")
+			gomega.Expect(nodeAnnotator.Run(context.Background())).To(gomega.Succeed(), "failed to publish the old gateway configuration")
+			// The shared fixture publishes a ready node. Bootstrap reads the
+			// informer cache, so wait until it sees the pre-upgrade annotation.
+			gomega.Eventually(func(g gomega.Gomega) {
+				node, err := oc.GetLocalNode()
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read the local node from the informer")
+				gateway, err := util.ParseNodeL3GatewayAnnotation(node)
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to parse the cached gateway annotation")
+				g.Expect(gateway.LocalGatewaySNATSubnets).To(gomega.BeEmpty(), "cached node still advertises SNAT readiness")
+				if dpuHost {
+					g.Expect(node.Annotations).To(gomega.HaveKey(util.OVNNodePrimaryDPUHostAddr), "the informer must see the DPU host before startup")
+				}
+			}, 10*time.Second).Should(gomega.Succeed(), "informer must observe the pre-upgrade gateway before bootstrap")
+
+			clusterSubnets := startFakeController(oc, wg)
+			gatewayFailed := func() bool {
+				_, failed := oc.gatewaysFailed.Load(node1.Name)
+				return failed
+			}
+			gomega.Eventually(recordedEvents, 10*time.Second).Should(gomega.ContainElement(
+				gomega.ContainSubstring("waiting for local gateway host SNAT on node %q for cluster subnet %s", node1.Name, clusterCIDR)),
+				"node reconciliation must report the missing SNAT coverage")
+			gomega.Expect(gatewayFailed()).To(gomega.BeTrue(), "gateway sync must remain pending until host SNAT is ready")
+			router, err := libovsdbops.GetLogicalRouter(nbClient, &nbdb.LogicalRouter{Name: types.OVNClusterRouter})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read the cluster router before SNAT readiness")
+			gomega.Expect(router.Policies).To(gomega.BeEmpty(), "gateway policies must wait for host SNAT")
+			routes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(nbClient, router, func(*nbdb.LogicalRouterStaticRoute) bool { return true })
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read the cluster routes before SNAT readiness")
+			gomega.Expect(routes).To(gomega.ConsistOf(legacy), "only the original source route should be present before host SNAT is ready")
+
+			ginkgo.By("publishing host SNAT readiness and waiting for the node controller to retry")
+			if dpuHost {
+				gomega.Expect(util.SetNodePrimaryDPUHostAddr(nodeAnnotator, l3GatewayConfig.IPAddresses, clusterCIDR)).To(gomega.Succeed(), "failed to publish DPU host SNAT coverage")
+			} else {
+				l3GatewayConfig.LocalGatewaySNATSubnets = []string{clusterCIDR}
+				gomega.Expect(util.SetL3GatewayConfig(nodeAnnotator, l3GatewayConfig)).To(gomega.Succeed(), "failed to set SNAT coverage for %s", clusterCIDR)
+			}
+			gomega.Expect(nodeAnnotator.Run(context.Background())).To(gomega.Succeed(), "failed to publish SNAT readiness on %s", testNode.Name)
+			gomega.Eventually(gatewayFailed, 10*time.Second).Should(gomega.BeFalse(), "gateway sync must recover after SNAT becomes ready")
 
 			skipSnat := false
 			expectedNBDatabaseState = addNodeLogicalFlowsWithServiceController(nil, expectedOVNClusterRouter, expectedNodeSwitch,
@@ -780,7 +821,8 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 				[]*net.IPNet{classBIPAddress(node1.LrpIP)}, []*net.IPNet{classBIPAddress(node1.DrLrpIP)},
 				skipSnat, node1.NodeMgmtPortIP, "1400", node1.NodeIP)
 			expectedNBDatabaseState = append(expectedNBDatabaseState, expectedLocalTransitResources(expectedOVNClusterRouter)...)
-			gomega.Eventually(oc.nbClient).Should(libovsdbtest.HaveData(expectedNBDatabaseState))
+			gomega.Eventually(oc.nbClient, 10*time.Second).Should(libovsdbtest.HaveData(expectedNBDatabaseState),
+				"gateway retry must replace the legacy source route with the local default and egress policies")
 
 			return nil
 		}
@@ -792,8 +834,11 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 			"--gateway-local",
 			"--nodeport",
 		})
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "local gateway SNAT recovery failed")
+	},
+		ginkgo.Entry("on a full-mode node", false),
+		ginkgo.Entry("on a DPU host with a standalone controller", true),
+	)
 
 	ginkgo.It("sets up a shared gateway", func() {
 		app.Action = func(ctx *cli.Context) error {
@@ -1107,15 +1152,9 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 			// down, it blocks for up to one transaction timeout before the
 			// delete can even start, and the delete then needs up to one more
 			// transaction timeout to fail. Allow for both plus scheduling.
-			gomega.Eventually(func() []string {
-				eventsLock.Lock()
-				defer eventsLock.Unlock()
-				eventsCopy := make([]string, 0, len(events))
-				eventsCopy = append(eventsCopy, events...)
-				return eventsCopy
-			}, 3*config.Default.OVSDBTxnTimeout).Should(gomega.ContainElement(
+			gomega.Eventually(recordedEvents, 3*config.Default.OVSDBTxnTimeout).Should(gomega.ContainElement(
 				gomega.ContainSubstring("error deleting node node1 logical network"),
-			))
+			), "expected a node deletion error while the database is unavailable")
 
 			ginkgo.By("node resources should still exist while delete reconciliation is failing")
 			_, err = libovsdbops.GetLogicalSwitch(nbClient, &nbdb.LogicalSwitch{Name: node1.Name})
@@ -1332,13 +1371,9 @@ var _ = ginkgo.Describe("Default network controller operations", func() {
 
 			// check that a node event complaining about the mismatch between
 			// node subnets and cluster subnets was posted
-			gomega.Eventually(func() []string {
-				eventsLock.Lock()
-				defer eventsLock.Unlock()
-				eventsCopy := make([]string, 0, len(events))
-				eventsCopy = append(eventsCopy, events...)
-				return eventsCopy
-			}, 10).Should(gomega.ContainElement(gomega.ContainSubstring("failed to get expected host subnets for node node1; expected v4 true have true, expected v6 false have true")))
+			gomega.Eventually(recordedEvents, 10*time.Second).Should(gomega.ContainElement(
+				gomega.ContainSubstring("failed to get expected host subnets for node node1; expected v4 true have true, expected v6 false have true")),
+				"expected a node event for the unexpected IPv6 subnet")
 
 			// Simulate the ClusterManager reconciling the node annotations to single-stack
 			localNode, err = kubeFakeClient.CoreV1().Nodes().Get(context.TODO(), localNode.Name, metav1.GetOptions{})

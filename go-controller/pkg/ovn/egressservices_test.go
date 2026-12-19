@@ -18,6 +18,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilnet "k8s.io/utils/net"
 
+	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	egressserviceapi "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
@@ -73,6 +75,25 @@ var _ = ginkgo.Describe("OVN Egress Service Operations", func() {
 
 	ginkgo.AfterEach(func() {
 		fakeOVN.shutdown()
+	})
+
+	ginkgo.It("fails startup when EgressService cannot install its exemptions", func() {
+		fakeOVN.start()
+		c, err := fakeOVN.controller.InitEgressServiceZoneController()
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create EgressService controller")
+		err = c.Run(fakeOVN.egressSVCWg, 1)
+		gomega.Expect(err).To(gomega.MatchError(gomega.And(
+			gomega.ContainSubstring("failed to initialize EgressService cluster policies"),
+			gomega.ContainSubstring("failed to create pod-to-pod policy ops"),
+			gomega.ContainSubstring(libovsdbclient.ErrNotFound.Error()),
+		)), "the missing cluster router must prevent EgressService from installing its exemptions")
+
+		done := make(chan struct{})
+		go func() {
+			fakeOVN.egressSVCWg.Wait()
+			close(done)
+		}()
+		gomega.Eventually(done, 5*time.Second).Should(gomega.BeClosed(), "failed startup must leave no workers waiting for the stop channel")
 	})
 
 	ginkgo.XContext("on startup repair", func() {
@@ -1051,9 +1072,6 @@ var _ = ginkgo.Describe("OVN Egress Service Operations", func() {
 
 				v4lrp1 := egressServiceRouterPolicy("v4lrp1-UUID", "testns/svc1", "10.128.1.5", "10.128.1.2")
 				v4lrpic := egressServiceRouterPolicy("v4lrsr-UUID", "testns/svc1:ic", "10.128.2.5", "10.128.1.2")
-				v4DefaultReRoute := getReRouteStaticRoute("10.128.0.0/16", nodeLogicalRouterIPv4[0])
-				v6DefaultReRoute := getReRouteStaticRoute("fe00::/16", nodeLogicalRouterIPv6[0])
-				v6DefaultReRoute.UUID = "reroute-static-route-UUID-v6"
 				clusterRouter.Policies = []string{"v4lrp1-UUID", "v4lrsr-UUID"}
 				expectedDatabaseState := []libovsdbtest.TestData{
 					clusterRouter,
@@ -1061,11 +1079,8 @@ var _ = ginkgo.Describe("OVN Egress Service Operations", func() {
 					node1LRP,
 					v4lrp1,
 					v4lrpic,
-					v4DefaultReRoute,
-					v6DefaultReRoute,
 				}
 				expectedEgressSvcAddrSet := []string{"10.128.1.5"}
-				expectedDatabaseState[0].(*nbdb.LogicalRouter).StaticRoutes = []string{"reroute-static-route-UUID", "reroute-static-route-UUID-v6"}
 				expectedDatabaseState = appendDefaultNoRerouteData(expectedDatabaseState, clusterRouter, controllerName, []string{node1IPv4, node2IPv4, node1IPv6, node2IPv6})
 				gomega.Eventually(fakeOVN.nbClient).Should(libovsdbtest.HaveData(expectedDatabaseState))
 				fakeOVN.asf.ExpectAddressSetWithAddresses(egresssvc.GetEgressServiceAddrSetDbIDs(controllerName), expectedEgressSvcAddrSet)
@@ -1086,11 +1101,8 @@ var _ = ginkgo.Describe("OVN Egress Service Operations", func() {
 					v4lrpic,
 					v6lrp1,
 					v6lrpic,
-					v4DefaultReRoute,
-					v6DefaultReRoute,
 				}
 				expectedEgressSvcAddrSet = []string{"10.128.1.5", "fe00:10:128:1::5"}
-				expectedDatabaseState[0].(*nbdb.LogicalRouter).StaticRoutes = []string{"reroute-static-route-UUID", "reroute-static-route-UUID-v6"}
 				expectedDatabaseState = appendDefaultNoRerouteData(expectedDatabaseState, clusterRouter, controllerName, []string{node1IPv4, node2IPv4, node1IPv6, node2IPv6})
 				gomega.Eventually(fakeOVN.nbClient).Should(libovsdbtest.HaveData(expectedDatabaseState))
 				fakeOVN.asf.ExpectAddressSetWithAddresses(egresssvc.GetEgressServiceAddrSetDbIDs(controllerName), expectedEgressSvcAddrSet)
@@ -1116,11 +1128,8 @@ var _ = ginkgo.Describe("OVN Egress Service Operations", func() {
 					v4lrpic,
 					v4lrp3,
 					v6lrpic,
-					v4DefaultReRoute,
-					v6DefaultReRoute,
 				}
 				expectedEgressSvcAddrSet = []string{"10.128.1.5", "10.128.1.7"}
-				expectedDatabaseState[0].(*nbdb.LogicalRouter).StaticRoutes = []string{"reroute-static-route-UUID", "reroute-static-route-UUID-v6"}
 				expectedDatabaseState = appendDefaultNoRerouteData(expectedDatabaseState, clusterRouter, controllerName, []string{node1IPv4, node2IPv4, node1IPv6, node2IPv6})
 				gomega.Eventually(fakeOVN.nbClient).Should(libovsdbtest.HaveData(expectedDatabaseState))
 				fakeOVN.asf.ExpectAddressSetWithAddresses(egresssvc.GetEgressServiceAddrSetDbIDs(controllerName), expectedEgressSvcAddrSet)
@@ -1134,11 +1143,8 @@ var _ = ginkgo.Describe("OVN Egress Service Operations", func() {
 					gwRouter,
 					node1LRP,
 					v6lrpic,
-					v4DefaultReRoute,
-					v6DefaultReRoute,
 				}
 				expectedEgressSvcAddrSet = []string{}
-				expectedDatabaseState[0].(*nbdb.LogicalRouter).StaticRoutes = []string{"reroute-static-route-UUID", "reroute-static-route-UUID-v6"}
 				expectedDatabaseState = appendDefaultNoRerouteData(expectedDatabaseState, clusterRouter, controllerName, []string{node1IPv4, node2IPv4, node1IPv6, node2IPv6})
 				gomega.Eventually(fakeOVN.nbClient).Should(libovsdbtest.HaveData(expectedDatabaseState))
 				fakeOVN.asf.ExpectAddressSetWithAddresses(egresssvc.GetEgressServiceAddrSetDbIDs(controllerName), expectedEgressSvcAddrSet)
@@ -1152,8 +1158,6 @@ var _ = ginkgo.Describe("OVN Egress Service Operations", func() {
 					gwRouter,
 					node1LRP,
 				}
-				expectedDatabaseState = append(expectedDatabaseState, v4DefaultReRoute)
-				expectedDatabaseState = append(expectedDatabaseState, v6DefaultReRoute)
 				expectedDatabaseState = appendDefaultNoRerouteData(expectedDatabaseState, clusterRouter, controllerName, []string{node1IPv4, node2IPv4, node1IPv6, node2IPv6})
 				gomega.Eventually(fakeOVN.nbClient).Should(libovsdbtest.HaveData(expectedDatabaseState))
 

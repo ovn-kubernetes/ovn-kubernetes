@@ -257,6 +257,12 @@ func (oc *DefaultNodeNetworkController) Reconcile(ctx context.Context, netInfo u
 	if reconcilePodNetwork {
 		isPodNetworkAdvertisedAtNode := util.IsPodNetworkAdvertisedAtNode(netInfo, oc.name)
 		if oc.Gateway != nil {
+			// DPU hosts have no OpenFlow bridge to track advertisement changes.
+			if config.IsModeDPUHost() && config.Gateway.Mode == config.GatewayModeLocal {
+				if err := addOrUpdateLocalGatewayPodSubnetNFTRules(ctx, isPodNetworkAdvertisedAtNode, getLocalGatewaySNATSubnets()...); err != nil {
+					return fmt.Errorf("failed to update local gateway SNAT on the DPU host: %w", err)
+				}
+			}
 			oc.Gateway.SetDefaultPodNetworkAdvertised(isPodNetworkAdvertisedAtNode)
 			err := oc.Gateway.Reconcile(ctx)
 			if err != nil {
@@ -1276,8 +1282,10 @@ func (nc *DefaultNodeNetworkController) addOrUpdateNode(ctx context.Context, nod
 		}
 	}
 
-	gw := nc.Gateway.(*gateway)
-	gw.openflowManager.updateBridgePMTUDFlowCache(getPMTUDKey(node.Name), addrs)
+	if !config.IsModeDPUHost() {
+		gw := nc.Gateway.(*gateway)
+		gw.openflowManager.updateBridgePMTUDFlowCache(getPMTUDKey(node.Name), addrs)
+	}
 
 	return nil
 }
@@ -1314,33 +1322,35 @@ var ownNodeDeletedExit = func(nodeName string) {
 	klog.FlushAndExit(klog.ExitFlushTimeout, 1)
 }
 
-func (nc *DefaultNodeNetworkController) deleteNode(ctx context.Context, node *corev1.Node) {
+func (nc *DefaultNodeNetworkController) deleteNode(ctx context.Context, node *corev1.Node) error {
 	if config.IsModeDPU() && node.Name == nc.name {
 		// In DPU mode the process does not run on the deleted node, so nothing
 		// else stops it, and what it wrote to the Node object is only written at
 		// startup: exit and let the container restart against the new node.
 		ownNodeDeletedExit(nc.name)
-		return
+		return nil
 	}
 
-	gw := nc.Gateway.(*gateway)
-	gw.openflowManager.deleteFlowsByKey(getPMTUDKey(node.Name))
+	if !config.IsModeDPUHost() {
+		gw := nc.Gateway.(*gateway)
+		gw.openflowManager.deleteFlowsByKey(getPMTUDKey(node.Name))
+	}
+	if config.IsModeDPU() {
+		return nil
+	}
 
-	// Use GetNodeAddresses to get node IPs
+	// Only the local node owns the management port's SNAT exclusions.
+	// Remote node deletion must only remove that node's addresses.
+	if node.Name == nc.name {
+		return managementport.UpdateNoSNATSubnetsSets(ctx, node, func(_ *corev1.Node) ([]string, error) {
+			return nil, nil
+		})
+	}
 	ipsv4, ipsv6, err := util.GetNodeAddresses(config.IPv4Mode, config.IPv6Mode, node)
 	if err != nil {
-		klog.Errorf("Failed to get node addresses for node %q: %v", node.Name, err)
-		return
+		return fmt.Errorf("failed to get node addresses for node %q: %w", node.Name, err)
 	}
-
-	ipsToRemove := make([]net.IP, 0, len(ipsv4)+len(ipsv6))
-	ipsToRemove = append(ipsToRemove, ipsv4...)
-	ipsToRemove = append(ipsToRemove, ipsv6...)
-
-	klog.Infof("Deleting NFT elements for node: %s", node.Name)
-	if err := removePMTUDNodeNFTRules(ctx, ipsToRemove); err != nil {
-		klog.Errorf("Failed to delete nftables rules for PMTUD blocking for node %q: %v", node.Name, err)
-	}
+	return removePMTUDNodeNFTRules(ctx, append(ipsv4, ipsv6...))
 }
 
 var nodeIPSets = []knftables.Object{

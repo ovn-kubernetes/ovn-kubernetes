@@ -11,8 +11,12 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -23,6 +27,7 @@ import (
 	rav1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1"
 	crdtypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/types"
 	udnv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1"
+	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/allocators"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
@@ -76,6 +81,72 @@ func ovnkubeNodePodsByNode(ctx context.Context, f *e2eframework.Framework) (map[
 		byNode[pod.Spec.NodeName] = pod
 	}
 	return byNode, nil
+}
+
+// Keep one client socket across the upgrade, but let the receiver accept a new
+// translated source port. iperf3 connects its UDP receiver to the original peer
+// and also depends on TCP control, making it unsuitable for this recovery check.
+const upgradeUDPProbeScript = `import socket
+import sys
+import time
+
+mode, address, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+family = socket.AF_INET6 if ":" in address else socket.AF_INET
+sock = socket.socket(family, socket.SOCK_DGRAM)
+sock.settimeout(1)
+if mode == "server":
+    sock.bind((address, port))
+    while True:
+        try:
+            data, peer = sock.recvfrom(1024)
+            print("UDP_RECEIVED", data.decode().strip(), peer[0], peer[1], flush=True)
+            sock.sendto(data, peer)
+        except socket.timeout:
+            pass
+        except OSError as error:
+            print("UDP_ERROR", error, flush=True)
+else:
+    sock.connect((address, port))
+    sequence = 0
+    while True:
+        sequence += 1
+        data = str(sequence).encode()
+        try:
+            sock.settimeout(1)
+            sock.send(data)
+            # A late echo must not leave every subsequent probe one reply behind.
+            deadline = time.monotonic() + 1
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sock.settimeout(remaining)
+                if sock.recv(1024) == data:
+                    print("UDP_ACK", sequence, *sock.getsockname()[:2], flush=True)
+                    break
+        except socket.timeout:
+            pass
+        except OSError as error:
+            print("UDP_ERROR", error, flush=True)
+        time.sleep(0.2)
+`
+
+func runVMUpgradeStage(ctx context.Context, script, stage, holdbackNode string) error {
+	cmd := exec.CommandContext(ctx, "bash", script, stage)
+	cmd.Env = append(cmd.Environ(), "HOLDBACK_NODE="+holdbackNode)
+	cmd.Stdout, cmd.Stderr = GinkgoWriter, GinkgoWriter
+	// Killing bash alone leaves its children running with the output pipes
+	// open. Stop the whole group and bound the wait for inherited pipes.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.WaitDelay = 5 * time.Second
+	return cmd.Run()
 }
 
 func newControllerRuntimeClient() (crclient.Client, error) {
@@ -320,9 +391,12 @@ var _ = Describe("Kubevirt Virtual Machines", feature.VirtualMachineSupport, fun
 		mode                kubevirtv1.MigrationMode
 		numberOfVMs         int
 		shouldExpectFailure bool
+		upgrade             bool
 	}
 
 	type execFnType = func(cmd string) (string, error)
+
+	var localGateway, vmNodeUpgraded bool
 
 	var (
 		// northSouthIperfLogFile and northSouthIperfPidFile compose the log
@@ -517,7 +591,7 @@ var _ = Describe("Kubevirt Virtual Machines", feature.VirtualMachineSupport, fun
 				// Redirect stdio so execFn implementations that capture output
 				// do not block waiting for the background iperf3 process to
 				// exit.
-				output, err = execFn(fmt.Sprintf("nohup iperf3 -t 0 -c %[1]s -p %[2]d --pidfile %[3]s --logfile %[4]s >/dev/null 2>&1 &", address, port, iperfPidFile, iperfLogFile))
+				output, err = execFn(fmt.Sprintf("nohup iperf3 -t 0 --forceflush -c %[1]s -p %[2]d --pidfile %[3]s --logfile %[4]s >/dev/null 2>&1 &", address, port, iperfPidFile, iperfLogFile))
 				if err != nil {
 					return fmt.Errorf("failed at starting iperf3 in background %s: %w", output, err)
 				}
@@ -601,7 +675,21 @@ fi
 				execFn := func(cmd string) (string, error) {
 					return infraprovider.Get().ExecExternalContainerCommand(container, []string{"bash", "-c", cmd})
 				}
-				checkIperfTraffic(ingressIperfLogFile(ip, port), execFn, timeout, stage)
+				logFile := ingressIperfLogFile(ip, port)
+				if vmNodeUpgraded {
+					// Sample after rollout. A stalled client can still have a
+					// positive interval from before the upgrade at the log tail.
+					last, err := execFn("tail -n 1 " + logFile)
+					Expect(err).NotTo(HaveOccurred(), "failed to sample ingress after %s: %s", stage, last)
+					Eventually(func() (string, error) {
+						return execFn("tail -n 1 " + logFile)
+					}).WithPolling(time.Second).WithTimeout(timeout).Should(And(
+						Not(Equal(last)),
+						MatchRegexp(`\ssec\s+[0-9.]*[1-9][0-9.]*\s+[KMGT]?Bytes\b`),
+					), "expected a new positive ingress interval in %s after %s", logFile, stage)
+				} else {
+					checkIperfTraffic(logFile, execFn, timeout, stage)
+				}
 				// A client killed without writing "iperf3: error" (like an
 				// OOM kill) leaves a stale good looking last log line, ensure
 				// it's still alive so that does not become a false positive.
@@ -680,6 +768,127 @@ fi
 			return ips
 		}
 
+		defaultNetworkVMAddresses = func(vmi *kubevirtv1.VirtualMachineInstance) []string {
+			var addresses []string
+			for _, network := range vmi.Spec.Networks {
+				if network.Pod == nil {
+					continue
+				}
+				for _, iface := range vmi.Status.Interfaces {
+					if iface.Name != network.Name {
+						continue
+					}
+					for _, address := range iface.IPs {
+						ip := net.ParseIP(address)
+						if ip != nil && ip.IsGlobalUnicast() {
+							addresses = append(addresses, address)
+						}
+					}
+				}
+			}
+			return addresses
+		}
+
+		refreshVMI = func(vmi *kubevirtv1.VirtualMachineInstance) {
+			GinkgoHelper()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			Expect(crClient.Get(ctx, crclient.ObjectKeyFromObject(vmi), vmi)).To(Succeed(), "failed to refresh VMI %s", vmi.Name)
+		}
+
+		// Guest DHCP can finish before KubeVirt publishes the IPs. Refresh the
+		// VMI so the capture source and node come from the same status update.
+		waitForDefaultNetworkVMAddresses = func(vmi *kubevirtv1.VirtualMachineInstance, families ...utilnet.IPFamily) map[utilnet.IPFamily]string {
+			GinkgoHelper()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			var addresses map[utilnet.IPFamily]string
+			Eventually(ctx, func(g Gomega) {
+				g.Expect(crClient.Get(ctx, crclient.ObjectKeyFromObject(vmi), vmi)).To(Succeed(), "failed to refresh VMI %s", vmi.Name)
+				addresses = make(map[utilnet.IPFamily]string)
+				for _, ip := range defaultNetworkVMAddresses(vmi) {
+					addresses[utilnet.IPFamilyOfString(ip)] = ip
+				}
+				for _, family := range families {
+					g.Expect(addresses).To(HaveKey(family), "VMI %s must report its default-network %s address", vmi.Name, family)
+				}
+			}).WithPolling(time.Second).Should(Succeed(), "VMI %s is missing default network addresses for %v", vmi.Name, families)
+			return addresses
+		}
+
+		waitForMonitorLog = func(monitor, text string, timeout time.Duration) {
+			GinkgoHelper()
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			Eventually(ctx, func() (string, error) {
+				logs, err := fr.ClientSet.CoreV1().Pods(namespace).GetLogs(monitor, &corev1.PodLogOptions{}).DoRaw(ctx)
+				return string(logs), err
+			}).WithPolling(time.Second).Should(ContainSubstring(text), "expected %q in mp0 capture from %s", text, monitor)
+		}
+
+		// The VM console can include text around the JSON. Check delivery
+		// at the receiver and return the data stream's pre-SNAT source port.
+		checkIperfResult = func(output, address, stage string) int {
+			GinkgoHelper()
+			start, end := strings.Index(output, "{"), strings.LastIndex(output, "}")
+			Expect(start).To(BeNumerically(">=", 0), "missing iperf3 JSON for %s after %s: %s", address, stage, output)
+			Expect(end).To(BeNumerically(">", start), "incomplete iperf3 JSON for %s after %s: %s", address, stage, output)
+			var result struct {
+				Start struct {
+					Connected []struct {
+						LocalPort int `json:"local_port"`
+					} `json:"connected"`
+				} `json:"start"`
+				End struct {
+					SumReceived struct {
+						Bytes int64 `json:"bytes"`
+					} `json:"sum_received"`
+				} `json:"end"`
+			}
+			Expect(json.Unmarshal([]byte(output[start:end+1]), &result)).To(Succeed(), "failed to decode iperf3 results for %s after %s: %s", address, stage, output)
+			Expect(result.End.SumReceived.Bytes).To(BeNumerically(">", 0), "receiver must report delivery from the VM after %s: %s", stage, output)
+			Expect(result.Start.Connected).To(HaveLen(1), "expected a single stream to %s after %s: %s", address, stage, output)
+			port := result.Start.Connected[0].LocalPort
+			Expect(port).To(BeNumerically(">", 0), "missing source port for %s after %s: %s", address, stage, output)
+			return port
+		}
+
+		// A successful external connection alone cannot distinguish mp0 from GR
+		// egress. Capture the VM's original source before host SNAT on mp0.
+		checkFreshDefaultNetworkEgress = func(vmi *kubevirtv1.VirtualMachineInstance, address, stage string) {
+			GinkgoHelper()
+			capture := localGateway && (os.Getenv("OVN_KUBEVIRT_UPGRADE") != "true" || vmNodeUpgraded)
+			monitor := ""
+			if capture {
+				family := utilnet.IPFamilyOfString(address)
+				source := waitForDefaultNetworkVMAddresses(vmi, family)[family]
+				monitor = fmt.Sprintf("vm-egress-%x", time.Now().UnixNano())
+				defer func() {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+					defer cancel()
+					err := fr.ClientSet.CoreV1().Pods(namespace).Delete(ctx, monitor, metav1.DeleteOptions{})
+					if !apierrors.IsNotFound(err) {
+						Expect(err).NotTo(HaveOccurred(), "failed to delete mp0 capture pod %s", monitor)
+					}
+				}()
+				startTcpdumpMonitorPodOnNode(fr, time.Minute, monitor, vmi.Status.NodeName, ovntypes.K8sMgmtIntfName, "-nn -l",
+					fmt.Sprintf("'src host %s and dst host %s and tcp dst port %d'", source, address, iperf3DefaultPort))
+				// Wait for tcpdump to open mp0 before generating traffic.
+				waitForMonitorLog(monitor, "listening on "+ovntypes.K8sMgmtIntfName, 30*time.Second)
+			}
+			output := ""
+			Eventually(func() error {
+				var err error
+				output, err = virtClient.RunCommand(vmi, fmt.Sprintf("timeout 10s iperf3 -c %s -p %d -t 1 -b 1M --connect-timeout 3000 -J", address, iperf3DefaultPort), 15*time.Second)
+				return err
+			}).WithPolling(6*time.Second).WithTimeout(2*time.Minute).Should(Succeed(), func() string { return stage + ": " + output })
+			port := checkIperfResult(output, address, stage)
+			if capture {
+				// A failed attempt may also have sent a SYN through mp0.
+				waitForMonitorLog(monitor, fmt.Sprintf(".%d > ", port), 10*time.Second)
+			}
+		}
+
 		checkConnectivity = func(vmName string, externalContainer infraapi.ExternalContainer, serverAddresses []string, serverPort int32, stage string) {
 			GinkgoHelper()
 			by(vmName, "Check connectivity "+stage)
@@ -689,18 +898,32 @@ fi
 					Name:      vmName,
 				},
 			}
-			err := crClient.Get(context.TODO(), crclient.ObjectKeyFromObject(vmi), vmi)
-			Expect(err).NotTo(HaveOccurred())
+			refreshVMI(vmi)
 			polling := 6 * time.Second
 			timeout := 2 * time.Minute
 			step := by(vmName, stage+": Check iperf3 traffic from the external container is not broken")
 			for _, address := range serverAddresses {
-				// IPv6 gateway reconciliation is separate from the IPv4 GARP fix.
+				// Keep the short IPv4 GARP check for migration. After each upgrade
+				// stage, allow the existing clients time to recover from restarts.
 				trafficTimeout := timeout
-				if net.ParseIP(address).To4() != nil {
+				if !vmNodeUpgraded && net.ParseIP(address).To4() != nil {
 					trafficTimeout = 2 * time.Second
 				}
 				checkNorthSouthIngressIperfTraffic(externalContainer, []string{address}, serverPort, trafficTimeout, step)
+			}
+
+			var externalIPs []string
+			if isIPv4Supported(fr.ClientSet) {
+				externalIPs = append(externalIPs, externalContainer.IPv4)
+			}
+			if isIPv6Supported(fr.ClientSet) {
+				externalIPs = append(externalIPs, externalContainer.IPv6)
+			}
+			Expect(externalIPs).NotTo(BeEmpty(), "missing external destination for VM %s %s", vmName, stage)
+			for _, address := range externalIPs {
+				Expect(net.ParseIP(address)).NotTo(BeNil(), "external container must have an address for each cluster IP family")
+				step := by(vmName, stage+": Check a fresh TCP connection to external address "+address)
+				checkFreshDefaultNetworkEgress(vmi, address, step)
 			}
 
 			stage = by(vmName, stage+": Check e/w tcp traffic")
@@ -710,6 +933,7 @@ fi
 			output := ""
 			Eventually(func() error {
 				// Leave time to read the prompt and exit status after curl ends.
+				var err error
 				output, err = virtClient.RunCommand(vmi, "curl --connect-timeout 3 --max-time 5 -kL https://kubernetes.default.svc.cluster.local", 15*time.Second)
 				return err
 			}).
@@ -1070,7 +1294,7 @@ config:
 			vmi := &kubevirtv1.VirtualMachineInstance{
 				ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: vmName},
 			}
-			Expect(crClient.Get(context.TODO(), crclient.ObjectKeyFromObject(vmi), vmi)).To(Succeed())
+			refreshVMI(vmi)
 			sourceNode := vmi.Status.NodeName
 			liveMigrateVirtualMachine(vmName)
 			checkLiveMigrationSucceeded(vmName, sourceNode, migrationMode)
@@ -1088,8 +1312,7 @@ config:
 					Name:      vm.Name,
 				},
 			}
-			err := crClient.Get(context.TODO(), crclient.ObjectKeyFromObject(vmi), vmi)
-			Expect(err).NotTo(HaveOccurred())
+			refreshVMI(vmi)
 			Expect(virtClient.LoginToFedora(vmi, "fedora", "fedora")).To(Succeed(), step)
 
 			// LoginToFedora only opens the console; cloud-init (the write_files
@@ -1138,9 +1361,194 @@ config:
 				liveMigrateFailed(vmi)
 				checkConnectivityAndNetworkPolicies(vm.Name, externalContainer, serverAddresses, serverPort, "after live migrate to check failed migration")
 			} else {
+				if td.upgrade {
+					by(vm.Name, "Wait for default-network IPs in VMI status before migration")
+					families := getSupportedIPFamiliesSlice(fr.ClientSet)
+					waitForDefaultNetworkVMAddresses(vmi, families...)
+					Expect(defaultNetworkVMAddresses(vmi)).To(HaveLen(len(families)), "expected one default-network IP per family for %s", vm.Name)
+				}
 				originalNode := vmi.Status.NodeName
+				originalIPs := defaultNetworkVMAddresses(vmi)
 				by(vm.Name, "Live migrate for the first time")
 				liveMigrateAndCheck(vm.Name, td.mode, externalContainer, serverAddresses, serverPort, "after live migrate for the first time")
+
+				if td.upgrade {
+					refreshVMI(vmi)
+					Expect(vmi.Status.NodeName).NotTo(Equal(originalNode), "VM %s must move off %s before upgrade", vm.Name, originalNode)
+					before := vmi.DeepCopy()
+					Expect(before.Status.MigrationState).NotTo(BeNil(), "missing migration status for %s before upgrade", vm.Name)
+					Expect(defaultNetworkVMAddresses(before)).To(ConsistOf(originalIPs), "migration must retain the original IPs")
+					ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+					currentNode, err := fr.ClientSet.CoreV1().Nodes().Get(ctx, before.Status.NodeName, metav1.GetOptions{})
+					cancel()
+					Expect(err).NotTo(HaveOccurred(), "failed to read migration target node %s", before.Status.NodeName)
+					currentSubnets, err := util.ParseNodeHostSubnetAnnotation(currentNode, ovntypes.DefaultNetworkName)
+					Expect(err).NotTo(HaveOccurred(), "failed to parse host subnets for %s", currentNode.Name)
+					Expect(currentSubnets).NotTo(BeEmpty(), "migration target %s must have a default network subnet", currentNode.Name)
+					Expect(originalIPs).NotTo(BeEmpty(), "missing original default-network IPs for %s", vm.Name)
+					for _, ip := range originalIPs {
+						for _, subnet := range currentSubnets {
+							Expect(subnet.Contains(net.ParseIP(ip))).To(BeFalse(), "VM address %s must be outside the current node's subnet %s", ip, subnet)
+						}
+					}
+					// Log both endpoints even when a post-upgrade assertion fails.
+					externalIPs := filterIPs(fr.ClientSet, externalContainer.IPv4, externalContainer.IPv6)
+					defer func() {
+						output, err := virtClient.RunCommand(vmi, "tail -n 10 /tmp/upgrade-*.log", 10*time.Second)
+						AddReportEntry("VM upgrade traffic logs", fmt.Sprintf("%s\nerror: %v", output, err))
+						output, err = infraprovider.Get().ExecExternalContainerCommand(externalContainer,
+							[]string{"bash", "-c", "tail -n 10 /tmp/upgrade-server-*.log"})
+						AddReportEntry("external upgrade traffic logs", fmt.Sprintf("%s\nerror: %v", output, err))
+					}()
+					installProbe := fmt.Sprintf("printf %%s %s | base64 -d > /tmp/upgrade-udp.py && command -v python3",
+						base64.StdEncoding.EncodeToString([]byte(upgradeUDPProbeScript)))
+					output, err := virtClient.RunCommand(vmi, installProbe, 10*time.Second)
+					Expect(err).NotTo(HaveOccurred(), "failed to install the UDP probe in VM %s: %s", vm.Name, output)
+					output, err = infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"bash", "-c", installProbe})
+					Expect(err).NotTo(HaveOccurred(), "failed to install the UDP probe on the external server: %s", output)
+					udpSequence := func(address string) (int64, error) {
+						output, err := virtClient.RunCommand(vmi, fmt.Sprintf("tail -n 10 /tmp/upgrade-udp-%s.log", address), 10*time.Second)
+						if err != nil {
+							return 0, err
+						}
+						var latest int64
+						for _, line := range strings.Split(output, "\n") {
+							fields := strings.Fields(line)
+							if len(fields) == 4 && fields[0] == "UDP_ACK" {
+								sequence, err := strconv.ParseInt(fields[1], 10, 64)
+								if err != nil {
+									return 0, err
+								}
+								latest = max(latest, sequence)
+							}
+						}
+						return latest, nil
+					}
+					udpBefore := map[string]int64{}
+					for _, address := range externalIPs {
+						// TCP survival is informational because the NAT state changes.
+						output, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"bash", "-c",
+							fmt.Sprintf("iperf3 -s -B %s -p 5202 -D --forceflush --timestamps='%%s ' --logfile /tmp/upgrade-server-tcp-%s.log", address, address)})
+						Expect(err).NotTo(HaveOccurred(), "failed to start the TCP receiver on %s: %s", address, output)
+						log := fmt.Sprintf("/tmp/upgrade-tcp-%s.log", address)
+						output, err = virtClient.RunCommand(vmi, fmt.Sprintf("nohup iperf3 -c %s -p 5202 -b 1M -t 0 --forceflush --timestamps='%%s ' --logfile %s >/dev/null 2>&1 &", address, log), 10*time.Second)
+						Expect(err).NotTo(HaveOccurred(), "failed to start the TCP stream to %s before upgrade: %s", address, output)
+						execFn := func(cmd string) (string, error) { return virtClient.RunCommand(vmi, cmd, 10*time.Second) }
+						checkIperfTraffic(log, execFn, 10*time.Second, "established TCP before upgrade")
+						receiver := func(cmd string) (string, error) {
+							return infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"bash", "-c", cmd})
+						}
+						checkIperfTraffic(fmt.Sprintf("/tmp/upgrade-server-tcp-%s.log", address), receiver, 10*time.Second, "TCP receiver before upgrade")
+
+						// Echo requests use one socket and no TCP control connection.
+						// The blocked VM-subnet return routes require working SNAT
+						// for replies, including after the translated port changes.
+						by(vm.Name, "Start persistent UDP echo to "+address+" before upgrade")
+						output, err = receiver(fmt.Sprintf("nohup python3 /tmp/upgrade-udp.py server %s 5203 > /tmp/upgrade-server-udp-%s.log 2>&1 &", address, address))
+						Expect(err).NotTo(HaveOccurred(), "failed to start the UDP echo server on %s: %s", address, output)
+						output, err = virtClient.RunCommand(vmi, fmt.Sprintf("nohup python3 /tmp/upgrade-udp.py client %s 5203 > /tmp/upgrade-udp-%s.log 2>&1 &", address, address), 10*time.Second)
+						Expect(err).NotTo(HaveOccurred(), "failed to start the UDP echo client for %s: %s", address, output)
+						Eventually(func() (int64, error) {
+							sequence, err := udpSequence(address)
+							udpBefore[address] = sequence
+							return sequence, err
+						}).WithTimeout(30*time.Second).WithPolling(time.Second).Should(BeNumerically(">", 0),
+							"UDP echo must work before upgrade")
+					}
+
+					checkMigratedVM := func() {
+						GinkgoHelper()
+						refreshVMI(vmi)
+						Expect(vmi.UID).To(Equal(before.UID), "upgrade must not recreate the VM")
+						Expect(vmi.Status.NodeName).To(Equal(before.Status.NodeName), "upgrade must not remigrate the VM")
+						Expect(vmi.Status.MigrationState).NotTo(BeNil(), "VMI %s lost its migration status during upgrade", vm.Name)
+						Expect(vmi.Status.MigrationState.MigrationUID).To(Equal(before.Status.MigrationState.MigrationUID), "migration must be unchanged across upgrade")
+						Expect(vmi.Status.Interfaces).To(HaveLen(len(before.Status.Interfaces)), "upgrade must preserve VM interfaces")
+						for i := range before.Status.Interfaces {
+							Expect(vmi.Status.Interfaces[i].IPs).To(ConsistOf(before.Status.Interfaces[i].IPs), "upgrade must preserve IPs on %s", before.Status.Interfaces[i].Name)
+						}
+					}
+					checkUDPEcho := func(address, stage string) {
+						GinkgoHelper()
+						// Sample after the rollout so a reply from the previous
+						// stage cannot satisfy the check on the original socket.
+						last, err := udpSequence(address)
+						Expect(err).NotTo(HaveOccurred(), "failed to read UDP replies from %s after %s", address, stage)
+						last = max(last, udpBefore[address])
+						Eventually(func() (int64, error) {
+							sequence, err := udpSequence(address)
+							if err == nil && sequence > last {
+								udpBefore[address] = sequence
+							}
+							return sequence, err
+						}).WithTimeout(time.Minute).WithPolling(time.Second).Should(BeNumerically(">", last),
+							"UDP echo from %s must advance on the original socket after %s", address, stage)
+					}
+					checkFreshUDP := func(address, stage string) {
+						GinkgoHelper()
+						output, err := virtClient.RunCommand(vmi, fmt.Sprintf("timeout 15s iperf3 -c %s -p %d -u -b 1M -t 2 --connect-timeout 3000 -J", address, iperf3DefaultPort), 20*time.Second)
+						Expect(err).NotTo(HaveOccurred(), "fresh UDP to %s after %s: %s", address, stage, output)
+						checkIperfResult(output, address, stage)
+					}
+					// Ignore receiver samples from before the current stage completed.
+					tcpReceivedSince := func(address string, since int64) (bool, error) {
+						log := fmt.Sprintf("/tmp/upgrade-server-tcp-%s.log", address)
+						output, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"tail", "-n", "10", log})
+						if err != nil {
+							return false, err
+						}
+						for _, line := range strings.Split(output, "\n") {
+							fields := strings.Fields(line)
+							if len(fields) == 0 || !strings.Contains(line, " sec ") {
+								continue
+							}
+							timestamp, err := strconv.ParseInt(fields[0], 10, 64)
+							if err != nil || timestamp < since {
+								continue
+							}
+							for i, field := range fields {
+								if field == "Bytes" || field == "KBytes" || field == "MBytes" || field == "GBytes" {
+									if i > 0 {
+										bytes, err := strconv.ParseFloat(fields[i-1], 64)
+										if err == nil && bytes > 0 {
+											return true, nil
+										}
+									}
+								}
+							}
+						}
+						return false, nil
+					}
+
+					upgradeScript, err := filepath.Abs("../scripts/staged-upgrade-ovn.sh")
+					Expect(err).NotTo(HaveOccurred(), "failed to resolve the staged upgrade script path")
+					// Keep the subnet owner on the old image so the VM's current
+					// node must already use mp0 during the mixed-version check.
+					Expect(originalNode).NotTo(BeEmpty(), "missing migration source node for %s", vm.Name)
+					for _, stage := range []string{"nodes-first", "control-plane-last"} {
+						by(vm.Name, "Run upgrade stage "+stage)
+						ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+						err = runVMUpgradeStage(ctx, upgradeScript, stage, originalNode)
+						cancel()
+						Expect(err).NotTo(HaveOccurred(), "base-to-PR upgrade stage %s must complete", stage)
+						vmNodeUpgraded = true
+						since := time.Now().Unix()
+						checkMigratedVM()
+						for _, address := range externalIPs {
+							by(vm.Name, "Check UDP echo on the original socket to "+address+" after "+stage)
+							checkUDPEcho(address, stage)
+						}
+						checkConnectivityAndNetworkPolicies(vm.Name, externalContainer, serverAddresses, serverPort, "after "+stage+" on the non-owner node")
+						for _, address := range externalIPs {
+							checkFreshUDP(address, stage)
+							// The original stream can stall when SNAT moves to the host.
+							survived, err := tcpReceivedSince(address, since)
+							Expect(err).NotTo(HaveOccurred(), "failed to read TCP receiver log on %s after %s", address, stage)
+							AddReportEntry("established TCP after "+stage+" "+address, fmt.Sprintf("receiver resumed: %t", survived))
+						}
+					}
+					return
+				}
 
 				by(vm.Name, "Live migrate for the second time to a node not owning the subnet")
 				// Remove the node selector label from original node to force
@@ -1164,11 +1572,11 @@ config:
 					ctx, cancel := context.WithTimeout(context.Background(), e2eframework.SingleCallTimeout)
 					homeNode, err := fr.ClientSet.CoreV1().Nodes().Get(ctx, originalNode, metav1.GetOptions{})
 					cancel()
-					Expect(err).NotTo(HaveOccurred())
-					subnets, err := util.ParseNodeHostSubnetAnnotation(homeNode, "default")
-					Expect(err).NotTo(HaveOccurred())
+					Expect(err).NotTo(HaveOccurred(), "failed to read the VM's original node %s", originalNode)
+					subnets, err := util.ParseNodeHostSubnetAnnotation(homeNode, ovntypes.DefaultNetworkName)
+					Expect(err).NotTo(HaveOccurred(), "failed to parse host subnets for %s", originalNode)
 					subnet, err := util.MatchFirstIPNetFamily(false, subnets)
-					Expect(err).NotTo(HaveOccurred())
+					Expect(err).NotTo(HaveOccurred(), "missing IPv4 subnet for the VM's original gateway on %s", originalNode)
 					gateway := util.GetNodeGatewayIfAddr(subnet).IP
 					output, err := virtClient.RunCommand(vmi, fmt.Sprintf("ip -4 neigh flush to %s dev eth0 && ping -4 -c 1 -W 2 %s", gateway, gateway), 5*time.Second)
 					Expect(err).NotTo(HaveOccurred(), output)
@@ -1348,6 +1756,7 @@ config:
 	BeforeEach(func() {
 		// So we can use it at AfterEach, since fr.ClientSet is nil there
 		clientSet = fr.ClientSet
+		vmNodeUpgraded = false
 		providerCtx = infraprovider.Get().NewTestContext()
 
 		var err error
@@ -1360,16 +1769,33 @@ config:
 
 	Context("with default pod network", func() {
 		BeforeEach(func() {
+			selectedNodes = nil
+			upgradeSpec, err := CurrentSpecReport().MatchesLabelFilter("KubeVirtUpgrade")
+			Expect(err).NotTo(HaveOccurred(), "failed to evaluate the KubeVirtUpgrade label filter")
+			if upgradeSpec != (os.Getenv("OVN_KUBEVIRT_UPGRADE") == "true") {
+				Skip("upgrade scenarios run only in the dedicated upgrade lane")
+			}
+			if upgradeSpec && !infraprovider.IsKind() {
+				Skip("the staged VM upgrade requires KIND to load different OVN images on individual nodes")
+			}
 			ns, err := fr.CreateNamespace(context.TODO(), fr.BaseName, map[string]string{
 				"e2e-framework": fr.BaseName,
 			})
 			Expect(err).ToNot(HaveOccurred())
 			fr.Namespace = ns
 			namespace = fr.Namespace.Name
-			workerNodeList, err := fr.ClientSet.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{LabelSelector: labels.FormatLabels(map[string]string{"node-role.kubernetes.io/worker": ""})})
-			Expect(err).NotTo(HaveOccurred())
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			workerNodeList, err := fr.ClientSet.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: labels.FormatLabels(map[string]string{"node-role.kubernetes.io/worker": ""})})
+			cancel()
+			Expect(err).NotTo(HaveOccurred(), "failed to list migration workers")
 			Expect(len(workerNodeList.Items)).To(BeNumerically(">=", 3), "at least three worker nodes are needed for interconnect live-migration scenarios")
 			selectedNodes = workerNodeList.Items[:3]
+			gateway, err := util.ParseNodeL3GatewayAnnotation(&selectedNodes[0])
+			Expect(err).NotTo(HaveOccurred(), "failed to read gateway mode on %s", selectedNodes[0].Name)
+			localGateway = gateway.Mode == config.GatewayModeLocal
+			if upgradeSpec {
+				Expect(localGateway).To(BeTrue(), "the migrated VM upgrade test requires local gateway mode")
+			}
 
 			// Label the selected nodes with the generated namespaces, so we can
 			// configure VM nodeSelector with it and live migration will take only
@@ -1401,7 +1827,7 @@ config:
 			d.IPTablesDumpingDaemonSet()
 			d.NFTablesDumpingDaemonSet()
 
-			By("Create external container to run the iperf3 clients")
+			By("Create external container to run the iperf3 clients and servers")
 			externalContainer := infraapi.ExternalContainer{
 				Name:    namespace + "-iperf",
 				Image:   images.Netshoot(),
@@ -1413,6 +1839,26 @@ config:
 			externalContainer.Network = primaryProviderNetwork
 			externalContainer, err = providerCtx.CreateExternalContainer(externalContainer)
 			Expect(err).NotTo(HaveOccurred(), "creation of external container is test dependency")
+
+			By("Block return routes to the VM subnets so external egress requires SNAT")
+			for _, node := range selectedNodes {
+				subnets, err := util.ParseNodeHostSubnetAnnotation(&node, ovntypes.DefaultNetworkName)
+				Expect(err).NotTo(HaveOccurred(), "failed to parse host subnets for %s", node.Name)
+				Expect(subnets).NotTo(BeEmpty(), "cannot block return routes without the default network subnets of %s", node.Name)
+				for _, subnet := range subnets {
+					family := "-4"
+					if utilnet.IsIPv6CIDR(subnet) {
+						family = "-6"
+					}
+					output, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{
+						"ip", family, "route", "replace", "blackhole", subnet.String(),
+					})
+					Expect(err).NotTo(HaveOccurred(), "block return route to %s: %s", subnet, output)
+				}
+			}
+			By("Start external iperf3 servers for fresh VM egress connections")
+			output, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"bash", "-c", iperfServerScript})
+			Expect(err).NotTo(HaveOccurred(), "failed to start the external iperf3 servers: %s", output)
 
 			bandwidthPerMigration := resource.MustParse("40Mi")
 			forcePostCopyMigrationPolicy := &kvmigrationsv1alpha1.MigrationPolicy{
@@ -1476,6 +1922,9 @@ config:
 			Entry("with pre-copy succeeds, should keep connectivity", liveMigrationTestData{
 				mode:        kubevirtv1.MigrationPreCopy,
 				numberOfVMs: 1,
+			}),
+			Entry("with pre-copy before upgrade, should preserve the migrated VM", Serial, Label("KubeVirtUpgrade", "KINDOnly"), liveMigrationTestData{
+				mode: kubevirtv1.MigrationPreCopy, numberOfVMs: 1, upgrade: true,
 			}),
 			Entry("with post-copy succeeds, should keep connectivity", liveMigrationTestData{
 				mode:        kubevirtv1.MigrationPostCopy,

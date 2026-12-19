@@ -11,7 +11,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
-	utilnet "k8s.io/utils/net"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -26,8 +25,9 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
-// initClusterEgressPoliciesOps is the ops-building version of InitClusterEgressPolicies
-// It batches all cluster-wide egress policy creation
+// The default network and primary UDNs share pod, join and reply
+// exemptions. Primary UDNs also exempt UDN-enabled services and add
+// their node policies before committing the transaction.
 func initClusterEgressPoliciesOps(nbClient libovsdbclient.Client, addressSetFactory addressset.AddressSetFactory, ni util.NetInfo,
 	clusterSubnets []*net.IPNet, controllerName, routerName string, clusterNodeIPsAddrSetDbIDs *libovsdbops.DbObjectIDs, ops []ovsdb.Operation) ([]ovsdb.Operation, error) {
 
@@ -35,15 +35,7 @@ func initClusterEgressPoliciesOps(nbClient libovsdbclient.Client, addressSetFact
 		return ops, nil
 	}
 
-	var v4ClusterSubnet, v6ClusterSubnet []*net.IPNet
-	for _, subnet := range clusterSubnets {
-		if utilnet.IsIPv6CIDR(subnet) {
-			v6ClusterSubnet = append(v6ClusterSubnet, subnet)
-		} else {
-			v4ClusterSubnet = append(v4ClusterSubnet, subnet)
-		}
-	}
-
+	v4ClusterSubnet, v6ClusterSubnet := util.SplitIPNetsByIPFamily(clusterSubnets)
 	var v4JoinSubnet, v6JoinSubnet *net.IPNet
 	var err error
 	if len(v4ClusterSubnet) > 0 {
@@ -118,8 +110,6 @@ func initClusterEgressPoliciesOps(nbClient libovsdbclient.Client, addressSetFact
 	return ops, nil
 }
 
-// createDefaultNoReroutePodPoliciesOps is the ops-building version of createDefaultNoReroutePodPolicies
-// It batches pod-to-pod policy creation (O(S²) policies)
 func createDefaultNoReroutePodPoliciesOps(nbClient libovsdbclient.Client, network, controller, routerName string,
 	v4ClusterSubnet, v6ClusterSubnet []*net.IPNet, ops []ovsdb.Operation) ([]ovsdb.Operation, error) {
 
@@ -172,8 +162,8 @@ func createDefaultNoReroutePodPoliciesOps(nbClient libovsdbclient.Client, networ
 	return ops, nil
 }
 
-// createDefaultNoRerouteServicePoliciesOps is the ops-building version of createDefaultNoRerouteServicePolicies
-// It batches pod-to-join policy creation
+// Replies to host-originated service traffic must return to the join
+// switch even when the endpoint is selected for egress.
 func createDefaultNoRerouteServicePoliciesOps(nbClient libovsdbclient.Client, network, controller, routerName string,
 	v4ClusterSubnet, v6ClusterSubnet []*net.IPNet, v4JoinSubnet, v6JoinSubnet *net.IPNet, ops []ovsdb.Operation) ([]ovsdb.Operation, error) {
 
@@ -226,7 +216,8 @@ func createDefaultNoRerouteServicePoliciesOps(nbClient libovsdbclient.Client, ne
 	return ops, nil
 }
 
-// createDefaultNoRerouteReplyTrafficPolicyOps is the ops-building version of createDefaultNoRerouteReplyTrafficPolicy
+// The local pod switch marks tracked replies. Preserve their destination
+// route before EgressService or EgressIP can redirect them to another node.
 func createDefaultNoRerouteReplyTrafficPolicyOps(nbClient libovsdbclient.Client, network, controller, routerName string, ops []ovsdb.Operation) ([]ovsdb.Operation, error) {
 	dbIDs := getEgressIPLRPNoReRouteDbIDs(types.DefaultNoRereoutePriority, ReplyTrafficNoReroute, IPFamilyValue, network, controller)
 	lrp := nbdb.LogicalRouterPolicy{
@@ -235,12 +226,10 @@ func createDefaultNoRerouteReplyTrafficPolicyOps(nbClient libovsdbclient.Client,
 		Match:       fmt.Sprintf("pkt.mark == %d", types.EgressIPReplyTrafficConnectionMark),
 		ExternalIDs: dbIDs.GetExternalIDs(),
 	}
-	// Use predicate generator based on dbIDs to match the original implementation
 	p := libovsdbops.GetPredicate[*nbdb.LogicalRouterPolicy](dbIDs, nil)
 	return libovsdbops.CreateOrUpdateLogicalRouterPolicyWithPredicateOps(nbClient, ops, routerName, &lrp, p)
 }
 
-// ensureDefaultNoRerouteUDNEnabledSvcPoliciesOps is the ops-building version of ensureDefaultNoRerouteUDNEnabledSvcPolicies
 func ensureDefaultNoRerouteUDNEnabledSvcPoliciesOps(nbClient libovsdbclient.Client, addressSetFactory addressset.AddressSetFactory,
 	ni util.NetInfo, controller, routerName string, v4, v6 bool, ops []ovsdb.Operation) ([]ovsdb.Operation, error) {
 
@@ -374,7 +363,8 @@ func ensureDefaultNoRerouteNodePoliciesOps(nbClient libovsdbclient.Client, addre
 			ipv6EgressIPServedPodsAS, ipv6EgressServiceServedPodsAS, ipv6ClusterNodeIPAS)
 	}
 
-	// Create global allow policy for node traffic (batched)
+	// Both served-pod sets contain local endpoints. Allow their node-bound
+	// traffic here and mark it so the host also bypasses EgressIP routing.
 	if matchV4 != "" {
 		dbIDs := getEgressIPLRPNoReRoutePodToNodeDbIDs(IPFamilyValueV4, network, controller)
 		lrp := nbdb.LogicalRouterPolicy{

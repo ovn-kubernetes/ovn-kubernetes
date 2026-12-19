@@ -173,6 +173,18 @@ func setUUID(model model.Model, uuid string) {
 	}
 }
 
+// Where falls back to the primary ID on a UUID miss. Even an empty ID
+// can match another policy. Match the UUID explicitly for both lookup
+// and writes in case the original row disappears between them.
+func whereModel(c client.Client, m model.Model) client.ConditionalAPI {
+	if policy, ok := m.(*nbdb.LogicalRouterPolicy); ok && policy.UUID != "" {
+		return c.WhereAll(policy, model.Condition{
+			Field: &policy.UUID, Function: ovsdb.ConditionEqual, Value: policy.UUID,
+		})
+	}
+	return c.Where(m)
+}
+
 func copyIndexes(model model.Model) model.Model {
 	switch t := model.(type) {
 	case *nbdb.ACL:
@@ -220,9 +232,14 @@ func copyIndexes(model model.Model) model.Model {
 			Name: t.Name,
 		}
 	case *nbdb.LogicalRouterPolicy:
-		return &nbdb.LogicalRouterPolicy{
+		indexes := &nbdb.LogicalRouterPolicy{
 			UUID: t.UUID,
 		}
+		// Policies without a primary ID still need predicate-based lookup.
+		if id := t.ExternalIDs[types.PrimaryIDKey]; id != "" {
+			indexes.ExternalIDs = map[string]string{types.PrimaryIDKey: id}
+		}
+		return indexes
 	case *nbdb.LogicalRouterPort:
 		return &nbdb.LogicalRouterPort{
 			UUID: t.UUID,

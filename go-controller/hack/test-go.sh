@@ -58,9 +58,6 @@ function testrun {
             go_test="sudo -E ${testfile}"
         fi
     fi
-    if [[ -n "$ginkgo_focus" ]]; then
-        local ginkgoargs=${ginkgo_focus:-}
-    fi
     local path=${pkg#github.com/ovn-kubernetes/ovn-kubernetes/go-controller}
     if [ ! -z "${COVERALLS:-}" ]; then
         args="${args} -test.coverprofile=${idx}.coverprofile "

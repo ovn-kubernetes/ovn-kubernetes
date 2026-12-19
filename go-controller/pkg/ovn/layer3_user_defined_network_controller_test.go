@@ -559,7 +559,33 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 3 network", func() {
 				fullL3UDNController.DeregisterNodeHandler()
 				Expect(fakeOvn.fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{})).To(Succeed())
 				Expect(fakeOvn.fakeClient.NetworkAttchDefClient.K8sCniCncfIoV1().NetworkAttachmentDefinitions(nad.Namespace).Delete(context.Background(), nad.Name, metav1.DeleteOptions{})).To(Succeed())
-				Expect(fullL3UDNController.Cleanup(context.Background())).To(Succeed())
+				By("keeping the gateway router for retry when MAC binding deletion fails")
+				gw := fullL3UDNController.gatewayManagerForNode(nodeName)
+				gw.nbClient = &podCleanupFailureClient{Client: fakeOvn.nbClient, failDeleteTable: nbdb.StaticMACBindingTable}
+				switchName := fullL3UDNController.GetNetworkScopedName(nodeName)
+				Expect(fullL3UDNController.lsManager.GetSwitchSubnets(switchName)).NotTo(BeEmpty(), "expected an allocator for %s before node deletion", switchName)
+				Expect(fullL3UDNController.ReconcileNode(context.Background(), testNode, nil, nil, nil)).To(MatchError(ContainSubstring("injected Static_MAC_Binding cleanup failure")),
+					"node deletion must report the gateway failure")
+				_, err = libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: switchName})
+				Expect(err).To(MatchError(libovsdbclient.ErrNotFound), "node deletion must remove switch %s", switchName)
+				Expect(fullL3UDNController.lsManager.GetSwitchSubnets(switchName)).To(BeEmpty(), "deleted switch %s must not allocate IPs", switchName)
+				cachedGW, _ := fullL3UDNController.gatewayManagers.Load(nodeName)
+				Expect(cachedGW).To(BeIdenticalTo(gw), "node deletion must retain the gateway manager for retry")
+
+				By("removing remaining switches while preserving the routers for gateway retry")
+				stale := &nbdb.LogicalSwitch{Name: networkConfig.GetNetworkScopedSwitchName("old-node"), ExternalIDs: standardNonDefaultNetworkExtIDs(networkConfig)}
+				Expect(libovsdbops.CreateOrUpdateLogicalSwitch(fakeOvn.nbClient, stale)).To(Succeed(), "failed to create stale switch %s", stale.Name)
+				Expect(fullL3UDNController.Cleanup(context.Background())).To(MatchError(ContainSubstring("injected Static_MAC_Binding cleanup failure")),
+					"network cleanup must report the gateway failure")
+				_, err = libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: stale.Name})
+				Expect(err).To(MatchError(libovsdbclient.ErrNotFound), "network cleanup must remove stale switch %s despite the gateway error", stale.Name)
+				_, err = libovsdbops.GetLogicalRouter(fakeOvn.nbClient, &nbdb.LogicalRouter{Name: networkConfig.GetNetworkScopedClusterRouterName()})
+				Expect(err).NotTo(HaveOccurred(), "gateway retry still needs the cluster router")
+				_, err = libovsdbops.GetLogicalRouter(fakeOvn.nbClient, &nbdb.LogicalRouter{Name: gw.gwRouterName})
+				Expect(err).NotTo(HaveOccurred(), "cleanup removed the gateway router before its bindings")
+
+				gw.nbClient = fakeOvn.nbClient
+				Expect(fullL3UDNController.Cleanup(context.Background())).To(Succeed(), "failed to retry network cleanup")
 				Eventually(fakeOvn.nbClient).WithTimeout(5 * time.Second).Should(libovsdbtest.HaveData(defaultNetExpectations))
 
 				return nil
@@ -2303,19 +2329,18 @@ func expectedLayer3EgressEntities(netInfo util.NetInfo, gwConfig util.L3GatewayC
 			udnEnabledSvcV4ASHashName, _ := addressset.GetHashNamesForAS(udnenabledsvc.GetAddressSetDBIDs())
 			masqSNAT.Match += fmt.Sprintf(" && (ip4.dst == $%s || ip4.dst == $%s)", nodeIPV4ASHashName, udnEnabledSvcV4ASHashName)
 		}
-		// In shared gateway mode a network whose east/west traffic goes through
-		// the interconnect overlay expresses pod egress as a default route to
-		// the gateway router. Local gateway mode, EVPN and no-overlay keep a
-		// per-node-subnet src-ip route.
+		// Layer 3 networks use a mode-specific destination default.
 		egressRoute := expectedGRStaticRoute(staticRouteUUID1, nodeSubnet.String(), lrsrNextHop,
 			&nbdb.LogicalRouterStaticRoutePolicySrcIP, nil, netInfo)
-		if config.Gateway.Mode != config.GatewayModeLocal &&
-			netInfo.Transport() != types.NetworkTransportNoOverlay && !hasEVPN {
+		if util.UsesDefaultEgressRoute(netInfo) {
 			allIPs := "0.0.0.0/0"
 			if knet.IsIPv6String(lrsrNextHop) {
 				allIPs = "::/0"
 			}
 			egressRoute = expectedGRStaticRoute(staticRouteUUID1, allIPs, lrsrNextHop, nil, nil, netInfo)
+			for key, value := range defaultEgressRouteExternalIDs(clusterRouterName, allIPs) {
+				egressRoute.ExternalIDs[key] = value
+			}
 		}
 		expectedEntities = append(expectedEntities,
 			&nbdb.LogicalRouterPort{
@@ -2335,6 +2360,9 @@ func expectedLayer3EgressEntities(netInfo util.NetInfo, gwConfig util.L3GatewayC
 		clusterRouter.Nat = []string{masqSNATUUID1}
 		clusterRouter.Policies = []string{routerPolicyUUID1, routerPolicyUUID2}
 		clusterRouter.StaticRoutes = []string{staticRouteUUID1, staticRouteUUID2}
+		if util.UsesOverlayEgressPolicies(netInfo) {
+			expectedEntities = appendDefaultEgressExpectedPolicies(expectedEntities, clusterRouter, nodeName, netInfo, []*net.IPNet{nodeSubnet}, []*net.IPNet{gwRouterJoinIPAddress()})
+		}
 	}
 	return expectedEntities
 }

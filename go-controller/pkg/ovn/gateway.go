@@ -737,15 +737,8 @@ func (gw *GatewayManager) updateClusterRouterStaticRoutes(gwConfig *GatewayConfi
 		}
 	}
 
-	useDefaultEgressRoute := usesDefaultEgressRoute(gw.netInfo)
-
-	if useDefaultEgressRoute {
-		if err := gw.createDefaultEgressRoute(nextHops); err != nil {
-			return err
-		}
-	} else if err := gw.deleteDefaultEgressRoute(gw.containsJoinIP); err != nil {
-		// Covers switching to local gateway mode or to another transport.
-		return err
+	if util.UsesDefaultEgressRoute(gw.netInfo) {
+		return libovsdbutil.ReconcileDefaultEgress(gw.nbClient, gw.clusterRouterName, gw.nodeName, gw.netInfo, gwConfig.hostSubnets, nextHops)
 	}
 
 	// Add source IP address based routes in distributed router
@@ -778,19 +771,8 @@ func (gw *GatewayManager) updateClusterRouterStaticRoutes(gwConfig *GatewayConfi
 			// management port interface for the hostSubnet prefix before adding the routes
 			// towards join switch.
 			mgmtIfAddr := gw.netInfo.GetNodeManagementIP(hostSubnet)
-			gw.staticRouteCleanup([]net.IP{mgmtIfAddr.IP}, hostSubnet)
-
-			if useDefaultEgressRoute {
-				// The src-ip route for this node subnet is superseded by the
-				// default route created above. Remove any instance left behind
-				// by a previous version: being more specific, it keeps
-				// outranking dst-ip routes to remote node subnets.
-				if err := libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicate(
-					gw.nbClient, gw.clusterRouterName, p); err != nil {
-					return fmt.Errorf("error deleting superseded static route for %s in %s: %v",
-						lrsr.IPPrefix, gw.clusterRouterName, err)
-				}
-				continue
+			if err := gw.staticRouteCleanup([]net.IP{mgmtIfAddr.IP}, hostSubnet); err != nil {
+				klog.Error(err)
 			}
 
 			if err := libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicate(
@@ -818,98 +800,6 @@ func (gw *GatewayManager) updateClusterRouterStaticRoutes(gwConfig *GatewayConfi
 				return fmt.Errorf("error deleting static route %+v in GR %s: %v", lrsr, gw.clusterRouterName, err)
 			}
 		}
-	}
-	return nil
-}
-
-// usesDefaultEgressRoute reports whether pod egress on the network's cluster
-// router is expressed as a default route to this node's gateway router rather
-// than as a src-ip route per node subnet. It holds in shared gateway mode for
-// Layer3 networks whose east/west traffic goes through the interconnect
-// overlay, where a zone's cluster router only carries that zone's subnets, so a
-// single route covers every pod in the zone.
-//
-// The default route is preferred because OVN ranks src-ip against dst-ip routes
-// by comparing prefix lengths across the two fields. A node subnet src-ip route
-// therefore outranks the dst-ip route to a remote node subnet whenever the local
-// node subnet mask is longer than the remote one, and east/west traffic leaves
-// the zone through the gateway.
-//
-// Local gateway mode is excluded because there the src-ip route is what forces
-// pod egress through the management port, by outranking the less specific
-// cluster subnet src-ip routes that CreateDefaultRouteToExternal points at the
-// gateway router. A default route is too weak to win that comparison.
-func usesDefaultEgressRoute(netInfo util.NetInfo) bool {
-	if config.Gateway.Mode == config.GatewayModeLocal {
-		return false
-	}
-	if netInfo.TopologyType() != types.Layer3Topology {
-		return false
-	}
-	switch netInfo.Transport() {
-	case types.NetworkTransportEVPN, types.NetworkTransportNoOverlay:
-		return false
-	default:
-		return true
-	}
-}
-
-// defaultRoutePrefix returns the all-addresses prefix of nextHop's IP family.
-func defaultRoutePrefix(nextHop net.IP) string {
-	if utilnet.IsIPv6(nextHop) {
-		return "::/0"
-	}
-	return "0.0.0.0/0"
-}
-
-// createDefaultEgressRoute adds a default dst-ip route on the cluster router
-// pointing at this node's gateway router. It covers pod egress for every subnet
-// in the zone: the connected routes for local node subnets and the routes to
-// remote node subnets and remote gateway router IPs are all more specific, so
-// they keep winning longest-prefix-match.
-func (gw *GatewayManager) createDefaultEgressRoute(nextHops []net.IP) error {
-	for _, nextHop := range nextHops {
-		lrsr := nbdb.LogicalRouterStaticRoute{
-			IPPrefix: defaultRoutePrefix(nextHop),
-			Nexthop:  nextHop.String(),
-		}
-		if gw.netInfo.IsUserDefinedNetwork() {
-			lrsr.ExternalIDs = map[string]string{
-				types.NetworkExternalID:  gw.netInfo.GetNetworkName(),
-				types.TopologyExternalID: gw.netInfo.TopologyType(),
-			}
-		}
-		p := func(item *nbdb.LogicalRouterStaticRoute) bool {
-			return item.IPPrefix == lrsr.IPPrefix &&
-				libovsdbops.PolicyEqualPredicate(lrsr.Policy, item.Policy)
-		}
-		if err := libovsdbops.CreateOrReplaceLogicalRouterStaticRouteWithPredicate(gw.nbClient,
-			gw.clusterRouterName, &lrsr, p, &lrsr.Nexthop); err != nil {
-			return fmt.Errorf("error creating default egress route %+v in %s: %v",
-				lrsr, gw.clusterRouterName, err)
-		}
-	}
-	return nil
-}
-
-// deleteDefaultEgressRoute removes the default dst-ip routes on the cluster
-// router whose next hop satisfies matchNextHop. It drops the route belonging to
-// the gateway mode the node is moving away from, or the one left behind when a
-// network changes transport.
-func (gw *GatewayManager) deleteDefaultEgressRoute(matchNextHop func(net.IP) bool) error {
-	p := func(item *nbdb.LogicalRouterStaticRoute) bool {
-		if item.IPPrefix != "0.0.0.0/0" && item.IPPrefix != "::/0" {
-			return false
-		}
-		if item.Policy != nil && *item.Policy != nbdb.LogicalRouterStaticRoutePolicyDstIP {
-			return false
-		}
-		return matchNextHop(net.ParseIP(item.Nexthop))
-	}
-	if err := libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicate(gw.nbClient,
-		gw.clusterRouterName, p); err != nil {
-		return fmt.Errorf("error deleting default egress route in %s: %v",
-			gw.clusterRouterName, err)
 	}
 	return nil
 }
@@ -1628,66 +1518,60 @@ func deleteStaleMasqueradeRouteAndMACBinding(nbClient libovsdbclient.Client, rou
 	return nil
 }
 
-// Cleanup removes all the NB DB objects created for a node's gateway
-func (gw *GatewayManager) Cleanup() error {
-	// Get the gateway router port's IP address (connected to join switch)
-	var nextHops []net.IP
-
-	gwRouterPortName := gw.getGWRouterPortName()
-
-	gwIPAddrs, err := libovsdbutil.GetLRPAddrs(gw.nbClient, gwRouterPortName)
-	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		return fmt.Errorf(
-			"failed to get gateway IPs for network %q from LRP %s: %v",
-			gw.netInfo.GetNetworkName(),
-			gwRouterPortName,
-			err,
-		)
+// Cleanup removes the NB DB objects created for a node's gateway. localNodeName
+// is the controller's node, which may differ from the gateway's node during
+// remote or stale-node cleanup. Only the local gateway owns default egress.
+func (gw *GatewayManager) Cleanup(localNodeName string) error {
+	var errs []error
+	if gw.nodeName == localNodeName {
+		if err := libovsdbutil.CleanupLocalDefaultEgress(gw.nbClient, gw.clusterRouterName); err != nil {
+			errs = append(errs, fmt.Errorf("failed to clean up local default egress on router %s: %w", gw.clusterRouterName, err))
+		}
 	}
 
-	for _, gwIPAddr := range gwIPAddrs {
-		nextHops = append(nextHops, gwIPAddr.IP)
+	routeErr := gw.cleanupGatewayRoutes()
+	if routeErr != nil {
+		errs = append(errs, routeErr)
 	}
-	gw.staticRouteCleanup(nextHops, nil)
-	gw.policyRouteCleanup(nextHops)
 
 	if gw.netInfo.TopologyType() == types.Layer2Topology {
-		err = gw.deleteGWRouterPeerRouterPort()
+		errs = append(errs, gw.deleteGWRouterPeerRouterPort())
 	} else {
-		err = gw.deleteGWRouterPeerSwitchPort()
+		errs = append(errs, gw.deleteGWRouterPeerSwitchPort())
+	}
+
+	bindingErr := gateway.DeleteDummyGWMacBindings(gw.nbClient, gw.gwRouterName, gw.netInfo)
+	if bindingErr != nil {
+		errs = append(errs, fmt.Errorf("failed to delete GR dummy MAC bindings for node %s: %w", gw.nodeName, bindingErr))
+	}
+	// Stale UDN cleanup discovers gateways by router name. Keep the router
+	// for binding retries and its join port for next-hop cleanup retries.
+	if routeErr == nil && bindingErr == nil {
+		err := libovsdbops.DeleteLogicalRouter(gw.nbClient, &nbdb.LogicalRouter{Name: gw.gwRouterName})
+		if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("failed to delete gateway router %s: %w", gw.gwRouterName, err))
+		}
+	}
+	for _, name := range []string{gw.extSwitchName, types.EgressGWSwitchPrefix + gw.extSwitchName} {
+		if err := libovsdbops.DeleteLogicalSwitch(gw.nbClient, name); err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("failed to delete external switch %s: %w", name, err))
+		}
+	}
+	errs = append(errs, gw.delPbrAndNatRules(gw.nodeName))
+	return errors.Join(errs...)
+}
+
+func (gw *GatewayManager) cleanupGatewayRoutes() error {
+	port := gw.getGWRouterPortName()
+	addrs, err := libovsdbutil.GetLRPAddrs(gw.nbClient, port)
+	if errors.Is(err, libovsdbclient.ErrNotFound) {
+		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to get gateway IPs for network %q from LRP %s: %w", gw.netInfo.GetNetworkName(), port, err)
 	}
-
-	// Remove the static mac bindings of the gateway router
-	err = gateway.DeleteDummyGWMacBindings(gw.nbClient, gw.gwRouterName, gw.netInfo)
-	if err != nil {
-		return fmt.Errorf("failed to delete GR dummy mac bindings for node %s: %w", gw.nodeName, err)
-	}
-
-	// Remove the gateway router associated with nodeName
-	logicalRouter := nbdb.LogicalRouter{Name: gw.gwRouterName}
-	err = libovsdbops.DeleteLogicalRouter(gw.nbClient, &logicalRouter)
-	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		return fmt.Errorf("failed to delete gateway router %s: %w", gw.gwRouterName, err)
-	}
-
-	// Remove external switch
-	err = libovsdbops.DeleteLogicalSwitch(gw.nbClient, gw.extSwitchName)
-	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		return fmt.Errorf("failed to delete external switch %s: %w", gw.extSwitchName, err)
-	}
-
-	exGWexternalSwitch := types.EgressGWSwitchPrefix + gw.extSwitchName
-	err = libovsdbops.DeleteLogicalSwitch(gw.nbClient, exGWexternalSwitch)
-	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		return fmt.Errorf("failed to delete external switch %s: %w", exGWexternalSwitch, err)
-	}
-
-	// This will cleanup the NodeSubnetPolicy in local and shared gateway modes. It will be a no-op for any other mode.
-	gw.delPbrAndNatRules(gw.nodeName)
-	return nil
+	nextHops := util.IPNetsToIPs(addrs)
+	return errors.Join(gw.staticRouteCleanup(nextHops, nil), gw.policyRouteCleanup(nextHops))
 }
 
 // NewGatewayManagerForCleanup returns a minimal GatewayManager used only for Cleanup(). Used when
@@ -1708,7 +1592,7 @@ func NewGatewayManagerForCleanup(
 	}
 }
 
-func (gw *GatewayManager) delPbrAndNatRules(nodeName string) {
+func (gw *GatewayManager) delPbrAndNatRules(nodeName string) error {
 	// delete the dnat_and_snat entry that we added for the management port IP
 	// Note: we don't need to delete any MAC bindings that are dynamically learned from OVN SB DB
 	// because there will be none since this NAT is only for outbound traffic and not for inbound
@@ -1717,18 +1601,16 @@ func (gw *GatewayManager) delPbrAndNatRules(nodeName string) {
 	logicalRouter := nbdb.LogicalRouter{
 		Name: gw.clusterRouterName,
 	}
-	err := libovsdbops.DeleteNATs(gw.nbClient, &logicalRouter, nat)
-	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		klog.Errorf("Failed to delete the dnat_and_snat associated with the management port %s: %v", mgmtPortName, err)
+	var natErr error
+	if err := libovsdbops.DeleteNATs(gw.nbClient, &logicalRouter, nat); err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
+		natErr = fmt.Errorf("failed to delete dnat_and_snat for management port %s: %w", mgmtPortName, err)
 	}
-
-	// delete all logical router policies on ovn_cluster_router
-	gw.removeLRPolicies(nodeName)
+	return errors.Join(natErr, gw.removeLRPolicies(nodeName))
 }
 
-func (gw *GatewayManager) staticRouteCleanup(nextHops []net.IP, ipPrefix *net.IPNet) {
+func (gw *GatewayManager) staticRouteCleanup(nextHops []net.IP, ipPrefix *net.IPNet) error {
 	if len(nextHops) == 0 {
-		return // if we do not have next hops, we do not have any routes to cleanup
+		return nil
 	}
 	ips := sets.Set[string]{}
 	for _, nextHop := range nextHops {
@@ -1749,8 +1631,9 @@ func (gw *GatewayManager) staticRouteCleanup(nextHops []net.IP, ipPrefix *net.IP
 	}
 	err := libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicate(gw.nbClient, gw.clusterRouterName, p)
 	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		klog.Errorf("Failed to delete static route for nexthops %+v: %v", ips.UnsortedList(), err)
+		return fmt.Errorf("failed to delete static routes on router %s for next hops %v: %w", gw.clusterRouterName, nextHops, err)
 	}
+	return nil
 }
 
 // policyRouteCleanup cleans up all policies on cluster router that have a nextHop
@@ -1759,7 +1642,8 @@ func (gw *GatewayManager) staticRouteCleanup(nextHops []net.IP, ipPrefix *net.IP
 // the specified gatewayRouterIP from nexthops
 // - if the LRP exists and has the len(nexthops) == 1: it removes
 // the LRP completely
-func (gw *GatewayManager) policyRouteCleanup(nextHops []net.IP) {
+func (gw *GatewayManager) policyRouteCleanup(nextHops []net.IP) error {
+	var errs []error
 	for _, nextHop := range nextHops {
 		gwIP := nextHop.String()
 		policyPred := func(item *nbdb.LogicalRouterPolicy) bool {
@@ -1778,15 +1662,16 @@ func (gw *GatewayManager) policyRouteCleanup(nextHops []net.IP) {
 			return false
 		}
 		err := libovsdbops.DeleteNextHopFromLogicalRouterPoliciesWithPredicate(gw.nbClient, gw.clusterRouterName, policyPred, gwIP)
-		if err != nil && err != libovsdbclient.ErrNotFound {
-			klog.Errorf("Failed to delete policy route from router %q for nexthop %+v: %v", gw.clusterRouterName, nextHop, err)
+		if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("failed to delete policy route from router %q for next hop %s: %w", gw.clusterRouterName, gwIP, err))
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // remove Logical Router Policy on ovn_cluster_router for a specific node.
 // Specify priorities to only delete specific types
-func (gw *GatewayManager) removeLRPolicies(nodeName string) {
+func (gw *GatewayManager) removeLRPolicies(nodeName string) error {
 	priorities := []string{types.NodeSubnetPolicyPriority}
 
 	intPriorities := sets.Set[int]{}
@@ -1808,8 +1693,9 @@ func (gw *GatewayManager) removeLRPolicies(nodeName string) {
 	}
 	err := libovsdbops.DeleteLogicalRouterPoliciesWithPredicate(gw.nbClient, gw.clusterRouterName, p)
 	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		klog.Errorf("Error deleting policies for network %q with priorities %v associated with the node %s: %v", gw.netInfo.GetNetworkName(), priorities, nodeName, err)
+		return fmt.Errorf("failed to delete policies for network %q with priorities %v for node %s: %w", gw.netInfo.GetNetworkName(), priorities, nodeName, err)
 	}
+	return nil
 }
 
 func (gw *GatewayManager) containsJoinIP(ip net.IP) bool {
@@ -1820,19 +1706,42 @@ func (gw *GatewayManager) containsJoinIP(ip net.IP) bool {
 	return util.IsContainedInAnyCIDR(ipNet, gw.netInfo.JoinSubnets()...)
 }
 
-// SyncGateway ensures a node's gateway router is configured according to the L3 config and host subnets
+// SyncGateway ensures a node's gateway router is configured according to the L3
+// config and host subnets. localNodeName identifies the controller's node for
+// cleanup when the gateway is disabled.
 func (gw *GatewayManager) SyncGateway(
 	node *corev1.Node,
 	gwConfig *GatewayConfig,
+	localNodeName string,
 ) error {
 	if gwConfig.annoConfig.Mode == config.GatewayModeDisabled {
-		if err := gw.Cleanup(); err != nil {
-			return fmt.Errorf("error cleaning up gateway for node %s: %v", node.Name, err)
+		if err := gw.Cleanup(localNodeName); err != nil {
+			return fmt.Errorf("error cleaning up gateway for node %s: %w", node.Name, err)
 		}
 		return nil
 	}
 	if gwConfig.hostSubnets == nil {
 		return nil
+	}
+
+	if gw.netInfo.IsDefault() && config.Gateway.Mode == config.GatewayModeLocal {
+		// Keep the old routes until the host can masquerade every cluster
+		// subnet. On DPU nodes the DPU owns l3-gateway-config, so the
+		// host reports coverage alongside its primary address instead.
+		coverage := gwConfig.annoConfig.LocalGatewaySNATSubnets
+		if _, ok := node.Annotations[util.OVNNodePrimaryDPUHostAddr]; ok {
+			host, err := util.GetNodePrimaryDPUHostAddrAnnotation(node)
+			if err != nil {
+				return fmt.Errorf("failed to read DPU host SNAT coverage on node %q: %w", node.Name, err)
+			}
+			coverage = host.LocalGatewaySNATSubnets
+		}
+		readySubnets := sets.New(coverage...)
+		for _, subnet := range gw.netInfo.Subnets() {
+			if !readySubnets.Has(subnet.CIDR.String()) {
+				return fmt.Errorf("waiting for local gateway host SNAT on node %q for cluster subnet %s", node.Name, subnet.CIDR)
+			}
+		}
 	}
 
 	enableGatewayMTU := util.ParseNodeGatewayMTUSupport(node)

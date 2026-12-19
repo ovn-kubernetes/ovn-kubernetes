@@ -1702,13 +1702,13 @@ func newGateway(
 		nextHops:  gwNextHops,
 	}
 
+	advertised := util.IsPodNetworkAdvertisedAtNode(networkManager.GetNetwork(types.DefaultNetworkName), nodeName)
 	if gatewayMode == config.GatewayModeLocal {
-		if err := initLocalGateway(ctx, subnets, mgmtPort); err != nil {
+		if err := initLocalGateway(ctx, mgmtPort, advertised); err != nil {
 			return nil, fmt.Errorf("failed to initialize new local gateway, err: %w", err)
 		}
 	}
 
-	advertised := util.IsPodNetworkAdvertisedAtNode(networkManager.GetNetwork(types.DefaultNetworkName), nodeName)
 	gwBridge, exGwBridge, err := gatewayInitInternal(
 		ovsClient, nodeName, gwIntf, egressGWIntf, gwNextHops, subnets, gwIPs, advertised, nodeAnnotator)
 	if err != nil {
