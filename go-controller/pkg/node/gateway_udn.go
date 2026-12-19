@@ -1645,6 +1645,7 @@ func (udng *UserDefinedNetworkGateway) reconcileAdvertisedState(ctx context.Cont
 			return fmt.Errorf("missing bridge configuration for network %s", udng.GetNetworkName())
 		}
 		netConfig.Advertised.Store(udng.isNetworkAdvertised)
+		netConfig.AdvertisedDefaultVRF.Store(udng.isNetworkAdvertisedToDefaultVRF)
 	}
 
 	if config.IsModeDPU() && udng.Uplink() != "" {

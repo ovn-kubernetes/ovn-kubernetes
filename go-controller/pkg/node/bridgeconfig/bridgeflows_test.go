@@ -842,6 +842,135 @@ func TestARPNDPSteeringFlowsCoverLocalnetPorts(t *testing.T) {
 	expectNoFlowContainingAll(t, flows, "priority=52", "in_port=,")
 }
 
+func TestAdvertisedNetworkIsolationFlows(t *testing.T) {
+	// blue is advertised into the default VRF and relies on the bridge, red is
+	// advertised over its own VRF only and keeps its ACLs, green is not advertised.
+	newBridge := func(t *testing.T) *BridgeConfiguration {
+		t.Helper()
+		v4MasqIPs := &udngenerator.MasqueradeIPs{
+			GatewayRouter:  mustParseIPNet(t, "169.254.0.11/32"),
+			ManagementPort: mustParseIPNet(t, "169.254.0.12/32"),
+		}
+		v6MasqIPs := &udngenerator.MasqueradeIPs{
+			GatewayRouter:  mustParseIPNet(t, "fd69::11/128"),
+			ManagementPort: mustParseIPNet(t, "fd69::12/128"),
+		}
+		blue := &BridgeUDNConfiguration{
+			OfPortPatch: "patch-blue",
+			MasqCTMark:  "0x4",
+			V4MasqIPs:   v4MasqIPs,
+			V6MasqIPs:   v6MasqIPs,
+			Subnets: []config.CIDRNetworkEntry{
+				{CIDR: mustParseIPNet(t, "10.10.0.0/16")},
+				{CIDR: mustParseIPNet(t, "fd10::/48")},
+			},
+			NodeSubnets: []*net.IPNet{mustParseIPNet(t, "10.10.1.0/24"), mustParseIPNet(t, "fd10:0:0:1::/64")},
+		}
+		blue.Advertised.Store(true)
+		blue.AdvertisedDefaultVRF.Store(true)
+		red := &BridgeUDNConfiguration{
+			OfPortPatch: "patch-red",
+			MasqCTMark:  "0x6",
+			V4MasqIPs:   v4MasqIPs,
+			V6MasqIPs:   v6MasqIPs,
+			Subnets:     []config.CIDRNetworkEntry{{CIDR: mustParseIPNet(t, "10.20.0.0/16")}},
+			NodeSubnets: []*net.IPNet{mustParseIPNet(t, "10.20.1.0/24")},
+		}
+		red.Advertised.Store(true)
+		green := &BridgeUDNConfiguration{
+			OfPortPatch: "patch-green",
+			MasqCTMark:  "0x8",
+			V4MasqIPs:   v4MasqIPs,
+			V6MasqIPs:   v6MasqIPs,
+			Subnets:     []config.CIDRNetworkEntry{{CIDR: mustParseIPNet(t, "10.30.0.0/16")}},
+			NodeSubnets: []*net.IPNet{mustParseIPNet(t, "10.30.1.0/24")},
+		}
+		return &BridgeConfiguration{
+			ovsClient:  newBridgeFlowTestOVSClient(t, "breth0"),
+			bridgeName: "breth0",
+			ofPortPhys: "eth0",
+			ofPortHost: nodetypes.OvsLocalPort,
+			ips:        []*net.IPNet{mustParseIPNet(t, "172.18.0.3/24"), mustParseIPNet(t, "fd00::3/64")},
+			macAddress: mustParseMAC(t, "62:41:d0:54:3d:64"),
+			netConfig: map[string]*BridgeUDNConfiguration{
+				types.DefaultNetworkName: {OfPortPatch: "patch-breth0_ov", MasqCTMark: nodetypes.CtMarkOVN},
+				"blue":                   blue,
+				"red":                    red,
+				"green":                  green,
+			},
+		}
+	}
+	render := func(t *testing.T, mode config.GatewayMode, isolationMode string) []string {
+		t.Helper()
+		if err := config.PrepareTestConfig(); err != nil {
+			t.Fatalf("failed to prepare test config: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = config.PrepareTestConfig()
+		})
+		config.IPv4Mode = true
+		config.IPv6Mode = true
+		config.Gateway.Mode = mode
+		config.OVNKubernetesFeature.AdvertisedUDNIsolationMode = isolationMode
+		flows, err := newBridge(t).commonFlows(nil, types.DefaultNetworkName)
+		if err != nil {
+			t.Fatalf("failed to render bridge flows: %v", err)
+		}
+		return flows
+	}
+	check := func(inPort, match string, table int) string {
+		return fmt.Sprintf("cookie=%s, priority=700, table=0, in_port=%s, %s, reg7=0/0x1, "+
+			"actions=load:0x1->NXM_NX_REG7[0],load:0x4->NXM_NX_REG5[],resubmit(,%d)",
+			nodetypes.DefaultOpenFlowCookie, inPort, match, table)
+	}
+	tableFlow := func(priority, table int, match, actions string) string {
+		return fmt.Sprintf("cookie=%s, priority=%d, table=%d, %s, actions=%s",
+			nodetypes.DefaultOpenFlowCookie, priority, table, match, actions)
+	}
+
+	for _, mode := range []config.GatewayMode{config.GatewayModeShared, config.GatewayModeLocal} {
+		t.Run(string(mode), func(t *testing.T) {
+			flows := render(t, mode, config.AdvertisedUDNIsolationModeStrict)
+
+			// blue is checked when entered from the uplink and when left
+			expectFlow(t, flows, check("eth0", "ip, ip_dst=10.10.1.0/24", 20))
+			expectFlow(t, flows, check("eth0", "ipv6, ipv6_dst=fd10:0:0:1::/64", 20))
+			expectFlow(t, flows, check("patch-blue", "ip, ip_src=10.10.1.0/24", 21))
+			expectFlow(t, flows, check("patch-blue", "ipv6, ipv6_src=fd10:0:0:1::/64", 21))
+			if mode == config.GatewayModeLocal {
+				expectFlow(t, flows, check(nodetypes.OvsLocalPort, "ip, ip_src=10.10.1.0/24", 21))
+			} else {
+				expectNoFlowContainingAll(t, flows, "priority=700", "in_port=LOCAL")
+			}
+
+			// traffic within blue passes, any other advertised peer is dropped
+			expectFlow(t, flows, tableFlow(200, 20, "ip, reg5=0x4, ip_src=10.10.0.0/16", "resubmit(,0)"))
+			expectFlow(t, flows, tableFlow(200, 21, "ipv6, reg5=0x4, ipv6_dst=fd10::/48", "resubmit(,0)"))
+			expectFlow(t, flows, tableFlow(100, 20, "ip, ip_src=10.10.0.0/16", "drop"))
+			expectFlow(t, flows, tableFlow(100, 20, "ip, ip_src=10.20.0.0/16", "drop"))
+			expectFlow(t, flows, tableFlow(100, 21, "ip, ip_dst=10.20.0.0/16", "drop"))
+			expectFlow(t, flows, tableFlow(100, 21, "ipv6, ipv6_dst=fd10::/48", "drop"))
+			expectFlow(t, flows, fmt.Sprintf("cookie=%s, priority=0, table=20, actions=resubmit(,0)", nodetypes.DefaultOpenFlowCookie))
+			expectFlow(t, flows, fmt.Sprintf("cookie=%s, priority=0, table=21, actions=resubmit(,0)", nodetypes.DefaultOpenFlowCookie))
+
+			// green is not advertised, so it is not a peer
+			expectNoFlowContainingAll(t, flows, "table=20", "10.30.0.0/16")
+			expectNoFlowContainingAll(t, flows, "table=21", "10.30.0.0/16")
+			// red and green are not checked on this bridge
+			expectNoFlowContainingAll(t, flows, "priority=700", "10.20.1.0/24")
+			expectNoFlowContainingAll(t, flows, "priority=700", "10.30.1.0/24")
+			expectNoFlowContainingAll(t, flows, "reg5=0x6")
+		})
+	}
+
+	t.Run("loose", func(t *testing.T) {
+		flows := render(t, config.GatewayModeShared, config.AdvertisedUDNIsolationModeLoose)
+		expectNoFlow(t, flows, "priority=700")
+		expectNoFlow(t, flows, "table=20")
+		expectNoFlow(t, flows, "table=21")
+	})
+}
+
 func mustParseMAC(t *testing.T, value string) net.HardwareAddr {
 	t.Helper()
 	mac, err := net.ParseMAC(value)

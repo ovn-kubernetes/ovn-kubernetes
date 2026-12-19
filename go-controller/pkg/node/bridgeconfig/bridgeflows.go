@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	utilnet "k8s.io/utils/net"
 
@@ -21,6 +22,28 @@ import (
 const (
 	protoPrefixV4 = "ip"
 	protoPrefixV6 = "ipv6"
+)
+
+// Advertised network isolation, see advertisedNetworkIsolationFlows.
+const (
+	// advertisedIsolationPriority is above every other flow in table 0, so
+	// that no flow can forward a packet before it has been checked.
+	advertisedIsolationPriority = 700
+	// Tables that check a packet entering or leaving an isolated network.
+	advertisedIsolationIngressTable = 20
+	advertisedIsolationEgressTable  = 21
+	// Priorities inside those tables: traffic within one network passes
+	// before the sources or destinations of other advertised networks drop.
+	advertisedIsolationSameNetworkPriority = 200
+	advertisedIsolationDropPriority        = 100
+	// advertisedIsolationCheckedMatch and advertisedIsolationCheckedLoad mark a
+	// packet that has been checked, so it can go back to table 0 and take the
+	// regular flows instead of being checked again.
+	advertisedIsolationCheckedMatch = "reg7=0/0x1"
+	advertisedIsolationCheckedLoad  = "load:0x1->NXM_NX_REG7[0]"
+	// Register that carries the network being entered or left.
+	advertisedIsolationNetworkMatch = "reg5"
+	advertisedIsolationNetworkLoad  = "NXM_NX_REG5[]"
 )
 
 func matchIPNetFamily(isIPv6 bool, ipnets []*net.IPNet) []*net.IPNet {
@@ -1171,6 +1194,7 @@ func (b *BridgeConfiguration) commonFlows(hostSubnets []*net.IPNet, sourceNetwor
 				}
 			}
 		}
+		dftFlows = append(dftFlows, b.advertisedNetworkIsolationFlows(ofPortPhys)...)
 
 		// table 1, we check to see if this dest mac is the shared mac, if so send to host
 		dftFlows = append(dftFlows,
@@ -1525,6 +1549,129 @@ func (b *BridgeConfiguration) primaryUDNPatchOutputActions() []string {
 		actions = append(actions, "output:"+netConfig.OfPortPatch)
 	}
 	return actions
+}
+
+// advertisedNetworkIsolationFlows keeps user defined networks advertised into
+// the default VRF isolated from the other advertised networks. For networks
+// advertised nowhere else this replaces the OVN ACLs, see
+// util.IsAdvertisedNetworkIsolatedAtExternalBridge.
+//
+// Advertising a network makes its pods reachable through the uplink and lets
+// them leave without SNAT: the priority 300 and 104 flows in table 0. When
+// the provider network routes between two advertised networks, a pod of one
+// can therefore reach a pod of the other, which networks that are not
+// advertised never allow. These flows make that admission conditional. A
+// packet about to enter an isolated network is dropped if its source belongs
+// to another advertised network, and a packet leaving one is dropped if its
+// destination does.
+//
+// For each isolated network and node subnet, with <net> identifying the network:
+//
+//	table=0, priority=700, in_port=<phys>, ip, nw_dst=<node subnet>, reg7=0/0x1
+//	         actions=load:0x1->NXM_NX_REG7[0],load:<net>->NXM_NX_REG5[],resubmit(,20)
+//	table=0, priority=700, in_port=<patch or LOCAL>, ip, nw_src=<node subnet>, reg7=0/0x1
+//	         actions=load:0x1->NXM_NX_REG7[0],load:<net>->NXM_NX_REG5[],resubmit(,21)
+//
+// Traffic within the network passes. Pods of a no-overlay network on
+// different nodes talk through the uplink, for example:
+//
+//	table=20, priority=200, ip, reg5=<net>, nw_src=<network subnet> actions=resubmit(,0)
+//	table=21, priority=200, ip, reg5=<net>, nw_dst=<network subnet> actions=resubmit(,0)
+//
+// For each subnet of every advertised network known to this bridge:
+//
+//	table=20, priority=100, ip, nw_src=<subnet> actions=drop
+//	table=21, priority=100, ip, nw_dst=<subnet> actions=drop
+//
+// Anything else goes back to table 0, where the mark in reg7 makes it skip
+// the check and take the regular flows. The check and the flows it guards are
+// always written together, so a network is never reachable without it.
+//
+// must be called with bridge.mutex held
+func (b *BridgeConfiguration) advertisedNetworkIsolationFlows(ofPortPhys string) []string {
+	if config.OVNKubernetesFeature.AdvertisedUDNIsolationMode != config.AdvertisedUDNIsolationModeStrict {
+		return nil
+	}
+	// The default network keeps its OVN ACLs and only takes part as a peer.
+	var isolated []*BridgeUDNConfiguration
+	for _, netConfig := range b.patchedNetConfigs() {
+		if netConfig.AdvertisedDefaultVRF.Load() && !netConfig.IsDefaultNetwork() {
+			isolated = append(isolated, netConfig)
+		}
+	}
+	if len(isolated) == 0 {
+		return nil
+	}
+
+	cookie := nodetypes.DefaultOpenFlowCookie
+	tables := []struct {
+		table int
+		// field of the peer, which must not belong to another advertised network
+		peer string
+	}{
+		{advertisedIsolationIngressTable, "src"},
+		{advertisedIsolationEgressTable, "dst"},
+	}
+
+	var flows []string
+	for _, t := range tables {
+		flows = append(flows, fmt.Sprintf("cookie=%s, priority=0, table=%d, actions=resubmit(,0)", cookie, t.table))
+	}
+
+	// Networks advertised only over their own VRF are included as peers, as
+	// they are in the OVN address set: the provider may leak routes to them.
+	advertisedSubnets := sets.New[string]()
+	for _, netConfig := range b.netConfig {
+		if !netConfig.Advertised.Load() {
+			continue
+		}
+		for _, subnet := range netConfig.Subnets {
+			advertisedSubnets.Insert(subnet.CIDR.String())
+		}
+	}
+	for _, cidr := range sets.List(advertisedSubnets) {
+		ipv := protoPrefixV4
+		if utilnet.IsIPv6CIDRString(cidr) {
+			ipv = protoPrefixV6
+		}
+		for _, t := range tables {
+			flows = append(flows, fmt.Sprintf("cookie=%s, priority=%d, table=%d, %s, %s_%s=%s, actions=drop",
+				cookie, advertisedIsolationDropPriority, t.table, ipv, ipv, t.peer, cidr))
+		}
+	}
+
+	for _, netConfig := range isolated {
+		for _, subnet := range netConfig.Subnets {
+			ipv := getIPv(subnet.CIDR)
+			for _, t := range tables {
+				flows = append(flows, fmt.Sprintf("cookie=%s, priority=%d, table=%d, %s, %s=%s, %s_%s=%s, actions=resubmit(,0)",
+					cookie, advertisedIsolationSameNetworkPriority, t.table, ipv,
+					advertisedIsolationNetworkMatch, netConfig.MasqCTMark, ipv, t.peer, subnet.CIDR))
+			}
+		}
+
+		// Pod traffic leaves through the patch port. In local gateway mode
+		// it goes through the host instead, except for EgressIP traffic.
+		egressPorts := []string{netConfig.OfPortPatch}
+		if config.Gateway.Mode == config.GatewayModeLocal {
+			egressPorts = append(egressPorts, nodetypes.OvsLocalPort)
+		}
+		check := func(inPort, direction string, subnet *net.IPNet, table int) string {
+			ipv := getIPv(subnet)
+			return fmt.Sprintf("cookie=%s, priority=%d, table=0, in_port=%s, %s, %s_%s=%s, %s, "+
+				"actions=%s,load:%s->%s,resubmit(,%d)",
+				cookie, advertisedIsolationPriority, inPort, ipv, ipv, direction, subnet,
+				advertisedIsolationCheckedMatch, advertisedIsolationCheckedLoad,
+				netConfig.MasqCTMark, advertisedIsolationNetworkLoad, table)
+		}
+		for _, subnet := range netConfig.NodeSubnets {
+			flows = append(flows, check(ofPortPhys, "dst", subnet, advertisedIsolationIngressTable))
+			for _, port := range egressPorts {
+				flows = append(flows, check(port, "src", subnet, advertisedIsolationEgressTable))
+			}
+		}
+	}
+	return flows
 }
 
 func getIPv(ipnet *net.IPNet) string {
