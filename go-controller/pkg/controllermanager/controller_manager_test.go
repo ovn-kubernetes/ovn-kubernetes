@@ -178,8 +178,6 @@ func prepareUDNEgressIPNBControllerManagerTest(
 	node.Labels = map[string]string{"k8s.ovn.org/egress-assignable": ""}
 	node.Annotations["k8s.ovn.org/node-subnets"] = fmt.Sprintf(
 		`{"default":["10.128.0.0/23"],"%s":"%s"}`, cfg.NetworkName, cfg.UDNNodeSubnet)
-	node.Annotations["k8s.ovn.org/network-ids"] = fmt.Sprintf(
-		`{"default":"0","%s":"2"}`, cfg.NetworkName)
 	node.Annotations["k8s.ovn.org/node-primary-ifaddr"] = `{"ipv4":"10.1.1.2/24","ipv6":""}`
 
 	ns := &corev1.Namespace{
@@ -388,7 +386,6 @@ func testNode(nodeName string) *corev1.Node {
 				util.OvnNodeID:                "1",
 				util.OvnNodeZoneName:          nodeName,
 				util.Layer2TopologyVersion:    util.TransitRouterTopoVersion,
-				"k8s.ovn.org/network-ids":     `{"default":"0"}`,
 				"k8s.ovn.org/l3-gateway-config": `{"default":{"mode":"shared","chassis-id":"chassis-id","ip-addresses":["10.1.1.2/24"],` +
 					`"mac-address":"00:00:00:55:66:77","next-hops":["10.1.1.1"],"node-port-enable":"true"}}`,
 				"k8s.ovn.org/node-gateway-router-lrp-ifaddrs": `{"default":"100.64.0.3/16"}`,

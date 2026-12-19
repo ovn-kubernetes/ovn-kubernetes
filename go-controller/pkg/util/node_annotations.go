@@ -145,8 +145,7 @@ const (
 	// InvalidNodeID indicates an invalid node id
 	InvalidNodeID = -1
 
-	// OvnNetworkIDs is the constant string representing the ids allocated for the
-	// default network and other layer3 secondary networks by cluster manager.
+	// OvnNetworkIDs is the legacy node annotation superseded by network IDs on NADs.
 	OvnNetworkIDs = "k8s.ovn.org/network-ids"
 
 	// Layer2TopologyVersion is published for older peers during rolling upgrades.
@@ -1209,41 +1208,19 @@ func parseNetworkMapAnnotationValue(annotationName, annotation string) (map[stri
 	return idsStrMap, nil
 }
 
-// ParseNetworkIDAnnotation parses the 'OvnNetworkIDs' annotation for the specified
-// network in 'netName' and returns the network id.
-func ParseNetworkIDAnnotation(node *corev1.Node, netName string) (int, error) {
-	networkIDsMap, err := parseNetworkMapAnnotation(node.Annotations, OvnNetworkIDs)
-	if err != nil {
-		return types.InvalidID, err
-	}
-
-	networkID, ok := networkIDsMap[netName]
-	if !ok {
-		return types.InvalidID, newAnnotationNotSetError("node %q has no %q annotation for network %s", node.Name, OvnNetworkIDs, netName)
-	}
-
-	return strconv.Atoi(networkID)
-}
-
-// updateNetworkAnnotation updates the provided annotationName in the 'annotations' map
-// with the provided ID in 'annotationName's value.  If 'id' is InvalidID (-1)
-// it deletes the annotationName annotation from the map.
-// It is currently used for OvnNetworkIDs annotation updates
+// updateNetworkAnnotation sets the ID for netName or removes the entry for InvalidID.
 func updateNetworkAnnotation(annotations map[string]string, netName string, id int, annotationName string) error {
 	var bytes []byte
 
-	// First get the all ids for all existing networks
 	idsMap, err := parseNetworkMapAnnotation(annotations, annotationName)
 	if err != nil {
 		if !IsAnnotationNotSetError(err) {
-			return fmt.Errorf("failed to parse node network id annotation %q: %v",
-				annotations, err)
+			return fmt.Errorf("failed to parse node annotation %q: %w", annotationName, err)
 		}
 		// in the case that the annotation does not exist
 		idsMap = map[string]string{}
 	}
 
-	// add or delete network id of the specified network
 	if id == types.InvalidID {
 		delete(idsMap, netName)
 	} else {
@@ -1256,7 +1233,6 @@ func updateNetworkAnnotation(annotations map[string]string, netName string, id i
 		return nil
 	}
 
-	// Marshal all network ids back to annotations.
 	idsStrMap := make(map[string]string)
 	for n, id := range idsMap {
 		idsStrMap[n] = id
@@ -1267,45 +1243,6 @@ func updateNetworkAnnotation(annotations map[string]string, netName string, id i
 	}
 	annotations[annotationName] = string(bytes)
 	return nil
-}
-
-// UpdateNetworkIDAnnotation updates the OvnNetworkIDs annotation for the network name 'netName' with the network id 'networkID'.
-// If 'networkID' is invalid network ID (-1), then it deletes that network from the network ids annotation.
-func UpdateNetworkIDAnnotation(annotations map[string]string, netName string, networkID int) (map[string]string, error) {
-	if annotations == nil {
-		annotations = map[string]string{}
-	}
-	err := updateNetworkAnnotation(annotations, netName, networkID, OvnNetworkIDs)
-	if err != nil {
-		return nil, err
-	}
-	return annotations, nil
-}
-
-// GetNodeNetworkIDsAnnotationNetworkIDs parses the "k8s.ovn.org/network-ids" annotation
-// on a node and returns the map of network name and ids.
-func GetNodeNetworkIDsAnnotationNetworkIDs(node *corev1.Node) (map[string]int, error) {
-	networkIDsStrMap, err := parseNetworkMapAnnotation(node.Annotations, OvnNetworkIDs)
-	if err != nil {
-		return nil, err
-	}
-
-	networkIDsMap := map[string]int{}
-	for netName, v := range networkIDsStrMap {
-		id, e := strconv.Atoi(v)
-		if e == nil {
-			networkIDsMap[netName] = id
-		}
-	}
-
-	return networkIDsMap, nil
-}
-
-// NodeNetworkIDAnnotationChanged returns true if the OvnNetworkIDs annotation in the corev1.Nodes doesn't match
-func NodeNetworkIDAnnotationChanged(oldNode, newNode *corev1.Node, netName string) bool {
-	oldNodeNetID, _ := ParseNetworkIDAnnotation(oldNode, netName)
-	newNodeNetID, _ := ParseNetworkIDAnnotation(newNode, netName)
-	return oldNodeNetID != newNodeNetID
 }
 
 func makeCIDRs(s ...string) (cidrs []netip.Prefix, err error) {

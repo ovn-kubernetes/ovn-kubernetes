@@ -35,7 +35,6 @@ import (
 //     from the hybrid overlay subnet pool if hybrid overlay is enabled.
 //     It stores these allocated subnets in the node annotation.
 //     Only for the default or layer3 networks.
-//   - stores the network id in each node's annotation.
 type NodeAllocator struct {
 	kube kube.Interface
 	// nodeClient is used only for the rare live apiserver read needed to reconcile
@@ -46,21 +45,17 @@ type NodeAllocator struct {
 	clusterSubnetAllocator       SubnetAllocator
 	hybridOverlaySubnetAllocator SubnetAllocator
 
-	// unique id of the network
-	networkID int
-
 	netInfo util.NetInfo
 
 	// nodeSubnets is a list of node subnets that are managed by the cluster subnet allocator
 	nodeSubnets []*net.IPNet
 }
 
-func NewNodeAllocator(networkID int, netInfo util.NetInfo, nodeLister listers.NodeLister, kube kube.Interface, nodeClient kubernetes.Interface) *NodeAllocator {
+func NewNodeAllocator(netInfo util.NetInfo, nodeLister listers.NodeLister, kube kube.Interface, nodeClient kubernetes.Interface) *NodeAllocator {
 	na := &NodeAllocator{
 		kube:                         kube,
 		nodeClient:                   nodeClient,
 		nodeLister:                   nodeLister,
-		networkID:                    networkID,
 		netInfo:                      netInfo,
 		clusterSubnetAllocator:       NewSubnetAllocator(),
 		hybridOverlaySubnetAllocator: NewSubnetAllocator(),
@@ -120,14 +115,23 @@ func (na *NodeAllocator) CleanupStaleAnnotation(ctx context.Context) {
 		return
 	}
 
+	staleAnnotations := []string{
+		util.OVNNodeGRLRPAddrs,
+		// TODO: Remove this cleanup in December 2027. Supported upgrades already have network IDs on NADs.
+		util.OvnNetworkIDs,
+	}
 	for _, node := range existingNodes {
-		if _, ok := node.Annotations[util.OVNNodeGRLRPAddrs]; !ok {
+		patch := map[string]interface{}{}
+		for _, key := range staleAnnotations {
+			if _, ok := node.Annotations[key]; ok {
+				patch[key] = nil
+			}
+		}
+		if len(patch) == 0 {
 			continue
 		}
-		// to cleanup an annotation, set it to nil
-		if err = na.kube.SetAnnotationsOnNode(ctx, node.Name, map[string]interface{}{util.OVNNodeGRLRPAddrs: nil}); err != nil {
-			klog.Warningf("Failed to clear node %s annotation %s: %v",
-				node.Name, util.OVNNodeGRLRPAddrs, err)
+		if err := na.kube.SetAnnotationsOnNode(ctx, node.Name, patch); err != nil {
+			klog.Warningf("Failed to clear stale annotations on node %s: %v", node.Name, err)
 		}
 	}
 }
@@ -277,13 +281,6 @@ func (na *NodeAllocator) NeedsNodeCleanup(node *corev1.Node) (bool, error) {
 		return true, nil
 	}
 
-	if _, err := util.ParseNetworkIDAnnotation(node, networkName); err == nil {
-		return true, nil
-	} else if !util.IsAnnotationNotSetError(err) {
-		return false, fmt.Errorf("failed to parse node %q network id annotation for network %s: %w",
-			node.Name, networkName, err)
-	}
-
 	if util.IsNetworkSegmentationSupportEnabled() && na.netInfo.IsPrimaryNetwork() && util.DoesNetworkRequireTunnelIDs(na.netInfo) {
 		if _, err := util.ParseUDNLayer2NodeGRLRPTunnelIDs(node, networkName); err == nil {
 			return true, nil
@@ -327,64 +324,37 @@ func (na *NodeAllocator) HandleAddUpdateNodeEvent(ctx context.Context, node *cor
 	return na.syncNodeNetworkAnnotations(ctx, node)
 }
 
-// syncNodeNetworkAnnotations records allocated host subnets and updates an existing network ID.
+// syncNodeNetworkAnnotations records allocated host subnets.
 func (na *NodeAllocator) syncNodeNetworkAnnotations(ctx context.Context, node *corev1.Node) error {
+	if !na.hasNodeSubnetAllocation() {
+		return nil
+	}
+
 	networkName := na.netInfo.GetNetworkName()
+	existingSubnets, err := util.ParseNodeHostSubnetAnnotation(node, networkName)
+	if err != nil && !util.IsAnnotationNotSetError(err) {
+		// Log the error and try to allocate new subnets
+		klog.Warningf("Failed to get node %s host subnets annotations for network %s : %v", node.Name, networkName, err)
+	}
 
-	networkID, err := util.ParseNetworkIDAnnotation(node, networkName)
+	// On return validExistingSubnets will contain any valid subnets that
+	// were already assigned to the node. allocatedSubnets will contain
+	// any newly allocated subnets required to ensure that the node has one subnet
+	// from each enabled IP family.
+	ipv4Mode, ipv6Mode := na.netInfo.IPMode()
+	validExistingSubnets, allocatedSubnets, err := na.allocateNodeSubnets(na.clusterSubnetAllocator, node.Name, existingSubnets, ipv4Mode, ipv6Mode)
 	if err != nil {
-		if !util.IsAnnotationNotSetError(err) {
-			// Log the error and try to allocate new subnets
-			klog.Warningf("Failed to get node %s network id annotations for network %s : %v", node.Name, networkName, err)
-		}
-		// if there is an error we are going to set networkID here to NoNetworkID to prevent
-		// the annotation being updated
-		networkID = types.NoNetworkID
+		return err
 	}
 
-	updatedSubnetsMap := map[string][]*net.IPNet{}
-	var validExistingSubnets, allocatedSubnets []*net.IPNet
-	if na.hasNodeSubnetAllocation() {
-		existingSubnets, err := util.ParseNodeHostSubnetAnnotation(node, networkName)
-		if err != nil && !util.IsAnnotationNotSetError(err) {
-			// Log the error and try to allocate new subnets
-			klog.Warningf("Failed to get node %s host subnets annotations for network %s : %v", node.Name, networkName, err)
-		}
-
-		// On return validExistingSubnets will contain any valid subnets that
-		// were already assigned to the node. allocatedSubnets will contain
-		// any newly allocated subnets required to ensure that the node has one subnet
-		// from each enabled IP family.
-		ipv4Mode, ipv6Mode := na.netInfo.IPMode()
-		validExistingSubnets, allocatedSubnets, err = na.allocateNodeSubnets(na.clusterSubnetAllocator, node.Name, existingSubnets, ipv4Mode, ipv6Mode)
-		if err != nil {
-			return err
-		}
-
-		// If the existing subnets weren't OK, or new ones were allocated, update the node annotation.
-		// This happens in a couple cases:
-		// 1) new node: no existing subnets and one or more new subnets were allocated
-		// 2) dual-stack to single-stack conversion: two existing subnets but only one will be valid, and no allocated subnets
-		// 3) bad subnet annotation: one more existing subnets will be invalid and might have allocated a correct one
-		if len(existingSubnets) != len(validExistingSubnets) || len(allocatedSubnets) > 0 {
-			updatedSubnetsMap[networkName] = validExistingSubnets
-		}
-	}
-
-	// only update node annotation with ID if it had it before (networkID is not NoNetworkID)
-	// and does not match.
-	// NoNetworkID means do not update the annotation
-	if networkID != types.NoNetworkID && networkID != na.networkID {
-		networkID = na.networkID
-	} else if networkID == na.networkID {
-		// don't need to update if there was no change to the ID
-		networkID = types.NoNetworkID
-	}
-
-	// Also update the node annotation if the networkID doesn't match
-	if len(updatedSubnetsMap) > 0 || networkID != types.NoNetworkID {
+	// If the existing subnets weren't OK, or new ones were allocated, update the node annotation.
+	// This happens in a couple cases:
+	// 1) new node: no existing subnets and one or more new subnets were allocated
+	// 2) dual-stack to single-stack conversion: two existing subnets but only one will be valid, and no allocated subnets
+	// 3) bad subnet annotation: one more existing subnets will be invalid and might have allocated a correct one
+	if len(existingSubnets) != len(validExistingSubnets) || len(allocatedSubnets) > 0 {
 		updateStart := time.Now()
-		err = na.updateNodeNetworkAnnotationsWithRetry(ctx, node.Name, updatedSubnetsMap, networkID)
+		err = na.updateNodeNetworkAnnotationsWithRetry(ctx, node.Name, validExistingSubnets)
 
 		if err != nil {
 			// Before releasing, read the node from the apiserver and keep
@@ -421,14 +391,6 @@ func (na *NodeAllocator) CleanupNode(ctx context.Context, nodeName string, node 
 	networkName := na.netInfo.GetNetworkName()
 	if node != nil {
 		needsUpdate := util.HasNodeHostSubnetAnnotation(node, networkName)
-		if !needsUpdate {
-			if _, err := util.ParseNetworkIDAnnotation(node, networkName); err == nil {
-				needsUpdate = true
-			} else if !util.IsAnnotationNotSetError(err) {
-				return fmt.Errorf("failed to parse node %q network id annotation for network %s: %w",
-					node.Name, networkName, err)
-			}
-		}
 		if !needsUpdate && util.IsNetworkSegmentationSupportEnabled() && na.netInfo.IsPrimaryNetwork() && util.DoesNetworkRequireTunnelIDs(na.netInfo) {
 			if _, err := util.ParseUDNLayer2NodeGRLRPTunnelIDs(node, networkName); err == nil {
 				needsUpdate = true
@@ -438,8 +400,7 @@ func (na *NodeAllocator) CleanupNode(ctx context.Context, nodeName string, node 
 			}
 		}
 		if needsUpdate {
-			hostSubnetsMap := map[string][]*net.IPNet{networkName: nil}
-			if err := na.updateNodeNetworkAnnotationsWithRetry(ctx, nodeName, hostSubnetsMap, types.InvalidID); err != nil {
+			if err := na.updateNodeNetworkAnnotationsWithRetry(ctx, nodeName, nil); err != nil {
 				return fmt.Errorf("failed to clear node %q subnet annotation for network %s: %w",
 					nodeName, networkName, err)
 			}
@@ -525,9 +486,8 @@ func subnetsNotPersisted(allocated, persisted []*net.IPNet) []*net.IPNet {
 	return out
 }
 
-// updateNodeNetworkAnnotationsWithRetry updates the node's subnet and network ID annotations.
-// On removal (InvalidID), also clear this network's gateway tunnel ID left by older releases.
-func (na *NodeAllocator) updateNodeNetworkAnnotationsWithRetry(ctx context.Context, nodeName string, hostSubnetsMap map[string][]*net.IPNet, networkID int) error {
+// Passing nil removes this network's subnets and any legacy gateway tunnel ID.
+func (na *NodeAllocator) updateNodeNetworkAnnotationsWithRetry(ctx context.Context, nodeName string, hostSubnets []*net.IPNet) error {
 	// Retry if it fails because of potential conflict which is transient. Return error in the
 	// case of other errors (say temporary API server down), and it will be taken care of by the
 	// retry mechanism.
@@ -539,24 +499,13 @@ func (na *NodeAllocator) updateNodeNetworkAnnotationsWithRetry(ctx context.Conte
 		}
 
 		cnode := node.DeepCopy()
-		for netName, hostSubnets := range hostSubnetsMap {
-			cnode.Annotations, err = util.UpdateNodeHostSubnetAnnotation(cnode.Annotations, hostSubnets, netName)
-			if err != nil {
-				return fmt.Errorf("failed to update node %q annotation subnet %s: %w",
-					node.Name, util.JoinIPNets(hostSubnets, ","), err)
-			}
-		}
-
 		networkName := na.netInfo.GetNetworkName()
-
-		if networkID != types.NoNetworkID {
-			cnode.Annotations, err = util.UpdateNetworkIDAnnotation(cnode.Annotations, networkName, networkID)
-			if err != nil {
-				return fmt.Errorf("failed to update node %q network id annotation %d for network %s: %w",
-					node.Name, networkID, networkName, err)
-			}
+		cnode.Annotations, err = util.UpdateNodeHostSubnetAnnotation(cnode.Annotations, hostSubnets, networkName)
+		if err != nil {
+			return fmt.Errorf("failed to update node %q annotation subnet %s: %w",
+				node.Name, util.JoinIPNets(hostSubnets, ","), err)
 		}
-		if networkID == types.InvalidID {
+		if hostSubnets == nil {
 			cnode.Annotations, err = util.UpdateUDNLayer2NodeGRLRPTunnelIDs(cnode.Annotations, networkName, types.InvalidID)
 			if err != nil {
 				return fmt.Errorf("failed to remove node %q legacy tunnel ID for network %s: %w", node.Name, networkName, err)
@@ -591,8 +540,7 @@ func (na *NodeAllocator) Cleanup(ctx context.Context) error {
 			continue
 		}
 
-		hostSubnetsMap := map[string][]*net.IPNet{networkName: nil}
-		err = na.updateNodeNetworkAnnotationsWithRetry(ctx, node.Name, hostSubnetsMap, types.InvalidID)
+		err = na.updateNodeNetworkAnnotationsWithRetry(ctx, node.Name, nil)
 		if err != nil {
 			return fmt.Errorf("failed to clear node %q subnet annotation for network %s",
 				node.Name, networkName)

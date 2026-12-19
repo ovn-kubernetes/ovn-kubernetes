@@ -147,8 +147,6 @@ func TestHandleNetworkRefChangeCleanupWithZeroGraceOnStart(t *testing.T) {
 	}
 	node.Annotations, err = util.UpdateNodeHostSubnetAnnotation(node.Annotations, []*net.IPNet{nodeSubnet}, networkName)
 	g.Expect(err).ToNot(gomega.HaveOccurred())
-	node.Annotations, err = util.UpdateNetworkIDAnnotation(node.Annotations, networkName, 7)
-	g.Expect(err).ToNot(gomega.HaveOccurred())
 
 	fakeClient := util.GetOVNClientset(node).GetClusterManagerClientset()
 	wf, err := factory.NewClusterManagerWatchFactory(fakeClient)
@@ -179,11 +177,7 @@ func TestHandleNetworkRefChangeCleanupWithZeroGraceOnStart(t *testing.T) {
 		if err != nil {
 			return false
 		}
-		if util.HasNodeHostSubnetAnnotation(updatedNode, networkName) {
-			return false
-		}
-		_, err = util.ParseNetworkIDAnnotation(updatedNode, networkName)
-		return util.IsAnnotationNotSetError(err)
+		return !util.HasNodeHostSubnetAnnotation(updatedNode, networkName)
 	}).Should(gomega.BeTrue())
 }
 
@@ -223,8 +217,6 @@ func TestHandleNetworkRefChangeCleanupWithZeroGraceAfterStart(t *testing.T) {
 	}
 	node.Annotations, err = util.UpdateNodeHostSubnetAnnotation(node.Annotations, []*net.IPNet{nodeSubnet}, networkName)
 	g.Expect(err).ToNot(gomega.HaveOccurred())
-	node.Annotations, err = util.UpdateNetworkIDAnnotation(node.Annotations, networkName, 7)
-	g.Expect(err).ToNot(gomega.HaveOccurred())
 
 	fakeClient := util.GetOVNClientset(node).GetClusterManagerClientset()
 	wf, err := factory.NewClusterManagerWatchFactory(fakeClient)
@@ -262,11 +254,7 @@ func TestHandleNetworkRefChangeCleanupWithZeroGraceAfterStart(t *testing.T) {
 		if err != nil {
 			return false
 		}
-		if util.HasNodeHostSubnetAnnotation(updatedNode, networkName) {
-			return false
-		}
-		_, err = util.ParseNetworkIDAnnotation(updatedNode, networkName)
-		return util.IsAnnotationNotSetError(err)
+		return !util.HasNodeHostSubnetAnnotation(updatedNode, networkName)
 	}).Should(gomega.BeTrue())
 }
 
@@ -388,8 +376,6 @@ func TestReconcileNodeCleansUpOnNoHostSubnetTransition(t *testing.T) {
 	}
 	oldNode.Annotations, err = util.UpdateNodeHostSubnetAnnotation(oldNode.Annotations, []*net.IPNet{nodeSubnet}, networkName)
 	g.Expect(err).ToNot(gomega.HaveOccurred())
-	oldNode.Annotations, err = util.UpdateNetworkIDAnnotation(oldNode.Annotations, networkName, 7)
-	g.Expect(err).ToNot(gomega.HaveOccurred())
 
 	newNode := oldNode.DeepCopy()
 	newNode.Labels = map[string]string{"no-host-subnet": "true"}
@@ -422,8 +408,6 @@ func TestReconcileNodeCleansUpOnNoHostSubnetTransition(t *testing.T) {
 	updatedNode, err := fakeClient.KubeClient.CoreV1().Nodes().Get(ctx, newNode.Name, metav1.GetOptions{})
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	g.Expect(util.HasNodeHostSubnetAnnotation(updatedNode, networkName)).To(gomega.BeFalse())
-	_, err = util.ParseNetworkIDAnnotation(updatedNode, networkName)
-	g.Expect(util.IsAnnotationNotSetError(err)).To(gomega.BeTrue())
 }
 
 func TestReconcileNodeMarksNodeSyncFailedOnCleanupError(t *testing.T) {
@@ -441,7 +425,7 @@ func TestReconcileNodeMarksNodeSyncFailedOnCleanupError(t *testing.T) {
 			Name: "ns1_udn1_cleanup_error_test",
 			Type: "ovn-k8s-cni-overlay",
 		},
-		Topology: types.Layer3Topology,
+		Topology: types.Layer2Topology,
 		Role:     types.NetworkRolePrimary,
 		Subnets:  "10.30.0.0/16",
 	}
@@ -453,7 +437,7 @@ func TestReconcileNodeMarksNodeSyncFailedOnCleanupError(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "node1",
 			Annotations: map[string]string{
-				util.OvnNetworkIDs: "{broken-json",
+				types.UDNLayer2NodeGRLRPTunnelIDAnnotation: "{broken-json",
 			},
 		},
 	}
@@ -482,11 +466,9 @@ func TestReconcileNodeMarksNodeSyncFailedOnCleanupError(t *testing.T) {
 	g.Expect(ncc.init(ctx)).To(gomega.Succeed())
 
 	err = ncc.ReconcileNode(ctx, nil, node, nil, nil)
-	g.Expect(err).To(gomega.HaveOccurred())
+	g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("tunnel id annotation")))
 	_, failed := ncc.nodeSyncFailed.Load(node.Name)
 	g.Expect(failed).To(gomega.BeTrue())
-	_, parseErr := util.ParseNetworkIDAnnotation(node, networkName)
-	g.Expect(parseErr).To(gomega.HaveOccurred())
 }
 
 func getUDNNodesRenderedMetric(t *testing.T, networkName string) float64 {

@@ -19,9 +19,6 @@ import (
 type NodeAnnotationState struct {
 	nodeName string
 
-	networkIDs    map[string]string
-	networkIDsErr error
-
 	l3GatewayConfigs    map[string]*util.L3GatewayConfig
 	l3GatewayConfigsErr error
 
@@ -31,8 +28,6 @@ type NodeAnnotationState struct {
 
 func newNodeAnnotationState(
 	nodeName string,
-	networkIDs map[string]string,
-	networkIDsErr error,
 	l3GatewayConfigs map[string]*util.L3GatewayConfig,
 	l3GatewayConfigsErr error,
 	subnets map[string][]*net.IPNet,
@@ -40,8 +35,6 @@ func newNodeAnnotationState(
 ) *NodeAnnotationState {
 	return &NodeAnnotationState{
 		nodeName:            nodeName,
-		networkIDs:          networkIDs,
-		networkIDsErr:       networkIDsErr,
 		l3GatewayConfigs:    l3GatewayConfigs,
 		l3GatewayConfigsErr: l3GatewayConfigsErr,
 		subnets:             subnets,

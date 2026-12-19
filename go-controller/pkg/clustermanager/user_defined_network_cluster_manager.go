@@ -98,8 +98,7 @@ func (sncm *userDefinedNetworkClusterManager) isTopologyManaged(nInfo util.NetIn
 	return false
 }
 
-// CleanupStaleNetworks cleans up stale node annotations (node-subnets, network-ids,
-// tunnel IDs) for networks not included in validNetworks.
+// CleanupStaleNetworks removes stale subnets and tunnel IDs for networks missing from validNetworks.
 // Stale network names are discovered from per-network annotation sources:
 //   - k8s.ovn.org/node-subnets (covers L3 UDNs)
 //   - k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids (legacy primary L2 networks)
@@ -189,7 +188,7 @@ func (sncm *userDefinedNetworkClusterManager) newDummyNetworkController(topoType
 		sncm.nodeReconciler,
 	)
 	if nc.hasNodeAllocation() {
-		nc.nodeAllocator = node.NewNodeAllocator(ovntypes.InvalidID, nc.GetNetInfo(), nc.watchFactory.NodeCoreInformer().Lister(), nc.kube, nc.nodeClient)
+		nc.nodeAllocator = node.NewNodeAllocator(nc.GetNetInfo(), nc.watchFactory.NodeCoreInformer().Lister(), nc.kube, nc.nodeClient)
 	}
 	return nc, nil
 }

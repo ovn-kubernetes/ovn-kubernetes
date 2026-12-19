@@ -431,44 +431,27 @@ func newFakeNodeLister(nodes []*corev1.Node) listersv1.NodeLister {
 
 func TestController_CleanupStaleAnnotation(t *testing.T) {
 	ctx := context.Background()
-
-	// create a node with an annotation that shouldn't be changed and one that should be cleaned up.
-	newNode := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "node1",
-			Annotations: map[string]string{"leave-me": "value", util.OVNNodeGRLRPAddrs: "remove-me"},
-		},
-	}
-	fakeClient := fake.NewClientset(newNode)
-	kube := &kube.Kube{
-		KClient: fakeClient,
-	}
-
-	netInfo, err := util.NewNetInfo(
-		&ovncnitypes.NetConf{
-			NetConf: cnitypes.NetConf{Name: types.DefaultNetworkName},
-		},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	na := &NodeAllocator{
-		nodeLister: newFakeNodeLister([]*corev1.Node{newNode}),
-		kube:       kube,
-		netInfo:    netInfo,
-	}
-	na.CleanupStaleAnnotation(ctx)
-	nodes, err := fakeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(nodes.Items) != 1 {
-		t.Fatalf("Expected 1 node, got %d", len(nodes.Items))
-	}
-	// check that unrelated annotation is not changed, and stale one is cleaned up
-	if !reflect.DeepEqual(nodes.Items[0].Annotations, map[string]string{"leave-me": "value"}) {
-		t.Fatalf("Expected annotation %s to be cleaned up, got %v", util.OVNNodeGRLRPAddrs, nodes.Items[0].Annotations)
+	for key, value := range map[string]string{
+		util.OVNNodeGRLRPAddrs: "remove-me",
+		util.OvnNetworkIDs:     `{"default":"0","blue":"1"}`,
+	} {
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name: "node1", Annotations: map[string]string{"leave-me": "value", key: value},
+		}}
+		client := fake.NewClientset(node)
+		na := &NodeAllocator{
+			nodeLister: newFakeNodeLister([]*corev1.Node{node}),
+			kube:       &kube.Kube{KClient: client},
+			netInfo:    &util.DefaultNetInfo{},
+		}
+		na.CleanupStaleAnnotation(ctx)
+		updated, err := client.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(updated.Annotations, map[string]string{"leave-me": "value"}) {
+			t.Errorf("expected only %s to be removed, got %v", key, updated.Annotations)
+		}
 	}
 }
 
@@ -704,10 +687,6 @@ func TestController_CleanupNodeRemovesUDNAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	node.Annotations, err = util.UpdateNetworkIDAnnotation(node.Annotations, networkName, 7)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	fakeClient := fake.NewClientset(node)
 	kube := &kube.Kube{KClient: fakeClient}
@@ -739,9 +718,6 @@ func TestController_CleanupNodeRemovesUDNAnnotations(t *testing.T) {
 	}
 	if util.HasNodeHostSubnetAnnotation(updatedNode, networkName) {
 		t.Fatalf("expected host subnet annotation to be removed for network %s", networkName)
-	}
-	if _, err := util.ParseNetworkIDAnnotation(updatedNode, networkName); !util.IsAnnotationNotSetError(err) {
-		t.Fatalf("expected network ID annotation to be removed for network %s, got: %v", networkName, err)
 	}
 	v4used, v6used := na.clusterSubnetAllocator.Usage()
 	if v4used != 0 || v6used != 0 {
@@ -782,7 +758,7 @@ func TestCleanupNode_RemovesLegacyTunnelID(t *testing.T) {
 	}
 
 	fakeClient := fake.NewClientset(node)
-	na := NewNodeAllocator(1, netInfo, newFakeNodeLister([]*corev1.Node{node}), &kube.Kube{KClient: fakeClient}, fakeClient)
+	na := NewNodeAllocator(netInfo, newFakeNodeLister([]*corev1.Node{node}), &kube.Kube{KClient: fakeClient}, fakeClient)
 
 	if err := na.CleanupNode(ctx, node.Name, node); err != nil {
 		t.Fatalf("CleanupNode failed: %v", err)
@@ -818,7 +794,7 @@ func TestSyncNodeNetworkAnnotations_NoLegacyTunnelID(t *testing.T) {
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
 	fakeClient := fake.NewClientset(node)
-	na := NewNodeAllocator(1, netInfo, newFakeNodeLister([]*corev1.Node{node}), &kube.Kube{KClient: fakeClient}, fakeClient)
+	na := NewNodeAllocator(netInfo, newFakeNodeLister([]*corev1.Node{node}), &kube.Kube{KClient: fakeClient}, fakeClient)
 	if err := na.syncNodeNetworkAnnotations(ctx, node); err != nil {
 		t.Fatal(err)
 	}
@@ -908,7 +884,6 @@ func TestSyncNodeNetworkAnnotations_ReleaseOnPatchFailure(t *testing.T) {
 				kube:                   kubeIface,
 				nodeClient:             fakeClient,
 				netInfo:                netInfo,
-				networkID:              types.DefaultNetworkID,
 				clusterSubnetAllocator: NewSubnetAllocator(),
 			}
 			if err := na.Init(ctx); err != nil {

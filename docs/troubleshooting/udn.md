@@ -1,18 +1,24 @@
 # User Defined Networks
 
-To debug UDN the ovnkube-trace can dump multiple elements of the topology to 
-make easier to match to what network they belong.
+Use `ovnkube-trace` to match routing tables to user-defined networks (UDNs).
 
 ## Local gateway VRF table ID numbers for networks
 
-Following command will dump the VRF table IDs from a local gateway system for
-UDNs.
+The following command lists UDN VRF table IDs in local gateway mode.
 
 ```bash
 ovnkube-trace -dump-udn-vrf-table-ids
 ```
 
-The output will be tableIDs indexed by node and network name 
+You need permission to list Nodes and NetworkAttachmentDefinitions (NADs)
+cluster-wide and to execute commands in `ovnkube-node` pods. By default,
+`ovnkube-trace` lists pods across all namespaces to locate OVN. Use
+`-ovn-config-namespace` to limit that lookup to the OVN namespace.
+
+`ovnkube-trace` matches the network IDs on NADs to management interfaces
+on each node. The output groups table IDs by node and network name. A node
+without an `ovnkube-node` pod or any matching interfaces has an empty entry.
+
 ```json
 {
     "ovn-control-plane": {

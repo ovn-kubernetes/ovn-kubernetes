@@ -22,16 +22,8 @@ type NodeAnnotationCache struct {
 }
 
 type nodeAnnotationEntry struct {
-	networkMaps       map[string]cachedNetworkMap
 	gatewayConfigMaps map[string]cachedGatewayConfigMap
 	subnetMaps        map[string]cachedSubnetMap
-}
-
-type cachedNetworkMap struct {
-	// raw is used for fast comparisons within the cache
-	raw string
-	// parsed holds the parsed annotation of network names -> string values
-	parsed map[string]string
 }
 
 type cachedSubnetMap struct {
@@ -69,52 +61,18 @@ func (c *NodeAnnotationCache) updateNodeAnnotationState(node *corev1.Node, updat
 	if node == nil {
 		return nil
 	}
-	networkIDs, networkIDsErr := c.parseNetworkMapCached(node, util.OvnNetworkIDs, updateCache)
-	l3GatewayConfigs, l3GatewayConfigsErr := c.parseGatewayConfigMapCached(node, util.OvnNodeL3GatewayConfig, updateCache)
+	l3GatewayConfigs, l3GatewayConfigsErr := c.parseGatewayConfigMapCached(node, updateCache)
 	subnets, subnetsErr := c.parseSubnetMapCached(node, types.NodeSubnetsAnnotation, updateCache)
-	return newNodeAnnotationState(node.Name, networkIDs, networkIDsErr, l3GatewayConfigs, l3GatewayConfigsErr, subnets, subnetsErr)
+	return newNodeAnnotationState(node.Name, l3GatewayConfigs, l3GatewayConfigsErr, subnets, subnetsErr)
 }
 
-// parseNetworkMapCached returns the parsed per-network string map for the
-// given annotation, reusing a cached parse result when the raw annotation
-// value has not changed. If there is a cache miss, the annotation is parsed;
-// updateCache controls whether the parsed result replaces the cached value for
-// this node and annotation.
-func (c *NodeAnnotationCache) parseNetworkMapCached(node *corev1.Node, annotationName string, updateCache bool) (map[string]string, error) {
+var errMissingGatewayConfig = util.NewAnnotationNotSetError("could not find %q annotation", util.OvnNodeL3GatewayConfig)
+
+func (c *NodeAnnotationCache) parseGatewayConfigMapCached(node *corev1.Node, updateCache bool) (map[string]*util.L3GatewayConfig, error) {
+	const annotationName = util.OvnNodeL3GatewayConfig
 	annotation, ok := node.Annotations[annotationName]
 	if !ok {
-		return nil, util.NewAnnotationNotSetError("could not find %q annotation", annotationName)
-	}
-	// fast path - see if we already have this parsed annotation in cache
-	if cached, ok := c.getParsedNetworkMap(node.Name, annotationName, annotation); ok {
-		return cached, nil
-	}
-	// cache miss - parse and optionally update the cache
-	parsed, err := parseNetworkMapValue(annotationName, annotation)
-	if err != nil {
-		return nil, err
-	}
-	if updateCache {
-		c.setNetworkMap(node.Name, annotationName, annotation, parsed)
-	}
-	return parsed, nil
-}
-
-func parseNetworkMapValue(annotationName, annotation string) (map[string]string, error) {
-	out := map[string]string{}
-	if err := json.Unmarshal([]byte(annotation), &out); err != nil {
-		return nil, fmt.Errorf("could not parse %q annotation %q : %v", annotationName, annotation, err)
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("unexpected empty %s annotation", annotationName)
-	}
-	return out, nil
-}
-
-func (c *NodeAnnotationCache) parseGatewayConfigMapCached(node *corev1.Node, annotationName string, updateCache bool) (map[string]*util.L3GatewayConfig, error) {
-	annotation, ok := node.Annotations[annotationName]
-	if !ok {
-		return nil, util.NewAnnotationNotSetError("could not find %q annotation", annotationName)
+		return nil, errMissingGatewayConfig
 	}
 	if cached, ok := c.getParsedGatewayConfigMap(node.Name, annotationName, annotation); ok {
 		return cached, nil
@@ -210,41 +168,6 @@ func equalIPNetSlices(a, b []*net.IPNet) bool {
 	return true
 }
 
-// getParsedNetworkMap returns a cached parsed network annotation for a node.
-// annotationName is the annotation key on the node object. raw is the exact
-// string value read from that annotation before parsing.
-// A hit requires both annotationName and raw to match.
-// The returned map is the cached reference and is not deep-copied.
-func (c *NodeAnnotationCache) getParsedNetworkMap(nodeName, annotationName, raw string) (map[string]string, bool) {
-	var parsed map[string]string
-	var ok bool
-	_ = c.nodes.DoWithLock(nodeName, func(key string) error {
-		entry, loaded := c.nodes.Load(key)
-		if !loaded || entry == nil {
-			return nil
-		}
-		cached, found := entry.networkMaps[annotationName]
-		if !found || cached.raw != raw {
-			return nil
-		}
-		parsed = cached.parsed
-		ok = true
-		return nil
-	})
-	return parsed, ok
-}
-
-// setNetworkMap stores a parsed network annotation for a node keyed by
-// annotationName and the exact raw annotation string from the node object.
-// The parsed map is stored by reference and is not deep-copied.
-func (c *NodeAnnotationCache) setNetworkMap(nodeName, annotationName, raw string, parsed map[string]string) {
-	_ = c.nodes.DoWithLock(nodeName, func(key string) error {
-		entry := c.ensureEntryLocked(key)
-		entry.networkMaps[annotationName] = cachedNetworkMap{raw: raw, parsed: parsed}
-		return nil
-	})
-}
-
 // getParsedSubnetMap returns a cached parsed subnet annotation for a node.
 // annotationName is the annotation key on the node object. raw is the exact
 // string value read from that annotation before parsing.
@@ -329,7 +252,6 @@ func (c *NodeAnnotationCache) DeleteNode(nodeName string) {
 // needed. Caller must hold the per-node syncmap key lock.
 func (c *NodeAnnotationCache) ensureEntryLocked(nodeName string) *nodeAnnotationEntry {
 	entry, _ := c.nodes.LoadOrStore(nodeName, &nodeAnnotationEntry{
-		networkMaps:       map[string]cachedNetworkMap{},
 		gatewayConfigMaps: map[string]cachedGatewayConfigMap{},
 		subnetMaps:        map[string]cachedSubnetMap{},
 	})

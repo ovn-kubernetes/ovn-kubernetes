@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -61,7 +60,6 @@ type nadController struct {
 	udnLister       userdefinednetworklister.UserDefinedNetworkLister
 	cudnLister      userdefinednetworklister.ClusterUserDefinedNetworkLister
 	namespaceLister corelisters.NamespaceLister
-	nodeLister      corelisters.NodeLister
 	cncLister       networkconnectlister.ClusterNetworkConnectLister
 
 	controller controller.Controller
@@ -145,7 +143,6 @@ func newController(
 		stopChan:               make(chan struct{}),
 		recorder:               recorder,
 		nadLister:              wf.NADInformer().Lister(),
-		nodeLister:             wf.NodeCoreInformer().Lister(),
 		networkController:      networkController,
 		reconcilers:            map[uint64]reconcilerRegistration{},
 		networkRefReconcilers:  map[uint64]networkRefReconcilerRegistration{},
@@ -936,7 +933,6 @@ func (c *nadController) syncAll() (err error) {
 	// Reserve existing IDs before any reconciliation can allocate replacements.
 	// Parse configuration separately so malformed allocation annotations do not
 	// prevent a valid network ID from being reserved.
-	networksWithoutID := []util.NetInfo{}
 	for _, nad := range existingNADs {
 		netconf, err := util.ParseNetConf(nad)
 		if err != nil {
@@ -952,7 +948,6 @@ func (c *nadController) syncAll() (err error) {
 		}
 		annotated := nad.Annotations[types.OvnNetworkIDAnnotation]
 		if annotated == "" {
-			networksWithoutID = append(networksWithoutID, nadNetwork)
 			continue
 		}
 		// Only ovn-k8s cluster-manager writes network IDs, so malformed values are unexpected.
@@ -964,22 +959,6 @@ func (c *nadController) syncAll() (err error) {
 		// Conflicting IDs are repaired during reconciliation after all other
 		// valid IDs have been reserved.
 		_ = c.networkIDAllocator.ReserveID(nadNetwork.GetNetworkName(), netID)
-	}
-
-	// Recover legacy IDs from nodes before allocating any replacement IDs.
-	for _, nadNetwork := range networksWithoutID {
-		netID, err := c.getNetworkIDFromNode(nadNetwork)
-		if err != nil {
-			return fmt.Errorf("%s: failed to fetch network ID from nodes for network %s: %v",
-				c.name, nadNetwork.GetNetworkName(), err)
-		}
-		if netID != types.InvalidID {
-			// Reserve the id for the network name. We can safely
-			// ignore any errors if there are duplicate ids or if
-			// two networks have the same id. We will assign network
-			// IDs anyway on sync.
-			_ = c.networkIDAllocator.ReserveID(nadNetwork.GetNetworkName(), netID)
-		}
 	}
 
 	// Collect every network's NADs before starting the network controllers, so
@@ -1764,30 +1743,6 @@ func (c *nadController) networkReferencedLocked(networkName, excludeNAD string) 
 		return len(nadSet) > 1
 	}
 	return len(nadSet) > 0
-}
-
-func (c *nadController) getNetworkIDFromNode(nadNetwork util.NetInfo) (int, error) {
-	// check if the node has a legacy ID
-	nodes, err := c.nodeLister.List(labels.Everything())
-	if err != nil {
-		return types.InvalidID, fmt.Errorf("failed to list nodes: %w", err)
-	}
-	// sort to make retrieval semi-consistent across nodes
-	sort.Slice(nodes, func(i, j int) bool {
-		return nodes[i].CreationTimestamp.Before(&nodes[j].CreationTimestamp)
-	})
-	netName := nadNetwork.GetNetworkName()
-	// Find from node annotations
-	for _, node := range nodes {
-		idMap, err := util.GetNodeNetworkIDsAnnotationNetworkIDs(node)
-		if err != nil {
-			continue
-		}
-		if v, ok := idMap[netName]; ok && v != types.InvalidID {
-			return v, nil
-		}
-	}
-	return types.InvalidID, nil
 }
 
 func (c *nadController) GetActiveNetwork(network string) util.NetInfo {

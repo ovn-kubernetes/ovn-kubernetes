@@ -106,10 +106,11 @@ The allowed annotations list contains both common and feature specific values:
  - When `enable-hybrid-overlay` parameter is provided the webhook will validate additional node annotations set by the ovnkube-node component for hybrid overlay.
  - When `enable-multi-network` parameter is provided the webhook will validate the user defined network entries that the ovnkube-node component writes to the pod network annotation, see [Pod network entries written by a node](security.md#pod-network-entries-written-by-a-node).
 
-Cluster-manager's allocation annotations, including `k8s.ovn.org/node-id`,
-`k8s.ovn.org/node-transit-switch-port-ifaddr`, `k8s.ovn.org/network-ids` and
-`k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids`, are protected by a
-separate [admission policy](index.md#controller-owned-node-annotations).
+A separate [admission policy](index.md#controller-owned-node-annotations)
+protects cluster-manager's allocation annotations, including `k8s.ovn.org/node-id`
+and `k8s.ovn.org/node-transit-switch-port-ifaddr`. It also protects the legacy
+`k8s.ovn.org/network-ids` and `k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids`
+annotations during cleanup.
 That protection remains active when NodeIdentity is disabled and authorizes
 only the cluster-manager service account; `--extra-allowed-user` does not
 override it. Node credentials cannot write these annotations, even on their
