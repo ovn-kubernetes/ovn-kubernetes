@@ -2568,6 +2568,22 @@ chpasswd: { expire: False }
 
 			step = by(vmi.Name, "Check east/west traffic for failed virtual machine after live migration")
 			checkEastWestIperfTraffic(vmi, testPodsIPs, step)
+
+			step = by(vmi.Name, "Changing MAC address (spoofing)")
+			spoofedMAC := "02:00:00:fa:fb:fc"
+			output, err = virtClient.RunCommand(vmi, setIfaceMACCmd("eth0", spoofedMAC), 5*time.Second)
+			Expect(err).NotTo(HaveOccurred(), output, step)
+
+			step = by(vmi.Name, "Check connectivity from VM to server pods")
+			expectedErr := "iperf3: error - unable to connect to server"
+			for podName, podIPs := range testPodsIPs {
+				for _, podIP := range podIPs {
+					step = by(vmi.Name, fmt.Sprintf("check iperf3 connectivity to pod(%s) ip(%s)", podName, podIP))
+					cmd := fmt.Sprintf(`iperf3 --connect-timeout 5000 -t 1 -c %s 2>&1 | grep "%s"`, podIP, expectedErr)
+					output, err = virtClient.RunCommand(vmi, cmd, 15*time.Second)
+					Expect(err).ToNot(HaveOccurred(), output, step)
+				}
+			}
 		},
 			Entry("after succeeded live migration", liveMigrateSucceed),
 			Entry("after failed live migration", liveMigrateFailed),
@@ -3011,3 +3027,11 @@ ethernets:
 		})
 	})
 })
+
+func setIfaceMACCmd(iface, mac string) string {
+	return fmt.Sprintf(
+		`ip link set dev %[1]s address %[2]s && `+
+			`cat /sys/class/net/%[1]s/address | grep %[2]s`,
+		iface, mac,
+	)
+}
