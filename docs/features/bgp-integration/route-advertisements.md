@@ -114,6 +114,53 @@ only the sed expressions. Second-session mode is supported only with host
 networking; it also requires passwordless `sudo` when the demo is not run as
 root, and a VLAN-capable interface connected to the second-session network.
 
+### BGP setup scripts
+
+`contrib/kind.sh -rae` sets up BGP through two scripts that can also be run on
+their own against an existing KinD cluster, with `KUBECONFIG` pointing at it:
+
+- `contrib/setup-bgp-peer.sh deploy|destroy` deploys or removes the external
+  FRR router and the BGP server container behind it.
+- `contrib/setup-frr-k8s.sh install-crds|install|wait|configure` installs the
+  pinned FRR-k8s release in the cluster, waits for it to be ready, and applies
+  the BGP peering configuration with the external FRR router. With
+  `ADVERTISE_DEFAULT_NETWORK=true`, `configure` also adds host routes to the
+  pod subnets of the default network; it adds none otherwise, and never for
+  other networks.
+
+The steps run in the same order as in `kind.sh`:
+
+```shell
+$ export FRR_TMP_DIR=$(mktemp -d)
+$ contrib/setup-bgp-peer.sh deploy
+$ contrib/setup-frr-k8s.sh install
+$ contrib/setup-frr-k8s.sh wait
+$ contrib/setup-frr-k8s.sh configure
+```
+
+`FRR_TMP_DIR` holds the FRR-k8s checkout. `configure` reads the peering
+configuration that `deploy` renders into it, so all the invocations must share
+the same directory. The scripts leave a directory provided by the caller in
+place; remove it when done. Use a new directory for every setup: the steps
+patch the checkout in place, and re-running one on a checkout it already
+patched is not supported.
+
+`destroy` is meant to run right before the cluster is deleted. With
+`ADVERTISED_UDN_ISOLATION_MODE=loose`, `deploy` points the default route of
+the nodes at the FRR router and `destroy` does not restore it.
+
+Both scripts honor the environment variables of the KinD flow, such as
+`BGP_SERVER_NET_SUBNET_IPV4`. The header of each script lists the ones it
+reads. The scripts do not inspect the cluster, so two of them must describe it
+and be exported to every invocation:
+
+- `KIND_CLUSTER_NAME`: the name of the KinD cluster that `KUBECONFIG` selects.
+  Default: `ovn`. The scripts use it to find the node containers.
+- `PLATFORM_IPV4_SUPPORT` and `PLATFORM_IPV6_SUPPORT`: the IP families of the
+  cluster. IPv6 is off by default, so set `PLATFORM_IPV6_SUPPORT=true` on an
+  IPv6 or dual-stack cluster, and `PLATFORM_IPV4_SUPPORT=false` on a
+  single-stack IPv6 one.
+
 ## User-facing API Changes
 
 A new OVN-Kubernetes API is introduced for this feature:
