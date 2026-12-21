@@ -512,7 +512,7 @@ docker_create_second_interface() {
   # Create the network as dual stack, regardless of the type of the deployment. Ignore if already exists.
   "$OCI_BIN" network create --ipv6 --driver=bridge xgw --subnet=172.19.0.0/16 --subnet=fc00:f853:ccd:e798::/64 || true
 
-  KIND_NODES=$(kind get nodes --name "${KIND_CLUSTER_NAME}")
+  KIND_NODES=$(kind_get_nodes)
   for n in $KIND_NODES; do
     kind_connect_extra_network xgw "$n"
   done
