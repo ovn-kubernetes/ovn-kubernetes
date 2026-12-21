@@ -28,7 +28,7 @@ For the certificate to be signed, it must first be approved.
 The newly introduced `OVNKubeCSRController` component approves or denies `CertificateSigningRequests` created for users with the `system:ovn-node` prefix.
 The `OVNKubeCSRController` performs several checks to validate the requested certificate, including:
 - Ensuring that the node name extracted from the request matches the node name of the user that sent it.
-- Verifying that the group is set to `system:ovn-nodes`.
+- Verifying that the requesting user belongs to at least one node group (`system:nodes` or `system:ovn-nodes`) and to no group other than these two and `system:authenticated`.
 - Checking that the certificate expiration does not exceed the maximum allowed duration.
 
 Once the certificate is approved and signed, `ovnkube-node` uses it to communicate with the API server and request a new certificate upon expiration.
@@ -49,6 +49,35 @@ subjects:
 ```
 Note: By default, the generated certificates have a brief lifetime set (10min).
 This is intentional as it helps ensure that the certificate rotation works seamlessly, but it might be adjusted in production environments.
+
+### Additional acceptance conditions
+
+Other per-node components can reuse the approver for their own certificates.
+`--csr-acceptance-conditions` points `ovnkube-identity` to a JSON file with a list of conditions, checked in addition to the built-in one for `ovnkube-node`:
+```json
+[{
+  "commonNamePrefix": "system:multus",
+  "organizations": ["system:multus"],
+  "groups": ["system:nodes", "system:multus", "system:authenticated"],
+  "userPrefixes": ["system:node", "system:multus"]
+}]
+```
+- `commonNamePrefix` and `organizations` are the common name prefix and the organizations of the requested certificate, which become the user name prefix and the groups of its holder.
+- `userPrefixes` and `groups` are the user name prefixes and the groups allowed for the user that creates the request.
+  The user must belong to at least one group of the list other than `system:authenticated`, and to no group outside the list.
+
+In the example the kubelet (`system:node:<nodeName>`, group `system:nodes`) requests the first certificate, and its holder (`system:multus:<nodeName>`, group `system:multus`) requests the renewals.
+
+The conditions are validated when `ovnkube-identity` starts. An invalid condition is still loaded and is reported with a warning in the log,
+because it denies requests that it is meant to approve:
+
+- `groups` must contain at least one group other than `system:authenticated`, because that group is given to every authenticated user.
+  Without one, every request is denied.
+- When `commonNamePrefix` is also listed in `userPrefixes`, the holder of the certificate can request its own renewal, and it does so as a member of `organizations`.
+  They must then be non-empty, listed in `groups`, and include at least one group other than `system:authenticated`: otherwise the first certificate would be issued and every renewal denied.
+  To fix a condition reported for this reason, set `organizations` to the group that the holder of the certificate should belong to and list that group in `groups`,
+  or remove `commonNamePrefix` from `userPrefixes` if the holder never requests its own renewal.
+- When `commonNamePrefix` is not in `userPrefixes`, the certificate is always requested by another identity, for example the kubelet, and `organizations` are not checked.
 
 ## UplinkState Ownership
 

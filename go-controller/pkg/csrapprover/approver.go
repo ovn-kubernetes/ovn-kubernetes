@@ -32,6 +32,9 @@ const (
 	ControllerName = "ovnkube-csr-approver-controller"
 	NamePrefix     = "system:ovn-node"
 	MaxDuration    = time.Hour * 24 * 365
+	// allAuthenticatedGroup is added by the API server to every authenticated
+	// identity, so it does not identify the requester.
+	allAuthenticatedGroup = "system:authenticated"
 )
 
 // CSRAcceptanceCondition specifies conditions which CSRs are approved by csrapprover.
@@ -41,7 +44,10 @@ const (
 // - CSRs .Spec.Username has a format of <prefix>:<nodeName> where <prefix> must exist in "UserPrefixes"
 // - The node name extracted from .Spec.Username is a valid DNS subdomain
 // - The .Spec.Usages in the CSR matches the "usages" value in the controller
-// - All elements in .Spec.Groups in the CSR exist in the "Groups"
+// - All elements in .Spec.Groups in the CSR exist in the "Groups", and at least one of them is a group
+// other than system:authenticated. When "CommonNamePrefix" is also in "UserPrefixes", the issued
+// certificate may request its own renewal with "Organizations" as its groups, so they must be a subset
+// of "Groups" that includes a group other than system:authenticated.
 // - The .Spec.ExpirationSeconds is set and is not higher than "maxDuration"
 // - The parsed CSR in .Spec.Request has a .Subject.Organization equal to "organization"
 // - The parsed CSR in .Spec.Request has a .Subject.CommonName in the format of "<commonNamePrefix>:<nodeName>",
@@ -64,7 +70,7 @@ type CSRAcceptanceCondition struct {
 }
 
 // InitCSRAcceptanceConditions initializes CSRAcceptanceCondition: Load json from fileName and
-// add default CSRAcceptanceCondition
+// add default CSRAcceptanceCondition. Conditions that fail validation are reported with a warning.
 func InitCSRAcceptanceConditions(fileName string) (conditions []CSRAcceptanceCondition, err error) {
 	if fileName != "" {
 		file, err := os.ReadFile(fileName)
@@ -82,6 +88,13 @@ func InitCSRAcceptanceConditions(fileName string) (conditions []CSRAcceptanceCon
 	for i, v := range conditions {
 		conditions[i].groupsSet = sets.New[string](v.Groups...)
 		conditions[i].userPrefixesSet = sets.New[string](v.UserPrefixes...)
+		// A condition that fails validation is still loaded: it denies the
+		// CSRs described in the warning, and ovnkube-identity keeps serving
+		// the other conditions and the admission webhooks.
+		if err = conditions[i].validate(); err != nil {
+			klog.Warningf("CSR acceptance condition for common name prefix %q denies CSRs that it is meant to approve: %v",
+				v.CommonNamePrefix, err)
+		}
 	}
 
 	return conditions, nil
@@ -91,7 +104,7 @@ var (
 	DefaultCSRAcceptanceCondition = CSRAcceptanceCondition{
 		CommonNamePrefix: NamePrefix,
 		Organizations:    []string{"system:ovn-nodes"},
-		Groups:           []string{"system:nodes", "system:ovn-nodes", "system:authenticated"},
+		Groups:           []string{"system:nodes", "system:ovn-nodes", allAuthenticatedGroup},
 		UserPrefixes:     []string{"system:node", NamePrefix},
 		Default:          true,
 	}
@@ -271,6 +284,43 @@ func (c *OVNKubeCSRController) Reconcile(ctx context.Context, request reconcile.
 	return reconcile.Result{}, c.approveCSR(ctx, req)
 }
 
+// identifyingGroups returns the allowed groups that prove membership, that is
+// all of them except system:authenticated.
+func (c *CSRAcceptanceCondition) identifyingGroups() sets.Set[string] {
+	return c.groupsSet.Clone().Delete(allAuthenticatedGroup)
+}
+
+// validate returns an error for conditions with no identifying group, and for
+// conditions whose issued certificate could not renew itself. When CommonNamePrefix is in
+// UserPrefixes the certificate may request its own renewal, and it does so
+// with Organizations as its groups: a certificate issued with organization
+// system:ovn-nodes renews as a member of system:ovn-nodes and
+// system:authenticated. Organizations must then pass the group checks of
+// validateCSR. A certificate that can only be requested by another identity,
+// such as the kubelet, has no such constraint.
+func (c *CSRAcceptanceCondition) validate() error {
+	if len(c.Groups) == 0 {
+		return fmt.Errorf("groups must not be empty")
+	}
+	identifying := c.identifyingGroups()
+	if identifying.Len() == 0 {
+		return fmt.Errorf("groups %v must contain at least one group other than %s", c.Groups, allAuthenticatedGroup)
+	}
+	if !c.userPrefixesSet.Has(c.CommonNamePrefix) {
+		return nil
+	}
+	if len(c.Organizations) == 0 {
+		return fmt.Errorf("organizations must not be empty")
+	}
+	if !c.groupsSet.HasAll(c.Organizations...) {
+		return fmt.Errorf("organizations %v must be a subset of groups %v", c.Organizations, c.Groups)
+	}
+	if !identifying.HasAny(c.Organizations...) {
+		return fmt.Errorf("organizations %v must contain at least one group other than %s", c.Organizations, allAuthenticatedGroup)
+	}
+	return nil
+}
+
 func (c *CSRAcceptanceCondition) validateCSR(req *certificatesv1.CertificateSigningRequest, x509CSR *x509.CertificateRequest, acceptUsages sets.Set[certificatesv1.KeyUsage]) error {
 
 	// expected username format: userPrefix:nodeName
@@ -295,6 +345,10 @@ func (c *CSRAcceptanceCondition) validateCSR(req *certificatesv1.CertificateSign
 
 	if !c.groupsSet.HasAll(req.Spec.Groups...) {
 		return fmt.Errorf("CSR %q was created by a user with unexpected groups: %v", req.Name, req.Spec.Groups)
+	}
+	if identifying := c.identifyingGroups(); !identifying.HasAny(req.Spec.Groups...) {
+		return fmt.Errorf("CSR %q was created by a user without any of the required groups %v, got %v",
+			req.Name, sets.List(identifying), req.Spec.Groups)
 	}
 
 	expectedSubject := fmt.Sprintf("%s:%s", c.CommonNamePrefix, nodeName)
