@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
 // ROUTER OPs
@@ -347,13 +349,36 @@ func CreateOrUpdateLogicalRouterPolicyWithPredicate(nbClient libovsdbclient.Clie
 	return err
 }
 
-// CreateOrUpdateLogicalRouterPolicyWithPredicateOps creates or updates a policy,
-// attaches it to the named router, and returns the corresponding ops. A policy
-// UUID takes precedence over the predicate; otherwise, only policies attached to
-// that router are considered. Duplicate checks apply when creating a new policy.
+// CreateOrUpdateLogicalRouterPolicyOps looks up a policy by UUID or by a
+// primary ID that uniquely identifies the policy across all routers.
+func CreateOrUpdateLogicalRouterPolicyOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation,
+	routerName string, lrp *nbdb.LogicalRouterPolicy, fields ...interface{}) ([]ovsdb.Operation, error) {
+	if lrp.UUID == "" && lrp.ExternalIDs[types.PrimaryIDKey] == "" {
+		return nil, fmt.Errorf("logical router policy on %s requires a UUID or primary ID", routerName)
+	}
+	return createOrUpdateLogicalRouterPolicyOps(nbClient, ops, routerName, lrp, nil, fields...)
+}
+
+// CreateOrUpdateLogicalRouterPolicyWithPredicateOps creates or updates a policy
+// on the named router. A UUID takes precedence. Otherwise the predicate selects
+// among the router's policies, restricted to the primary ID when provided.
 func CreateOrUpdateLogicalRouterPolicyWithPredicateOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation,
 	routerName string, lrp *nbdb.LogicalRouterPolicy, p logicalRouterPolicyPredicate, fields ...interface{}) ([]ovsdb.Operation, error) {
+	if p == nil {
+		return nil, fmt.Errorf("missing logical router policy predicate for router %s", routerName)
+	}
 	if lrp.UUID == "" {
+		if lrp.ExternalIDs[types.PrimaryIDKey] != "" {
+			router, err := GetLogicalRouter(nbClient, &nbdb.LogicalRouter{Name: routerName})
+			if err != nil {
+				return nil, err
+			}
+			// The index spans all routers and several subnet pairs can share an ID.
+			scoped := func(item *nbdb.LogicalRouterPolicy) bool {
+				return slices.Contains(router.Policies, item.UUID) && p(item)
+			}
+			return createOrUpdateLogicalRouterPolicyOps(nbClient, ops, routerName, lrp, scoped, fields...)
+		}
 		existing, err := FindALogicalRouterPoliciesWithPredicate(nbClient, routerName, p)
 		if err != nil {
 			return nil, fmt.Errorf("unable to find logical router policies on router %s: %w", routerName, err)
@@ -365,32 +390,30 @@ func CreateOrUpdateLogicalRouterPolicyWithPredicateOps(nbClient libovsdbclient.C
 			lrp.UUID = existing[0].UUID
 		}
 	}
+	return createOrUpdateLogicalRouterPolicyOps(nbClient, ops, routerName, lrp, nil, fields...)
+}
 
+func createOrUpdateLogicalRouterPolicyOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation,
+	routerName string, lrp *nbdb.LogicalRouterPolicy, filter logicalRouterPolicyPredicate, fields ...interface{}) ([]ovsdb.Operation, error) {
 	if len(fields) == 0 {
 		fields = onModelUpdatesAllNonDefault()
 	}
-	router := &nbdb.LogicalRouter{
-		Name: routerName,
+	router := &nbdb.LogicalRouter{Name: routerName}
+	policy := operationModel{
+		Model:          lrp,
+		OnModelUpdates: fields,
+		DoAfter:        func() { router.Policies = []string{lrp.UUID} },
 	}
-
-	opModels := []operationModel{
-		{
-			Model:          lrp,
-			OnModelUpdates: fields,
-			DoAfter:        func() { router.Policies = []string{lrp.UUID} },
-			ErrNotFound:    false,
-			BulkOp:         false,
-		},
-		{
-			Model:            router,
-			OnModelMutations: []interface{}{&router.Policies},
-			ErrNotFound:      true,
-			BulkOp:           false,
-		},
+	if filter != nil {
+		policy.ModelPredicate = filter
+		policy.FilterIndexedResults = true
 	}
-
 	m := newModelClient(nbClient)
-	return m.CreateOrUpdateOps(ops, opModels...)
+	return m.CreateOrUpdateOps(ops, policy, operationModel{
+		Model:            router,
+		OnModelMutations: []interface{}{&router.Policies},
+		ErrNotFound:      true,
+	})
 }
 
 func UpdateLogicalRouterPoliciesOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation,
@@ -449,18 +472,22 @@ func DeleteLogicalRouterPoliciesWithPredicate(nbClient libovsdbclient.Client, ro
 // missing Nexthops to the existing logical router policy. The logical router
 // policy is added to the provided logical router. Returns the corresponding ops
 func CreateOrAddNextHopsToLogicalRouterPolicyWithPredicateOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, routerName string, lrp *nbdb.LogicalRouterPolicy, p logicalRouterPolicyPredicate) ([]ovsdb.Operation, error) {
+	if p == nil {
+		return nil, fmt.Errorf("missing logical router policy predicate for router %s", routerName)
+	}
 	router := &nbdb.LogicalRouter{
 		Name: routerName,
 	}
 
 	opModels := []operationModel{
 		{
-			Model:            lrp,
-			ModelPredicate:   p,
-			OnModelMutations: []interface{}{&lrp.Nexthops},
-			DoAfter:          func() { router.Policies = []string{lrp.UUID} },
-			ErrNotFound:      false,
-			BulkOp:           false,
+			Model:                lrp,
+			ModelPredicate:       p,
+			FilterIndexedResults: true,
+			OnModelMutations:     []interface{}{&lrp.Nexthops},
+			DoAfter:              func() { router.Policies = []string{lrp.UUID} },
+			ErrNotFound:          false,
+			BulkOp:               false,
 		},
 		{
 			Model:            router,

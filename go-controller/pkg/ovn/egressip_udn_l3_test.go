@@ -6,10 +6,16 @@ package ovn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
+	"strings"
+	"time"
 
 	cnitypes "github.com/containernetworking/cni/pkg/types"
+	"github.com/google/uuid"
 	nadv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -17,20 +23,25 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	k8stypes "k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
+	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
+
+	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	egressipv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressip/v1"
-	udngenerator "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/generator/udn"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	addressset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/address_set"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/controller/udnenabledsvc"
+	ovnretry "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
 	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -39,10 +50,8 @@ import (
 
 var _ = ginkgo.Describe("EgressIP Operations for user defined network with topology L3", func() {
 	var (
-		app     *cli.App
-		fakeOvn *FakeOVN
-
-		nodeUDNLogicalRouterIPv4  = []string{"100.65.0.2"}
+		app                       *cli.App
+		fakeOvn                   *FakeOVN
 		node2UDNLogicalRouterIPv4 = []string{"100.65.0.3"}
 	)
 
@@ -125,118 +134,412 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 	})
 
 	ginkgo.Context("sync", func() {
-		ginkgo.It("queues local nodes when EgressIP primary Layer3 UDN adds a subnet", func() {
-			netInfoBefore := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
-			nadBefore, err := newNetworkAttachmentDefinition(ns, nadName, *netInfoBefore.netconf())
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			node, err := newNodeWithUserDefinedNetworks(node1Name, "192.168.126.202/24", netInfoBefore)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		startWithUDNRouter := func(network userDefinedNetInfo, exemption *nbdb.LogicalRouterPolicy, objects ...runtime.Object) (util.NetInfo, *corev1.Node) {
+			ginkgo.GinkgoHelper()
+			nad, err := newNetworkAttachmentDefinition(ns, nadName, *network.netconf())
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create the primary UDN attachment")
+			ni, err := util.ParseNADInfo(nad)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to parse the primary UDN attachment")
+			router := &nbdb.LogicalRouter{Name: ni.GetNetworkScopedClusterRouterName(), UUID: "udn-router"}
+			udnEnabledSvcV4, _ := addressset.GetTestDbAddrSets(udnenabledsvc.GetAddressSetDBIDs(), nil)
+			data := []libovsdbtest.TestData{newOVNClusterRouter(), router, udnEnabledSvcV4}
+			if exemption != nil {
+				router.Policies = []string{exemption.UUID}
+				data = append(data, exemption)
+			}
+			fakeOvn.networkManager = &networkmanager.FakeNetworkManager{
+				PrimaryNetworks: map[string]util.NetInfo{ns: ni},
+				NADNetworks:     map[string]util.NetInfo{util.GetNADName(ns, nadName): ni},
+			}
+			objects = append(objects, &nadv1.NetworkAttachmentDefinitionList{Items: []nadv1.NetworkAttachmentDefinition{*nad}})
+			fakeOvn.startWithDBSetup(libovsdbtest.TestSetup{NBData: data}, objects...)
+			_, err = fakeOvn.controller.newClusterRouter()
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to initialize the default router")
+			node, err := newNodeWithUserDefinedNetworks(node1Name, "192.168.126.202/24", network)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create the UDN node")
+			return ni, node
+		}
 
-			fakeOvn.startWithDBSetup(
-				libovsdbtest.TestSetup{},
-				node,
-				&nadv1.NetworkAttachmentDefinitionList{Items: []nadv1.NetworkAttachmentDefinition{*nadBefore}},
-			)
+		routerPolicies := func(ni util.NetInfo) []*nbdb.LogicalRouterPolicy {
+			ginkgo.GinkgoHelper()
+			router := ni.GetNetworkScopedClusterRouterName()
+			lrps, err := libovsdbops.FindALogicalRouterPoliciesWithPredicate(fakeOvn.nbClient, router, func(*nbdb.LogicalRouterPolicy) bool { return true })
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read policies on %s", router)
+			return lrps
+		}
 
-			l3Controller, ok := fakeOvn.fullL3UDNControllers[netInfoBefore.netName]
-			gomega.Expect(ok).To(gomega.BeTrue())
-			l3Controller.lastNADKeys = sets.New[string](ns + "/" + nadName)
-			gomega.Expect(fakeOvn.registerUDNNodeHandler(netInfoBefore.netName)).To(gomega.Succeed())
+		createDefaultSwitch := func() {
+			ginkgo.GinkgoHelper()
+			sw := &nbdb.LogicalSwitch{Name: node1Name}
+			gomega.Expect(libovsdbops.CreateOrUpdateLogicalSwitch(fakeOvn.nbClient, sw)).To(gomega.Succeed(), "failed to create the default switch")
+		}
 
-			netInfoAfter := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16,192.169.0.0/16", "192.168.1.0/24")
-			nadAfter, err := newNetworkAttachmentDefinition(ns, nadName, *netInfoAfter.netconf())
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			parsedNetInfoAfter, err := util.ParseNADInfo(nadAfter)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			mutableNetInfoAfter := util.NewMutableNetInfo(parsedNetInfoAfter)
-			mutableNetInfoAfter.SetNetworkID(2)
+		expectReplyQoS := func(ni util.NetInfo) {
+			ginkgo.GinkgoHelper()
+			name := ni.GetNetworkScopedSwitchName(node1Name)
+			sw, err := libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: name})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read switch %s", name)
+			gomega.Expect(sw.QOSRules).To(gomega.HaveLen(1), "expected one reply marking rule on %s", name)
+			qos := &nbdb.QoS{UUID: sw.QOSRules[0]}
+			gomega.Expect(fakeOvn.nbClient.Get(context.Background(), qos)).To(gomega.Succeed(), "failed to read the QoS rule attached to %s", name)
+			expected := getDefaultQoSRule(false, ni.GetNetworkName(), fakeOvn.eIPController.controllerName)
+			expected.UUID = qos.UUID
+			gomega.Expect(qos).To(gomega.Equal(expected), "unexpected reply marking rule on %s", name)
+		}
 
-			reconciledNodes := sets.New[string]()
-			gomega.Expect(l3Controller.reconcile(context.Background(), mutableNetInfoAfter, func(node string) {
-				reconciledNodes.Insert(node)
-			})).To(gomega.Succeed())
-			gomega.Expect(reconciledNodes.Has(node1Name)).To(gomega.BeTrue())
+		ginkgo.DescribeTable("preserves an existing UDN exemption during default network sync and retry", func(update bool) {
+			network := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
+			exemption := getNoReRouteReplyTrafficPolicyForController(network.netName, ovntypes.DefaultNetworkControllerName)
+			// The test database replaces named UUIDs. Use a real UUID to detect a delete and recreate.
+			exemption.UUID = uuid.NewString()
+			ni, node := startWithUDNRouter(network, exemption)
+			handler := &defaultNetworkControllerEventHandler{oc: fakeOvn.controller, objType: factory.EgressNodeType}
+			ctx := context.Background()
+			defaultNet := fakeOvn.controller.GetNetInfo()
+			controller := fakeOvn.eIPController.controllerName
+			subnetPolicies := expectedSubnetExemptions(defaultNet)
+			reply := getNoReRouteReplyTrafficPolicyForController(ovntypes.DefaultNetworkName, controller)
+			startup := append(subnetPolicies, reply)
+
+			ginkgo.By("starting the default network before either switch exists")
+			gomega.Expect(handler.SyncFunc(ctx, nil)).To(gomega.Succeed(), "failed to sync default network exemptions")
+			gomega.Expect(routerPolicies(defaultNet)).To(libovsdbtest.ConsistOfIgnoringUUIDs(startup...),
+				"startup must install the default pod-to-pod, pod-to-join and reply exemptions")
+			gomega.Expect(routerPolicies(ni)).To(gomega.ConsistOf(exemption), "startup must preserve the existing UDN policy")
+			err := handler.AddResource(ctx, node, false)
+			gomega.Expect(err).To(gomega.MatchError(gomega.And(
+				gomega.ContainSubstring("network %s", ovntypes.DefaultNetworkName),
+				gomega.ContainSubstring("failed to add QoS to logical switch %s:", node.Name),
+				gomega.ContainSubstring(libovsdbclient.ErrNotFound.Error()),
+			)), "the missing default switch must cause the initial failure")
+			_, failed := fakeOvn.controller.syncEIPNodeRerouteFailed.Load(node.Name)
+			gomega.Expect(failed).To(gomega.BeTrue(), "the missing default switch must mark node setup for retry")
+			gomega.Expect(routerPolicies(defaultNet)).To(libovsdbtest.ConsistOfIgnoringUUIDs(startup...),
+				"failed QoS setup must leave only the default startup exemptions")
+			gomega.Expect(routerPolicies(ni)).To(gomega.ConsistOf(exemption), "failed default node setup must preserve the UDN policy")
+
+			ginkgo.By("removing just the default reply exemption while the UDN is pending")
+			_, err = fakeOvn.fullL3UDNControllers[network.netName].newClusterRouter()
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to initialize the UDN router")
+			fakeOvn.eIPController.ensureNetworkPending(network.netName)
+			err = libovsdbops.DeleteLogicalRouterPoliciesWithPredicate(fakeOvn.nbClient, ovntypes.OVNClusterRouter,
+				func(p *nbdb.LogicalRouterPolicy) bool { return p.Match == reply.Match })
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to remove the default reply exemption")
+			gomega.Expect(routerPolicies(defaultNet)).To(libovsdbtest.ConsistOfIgnoringUUIDs(subnetPolicies...),
+				"only the two subnet exemptions should remain before resync")
+
+			ginkgo.By("repairing the default router without touching the UDN's identical reply match")
+			gomega.Expect(handler.SyncFunc(ctx, nil)).To(gomega.Succeed(), "default network sync must tolerate a pending UDN")
+			gomega.Expect(routerPolicies(defaultNet)).To(libovsdbtest.ConsistOfIgnoringUUIDs(startup...),
+				"resync must restore the default reply exemption before the node retry")
+			gomega.Expect(routerPolicies(ni)).To(gomega.ConsistOf(exemption), "sync must preserve the pending UDN policy and its UUID")
+
+			ginkgo.By("retrying default node setup with only the default switch available")
+			createDefaultSwitch()
+			if update {
+				err = handler.UpdateResource(ctx, node, node, true)
+			} else {
+				err = handler.AddResource(ctx, node, true)
+			}
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "default network retry must succeed without the UDN switch")
+			_, failed = fakeOvn.controller.syncEIPNodeRerouteFailed.Load(node.Name)
+			gomega.Expect(failed).To(gomega.BeFalse(), "default network retry must clear the failure flag")
+			expectReplyQoS(defaultNet)
+			ids := getEgressIPLRPNoReRoutePodToNodeDbIDs(IPFamilyValueV4, ovntypes.DefaultNetworkName, controller)
+			expected := getDefaultNoReroutePolicies(controller)
+			i := slices.IndexFunc(expected, libovsdbops.GetPredicate[*nbdb.LogicalRouterPolicy](ids, nil))
+			gomega.Expect(i).To(gomega.BeNumerically(">=", 0), "missing IPv4 pod-to-node exemption in the default network fixture")
+			gomega.Expect(routerPolicies(defaultNet)).To(libovsdbtest.ConsistOfIgnoringUUIDs(append(startup, expected[i])...),
+				"retry must add the marked pod-to-node exemption and preserve the startup exemptions")
+			gomega.Expect(routerPolicies(ni)).To(gomega.ConsistOf(exemption), "retry must preserve the UDN policy and its UUID")
+			_, err = libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: ni.GetNetworkScopedSwitchName(node.Name)})
+			gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound), "default network retry must leave the UDN switch absent")
+		},
+			ginkgo.Entry("on an add retry", false),
+			ginkgo.Entry("on a node update", true),
+		)
+
+		ginkgo.DescribeTable("waits for exemptions and reply marking on the replacement UDN switch", func(registered bool) {
+			network := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
+			ni, node := startWithUDNRouter(network, nil)
+			udn := fakeOvn.fullL3UDNControllers[network.netName]
+			e := fakeOvn.eIPController
+			ctx := context.Background()
+			switchName := ni.GetNetworkScopedSwitchName(node.Name)
+			createSwitch := func() {
+				ginkgo.GinkgoHelper()
+				gomega.Expect(libovsdbops.CreateOrUpdateLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: switchName})).To(gomega.Succeed(),
+					"failed to create %s", switchName)
+			}
+			createSwitch()
+			gomega.Expect(udn.syncEgressIPPolicies(node.Name)).To(gomega.Succeed(), "failed to set up the original UDN switch")
+			expectReplyQoS(ni)
+
+			if registered {
+				udn.egressIPPodsSynced()
+				gomega.Expect(e.SyncNetworkReady(network.netName)).To(gomega.Succeed(), "failed to register the original switch")
+				gomega.Expect(e.IsNetworkRegistered(network.netName)).To(gomega.BeTrue(), "the network must be registered before deletion")
+			}
+
+			ginkgo.By("deleting the local switch")
+			gomega.Expect(udn.ReconcileNode(ctx, node, nil, nil, nil)).To(gomega.Succeed(), "failed to delete the local node")
+			_, err := libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: switchName})
+			gomega.Expect(err).To(gomega.MatchError(libovsdbclient.ErrNotFound), "deleting the node must remove the original switch")
+			if !registered {
+				udn.egressIPPodsSynced()
+			}
+			gomega.Expect(e.SyncNetworkReady(network.netName)).To(gomega.Succeed(), "failed to check registration after switch deletion")
+			gomega.Expect(e.IsNetworkRegistered(network.netName)).To(gomega.BeFalse(), "the deleted switch cannot supply reply marking")
+
+			ginkgo.By("restoring reply marking even while the router is missing")
+			createSwitch()
+			err = libovsdbops.DeleteLogicalRouter(fakeOvn.nbClient, &nbdb.LogicalRouter{Name: ni.GetNetworkScopedClusterRouterName()})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to remove the UDN router")
+			err = udn.syncEgressIPPolicies(node.Name)
+			gomega.Expect(err).To(gomega.MatchError(gomega.And(
+				gomega.ContainSubstring("failed to ensure EgressIP router policies"),
+				gomega.ContainSubstring(libovsdbclient.ErrNotFound.Error()),
+			)), "the missing router must prevent exemption setup")
+			expectReplyQoS(ni)
+			gomega.Expect(e.SyncNetworkReady(network.netName)).To(gomega.Succeed(), "failed to check registration before router repair")
+			gomega.Expect(e.IsNetworkRegistered(network.netName)).To(gomega.BeFalse(), "reply marking alone must not enable reroutes")
+
+			_, err = udn.newClusterRouter()
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to restore the UDN router")
+			gomega.Expect(udn.ReconcileNode(ctx, node, node, nil, nil)).To(gomega.Succeed(), "failed to retry router setup")
+			_, failed := udn.syncEIPNodeRerouteFailed.Load(node.Name)
+			gomega.Expect(failed).To(gomega.BeFalse(), "router repair must clear the failed node retry")
+			expectReplyQoS(ni)
+			gomega.Expect(routerPolicies(ni)).To(libovsdbtest.ConsistOfIgnoringUUIDs(expectedUDNExemptions(ni)...),
+				"the retry must restore all UDN exemptions")
+			gomega.Expect(e.StartNetworkReconciler()).To(gomega.Succeed(), "failed to start the EgressIP network reconciler")
+			defer e.StopNetworkReconciler()
+			gomega.Eventually(func() bool { return e.IsNetworkRegistered(network.netName) }, 10*time.Second).Should(gomega.BeTrue(),
+				"restoring exemptions must enable EgressIP on the new switch")
+		},
+			ginkgo.Entry("when pod sync finishes after switch deletion", false),
+			ginkgo.Entry("when a registered network loses its switch", true),
+		)
+
+		ginkgo.It("leaves UDN exemptions and switch QoS to the UDN controller, including on retry", func() {
+			network := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
+			const podIP = "192.168.1.5"
+			nadKey := util.GetNADName(ns, nadName)
+			pod := testing.NewPodWithLabels(ns, podName, node1Name, podIP, egressPodLabel)
+			setPrimaryNetworkAnnot(pod, nadKey, podIP+"/32")
+			eip := egressipv1.EgressIP{
+				ObjectMeta: newEgressIPMetaWithMark(egressIPName, eIP1Mark),
+				Spec: egressipv1.EgressIPSpec{
+					EgressIPs:         []string{"192.168.126.101"},
+					PodSelector:       metav1.LabelSelector{MatchLabels: egressPodLabel},
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"name": ns}},
+				},
+				Status: egressipv1.EgressIPStatus{Items: []egressipv1.EgressIPStatusItem{{Node: node2Name, EgressIP: "192.168.126.101"}}},
+			}
+			ni, node := startWithUDNRouter(network, nil, newUDNNamespace(ns), pod, &egressipv1.EgressIPList{Items: []egressipv1.EgressIP{eip}})
+			fakeOvn.portCache.add(pod, "", nadKey, network.netName, "", nil, []*net.IPNet{getIPNetWithIP(podIP + "/32")})
+			e := fakeOvn.eIPController
+			udn := fakeOvn.fullL3UDNControllers[network.netName]
+
+			ginkgo.By("starting the default network with an old UDN router and no UDN switch")
+			createDefaultSwitch()
+			handler := &defaultNetworkControllerEventHandler{oc: fakeOvn.controller, objType: factory.EgressNodeType}
+			syncDefault := func() {
+				gomega.Expect(handler.SyncFunc(context.Background(), nil)).To(gomega.Succeed(), "failed to sync the default network")
+				gomega.Expect(handler.AddResource(context.Background(), node, false)).To(gomega.Succeed(), "the missing UDN switch must not block default node setup")
+			}
+			syncDefault()
+			expectReplyQoS(fakeOvn.controller.GetNetInfo())
+			gomega.Expect(routerPolicies(ni)).To(gomega.BeEmpty(), "default network sync must leave the old UDN router alone")
+
+			ginkgo.By("finishing pod sync while the UDN router is unavailable")
+			err := libovsdbops.DeleteLogicalRouter(fakeOvn.nbClient, &nbdb.LogicalRouter{Name: ni.GetNetworkScopedClusterRouterName()})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to remove the UDN router")
+			err = udn.addUpdateLocalNodeEvent(context.Background(), node, &nodeSyncs{syncReroute: true})
+			gomega.Expect(err).To(gomega.MatchError(gomega.And(
+				gomega.ContainSubstring("failed to create pod-to-pod policy ops"),
+				gomega.ContainSubstring(libovsdbclient.ErrNotFound.Error()),
+			)), "the missing router must prevent UDN exemption setup")
+			udn.egressIPPodsSynced()
+			gomega.Expect(e.SyncNetworkReady(network.netName)).To(gomega.Succeed(), "an unready UDN must skip EgressIP sync")
+			gomega.Expect(e.IsNetworkRegistered(network.netName)).To(gomega.BeFalse(), "pod sync alone must not enable reroutes before exemptions")
+
+			_, err = udn.newClusterRouter()
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to restore the UDN router")
+			syncDefault()
+			gomega.Expect(routerPolicies(ni)).To(gomega.BeEmpty(), "default network sync must leave UDN repair to its controller")
+
+			expectExemptions := func() {
+				ginkgo.GinkgoHelper()
+				gomega.Expect(routerPolicies(ni)).To(libovsdbtest.ConsistOfIgnoringUUIDs(expectedUDNExemptions(ni)...),
+					"expected all router exemptions on %s regardless of switch readiness", network.netName)
+			}
+			ginkgo.By("installing the router exemptions while the UDN switch is still missing")
+			sw := &nbdb.LogicalSwitch{Name: ni.GetNetworkScopedSwitchName(node1Name)}
+			err = udn.ReconcileNode(context.Background(), node, node, nil, nil)
+			var failures interface{ Unwrap() []error }
+			gomega.Expect(errors.As(err, &failures)).To(gomega.BeTrue(), "expected a node sync error, got %v", err)
+			gomega.Expect(failures.Unwrap()).To(gomega.ConsistOf(gomega.MatchError(gomega.And(
+				gomega.HavePrefix("failed to ensure EgressIP switch policies"),
+				gomega.ContainSubstring(sw.Name), gomega.ContainSubstring("not found"),
+			))), "only the missing UDN switch should block node setup")
+			expectExemptions()
+			_, failed := udn.syncEIPNodeRerouteFailed.Load(node.Name)
+			gomega.Expect(failed).To(gomega.BeTrue(), "the missing switch must schedule a retry")
+
+			gomega.Expect(e.SyncNetworkReady(network.netName)).To(gomega.Succeed(), "failed to check registration before QoS setup")
+			gomega.Expect(e.IsNetworkRegistered(network.netName)).To(gomega.BeFalse(), "reroutes must wait for reply marking")
+
+			podKey := pod.Namespace + "/" + pod.Name
+			gomega.Expect(ovnretry.CheckRetryObj(podKey, e.retryEgressIPPods)).To(gomega.BeFalse(), "the unready network must not queue the pod")
+
+			ginkgo.By("retrying the same node after its switch becomes available")
+			gomega.Expect(e.StartNetworkReconciler()).To(gomega.Succeed(), "failed to start the EgressIP network reconciler")
+			defer e.StopNetworkReconciler()
+			gomega.Expect(libovsdbops.CreateOrUpdateLogicalSwitch(fakeOvn.nbClient, sw)).To(gomega.Succeed(), "failed to create the UDN switch %s", sw.Name)
+			gomega.Expect(udn.ReconcileNode(context.Background(), node, node, nil, nil)).To(gomega.Succeed(), "failed to retry UDN setup for %s", node.Name)
+			_, failed = udn.syncEIPNodeRerouteFailed.Load(node.Name)
+			gomega.Expect(failed).To(gomega.BeFalse(), "successful retry must clear the reroute failure")
+			expectExemptions()
+			expectReplyQoS(ni)
+			gomega.Eventually(func() bool { return e.IsNetworkRegistered(network.netName) }, 10*time.Second).Should(gomega.BeTrue(),
+				"the node retry must enable EgressIP without another pod sync")
+			// Stale sync also populates the address set. Leave the pod worker
+			// stopped so only the network retry can queue this existing pod.
+			gomega.Eventually(func() bool {
+				return ovnretry.CheckRetryObj(podKey, e.retryEgressIPPods)
+			}, 10*time.Second).Should(gomega.BeTrue(), "network recovery must queue the existing pod")
+			as, err := e.addressSetFactory.GetAddressSet(getEgressIPAddrSetDbIDs(EgressIPServedPodsAddrSetName, network.netName, e.controllerName))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read UDN served pods after retry")
+			v4, _ := as.GetAddresses()
+			gomega.Expect(v4).To(gomega.ConsistOf(podIP), "recovery must restore the selected pod IP without another pod event")
 		})
 
-		ginkgo.It("creates EgressIP routes and no-reroute policies for each primary Layer3 UDN subnet", func() {
-			netInfo := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16,192.169.0.0/16", "192.168.1.0/24")
-			nad, err := newNetworkAttachmentDefinition(ns, nadName, *netInfo.netconf())
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			node, err := newNodeWithUserDefinedNetworks(node1Name, "192.168.126.202/24", netInfo)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			parsedNetInfo, err := util.ParseNADInfo(nad)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			mutableNetInfo := util.NewMutableNetInfo(parsedNetInfo)
-			mutableNetInfo.SetNetworkID(2)
-			routerName := mutableNetInfo.GetNetworkScopedClusterRouterName()
-			udnEnabledSvcV4, _ := addressset.GetTestDbAddrSets(udnenabledsvc.GetAddressSetDBIDs(), []string{})
-
-			fakeOvn.startWithDBSetup(
-				libovsdbtest.TestSetup{
-					NBData: []libovsdbtest.TestData{
-						&nbdb.LogicalRouter{
-							Name:        routerName,
-							UUID:        routerName + "-UUID",
-							ExternalIDs: util.GenerateExternalIDsForSwitchOrRouter(mutableNetInfo),
-						},
-						udnEnabledSvcV4,
-					},
-				},
-				node,
-				&nadv1.NetworkAttachmentDefinitionList{Items: []nadv1.NetworkAttachmentDefinition{*nad}},
-			)
-			gomega.Expect(fakeOvn.eIPController.SyncNodeCache()).To(gomega.Succeed())
-
-			gomega.Expect(fakeOvn.eIPController.ensureRouterPoliciesForNetwork(mutableNetInfo, node)).To(gomega.Succeed())
-
-			gatewayIPs, err := udngenerator.GetGWRouterIPs(node, mutableNetInfo)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			gomega.Expect(gatewayIPs).To(gomega.HaveLen(1))
-			expectedNextHop := gatewayIPs[0].IP.String()
-			routes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(
-				fakeOvn.nbClient,
-				&nbdb.LogicalRouter{Name: routerName},
-				func(route *nbdb.LogicalRouterStaticRoute) bool {
-					return route.Policy != nil &&
-						*route.Policy == nbdb.LogicalRouterStaticRoutePolicySrcIP &&
-						route.Nexthop == expectedNextHop
-				},
-			)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			routePrefixes := sets.New[string]()
-			for _, route := range routes {
-				routePrefixes.Insert(route.IPPrefix)
+		ginkgo.DescribeTable("updates egress policies when a primary Layer3 UDN adds a subnet without changing the node", func(egressIP bool, subnets, addedSubnet string) {
+			config.OVNKubernetesFeature.EnableEgressIP = egressIP
+			initialSubnets := strings.Split(subnets, ",")
+			config.IPv6Mode = util.MatchFirstCIDRStringFamily(true, initialSubnets) != ""
+			config.Gateway.V6MasqueradeSubnet = "fd69::/112"
+			network := dummyPrimaryLayer3UserDefinedNetwork(subnets, "192.168.1.0/24")
+			nad, err := newNetworkAttachmentDefinition(ns, nadName, *network.netconf())
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create the initial UDN attachment")
+			node, err := newNodeWithUserDefinedNetworks(node1Name, "192.168.126.202/24", network)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create the UDN node")
+			udnEnabledSvcV4, udnEnabledSvcV6 := addressset.GetTestDbAddrSets(udnenabledsvc.GetAddressSetDBIDs(), nil)
+			data := []libovsdbtest.TestData{udnEnabledSvcV4}
+			hostSubnets := testing.MustParseIPNets(network.hostsubnets)
+			joinIPs := []*net.IPNet{gwRouterJoinIPAddress()}
+			if config.IPv6Mode {
+				data = append(data, udnEnabledSvcV6)
+				hostSubnets = append(hostSubnets, testing.MustParseIPNet("fd10:0:0:1::/64"))
+				joinIPs = append(joinIPs, testing.MustParseIPNet("fd99::4/64"))
+				configureDualStackUDNNode(node, network.netName, hostSubnets)
 			}
-			gomega.Expect(routePrefixes.HasAll("192.168.0.0/16", "192.169.0.0/16")).To(gomega.BeTrue())
+			fakeOvn.startWithDBSetup(
+				libovsdbtest.TestSetup{NBData: data},
+				node, &nadv1.NetworkAttachmentDefinitionList{Items: []nadv1.NetworkAttachmentDefinition{*nad}},
+			)
+			util.GetExec().(*testing.FakeExec).AddFakeCmdsNoOutputNoError([]string{
+				"ovn-nbctl --timeout=15 --columns=_uuid list Load_Balancer_Group",
+			})
+			udn := fakeOvn.fullL3UDNControllers[network.netName]
+			gomega.Expect(udn.init(context.Background())).To(gomega.Succeed(), "failed to initialize the UDN controller")
+			gomega.Expect(udn.RegisterNodeHandler()).To(gomega.Succeed(), "failed to register the UDN node handler")
+			routerName := udn.GetNetworkScopedClusterRouterName()
 
-			findNoRerouteMatches := func(policyName egressIPNoReroutePolicyName) []string {
-				policies, err := libovsdbops.FindALogicalRouterPoliciesWithPredicate(
-					fakeOvn.nbClient,
-					routerName,
-					func(policy *nbdb.LogicalRouterPolicy) bool {
-						return policy.Priority == ovntypes.DefaultNoRereoutePriority &&
-							policy.ExternalIDs[libovsdbops.ObjectNameKey.String()] == string(policyName) &&
-							policy.ExternalIDs[libovsdbops.NetworkKey.String()] == mutableNetInfo.GetNetworkName()
+			ginkgo.By("installing interconnect routes to the remote node's host subnets")
+			remoteRoute := func(prefix, nextHop string) *nbdb.LogicalRouterStaticRoute {
+				return &nbdb.LogicalRouterStaticRoute{
+					IPPrefix: prefix,
+					Nexthop:  nextHop,
+					ExternalIDs: map[string]string{
+						"ic-node":                  node2Name,
+						ovntypes.NetworkExternalID: network.netName,
 					},
-				)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				matches := make([]string, 0, len(policies))
-				for _, policy := range policies {
-					matches = append(matches, policy.Match)
 				}
-				return matches
 			}
-			gomega.Expect(findNoRerouteMatches(NoReRoutePodToJoin)).To(gomega.ContainElements(
-				fmt.Sprintf("ip4.src == %s && ip4.dst == %s", "192.168.0.0/16", config.Gateway.V4JoinSubnet),
-				fmt.Sprintf("ip4.src == %s && ip4.dst == %s", "192.169.0.0/16", config.Gateway.V4JoinSubnet),
-			))
-			gomega.Expect(findNoRerouteMatches(NoReRoutePodToPod)).To(gomega.ContainElements(
-				"ip4.src == 192.168.0.0/16 && ip4.dst == 192.168.0.0/16",
-				"ip4.src == 192.168.0.0/16 && ip4.dst == 192.169.0.0/16",
-				"ip4.src == 192.169.0.0/16 && ip4.dst == 192.168.0.0/16",
-				"ip4.src == 192.169.0.0/16 && ip4.dst == 192.169.0.0/16",
-			))
-		})
+			remoteRoutes := []*nbdb.LogicalRouterStaticRoute{remoteRoute("192.168.2.0/24", "100.88.0.4")}
+			if config.IPv6Mode {
+				remoteRoutes = append(remoteRoutes, remoteRoute("fd10:0:0:2::/64", "fd97::4"))
+			}
+			ops, err := libovsdbops.CreateLogicalRouterStaticRoutesOps(fakeOvn.nbClient, nil, routerName, remoteRoutes...)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build remote host routes")
+			_, err = libovsdbops.TransactAndCheckAndSetUUIDs(fakeOvn.nbClient, remoteRoutes, ops)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to install remote host routes")
+			networkIDs := standardNonDefaultNetworkExtIDs(udn.GetNetInfo())
+			var wantRoutes []libovsdbtest.TestData
+			for _, route := range remoteRoutes {
+				wantRoutes = append(wantRoutes, route)
+			}
+			for _, joinIP := range joinIPs {
+				ip := joinIP.IP.String()
+				prefix := "0.0.0.0/0"
+				if utilnet.IsIPv6(joinIP.IP) {
+					prefix = "::/0"
+				}
+				ids := defaultEgressRouteExternalIDs(routerName, prefix)
+				maps.Copy(ids, networkIDs)
+				wantRoutes = append(wantRoutes,
+					&nbdb.LogicalRouterStaticRoute{IPPrefix: ip, Nexthop: ip, ExternalIDs: networkIDs},
+					&nbdb.LogicalRouterStaticRoute{IPPrefix: prefix, Nexthop: ip, ExternalIDs: ids})
+			}
+
+			checkEgress := func(g gomega.Gomega, want util.NetInfo) {
+				policies, err := libovsdbops.FindALogicalRouterPoliciesWithPredicate(fakeOvn.nbClient, routerName, func(p *nbdb.LogicalRouterPolicy) bool {
+					// Exclude only the same-node policies. A stale egress policy
+					// can still match traffic even if it lost its owner IDs.
+					return fmt.Sprint(p.Priority) != ovntypes.NodeSubnetPolicyPriority || !maps.Equal(p.ExternalIDs, networkIDs)
+				})
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read UDN router policies")
+				expected := appendDefaultEgressExpectedPolicies(nil, &nbdb.LogicalRouter{Name: routerName}, node1Name, want, hostSubnets, joinIPs)
+				if egressIP {
+					expected = append(expected, expectedUDNExemptions(want)...)
+				}
+				g.Expect(policies).To(libovsdbtest.ConsistOfIgnoringUUIDs(expected...), "unexpected router policies for %v", want.Subnets())
+
+				routes, err := libovsdbops.GetRouterLogicalRouterStaticRoutesWithPredicate(
+					fakeOvn.nbClient, &nbdb.LogicalRouter{Name: routerName}, func(*nbdb.LogicalRouterStaticRoute) bool { return true })
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read UDN routes")
+				for _, remote := range remoteRoutes {
+					g.Expect(routes).To(gomega.ContainElement(remote), "expected the original interconnect route to %s", remote.IPPrefix)
+				}
+				g.Expect(routes).To(libovsdbtest.ConsistOfIgnoringUUIDs(wantRoutes...), "unexpected egress routes for %s", routerName)
+			}
+			checkEgress(gomega.Default, getNetInfoFromNAD(nad))
+
+			ginkgo.By("restoring the legacy source route for each original cluster subnet")
+			var legacy []*nbdb.LogicalRouterStaticRoute
+			for _, prefix := range initialSubnets {
+				joinIP, err := util.MatchFirstIPNetFamily(utilnet.IsIPv6CIDRString(prefix), joinIPs)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "missing gateway for %s", prefix)
+				legacy = append(legacy, &nbdb.LogicalRouterStaticRoute{
+					IPPrefix: prefix,
+					Policy:   ptr.To(nbdb.LogicalRouterStaticRoutePolicySrcIP),
+					Nexthop:  joinIP.IP.String(),
+				})
+			}
+			ops, err = libovsdbops.CreateLogicalRouterStaticRoutesOps(fakeOvn.nbClient, nil, routerName, legacy...)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to build legacy source routes for %v", initialSubnets)
+			_, err = libovsdbops.TransactAndCheck(fakeOvn.nbClient, ops)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to install legacy source routes for %v", initialSubnets)
+
+			expanded := network
+			expanded.clustersubnets += "," + addedSubnet
+			nadAfter, err := newNetworkAttachmentDefinition(ns, nadName, *expanded.netconf())
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create the expanded UDN attachment")
+			updated, err := util.ParseNADInfo(nadAfter)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to parse the expanded UDN attachment")
+			updatedNetwork := util.NewMutableNetInfo(updated)
+			updatedNetwork.AddNADs(util.GetNADName(ns, nadName))
+			gomega.Expect(udn.Reconcile(context.Background(), updatedNetwork)).To(gomega.Succeed(), "failed to reconcile the new subnet %s", addedSubnet)
+			gomega.Eventually(func(g gomega.Gomega) {
+				checkEgress(g, updated)
+			}, 10*time.Second).Should(gomega.Succeed(), "failed to reconcile UDN egress after adding %s", addedSubnet)
+		},
+			ginkgo.Entry("with EgressIP", true, "192.168.0.0/16", "192.169.0.0/16"),
+			ginkgo.Entry("without EgressIP", false, "192.168.0.0/16", "192.169.0.0/16"),
+			ginkgo.Entry("adding only an IPv6 subnet to a dual-stack UDN with EgressIP", true, "192.168.0.0/16,fd10::/48", "fd20::/48"),
+		)
 
 		ginkgo.It("should remove stale LRPs for marks and configures missing LRP marks", func() {
 			app.Action = func(ctx *cli.Context) error {
@@ -418,7 +721,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				iUDN, nUDN, _ := net.ParseCIDR(v4Pod1IPNode1Net1 + "/23")
 				nUDN.IP = iUDN
 				fakeOvn.controller.logicalPortCache.add(&egressPodUDNLocal, "", util.GetNADName(nad.Namespace, nad.Name), netInfo.GetNetworkName(), "", nil, []*net.IPNet{nUDN})
-				err = fakeOvn.eIPController.ensureRouterPoliciesForNetwork(netInfo, &node1)
+				err = fakeOvn.eIPController.ensureRouterPoliciesForNetwork(netInfo)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.eIPController.ensureSwitchPoliciesForNode(netInfo, node1Name)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -447,7 +750,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				node1LRP := "k8s-node1"
 				expectedDatabaseStateTwoEgressNodes := []libovsdbtest.TestData{
 					// CDN
-					getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0]),
+
 					getReRoutePolicy(podV4IP, "4", "reroute-UUID", []string{nodeLogicalRouterIPv4[0], v4Node2Tsp},
 						getEgressIPLRPReRouteDbIDs(eIP.Name, egressPodCDNLocal.Namespace, egressPodCDNLocal.Name, IPFamilyValueV4, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName).GetExternalIDs()),
 					&nbdb.LogicalRouterPolicy{
@@ -475,7 +778,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						UUID: ovntypes.OVNClusterRouter + "-UUID",
 						Policies: []string{"default-no-reroute-UUID", "no-reroute-service-UUID",
 							"default-no-reroute-node-UUID", "default-no-reroute-reply-traffic", "reroute-UUID"},
-						StaticRoutes: []string{"reroute-static-route-UUID"},
 					},
 					&nbdb.LogicalRouterPort{
 						UUID:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + node1.Name + "-UUID",
@@ -531,7 +833,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 					egressNodeIPsASv4,
 
 					// UDN
-					getReRouteStaticRouteForController(v4Net1, nodeUDNLogicalRouterIPv4[0], netInfo.GetNetworkName()),
+
 					getReRoutePolicyForController(egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, eIP1Mark, IPFamilyValueV4, []string{nodeLogicalRouterIPv4[0], v4Node2Tsp}, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getGWPktMarkLRPForController(eIP1Mark, egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, IPFamilyValueV4, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getGWPktMarkLRPForController(eIP1Mark, egressIPName, eipNamespace2, podName4, v4Pod2IPNode2Net1, IPFamilyValueV4, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
@@ -571,7 +873,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						Policies: []string{"udn-default-no-reroute-node-UUID", "udn-default-no-reroute-UUID", "udn-no-reroute-service-UUID",
 							fmt.Sprintf("%s-no-reroute-reply-traffic", netInfo.GetNetworkName()), "udn-enabled-svc-no-reroute-UUID",
 							getReRoutePolicyUUID(eipNamespace2, podName2, IPFamilyValueV4, netInfo.GetNetworkName())},
-						StaticRoutes: []string{fmt.Sprintf("%s-reroute-static-route-UUID", netInfo.GetNetworkName())},
 					},
 					&nbdb.LogicalRouter{
 						UUID:        netInfo.GetNetworkScopedGWRouterName(node1.Name) + "-UUID",
@@ -793,7 +1094,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				defer fakeOvn.networkManager.Stop()
 				// simulate Start() of UDN controller
-				err = fakeOvn.eIPController.ensureRouterPoliciesForNetwork(secConInfo.bnc.GetNetInfo(), &node1)
+				err = fakeOvn.eIPController.ensureRouterPoliciesForNetwork(secConInfo.bnc.GetNetInfo())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.eIPController.ensureSwitchPoliciesForNode(secConInfo.bnc.GetNetInfo(), node1Name)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -824,7 +1125,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				node1LRP := "k8s-node1"
 				expectedDatabaseStateTwoEgressNodes := []libovsdbtest.TestData{
 					// CDN
-					getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0]),
+
 					getReRoutePolicy(podV4IP, "4", "reroute-UUID", []string{nodeLogicalRouterIPv4[0], v4Node2Tsp},
 						getEgressIPLRPReRouteDbIDs(eIP.Name, egressPodCDNLocal.Namespace, egressPodCDNLocal.Name, IPFamilyValueV4, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName).GetExternalIDs()),
 					&nbdb.LogicalRouterPolicy{
@@ -852,7 +1153,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						UUID: ovntypes.OVNClusterRouter + "-UUID",
 						Policies: []string{"default-no-reroute-UUID", "no-reroute-service-UUID",
 							"default-no-reroute-node-UUID", "default-no-reroute-reply-traffic", "reroute-UUID"},
-						StaticRoutes: []string{"reroute-static-route-UUID"},
 					},
 					&nbdb.LogicalRouterPort{
 						UUID:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + node1.Name + "-UUID",
@@ -908,7 +1208,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 					egressNodeIPsASv4,
 
 					// UDN
-					getReRouteStaticRouteForController(v4Net1, nodeUDNLogicalRouterIPv4[0], netInfo.GetNetworkName()),
+
 					getReRoutePolicyForController(egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, eIP1Mark, IPFamilyValueV4, []string{nodeLogicalRouterIPv4[0], v4Node2Tsp}, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getGWPktMarkLRPForController(eIP1Mark, egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, IPFamilyValueV4, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getGWPktMarkLRPForController(eIP1Mark, egressIPName, eipNamespace2, podName4, v4Pod2IPNode2Net1, IPFamilyValueV4, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
@@ -948,7 +1248,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						Policies: []string{"udn-default-no-reroute-node-UUID", "udn-default-no-reroute-UUID", "udn-no-reroute-service-UUID", "udn-enabled-svc-no-reroute-UUID",
 							fmt.Sprintf("%s-no-reroute-reply-traffic", netInfo.GetNetworkName()),
 							getReRoutePolicyUUID(eipNamespace2, podName2, IPFamilyValueV4, netInfo.GetNetworkName())},
-						StaticRoutes: []string{fmt.Sprintf("%s-reroute-static-route-UUID", netInfo.GetNetworkName())},
 					},
 					&nbdb.LogicalRouter{
 						UUID:        netInfo.GetNetworkScopedGWRouterName(node1.Name) + "-UUID",
@@ -991,7 +1290,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				gomega.Eventually(getEgressIPStatusLen(eIP.Name)).Should(gomega.Equal(1))
 				expectedDatabaseStateOneEgressNode := []libovsdbtest.TestData{
 					// CDN
-					getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0]),
+
 					getReRoutePolicy(podV4IP, "4", "reroute-UUID", []string{v4Node2Tsp},
 						getEgressIPLRPReRouteDbIDs(eIP.Name, egressPodCDNLocal.Namespace, egressPodCDNLocal.Name, IPFamilyValueV4, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName).GetExternalIDs()),
 					&nbdb.LogicalRouterPolicy{
@@ -1018,7 +1317,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						UUID: ovntypes.OVNClusterRouter + "-UUID",
 						Policies: []string{"default-no-reroute-UUID", "no-reroute-service-UUID",
 							"default-no-reroute-node-UUID", "default-no-reroute-reply-traffic", "reroute-UUID"},
-						StaticRoutes: []string{"reroute-static-route-UUID"},
 					},
 					&nbdb.LogicalRouterPort{
 						UUID:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + node1.Name + "-UUID",
@@ -1052,7 +1350,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 					egressNodeIPsASv4,
 
 					// UDN
-					getReRouteStaticRouteForController(v4Net1, nodeUDNLogicalRouterIPv4[0], netInfo.GetNetworkName()),
+
 					getReRoutePolicyForController(egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, eIP1Mark, IPFamilyValueV4, []string{v4Node2Tsp}, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getNoReRoutePolicyForUDNEnabledSvc(false, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName, egressIPServedPodsASUDNv4.Name, egressSVCServedPodsASv4.Name, udnEnabledSvcV4.Name),
 					&nbdb.LogicalRouterPolicy{
@@ -1090,7 +1388,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						Policies: []string{"udn-default-no-reroute-node-UUID", "udn-default-no-reroute-UUID", "udn-no-reroute-service-UUID", "udn-enabled-svc-no-reroute-UUID",
 							fmt.Sprintf("%s-no-reroute-reply-traffic", netInfo.GetNetworkName()),
 							getReRoutePolicyUUID(eipNamespace2, podName2, IPFamilyValueV4, netInfo.GetNetworkName())},
-						StaticRoutes: []string{fmt.Sprintf("%s-reroute-static-route-UUID", netInfo.GetNetworkName())},
 					},
 					&nbdb.LogicalRouter{
 						UUID:        netInfo.GetNetworkScopedGWRouterName(node1.Name) + "-UUID",
@@ -1326,6 +1623,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 					defer ginkgo.GinkgoRecover()
 					gomega.Expect(c.Run(ctx.Done())).Should(gomega.Succeed())
 				}()
+				gomega.Eventually(c.IsAddressSetAvailable, 10*time.Second).Should(gomega.BeTrue(), "the UDN-enabled Service address set must exist before EgressIP watches start")
 				// Add pod IPs to CDN cache
 				iCDN, nCDN, _ := net.ParseCIDR(podV4IP + "/23")
 				nCDN.IP = iCDN
@@ -1335,8 +1633,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				defer fakeOvn.networkManager.Stop()
-				fakeOvn.eIPController.ensureNetworkPending(networkName1)
-				gomega.Expect(fakeOvn.eIPController.SyncNetworkReady(networkName1)).To(gomega.Succeed())
 				err = fakeOvn.controller.WatchEgressIPPods()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.controller.WatchEgressIPNamespaces()
@@ -1352,22 +1648,24 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				nUDN.IP = iUDN
 				secConInfo.bnc.nodeName = node1.Name
 				secConInfo.bnc.logicalPortCache.add(&egressPodUDNLocal, "", util.GetNADName(nad.Namespace, nad.Name), netInfo.GetNetworkName(), "", nil, []*net.IPNet{nUDN})
-				_, err = fakeOvn.fakeClient.EgressIPClient.K8sV1().EgressIPs().Create(context.TODO(), &eIP, metav1.CreateOptions{})
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				// init() is skipped here, so create the transit switch it would create.
 				gomega.Expect(secConInfo.bnc.zoneICHandler.EnsureTransitSwitch()).To(gomega.Succeed(), "failed to create the UDN transit switch before registering the node handler")
 				gomega.Expect(fakeOvn.registerUDNNodeHandler(networkName1)).To(gomega.Succeed())
+				fakeOvn.fullL3UDNControllers[networkName1].egressIPPodsSynced()
+				gomega.Expect(fakeOvn.eIPController.SyncNetworkReady(networkName1)).To(gomega.Succeed(), "failed to sync %s after node and pod setup", networkName1)
+				gomega.Expect(fakeOvn.eIPController.IsNetworkRegistered(networkName1)).To(gomega.BeTrue(), "node and pod setup must enable EgressIP for %s", networkName1)
+				_, err = fakeOvn.fakeClient.EgressIPClient.K8sV1().EgressIPs().Create(context.TODO(), &eIP, metav1.CreateOptions{})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to create EgressIP %s", eIP.Name)
 				egressSVCServedPodsASv4, _ := buildEgressServiceAddressSets(nil)
 				egressIPServedPodsASCDNv4, _ := buildEgressIPServedPodsAddressSets([]string{podV4IP}, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName)
 				egressNodeIPsASv4, _ := buildEgressIPNodeAddressSets([]string{node1IPv4, node2IPv4})
 				egressIPServedPodsASUDNv4, _ := buildEgressIPServedPodsAddressSetsForController([]string{v4Pod1IPNode1Net1}, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName)
-				gomega.Eventually(c.IsAddressSetAvailable).Should(gomega.BeTrue())
 				dbIDs := udnenabledsvc.GetAddressSetDBIDs()
 				udnEnabledSvcV4, _ := addressset.GetTestDbAddrSets(dbIDs, []string{})
 				node1LRP := "k8s-node1"
 				expectedDatabaseStateTwoEgressNodes := []libovsdbtest.TestData{
 					// CDN
-					getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0]),
+
 					getReRoutePolicy(podV4IP, "4", "reroute-UUID", []string{nodeLogicalRouterIPv4[0], v4Node2Tsp},
 						getEgressIPLRPReRouteDbIDs(eIP.Name, egressPodCDNLocal.Namespace, egressPodCDNLocal.Name, IPFamilyValueV4, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName).GetExternalIDs()),
 					&nbdb.LogicalRouterPolicy{
@@ -1395,7 +1693,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						UUID: ovntypes.OVNClusterRouter + "-UUID",
 						Policies: []string{"default-no-reroute-UUID", "no-reroute-service-UUID",
 							"default-no-reroute-node-UUID", "default-no-reroute-reply-traffic", "reroute-UUID"},
-						StaticRoutes: []string{"reroute-static-route-UUID"},
 					},
 					&nbdb.LogicalRouterPort{
 						UUID:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + node1.Name + "-UUID",
@@ -1451,7 +1748,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 					egressNodeIPsASv4,
 
 					// UDN
-					getReRouteStaticRouteForController(v4Net1, nodeUDNLogicalRouterIPv4[0], netInfo.GetNetworkName()),
+
 					getReRoutePolicyForController(egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, eIP1Mark, IPFamilyValueV4, []string{nodeLogicalRouterIPv4[0], v4Node2Tsp}, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getGWPktMarkLRPForController(eIP1Mark, egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, IPFamilyValueV4, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getGWPktMarkLRPForController(eIP1Mark, egressIPName, eipNamespace2, podName4, v4Pod2IPNode2Net1, IPFamilyValueV4, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
@@ -1532,7 +1829,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 							fmt.Sprintf("%s-no-reroute-reply-traffic", netInfo.GetNetworkName()),
 							getReRoutePolicyUUID(eipNamespace2, podName2, IPFamilyValueV4, netInfo.GetNetworkName())},
 						StaticRoutes: []string{
-							fmt.Sprintf("%s-reroute-static-route-UUID", netInfo.GetNetworkName()),
 							fmt.Sprintf("static-route-%s-%s-UUID", v4Node2Net1, v4Node2Tsp),
 							fmt.Sprintf("static-route-%s-%s-UUID", node2UDNLogicalRouterIPv4[0], v4Node2Tsp),
 						},
@@ -1650,7 +1946,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				egressIPServedPodsASUDNv4.Addresses = nil
 				expectedDatabaseState := []libovsdbtest.TestData{
 					// CDN
-					getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0]),
+
 					&nbdb.LogicalRouterPolicy{
 						Priority:    ovntypes.DefaultNoRereoutePriority,
 						Match:       fmt.Sprintf("ip4.src == %s && ip4.dst == %s", v4ClusterSubnet, v4ClusterSubnet),
@@ -1675,7 +1971,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						UUID: ovntypes.OVNClusterRouter + "-UUID",
 						Policies: []string{"default-no-reroute-UUID", "no-reroute-service-UUID",
 							"default-no-reroute-node-UUID", "default-no-reroute-reply-traffic"},
-						StaticRoutes: []string{"reroute-static-route-UUID"},
 					},
 					&nbdb.LogicalRouterPort{
 						UUID:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + node1.Name + "-UUID",
@@ -1709,7 +2004,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 					egressNodeIPsASv4,
 
 					// UDN
-					getReRouteStaticRouteForController(v4Net1, nodeUDNLogicalRouterIPv4[0], netInfo.GetNetworkName()),
+
 					getNoReRoutePolicyForUDNEnabledSvc(false, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName, egressIPServedPodsASUDNv4.Name, egressSVCServedPodsASv4.Name, udnEnabledSvcV4.Name),
 					&nbdb.LogicalRouterPolicy{
 						Priority:    ovntypes.DefaultNoRereoutePriority,
@@ -1787,7 +2082,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 							fmt.Sprintf("%s-no-reroute-reply-traffic", netInfo.GetNetworkName()),
 						},
 						StaticRoutes: []string{
-							fmt.Sprintf("%s-reroute-static-route-UUID", netInfo.GetNetworkName()),
 							fmt.Sprintf("static-route-%s-%s-UUID", v4Node2Net1, v4Node2Tsp),
 							fmt.Sprintf("static-route-%s-%s-UUID", node2UDNLogicalRouterIPv4[0], v4Node2Tsp),
 						},
@@ -2083,7 +2377,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				defer fakeOvn.networkManager.Stop()
-				err = fakeOvn.eIPController.ensureRouterPoliciesForNetwork(netInfo, &node1)
+				err = fakeOvn.eIPController.ensureRouterPoliciesForNetwork(netInfo)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.eIPController.ensureSwitchPoliciesForNode(netInfo, node1Name)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -2124,7 +2418,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				node1LRP := "k8s-node1"
 				expectedDatabaseStateTwoEgressNodes := []libovsdbtest.TestData{
 					// CDN
-					getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0]),
+
 					getReRoutePolicy(podV4IP, "4", "reroute-UUID", []string{nodeLogicalRouterIPv4[0], v4Node2Tsp},
 						getEgressIPLRPReRouteDbIDs(eIP.Name, egressPodCDN.Namespace, egressPodCDN.Name, IPFamilyValueV4, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName).GetExternalIDs()),
 					&nbdb.NAT{
@@ -2163,7 +2457,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						UUID: ovntypes.OVNClusterRouter + "-UUID",
 						Policies: []string{"default-no-reroute-UUID", "no-reroute-service-UUID",
 							"default-no-reroute-node-UUID", "default-no-reroute-reply-traffic", "reroute-UUID"},
-						StaticRoutes: []string{"reroute-static-route-UUID"},
 					},
 					&nbdb.LogicalRouterPort{
 						UUID:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + node1.Name + "-UUID",
@@ -2197,7 +2490,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 					egressNodeIPsASv4,
 
 					// UDN
-					getReRouteStaticRouteForController(v4Net1, nodeUDNLogicalRouterIPv4[0], netInfo.GetNetworkName()),
+
 					getReRoutePolicyForController(egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, eIP1Mark, IPFamilyValueV4, []string{nodeLogicalRouterIPv4[0], v4Node2Tsp}, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getGWPktMarkLRPForController(eIP1Mark, egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, IPFamilyValueV4, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getNoReRoutePolicyForUDNEnabledSvc(false, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName, egressIPServedPodsASUDNv4.Name, egressSVCServedPodsASv4.Name, udnEnabledSvcV4.Name),
@@ -2236,7 +2529,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						Policies: []string{"udn-default-no-reroute-node-UUID", "udn-default-no-reroute-UUID", "udn-no-reroute-service-UUID", "udn-enabled-svc-no-reroute-UUID",
 							fmt.Sprintf("%s-no-reroute-reply-traffic", netInfo.GetNetworkName()),
 							getReRoutePolicyUUID(eipNamespace2, podName2, IPFamilyValueV4, netInfo.GetNetworkName())},
-						StaticRoutes: []string{fmt.Sprintf("%s-reroute-static-route-UUID", netInfo.GetNetworkName())},
 					},
 					&nbdb.LogicalRouter{
 						UUID:        netInfo.GetNetworkScopedGWRouterName(node1.Name) + "-UUID",
@@ -2456,7 +2748,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				err = fakeOvn.networkManager.Start()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				defer fakeOvn.networkManager.Stop()
-				err = fakeOvn.eIPController.ensureRouterPoliciesForNetwork(netInfo, &node1)
+				err = fakeOvn.eIPController.ensureRouterPoliciesForNetwork(netInfo)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.eIPController.ensureSwitchPoliciesForNode(netInfo, node1Name)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -2481,7 +2773,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				node1LRP := "k8s-node1"
 				expectedDatabaseStateTwoEgressNodes := []libovsdbtest.TestData{
 					// CDN
-					getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0]),
+
 					getReRoutePolicy(podV4IP, "4", "reroute-UUID", []string{nodeLogicalRouterIPv4[0], v4Node2Tsp},
 						getEgressIPLRPReRouteDbIDs(eIP.Name, egressPodCDN.Namespace, egressPodCDN.Name, IPFamilyValueV4, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName).GetExternalIDs()),
 					&nbdb.NAT{
@@ -2520,7 +2812,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						UUID: ovntypes.OVNClusterRouter + "-UUID",
 						Policies: []string{"default-no-reroute-UUID", "no-reroute-service-UUID",
 							"default-no-reroute-node-UUID", "default-no-reroute-reply-traffic", "reroute-UUID"},
-						StaticRoutes: []string{"reroute-static-route-UUID"},
 					},
 					&nbdb.LogicalRouterPort{
 						UUID:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + node1.Name + "-UUID",
@@ -2554,7 +2845,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 					egressNodeIPsASv4,
 
 					// UDN
-					getReRouteStaticRouteForController(v4Net1, nodeUDNLogicalRouterIPv4[0], netInfo.GetNetworkName()),
+
 					getReRoutePolicyForController(egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, eIP1Mark, IPFamilyValueV4, []string{nodeLogicalRouterIPv4[0], v4Node2Tsp}, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getGWPktMarkLRPForController(eIP1Mark, egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, IPFamilyValueV4, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getNoReRoutePolicyForUDNEnabledSvc(false, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName, egressIPServedPodsASUDNv4.Name, egressSVCServedPodsASv4.Name, udnEnabledSvcV4.Name),
@@ -2593,7 +2884,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						Policies: []string{"udn-default-no-reroute-node-UUID", "udn-default-no-reroute-UUID", "udn-no-reroute-service-UUID", "udn-enabled-svc-no-reroute-UUID",
 							fmt.Sprintf("%s-no-reroute-reply-traffic", netInfo.GetNetworkName()),
 							getReRoutePolicyUUID(eipNamespace2, podName2, IPFamilyValueV4, netInfo.GetNetworkName())},
-						StaticRoutes: []string{fmt.Sprintf("%s-reroute-static-route-UUID", netInfo.GetNetworkName())},
 					},
 					&nbdb.LogicalRouter{
 						UUID:        netInfo.GetNetworkScopedGWRouterName(node1.Name) + "-UUID",
@@ -2824,6 +3114,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 					defer ginkgo.GinkgoRecover()
 					gomega.Expect(c.Run(ctx.Done())).Should(gomega.Succeed())
 				}()
+				gomega.Eventually(c.IsAddressSetAvailable, 10*time.Second).Should(gomega.BeTrue(), "the UDN-enabled Service address set must exist before EgressIP watches start")
 				// Add pod IPs to CDN cache
 				iCDN, nCDN, _ := net.ParseCIDR(podV4IP + "/23")
 				nCDN.IP = iCDN
@@ -2833,8 +3124,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				defer fakeOvn.networkManager.Stop()
 				fakeOvn.controller.nodeName = node1Name
 				fakeOvn.eIPController.nodeName = node1Name
-				fakeOvn.eIPController.ensureNetworkPending(networkName1)
-				gomega.Expect(fakeOvn.eIPController.SyncNetworkReady(networkName1)).To(gomega.Succeed())
 				err = fakeOvn.controller.WatchEgressIPPods()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				err = fakeOvn.controller.WatchEgressIPNamespaces()
@@ -2853,6 +3142,9 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				iUDN, nUDN, _ := net.ParseCIDR(v4Pod1IPNode1Net1 + "/23")
 				nUDN.IP = iUDN
 				secConInfo.bnc.logicalPortCache.add(&egressPodUDNLocal, "", util.GetNADName(nad.Namespace, nad.Name), netInfo.GetNetworkName(), "", nil, []*net.IPNet{nUDN})
+				fakeOvn.fullL3UDNControllers[networkName1].egressIPPodsSynced()
+				gomega.Expect(fakeOvn.eIPController.SyncNetworkReady(networkName1)).To(gomega.Succeed(), "failed to sync %s after node and pod setup", networkName1)
+				gomega.Expect(fakeOvn.eIPController.IsNetworkRegistered(networkName1)).To(gomega.BeTrue(), "node and pod setup must enable EgressIP for %s", networkName1)
 				ginkgo.By("update pod with label so its now selected by EgressIP")
 				egressPodCDNLocal.Labels = egressPodLabel
 				_, err = fakeOvn.fakeClient.KubeClient.CoreV1().Pods(eipNamespace).Update(context.Background(), &egressPodCDNLocal, metav1.UpdateOptions{})
@@ -2864,13 +3156,12 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 				egressIPServedPodsASCDNv4, _ := buildEgressIPServedPodsAddressSets([]string{podV4IP}, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName)
 				egressNodeIPsASv4, _ := buildEgressIPNodeAddressSets([]string{node1IPv4, node2IPv4})
 				egressIPServedPodsASUDNv4, _ := buildEgressIPServedPodsAddressSetsForController([]string{v4Pod1IPNode1Net1}, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName)
-				gomega.Eventually(c.IsAddressSetAvailable).Should(gomega.BeTrue())
 				dbIDs := udnenabledsvc.GetAddressSetDBIDs()
 				udnEnabledSvcV4, _ := addressset.GetTestDbAddrSets(dbIDs, []string{})
 				node1LRP := "k8s-node1"
 				expectedDatabaseStateTwoEgressNodes := []libovsdbtest.TestData{
 					// CDN
-					getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0]),
+
 					getReRoutePolicy(podV4IP, "4", "reroute-UUID", []string{nodeLogicalRouterIPv4[0], v4Node2Tsp},
 						getEgressIPLRPReRouteDbIDs(eIP.Name, egressPodCDNLocal.Namespace, egressPodCDNLocal.Name, IPFamilyValueV4, ovntypes.DefaultNetworkName, ovntypes.DefaultNetworkControllerName).GetExternalIDs()),
 					&nbdb.LogicalRouterPolicy{
@@ -2898,7 +3189,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 						UUID: ovntypes.OVNClusterRouter + "-UUID",
 						Policies: []string{"default-no-reroute-UUID", "no-reroute-service-UUID",
 							"default-no-reroute-node-UUID", "default-no-reroute-reply-traffic", "reroute-UUID"},
-						StaticRoutes: []string{"reroute-static-route-UUID"},
 					},
 					&nbdb.LogicalRouterPort{
 						UUID:     ovntypes.GWRouterToJoinSwitchPrefix + ovntypes.GWRouterPrefix + node1.Name + "-UUID",
@@ -2954,7 +3244,7 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 					egressNodeIPsASv4,
 
 					// UDN
-					getReRouteStaticRouteForController(v4Net1, nodeUDNLogicalRouterIPv4[0], netInfo.GetNetworkName()),
+
 					getReRoutePolicyForController(egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, eIP1Mark, IPFamilyValueV4, []string{nodeLogicalRouterIPv4[0], v4Node2Tsp}, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getGWPktMarkLRPForController(eIP1Mark, egressIPName, eipNamespace2, podName2, v4Pod1IPNode1Net1, IPFamilyValueV4, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
 					getGWPktMarkLRPForController(eIP1Mark, egressIPName, eipNamespace2, podName4, v4Pod2IPNode2Net1, IPFamilyValueV4, netInfo.GetNetworkName(), ovntypes.DefaultNetworkControllerName),
@@ -3035,7 +3325,6 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 							fmt.Sprintf("%s-no-reroute-reply-traffic", netInfo.GetNetworkName()),
 							getReRoutePolicyUUID(eipNamespace2, podName2, IPFamilyValueV4, netInfo.GetNetworkName())},
 						StaticRoutes: []string{
-							fmt.Sprintf("%s-reroute-static-route-UUID", netInfo.GetNetworkName()),
 							fmt.Sprintf("static-route-%s-%s-UUID", v4Node2Net1, v4Node2Tsp),
 							fmt.Sprintf("static-route-%s-%s-UUID", node2UDNLogicalRouterIPv4[0], v4Node2Tsp),
 						},
@@ -3154,12 +3443,87 @@ var _ = ginkgo.Describe("EgressIP Operations for user defined network with topol
 	})
 })
 
+func expectedSubnetExemptions(ni util.NetInfo) []libovsdbtest.TestData {
+	const controller = ovntypes.DefaultNetworkControllerName
+	network := ni.GetNetworkName()
+	var expected []libovsdbtest.TestData
+	addFamily := func(family egressIPFamilyValue, subnets []*net.IPNet, joinSubnet string) {
+		for _, src := range subnets {
+			for _, dst := range subnets {
+				expected = append(expected, &nbdb.LogicalRouterPolicy{
+					Priority:    ovntypes.DefaultNoRereoutePriority,
+					Action:      nbdb.LogicalRouterPolicyActionAllow,
+					Match:       fmt.Sprintf("%s.src == %s && %s.dst == %s", family, src, family, dst),
+					ExternalIDs: getEgressIPLRPNoReRoutePodToPodDbIDs(family, network, controller).GetExternalIDs(),
+				})
+			}
+			expected = append(expected, &nbdb.LogicalRouterPolicy{
+				Priority:    ovntypes.DefaultNoRereoutePriority,
+				Action:      nbdb.LogicalRouterPolicyActionAllow,
+				Match:       fmt.Sprintf("%s.src == %s && %s.dst == %s", family, src, family, joinSubnet),
+				ExternalIDs: getEgressIPLRPNoReRoutePodToJoinDbIDs(family, network, controller).GetExternalIDs(),
+			})
+		}
+	}
+	v4, v6 := util.SplitIPNetsByIPFamily(util.GetAllClusterSubnetsFromEntries(ni.Subnets()))
+	addFamily(IPFamilyValueV4, v4, config.Gateway.V4JoinSubnet)
+	addFamily(IPFamilyValueV6, v6, config.Gateway.V6JoinSubnet)
+	return expected
+}
+
+func expectedUDNExemptions(ni util.NetInfo) []libovsdbtest.TestData {
+	const controller = ovntypes.DefaultNetworkControllerName
+	network := ni.GetNetworkName()
+	expected := append(expectedSubnetExemptions(ni), getNoReRouteReplyTrafficPolicyForController(network, controller))
+	addFamily := func(family egressIPFamilyValue, pods, services, nodes, enabled *nbdb.AddressSet) {
+		expected = append(expected,
+			getNoReRoutePolicyForUDNEnabledSvc(family == IPFamilyValueV6, network, controller, pods.Name, services.Name, enabled.Name),
+			&nbdb.LogicalRouterPolicy{
+				Priority:    ovntypes.DefaultNoRereoutePriority,
+				Action:      nbdb.LogicalRouterPolicyActionAllow,
+				Match:       fmt.Sprintf("(%s.src == $%s || %s.src == $%s) && %s.dst == $%s", family, pods.Name, family, services.Name, family, nodes.Name),
+				Options:     map[string]string{"pkt_mark": ovntypes.EgressIPNodeConnectionMark},
+				ExternalIDs: getEgressIPLRPNoReRoutePodToNodeDbIDs(family, network, controller).GetExternalIDs(),
+			})
+	}
+	pods4, pods6 := buildEgressIPServedPodsAddressSetsForController(nil, network, controller)
+	services4, services6 := buildEgressServiceAddressSets(nil)
+	nodes4, nodes6 := buildEgressIPNodeAddressSets(nil)
+	enabled4, enabled6 := addressset.GetTestDbAddrSets(udnenabledsvc.GetAddressSetDBIDs(), nil)
+	v4, v6 := ni.IPMode()
+	if v4 {
+		addFamily(IPFamilyValueV4, pods4, services4, nodes4, enabled4)
+	}
+	if v6 {
+		addFamily(IPFamilyValueV6, pods6, services6, nodes6, enabled6)
+	}
+	return expected
+}
+
 func addL3GatewayConfig(annotations map[string]string, nodeIPv4CIDR, mac string) {
 	annotations["k8s.ovn.org/l3-gateway-config"] = fmt.Sprintf(
 		`{"default":{"mode":"local","mac-address":%q, "ip-address":%q, "next-hop":"192.168.126.1"}}`,
 		mac,
 		nodeIPv4CIDR,
 	)
+}
+
+func configureDualStackUDNNode(node *corev1.Node, network string, hostSubnets []*net.IPNet) {
+	ginkgo.GinkgoHelper()
+	_, err := util.UpdateNodeHostSubnetAnnotation(node.Annotations, hostSubnets, network)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to set the dual-stack UDN host subnets")
+	_, err = util.UpdateNodeHostSubnetAnnotation(node.Annotations, testing.MustParseIPNets(v4Node1Subnet, "fd40::/64"), ovntypes.DefaultNetworkName)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to set the default network host subnets")
+	node.Annotations[util.OvnTransitSwitchPortAddr] = `{"ipv4":"100.88.0.3/16","ipv6":"fd97::3/64"}`
+	node.Annotations[util.OvnNodeIfAddr] = `{"ipv4":"192.168.126.202/24","ipv6":"fd30::2/64"}`
+	node.Annotations[util.OVNNodeHostCIDRs] = `["192.168.126.202/24","fd30::2/64"]`
+	gateway, err := util.ParseNodeL3GatewayAnnotation(node)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read the node gateway")
+	gateway.IPAddresses = append(gateway.IPAddresses, testing.MustParseIPNet("fd30::2/64"))
+	gateway.NextHops = append(gateway.NextHops, testing.MustParseIP("fd30::1"))
+	annotation, err := json.Marshal(map[string]*util.L3GatewayConfig{ovntypes.DefaultNetworkName: gateway})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to encode the dual-stack gateway")
+	node.Annotations[util.OvnNodeL3GatewayConfig] = string(annotation)
 }
 
 // returns the address set with externalID "k8s.ovn.org/name": "egressip-served-pods""
@@ -3177,15 +3541,6 @@ func getNoReRouteReplyTrafficPolicyForController(network, controller string) *nb
 		Action:      nbdb.LogicalRouterPolicyActionAllow,
 		ExternalIDs: getEgressIPLRPNoReRouteDbIDs(ovntypes.DefaultNoRereoutePriority, ReplyTrafficNoReroute, IPFamilyValue, network, controller).GetExternalIDs(),
 		UUID:        fmt.Sprintf("%s-no-reroute-reply-traffic", network),
-	}
-}
-
-func getReRouteStaticRouteForController(clusterSubnet, nextHop, network string) *nbdb.LogicalRouterStaticRoute {
-	return &nbdb.LogicalRouterStaticRoute{
-		Nexthop:  nextHop,
-		Policy:   &nbdb.LogicalRouterStaticRoutePolicySrcIP,
-		IPPrefix: clusterSubnet,
-		UUID:     fmt.Sprintf("%s-reroute-static-route-UUID", network),
 	}
 }
 
@@ -3208,7 +3563,7 @@ func getNoReRoutePolicyForUDNEnabledSvc(v6 bool, network, controllerName, eipSrc
 	}
 	return &nbdb.LogicalRouterPolicy{
 		Priority:    ovntypes.DefaultNoRereoutePriority,
-		Match:       fmt.Sprintf("(ip4.src == $%s || ip4.src == $%s) && ip4.dst == $%s", eipSrcASHash, eSvcSrcASHash, udnEnabledSvcASHash),
+		Match:       fmt.Sprintf("(%s.src == $%s || %s.src == $%s) && %s.dst == $%s", family, eipSrcASHash, family, eSvcSrcASHash, family, udnEnabledSvcASHash),
 		Action:      nbdb.LogicalRouterPolicyActionAllow,
 		UUID:        "udn-enabled-svc-no-reroute-UUID",
 		ExternalIDs: getEgressIPLRPNoReRouteDbIDs(ovntypes.DefaultNoRereoutePriority, NoReRouteUDNPodToCDNSvc, family, network, controllerName).GetExternalIDs(),

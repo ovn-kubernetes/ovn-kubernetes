@@ -98,7 +98,7 @@ add chain inet ovn-kubernetes ovn-kube-local-gw-masq { type nat hook postrouting
 add rule inet ovn-kubernetes ovn-kube-local-gw-masq ip saddr 169.254.169.1 masquerade
 add rule inet ovn-kubernetes ovn-kube-local-gw-masq jump ovn-kube-pod-subnet-masq
 add chain inet ovn-kubernetes ovn-kube-pod-subnet-masq
-add rule inet ovn-kubernetes ovn-kube-pod-subnet-masq ip saddr 10.1.1.0/24 masquerade
+add rule inet ovn-kubernetes ovn-kube-pod-subnet-masq ip saddr 10.1.0.0/16 masquerade
 `
 
 // The additional rules expected if initGatewayNFTables() is called
@@ -503,6 +503,7 @@ func shareGatewayInterfaceTest(app *cli.App, testNS ns.NetNS,
 		}
 
 		expectedNFT := nftablesRulesBase + nftablesRulesGatewayServices
+		expectedNFT += "add chain inet ovn-kubernetes ovn-kube-pod-subnet-masq\n"
 		err = nodenft.MatchNFTRules(expectedNFT, nft.Dump())
 		Expect(err).NotTo(HaveOccurred())
 
@@ -778,7 +779,7 @@ func shareGatewayInterfaceDPUTest(app *cli.App, testNS ns.NetNS,
 	Expect(err).NotTo(HaveOccurred())
 }
 
-func shareGatewayInterfaceDPUHostTest(app *cli.App, testNS ns.NetNS, uplinkName, hostIP string) {
+func gatewayInterfaceDPUHostTest(app *cli.App, testNS ns.NetNS, uplinkName, hostIP string, mode config.GatewayMode) {
 	const (
 		clusterCIDR string = "10.1.0.0/16"
 		svcCIDR     string = "172.16.1.0/24"
@@ -795,13 +796,18 @@ func shareGatewayInterfaceDPUHostTest(app *cli.App, testNS ns.NetNS, uplinkName,
 
 		nodeAddr := corev1.NodeAddress{Type: corev1.NodeInternalIP, Address: hostIP}
 		existingNode := corev1.Node{ObjectMeta: metav1.ObjectMeta{
-			Name: nodeName,
+			Name:        nodeName,
+			Annotations: map[string]string{util.OvnNodeDontSNATSubnets: `["192.168.1.0/24"]`},
 		},
 			Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{nodeAddr}},
 		}
+		remote := corev1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name:        "remote",
+			Annotations: map[string]string{util.OVNNodeHostCIDRs: `["192.0.2.10/24"]`},
+		}}
 
 		kubeFakeClient := fake.NewSimpleClientset(&corev1.NodeList{
-			Items: []corev1.Node{existingNode},
+			Items: []corev1.Node{existingNode, remote},
 		})
 		fakeClient := &util.OVNNodeClientset{
 			KubeClient:             kubeFakeClient,
@@ -826,7 +832,20 @@ func shareGatewayInterfaceDPUHostTest(app *cli.App, testNS ns.NetNS, uplinkName,
 		ipnet.IP = ip
 		routeManager := routemanager.NewController()
 		cnnci := NewCommonNodeNetworkControllerInfo(kubeFakeClient, fakeClient.AdminPolicyRouteClient, wf, nil, nodeName, routeManager)
-		nc := newDefaultNodeNetworkController(cnnci, stop, wg, routeManager, nil, nil)
+		nc := newDefaultNodeNetworkController(cnnci, stop, wg, routeManager, networkmanager.Default().Interface(), nil)
+		nc.initRetryFrameworkForNode()
+		nft := nodenft.SetFakeNFTablesHelper()
+		if mode == config.GatewayModeLocal {
+			util.SetFakeIPTablesHelpers()
+			config.OvnKubeNode.SimulateDPU = true
+			nc.mgmtPortController, err = managementport.NewManagementPortController(context.Background(), nil, &existingNode,
+				ovntest.MustParseIPNets("10.1.1.0/24"), "pf0vf0", "", routeManager, nc.GetNetInfo())
+			Expect(err).NotTo(HaveOccurred(), "failed to prepare the DPU host management port")
+		}
+		Expect(setupRemoteNodeNFTSets(context.Background())).To(Succeed(), "failed to create remote node sets")
+		if mode == config.GatewayModeShared {
+			Expect(initLocalGatewayNFTNATRules(context.Background(), false, getLocalGatewaySNATSubnets()...)).To(Succeed(), "failed to seed local gateway SNAT")
+		}
 		// must run route manager manually which is usually started with nc.Start()
 		wg.Add(1)
 		go func() {
@@ -847,8 +866,39 @@ func shareGatewayInterfaceDPUHostTest(app *cli.App, testNS ns.NetNS, uplinkName,
 
 			err := nc.initGatewayDPUHostPreStart(context.Background(), net.ParseIP(hostIP), nodeAnnotator)
 			Expect(err).NotTo(HaveOccurred())
+			if mode == config.GatewayModeLocal {
+				Expect(nft.Dump()).To(ContainSubstring("ip saddr "+clusterCIDR+" masquerade"), "DPU host must cover retained VM addresses before publishing readiness")
+				Expect(nft.Dump()).To(ContainSubstring(types.NFTRemoteNodeIPsv4+" { 192.0.2.10 }"), "the remote node set must be populated before publishing readiness")
+			}
 			err = nc.initGatewayDPUHost(context.Background())
-			Expect(err).NotTo(HaveOccurred())
+			Expect(err).NotTo(HaveOccurred(), "failed to start the DPU host gateway")
+			annotatedNode, err := kubeFakeClient.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to read DPU host annotations")
+			host, err := util.GetNodePrimaryDPUHostAddrAnnotation(annotatedNode)
+			Expect(err).NotTo(HaveOccurred(), "failed to parse DPU host addresses")
+			if mode == config.GatewayModeLocal {
+				Expect(host.LocalGatewaySNATSubnets).To(ConsistOf(clusterCIDR), "the host must publish the installed SNAT coverage")
+				ni := util.NewMutableNetInfo(nc.GetNetInfo())
+				ni.SetPodNetworkAdvertisedVRFs(map[string][]string{nodeName: {types.DefaultNetworkName}})
+				Expect(nc.Reconcile(context.Background(), ni)).To(Succeed(), "failed to reconcile advertised pod network")
+				Expect(nft.Dump()).To(ContainSubstring("ip saddr "+clusterCIDR+" ip daddr @"+types.NFTRemoteNodeIPsv4+" masquerade"), "advertised pods must still masquerade traffic to remote nodes")
+				Expect(nft.Dump()).NotTo(ContainSubstring("ip saddr "+clusterCIDR+" masquerade"), "advertising the network must remove unconditional SNAT")
+
+				nodes := kubeFakeClient.CoreV1().Nodes()
+				remote.Annotations[util.OVNNodeHostCIDRs] = `["192.0.2.11/24"]`
+				_, err = nodes.Update(context.Background(), &remote, metav1.UpdateOptions{})
+				Expect(err).NotTo(HaveOccurred(), "failed to change the remote node IP")
+				Eventually(nft.Dump, 5*time.Second).Should(And(
+					ContainSubstring(types.NFTRemoteNodeIPsv4+" { 192.0.2.11 }"),
+					Not(ContainSubstring("192.0.2.10")),
+				), "the advertised network must track remote node IP changes")
+				Expect(nodes.Delete(context.Background(), remote.Name, metav1.DeleteOptions{})).To(Succeed(), "failed to delete the remote node")
+				Eventually(nft.Dump, 5*time.Second).ShouldNot(ContainSubstring("192.0.2.11"), "deleted node IPs must stop matching SNAT")
+				Expect(nft.Dump()).To(ContainSubstring(types.NFTMgmtPortNoSNATSubnetsV4+" { 192.168.1.0/24 }"), "remote deletion must preserve the local SNAT exclusions")
+			} else {
+				Expect(host.LocalGatewaySNATSubnets).To(BeEmpty(), "shared mode must clear local SNAT coverage")
+				Expect(nft.Dump()).NotTo(ContainSubstring("ip saddr "+clusterCIDR+" masquerade"), "shared mode must remove stale local SNAT")
+			}
 
 			link, err := netlink.LinkByName(uplinkName)
 			Expect(err).NotTo(HaveOccurred())
@@ -901,7 +951,7 @@ func shareGatewayInterfaceDPUHostTest(app *cli.App, testNS ns.NetNS, uplinkName,
 	err := app.Run([]string{
 		app.Name,
 		"--cluster-subnets=" + clusterCIDR,
-		"--init-gateways",
+		"--gateway-mode=" + string(mode),
 		"--gateway-interface=" + uplinkName,
 		"--k8s-service-cidrs=" + svcCIDR,
 		"--ovnkube-node-mode=dpu-host",
@@ -1168,6 +1218,23 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0`
 				ovsClient,
 			)
 			Expect(err).NotTo(HaveOccurred())
+			// Readiness must only become visible after the initial host rules
+			// cover the entire cluster, before later gateway Init/reconciliation.
+			var readyCIDRs []string
+			for _, subnet := range config.Default.ClusterSubnets {
+				readyCIDRs = append(readyCIDRs, subnet.CIDR.String())
+				family := "ip"
+				if utilnet.IsIPv6CIDR(subnet.CIDR) {
+					family = "ip6"
+				}
+				var rules []string
+				for _, rule := range nft.Table.Chains[nftablesPodSubnetMasqChain].Rules {
+					rules = append(rules, rule.Rule)
+				}
+				Expect(rules).To(ContainElement(fmt.Sprintf("%s saddr %s masquerade", family, subnet.CIDR)),
+					"local gateway must install SNAT for %s before announcing readiness", subnet.CIDR)
+			}
+
 			createdUplink, err := ovsops.GetOVSPort(ovsClient, eth0Name)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(createdUplink.OtherConfig).To(HaveKeyWithValue("transient", "true"))
@@ -1189,6 +1256,11 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0`
 
 			err = nodeAnnotator.Run(context.Background())
 			Expect(err).NotTo(HaveOccurred())
+			annotatedNode, err := kubeFakeClient.CoreV1().Nodes().Get(context.Background(), nodeName, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to read node %s after gateway initialization", nodeName)
+			gatewayConfig, err := util.ParseNodeL3GatewayAnnotation(annotatedNode)
+			Expect(err).NotTo(HaveOccurred(), "failed to parse the gateway annotation on %s", nodeName)
+			Expect(gatewayConfig.LocalGatewaySNATSubnets).To(ConsistOf(readyCIDRs), "node %s must advertise all subnets covered by SNAT", nodeName)
 
 			// we cannot start the shared gw directly because it will spawn a goroutine that may not be bound to the test netns
 			// Start does two things, starts nodeIPManager which spawns a go routine and also starts openflow manager by spawning a go routine
@@ -1399,7 +1471,8 @@ var _ = Describe("Gateway Operations DPU", func() {
 	})
 
 	AfterEach(func() {
-		Expect(testNS.Close()).To(Succeed())
+		Expect(testNS.Close()).To(Succeed(), "failed to close the DPU test namespace")
+		Expect(testutils.UnmountNS(testNS)).To(Succeed(), "failed to unmount the DPU test namespace")
 	})
 
 	Context("DPU Operations", func() {
@@ -1491,7 +1564,11 @@ var _ = Describe("Gateway Operations DPU", func() {
 		})
 
 		ovntest.OnSupportedPlatformsIt("sets up a shared interface gateway DPU host", func() {
-			shareGatewayInterfaceDPUHostTest(app, testNS, uplinkName, hostIP)
+			gatewayInterfaceDPUHostTest(app, testNS, uplinkName, hostIP, config.GatewayModeShared)
+		})
+
+		ovntest.OnSupportedPlatformsIt("sets up local gateway SNAT on the DPU host", func() {
+			gatewayInterfaceDPUHostTest(app, testNS, uplinkName, hostIP, config.GatewayModeLocal)
 		})
 	})
 })

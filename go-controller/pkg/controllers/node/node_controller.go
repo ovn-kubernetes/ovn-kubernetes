@@ -348,7 +348,16 @@ func (c *NodeController) reconcileNodeLocked(ctx context.Context, handler NodeHa
 	oldState := c.annotationCache.updateNodeAnnotationState(oldNode, updateAnnoCacheOnDelete)
 	if needsDelete {
 		if delErr := c.reconcileDelete(ctx, handler, nodeName, netName, oldNode, oldState); delErr != nil {
+			// A replacement can have the same name and annotations even
+			// though local cleanup already removed part of its OVN state.
+			if nodeName == c.nodeName {
+				c.markNodeNeedsDeleteReconciliation(netName, nodeName)
+			}
 			return fmt.Errorf("%s: failed to delete node %s for network %s: %w", c.name, nodeName, netName, delErr)
+		}
+		// Cleanup cleared the old node's membership under the same key.
+		if newNode != nil && nodeHasNetwork {
+			c.setNodeActive(netName, nodeName)
 		}
 	}
 

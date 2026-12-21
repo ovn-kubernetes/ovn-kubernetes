@@ -134,7 +134,6 @@ type DefaultNetworkController struct {
 	hybridOverlayFailed         sync.Map
 	syncZoneICFailed            sync.Map
 	syncEIPNodeRerouteFailed    sync.Map
-	syncEIPNodeFailed           sync.Map
 
 	// variable to determine if all pods present on the node during startup have been processed
 	// updated atomically
@@ -532,6 +531,7 @@ func (oc *DefaultNetworkController) ReconcileNode(ctx context.Context, oldNode, 
 			mgmtSync := failed || defaultNodeSubnetChangedWithState(oldNode, newNode, oldState, newState)
 			_, failed = oc.gatewaysFailed.Load(newNode.Name)
 			gwSync := failed || gatewayChanged(oldNode, newNode, oldState, newState, oc.GetNetworkName()) ||
+				util.NodePrimaryDPUHostAddrAnnotationChanged(oldNode, newNode) ||
 				nodeChassisChanged(oldNode, newNode) ||
 				defaultNodeSubnetChangedWithState(oldNode, newNode, oldState, newState) ||
 				hostCIDRsChanged(oldNode, newNode) || nodeGatewayMTUSupportChanged(oldNode, newNode)
@@ -1045,25 +1045,19 @@ func (h *defaultNetworkControllerEventHandler) AddResource(ctx context.Context, 
 		h.oc.eIPC.nodeState.UnlockKey(node.Name)
 
 		shouldSyncReroute := true
-		shouldSyncEIPNode := true
 		if fromRetryLoop {
 			_, shouldSyncReroute = h.oc.syncEIPNodeRerouteFailed.Load(node.Name)
-			_, shouldSyncEIPNode = h.oc.syncEIPNodeFailed.Load(node.Name)
-			// addEgressNode runs after the reroute setup, so a reroute failure
-			// means that the egress node setup was never attempted.
-			shouldSyncEIPNode = shouldSyncEIPNode || shouldSyncReroute
 		}
 
 		if shouldSyncReroute {
 			// add the 103 qos rule to new node's switch
 			// NOTE: We don't need to remove this on node delete since entire node switch will get cleaned up
 			if h.oc.isLocalNode(node) {
-				if err := h.oc.eIPC.ensureDefaultNoRerouteQoSRules(node.Name); err != nil {
+				if err := h.oc.eIPC.ensureSwitchPoliciesForNode(h.oc.GetNetInfo(), node.Name); err != nil {
 					h.oc.syncEIPNodeRerouteFailed.Store(node.Name, true)
 					return err
 				}
 			}
-			// add the nodeIP to the default LRP (102 priority) destination address-set
 			err := h.oc.eIPC.ensureDefaultNoRerouteNodePolicies()
 			if err != nil {
 				h.oc.syncEIPNodeRerouteFailed.Store(node.Name, true)
@@ -1071,16 +1065,7 @@ func (h *defaultNetworkControllerEventHandler) AddResource(ctx context.Context, 
 			}
 			h.oc.syncEIPNodeRerouteFailed.Delete(node.Name)
 		}
-		if shouldSyncEIPNode {
-			// Add routing specific to Egress IP NOTE: GARP configuration that
-			// Egress IP depends on is added from the gateway reconciliation logic
-			err := h.oc.eIPC.addEgressNode(node)
-			if err != nil {
-				h.oc.syncEIPNodeFailed.Store(node.Name, true)
-				return err
-			}
-			h.oc.syncEIPNodeFailed.Delete(node.Name)
-		}
+
 		return nil
 
 	case factory.NamespaceType:
@@ -1135,12 +1120,11 @@ func (h *defaultNetworkControllerEventHandler) UpdateResource(ctx context.Contex
 
 		// Retry previously failed reroute configuration for the local node.
 		if rerouteRetryPending && newNodeIsLocal {
-			if err := h.oc.eIPC.ensureDefaultNoRerouteQoSRules(newNode.Name); err != nil {
+			if err := h.oc.eIPC.ensureSwitchPoliciesForNode(h.oc.GetNetInfo(), newNode.Name); err != nil {
 				h.oc.syncEIPNodeRerouteFailed.Store(newNode.Name, true)
 				return err
 			}
 		}
-		// update the nodeIP in the default-reRoute (102 priority) destination address-set
 		if rerouteRetryPending || util.NodeHostCIDRsAnnotationChanged(oldNode, newNode) {
 			klog.Infof("Egress IP detected IP address change for node %s. Updating no re-route policies", newNode.Name)
 			err := h.oc.eIPC.ensureDefaultNoRerouteNodePolicies()
@@ -1151,17 +1135,6 @@ func (h *defaultNetworkControllerEventHandler) UpdateResource(ctx context.Contex
 			h.oc.syncEIPNodeRerouteFailed.Delete(newNode.Name)
 		}
 
-		_, syncEIPNodeFailed := h.oc.syncEIPNodeFailed.Load(newNode.Name)
-		// A reroute failure from AddResource prevented addEgressNode from
-		// running. Retry it after the reroute setup succeeds.
-		if syncEIPNodeFailed || rerouteRetryPending {
-			err := h.oc.eIPC.addEgressNode(newNode)
-			if err != nil {
-				h.oc.syncEIPNodeFailed.Store(newNode.Name, true)
-				return err
-			}
-			h.oc.syncEIPNodeFailed.Delete(newNode.Name)
-		}
 		return nil
 
 	case factory.NamespaceType:
@@ -1194,7 +1167,6 @@ func (h *defaultNetworkControllerEventHandler) DeleteResource(ctx context.Contex
 
 	case factory.EgressNodeType:
 		node := obj.(*corev1.Node)
-		// remove the IPs from the destination address-set of the default LRP (102)
 		err := h.oc.eIPC.ensureDefaultNoRerouteNodePolicies()
 		if err != nil {
 			return err
@@ -1205,7 +1177,6 @@ func (h *defaultNetworkControllerEventHandler) DeleteResource(ctx context.Contex
 		h.oc.eIPC.nodeState.Delete(node.Name)
 		h.oc.eIPC.nodeState.UnlockKey(node.Name)
 		h.oc.syncEIPNodeRerouteFailed.Delete(node.Name)
-		h.oc.syncEIPNodeFailed.Delete(node.Name)
 		return nil
 
 	case factory.NamespaceType:

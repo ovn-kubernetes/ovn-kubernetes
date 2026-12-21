@@ -306,14 +306,7 @@ func (h *nodeEventHandler) DeleteResource(ctx context.Context, obj, _ interface{
 		return h.nc.reconcileConntrackUponEndpointSliceEvents(endpointslice, nil)
 
 	case factory.NodeType:
-		h.nc.deleteNode(ctx, obj.(*corev1.Node))
-		if config.IsModeDPUHost() || config.IsModeFull() {
-			_ = managementport.UpdateNoSNATSubnetsSets(ctx, obj.(*corev1.Node), func(_ *corev1.Node) ([]string, error) {
-				return []string{}, nil
-			})
-		}
-
-		return nil
+		return h.nc.deleteNode(ctx, obj.(*corev1.Node))
 
 	default:
 		return fmt.Errorf("no delete function for object type %s", h.objType)

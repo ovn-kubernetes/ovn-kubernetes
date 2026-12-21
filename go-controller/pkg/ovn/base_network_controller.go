@@ -188,14 +188,12 @@ type BaseNetworkController struct {
 
 func (oc *BaseNetworkController) reconcile(_ context.Context, netInfo util.NetInfo, setNodeFailed func(string)) error {
 	// gather some information first
-	reconcileLocalNode := false
-	subnetsChanged := clusterSubnetsChanged(oc, netInfo)
 	wasAdvertised := util.IsPodNetworkAdvertisedAtNode(oc, oc.nodeName)
 	isAdvertised := util.IsPodNetworkAdvertisedAtNode(netInfo, oc.nodeName)
-	reconcileSubnetChange := subnetsChanged && (isAdvertised || config.OVNKubernetesFeature.EnableEgressIP)
-	if wasAdvertised != isAdvertised || reconcileSubnetChange {
-		reconcileLocalNode = true
-	}
+	// A primary UDN's gateway and default egress policies use the cluster
+	// subnets even when the network is not advertised and EgressIP is off.
+	reconcileSubnetChange := (isAdvertised || oc.IsPrimaryNetwork()) && clusterSubnetsChanged(oc, netInfo)
+	reconcileLocalNode := wasAdvertised != isAdvertised || reconcileSubnetChange
 	reconcileRoutes := oc.routeImportManager != nil && oc.routeImportManager.NeedsReconciliation(netInfo)
 	nadKeys := oc.networkManager.GetNADKeysForNetwork(netInfo.GetNetworkName())
 	reconcilePendingPods := !oc.IsDefault() && oc.updateNADKeysChanged(nadKeys)
@@ -304,6 +302,14 @@ func (oc *BaseNetworkController) DeregisterNodeHandler() {
 // configuration for UDN controller
 type BaseUserDefinedNetworkController struct {
 	BaseNetworkController
+
+	eIPController            *EgressIPController
+	syncEIPNodeRerouteFailed sync.Map
+
+	// Local node setup can finish before pod sync or retry after it.
+	egressIPMu            sync.Mutex
+	egressIPPodsReady     bool
+	egressIPPoliciesReady bool
 
 	// network policy events factory handler
 	netPolicyHandler *factory.Handler
@@ -671,6 +677,7 @@ func (bnc *BaseNetworkController) deleteNodeLogicalNetwork(nodeName string) erro
 	if err != nil {
 		return fmt.Errorf("failed to delete logical switch %s: %v", switchName, err)
 	}
+	bnc.lsManager.DeleteSwitch(switchName)
 
 	logicalRouterName := bnc.GetNetworkScopedClusterRouterName()
 	logicalRouter := nbdb.LogicalRouter{Name: logicalRouterName}
@@ -845,7 +852,7 @@ func (bnc *BaseNetworkController) syncNodeManagementPort(node *corev1.Node, swit
 		if !utilnet.IsIPv6CIDR(hostSubnet) {
 			v4Subnet = hostSubnet
 		}
-		if config.Gateway.Mode == config.GatewayModeLocal {
+		if config.Gateway.Mode == config.GatewayModeLocal && !util.UsesDefaultEgressRoute(bnc.GetNetInfo()) {
 			lrsr := nbdb.LogicalRouterStaticRoute{
 				Policy:   &nbdb.LogicalRouterStaticRoutePolicySrcIP,
 				IPPrefix: hostSubnet.String(),

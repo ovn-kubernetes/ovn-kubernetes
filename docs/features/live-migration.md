@@ -285,42 +285,45 @@ To implement live migration ovn-kubernetes do the following:
 
 **Point to point routing:**
 
-When the VM is running at a node that does not "own" it's IP address - e.g. after a live migration - 
-point to point routing is done with static routes: at the local zone (zone where
-vm is running) a route to route inbound traffic to the VM and a cluster wide
-route to route egress n/s traffic to the gw router; at remote zones a static
-route to route traffic to the migrated VM over the transit switch port address.
-By doing this, the VM can live migrate to different node and keep previous 
-addresses (IP / MAC), thus preserving n/s and e/w communication, and ensuring traffic
-goes over the node where the VM is running. The latter reduces inter node communication.
+When a VM runs on a node that does not own its retained IP subnet, the local
+zone installs a host destination route to the VM through that node's switch.
+Remote zones install a host destination route through the current node's transit
+switch address. OVN-Kubernetes removes these routes when the VM runs on the
+node that currently owns its subnet. If the subnet was reassigned, its new
+owner can differ from the VM's original node.
 
-If the VM is going back to the node that "owns" the ip, those static routes
-should be reconciled (deleted).
+On the default Layer 3 overlay network, gateway reconciliation owns egress.
+The priority-80 policy recognizes local pods by their incoming router port.
+A migrated VM therefore uses the current node's mp0 in local gateway mode
+or its GR in shared gateway mode. EgressIP and EgressService policies
+still take precedence when the VM is selected by those features.
 
-If the transit switch port address is 10.64.0.3 and gw router is 10.64.0.2, 
-those below are the static routes added to the topology:
+In local gateway mode, the management port's host masquerade rules cover all
+cluster CIDRs, including retained VM addresses from other node subnets.
+Advertised networks keep their destination exemptions. Neither gateway mode
+needs a per-VM source route or host SNAT rule. Per-VM destination routes
+still direct ingress and return traffic to the node hosting the VM.
+
+The example below shows the migration routes for a VM that retains
+`10.244.0.8` on node1. The node's transit switch address is `10.64.0.3`.
 
 ```text
-Local zone:
-       ┌───────────────────────────┐
-       │     ovn_cluster_router    │
-┌───────────────────────────┐   ┌───────────────────────────┐
-│ static route (egress n/s) │───│ static route (ingress all)│
-│ prefix: 10.244.0.0/16     │   │ prefix: 10.244.0.8        │
-│ nexthop: 10.64.0.2        │   │ nexthop: 10.244.0.8       │
-│ policy: src-ip            │   │ output-port: rtos-node1   │
-└───────────────────────────┘   │ policy: dst-ip            │
-                                └───────────────────────────┘
-Remote zone:
-       ┌───────────────────────────┐
-       │     ovn_cluster_router    │
-┌───────────────────────────┐      │
-│ static route (ingress all)│──────┘
-│ prefix: 10.244.0.8        │
-│ nexthop: 10.64.0.3        │
-│ policy: dst-ip            │
-└───────────────────────────┘
+Local zone, ovn_cluster_router:
+  prefix:      10.244.0.8
+  nexthop:     10.244.0.8
+  output-port: rtos-node1
+  policy:      dst-ip
+
+Remote zone, ovn_cluster_router:
+  prefix:      10.244.0.8
+  nexthop:     10.64.0.3
+  policy:      dst-ip
 ```
+
+The [cluster router policy table](../design/gateway-modes.md#cluster-router-policies)
+shows how priorities 90 and 80 preserve internal routes and local VM egress
+before priority 70 sends traffic arriving over transit to the GR. Layer 2 UDN
+migration retains its existing routing and SNAT behavior.
 
 
 **Nodes logical switch ports:**

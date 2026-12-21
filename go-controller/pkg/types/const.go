@@ -145,9 +145,17 @@ const (
 	EgressIPReroutePriority               = 100
 	EgressIPRerouteQoSRulePriority        = 103
 	NetworkConnectPolicyPriority          = 9001
+	// After feature reroutes, preserve internal routes and local ingress
+	// before directing the remaining cluster traffic to the gateway router.
+	DefaultEgressDestinationPriority = 90
+	DefaultEgressLocalPriority       = 80
+	DefaultEgressClusterPriority     = 70
+
 	// priority of logical router policies on a nodes gateway router
 	EgressIPSNATMarkPriority           = 95
 	EgressLiveMigrationReroutePriority = 10
+
+	DefaultEgressControllerName = "default-egress-controller"
 
 	// EndpointSliceMirrorControllerName mirror EndpointSlice controller name (used as a value for the "endpointslice.kubernetes.io/managed-by" label)
 	EndpointSliceMirrorControllerName = "endpointslice-mirror-controller.k8s.ovn.org"

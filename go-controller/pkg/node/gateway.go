@@ -321,6 +321,14 @@ func (g *gateway) Init(stopChan <-chan struct{}, wg *sync.WaitGroup) error {
 
 	var err error
 
+	// Reconcile host SNAT on every startup, including gateway mode changes.
+	// EgressIP and network advertisement events are not guaranteed to occur.
+	if config.IsModeFull() {
+		if err = g.updateSNATRules(context.Background()); err != nil {
+			return fmt.Errorf("gateway init failed to reconcile SNAT rules: %w", err)
+		}
+	}
+
 	g.servicesRetryFramework = g.newRetryFrameworkNode(factory.ServiceForGatewayType)
 	if _, err = g.servicesRetryFramework.WatchResource(); err != nil {
 		return fmt.Errorf("gateway init failed to start watching services: %v", err)
@@ -477,6 +485,12 @@ func gatewayInitInternal(ovsClient libovsdbclient.Client, nodeName, gwIntf, egre
 		l3GwConfig.EgressGWIPAddresses = egressGWBridge.GetIPs()
 	}
 
+	// newGateway installs host SNAT before publishing this configuration.
+	// Recording the CIDRs also prevents an old readiness value from enabling
+	// the route transition when the configured cluster CIDRs have changed.
+	if config.IsModeFull() {
+		l3GwConfig.LocalGatewaySNATSubnets = localGatewaySNATCoverage()
+	}
 	err = util.SetL3GatewayConfig(nodeAnnotator, &l3GwConfig)
 	return gatewayBridge, egressGWBridge, err
 }
@@ -585,8 +599,7 @@ func (g *gateway) reconcile(ctx context.Context, syncServices func() []error) er
 			}
 		}
 	}
-	// TBD updateSNATRules(ctx) gets node host-cidr by accessing gateway.nodeIPManager, which does not
-	// exist in dpu-host mode.
+	// DPU hosts reconcile SNAT directly on network advertisement changes.
 	if config.IsModeFull() {
 		err := g.updateSNATRules(ctx)
 		if err != nil {
@@ -662,7 +675,7 @@ func (g *gateway) updateSNATRules(ctx context.Context) error {
 		klog.V(5).Info("Skipping SNAT rule update because management port is not initialized yet")
 		return nil
 	}
-	subnets := util.IPsToNetworkIPs(g.nodeIPManager.mgmtPort.GetAddresses()...)
+	subnets := getLocalGatewaySNATSubnets()
 
 	return addOrUpdateLocalGatewayPodSubnetNFTRules(ctx, g.GetDefaultPodNetworkAdvertised(), subnets...)
 }

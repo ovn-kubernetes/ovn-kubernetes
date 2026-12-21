@@ -327,11 +327,8 @@ func (c *addressManager) handleNodePrimaryAddrChange(ctx context.Context) {
 	}
 }
 
-// updateNodeAddressAnnotations updates the node address annotations. In DPUHost mode
-// the host has no gateway bridge and node-primary-ifaddr / l3-gateway-config are owned
-// by the DPU, so only host-cidrs is maintained; in all other modes the full set
-// (k8s.ovn.org/host-cidrs, k8s.ovn.org/node-primary-ifaddr, k8s.ovn.org/l3-gateway-config)
-// is updated.
+// The DPU owns node-primary-ifaddr and l3-gateway-config. Its host
+// refreshes host-cidrs and primary-dpu-host-addr independently.
 func (c *addressManager) updateNodeAddressAnnotations(ctx context.Context) error {
 	if config.IsModeDPUHost() {
 		return c.updateDPUHostAddressAnnotations(ctx)
@@ -352,7 +349,7 @@ func (c *addressManager) updateDPUHostAddressAnnotations(ctx context.Context) er
 	if err != nil {
 		return err
 	}
-	if err := util.SetNodePrimaryDPUHostAddr(c.nodeAnnotator, ifAddrs); err != nil {
+	if err := util.SetNodePrimaryDPUHostAddr(c.nodeAnnotator, ifAddrs, localGatewaySNATCoverage()...); err != nil {
 		return err
 	}
 

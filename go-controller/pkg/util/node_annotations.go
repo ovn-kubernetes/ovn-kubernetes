@@ -173,6 +173,11 @@ type L3GatewayConfig struct {
 	NextHops            []net.IP
 	NodePortEnable      bool
 	VLANID              *uint
+
+	// LocalGatewaySNATSubnets records the cluster CIDRs whose host SNAT rules
+	// are installed. Old nodes omit this, so routing upgrades wait for the
+	// node's host setup before sending retained VM addresses through mp0.
+	LocalGatewaySNATSubnets []string
 }
 
 type l3GatewayConfigJSON struct {
@@ -190,6 +195,8 @@ type l3GatewayConfigJSON struct {
 	NextHop             string             `json:"next-hop,omitempty"`
 	NodePortEnable      string             `json:"node-port-enable,omitempty"`
 	VLANID              string             `json:"vlan-id,omitempty"`
+
+	LocalGatewaySNATSubnets []string `json:"local-gateway-snat-subnets,omitempty"`
 }
 
 func (cfg *L3GatewayConfig) MarshalJSON() ([]byte, error) {
@@ -200,6 +207,7 @@ func (cfg *L3GatewayConfig) MarshalJSON() ([]byte, error) {
 		return json.Marshal(&cfgjson)
 	}
 
+	cfgjson.LocalGatewaySNATSubnets = cfg.LocalGatewaySNATSubnets
 	cfgjson.BridgeID = cfg.BridgeID
 	cfgjson.InterfaceID = cfg.InterfaceID
 	cfgjson.MACAddress = cfg.MACAddress.String()
@@ -248,6 +256,7 @@ func (cfg *L3GatewayConfig) UnmarshalJSON(bytes []byte) error {
 		return fmt.Errorf("bad 'mode' value %q", cfgjson.Mode)
 	}
 
+	cfg.LocalGatewaySNATSubnets = cfgjson.LocalGatewaySNATSubnets
 	cfg.BridgeID = cfgjson.BridgeID
 	cfg.InterfaceID = cfgjson.InterfaceID
 	cfg.EgressGWInterfaceID = cfgjson.EgressGWInterfaceID
@@ -1357,12 +1366,19 @@ func NodeEncapIPsChanged(oldNode, newNode *corev1.Node) bool {
 	return oldNode.Annotations[OVNNodeEncapIPs] != newNode.Annotations[OVNNodeEncapIPs]
 }
 
-// SetNodePrimaryDPUHostAddr sets the primary DPU host address annotation on a node
-func SetNodePrimaryDPUHostAddr(nodeAnnotator kube.Annotator, ifAddrs []*net.IPNet) error {
+type dpuHostAddr struct {
+	PrimaryIfAddrAnnotation
+	// The DPU owns l3-gateway-config. Only the host can report which
+	// default network subnets its management port can masquerade.
+	LocalGatewaySNATSubnets []string `json:"local-gateway-snat-subnets,omitempty"`
+}
+
+// SetNodePrimaryDPUHostAddr publishes the host addresses and installed local gateway SNAT coverage.
+func SetNodePrimaryDPUHostAddr(nodeAnnotator kube.Annotator, ifAddrs []*net.IPNet, snatSubnets ...string) error {
 	nodeIPNetv4, _ := MatchFirstIPNetFamily(false, ifAddrs)
 	nodeIPNetv6, _ := MatchFirstIPNetFamily(true, ifAddrs)
 
-	ifAddrAnnotation := ifAddr{}
+	ifAddrAnnotation := dpuHostAddr{LocalGatewaySNATSubnets: snatSubnets}
 	if nodeIPNetv4 != nil {
 		ifAddrAnnotation.IPv4 = nodeIPNetv4.String()
 	}
@@ -1378,22 +1394,19 @@ func NodePrimaryDPUHostAddrAnnotationChanged(oldNode, newNode *corev1.Node) bool
 }
 
 // GetNodePrimaryDPUHostAddrAnnotation returns the raw primary DPU host address annotation from a node
-func GetNodePrimaryDPUHostAddrAnnotation(node *corev1.Node) (*ifAddr, error) {
+func GetNodePrimaryDPUHostAddrAnnotation(node *corev1.Node) (*dpuHostAddr, error) {
 	addrAnnotation, ok := node.Annotations[OVNNodePrimaryDPUHostAddr]
 	if !ok {
 		return nil, newAnnotationNotSetError("%s annotation not found for node %q", OVNNodePrimaryDPUHostAddr, node.Name)
 	}
-	nodeIfAddr := &ifAddr{}
+	nodeIfAddr := &dpuHostAddr{}
 	if err := json.Unmarshal([]byte(addrAnnotation), nodeIfAddr); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal annotation: %s for node %q, err: %v", OVNNodePrimaryDPUHostAddr, node.Name, err)
 	}
 	if nodeIfAddr.IPv4 == "" && nodeIfAddr.IPv6 == "" {
 		return nil, fmt.Errorf("node: %q does not have any IP information set", node.Name)
 	}
-	if _, err := convertPrimaryIfAddrAnnotationToIPNet(PrimaryIfAddrAnnotation{
-		IPv4: nodeIfAddr.IPv4,
-		IPv6: nodeIfAddr.IPv6,
-	}); err != nil {
+	if _, err := convertPrimaryIfAddrAnnotationToIPNet(nodeIfAddr.PrimaryIfAddrAnnotation); err != nil {
 		return nil, fmt.Errorf("failed to parse annotation: %s for node %q, err: %w", OVNNodePrimaryDPUHostAddr, node.Name, err)
 	}
 	return nodeIfAddr, nil

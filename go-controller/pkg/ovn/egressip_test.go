@@ -3259,7 +3259,7 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 					err = fakeOvn.fakeClient.KubeClient.CoreV1().Nodes().Delete(context.TODO(), node1Name, metav1.DeleteOptions{})
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-					err = newGatewayManager(fakeOvn, node1Name).Cleanup() // simulate an already deleted node
+					err = newGatewayManager(fakeOvn, node1Name).Cleanup(fakeOvn.controller.nodeName) // simulate an already deleted node
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 					// NOTE: This test checks if plumbing is removed when node is gone but pod on the node is still present (unusual scenario)
@@ -6154,18 +6154,10 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 						expectedDatabaseState = append(expectedDatabaseState, natEIP1)
 						node1Switch.QOSRules = []string{"default-QoS-UUID"}
 					}
-					if node1Local {
-						expectedDatabaseState = append(expectedDatabaseState, getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0]))
-						expectedDatabaseState[5].(*nbdb.LogicalRouter).StaticRoutes = []string{"reroute-static-route-UUID"}
-					}
 					if node2Local {
 						expectedDatabaseState[4].(*nbdb.LogicalRouter).Nat = []string{"egressip-nat-2-UUID"}
 						expectedDatabaseState = append(expectedDatabaseState, natEIP2)
 						node2Switch.QOSRules = []string{"default-QoS-UUID"}
-					}
-					if node2Local {
-						expectedDatabaseState = append(expectedDatabaseState, getReRouteStaticRoute(v4ClusterSubnet, node2LogicalRouterIPv4[0]))
-						expectedDatabaseState[5].(*nbdb.LogicalRouter).StaticRoutes = []string{"reroute-static-route-UUID"}
 					}
 					if !node2Local {
 						// the policy reroute will have its second nexthop as transit switchIP
@@ -6320,19 +6312,11 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 						expectedDatabaseState = append(expectedDatabaseState, natEIP1)
 						node1Switch.QOSRules = []string{"default-QoS-UUID"}
 					}
-					if node1Local {
-						expectedDatabaseState = append(expectedDatabaseState, getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0]))
-						expectedDatabaseState[5].(*nbdb.LogicalRouter).StaticRoutes = []string{"reroute-static-route-UUID"}
-					}
 					if node2Local {
 						expectedDatabaseState[4].(*nbdb.LogicalRouter).Nat = []string{"egressip-nat-2-UUID"}
 						natEIP2.ExternalIP = assignedEgressIP2
 						expectedDatabaseState = append(expectedDatabaseState, natEIP2)
 						node2Switch.QOSRules = []string{"default-QoS-UUID"}
-					}
-					if node2Local {
-						expectedDatabaseState = append(expectedDatabaseState, getReRouteStaticRoute(v4ClusterSubnet, node2LogicalRouterIPv4[0]))
-						expectedDatabaseState[5].(*nbdb.LogicalRouter).StaticRoutes = []string{"reroute-static-route-UUID"}
 					}
 					if !node2Local {
 						// the policy reroute will have its second nexthop as transit switchIP
@@ -6703,13 +6687,34 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 					gomega.Expect(handler.AddResource(context.Background(), &node, true)).To(gomega.Succeed())
 				}
 
+				controller := fakeOvn.controller.eIPC.controllerName
+				nodeIDs := getEgressIPLRPNoReRoutePodToNodeDbIDs(IPFamilyValueV4, types.DefaultNetworkName, controller)
+				policies, err := libovsdbops.FindALogicalRouterPoliciesWithPredicate(fakeOvn.nbClient, types.OVNClusterRouter,
+					libovsdbops.GetPredicate[*nbdb.LogicalRouterPolicy](nodeIDs, nil))
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read pod-to-node exemptions")
+				gomega.Expect(policies).To(gomega.HaveLen(1), "retry must install the IPv4 pod-to-node exemption")
+				gomega.Expect(policies[0].Priority).To(gomega.Equal(types.DefaultNoRereoutePriority), "unexpected pod-to-node priority")
+				gomega.Expect(policies[0].Action).To(gomega.Equal(nbdb.LogicalRouterPolicyActionAllow), "pod-to-node traffic must use normal routing")
+				gomega.Expect(policies[0].Options).To(gomega.HaveKeyWithValue("pkt_mark", types.EgressIPNodeConnectionMark), "pod-to-node traffic must bypass host EgressIP routing")
+
+				sw, err := libovsdbops.GetLogicalSwitch(fakeOvn.nbClient, &nbdb.LogicalSwitch{Name: node.Name})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read the local switch after retry")
+				gomega.Expect(sw.QOSRules).To(gomega.HaveLen(1), "retry must attach the reply marking rule")
+				qos := &nbdb.QoS{UUID: sw.QOSRules[0]}
+				gomega.Expect(fakeOvn.nbClient.Get(context.Background(), qos)).To(gomega.Succeed(), "failed to read the attached QoS rule")
+				expected := getDefaultQoSRule(false, types.DefaultNetworkName, controller)
+				expected.UUID = qos.UUID
+				gomega.Expect(qos).To(gomega.Equal(expected), "unexpected reply marking rule after retry")
+
 				var routes []nbdb.LogicalRouterStaticRoute
-				err := fakeOvn.nbClient.WhereCache(func(route *nbdb.LogicalRouterStaticRoute) bool {
+				err = fakeOvn.nbClient.WhereCache(func(route *nbdb.LogicalRouterStaticRoute) bool {
 					return route.IPPrefix == v4ClusterSubnet &&
 						route.Policy != nil && *route.Policy == nbdb.LogicalRouterStaticRoutePolicySrcIP
 				}).List(context.Background(), &routes)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				gomega.Expect(routes).To(gomega.HaveLen(1))
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "failed to read source routes after retry")
+				gomega.Expect(routes).To(gomega.BeEmpty(), "retry must not recreate the aggregate source route")
+				_, failed := fakeOvn.controller.syncEIPNodeRerouteFailed.Load(node.Name)
+				gomega.Expect(failed).To(gomega.BeFalse(), "retry flag must clear after node setup succeeds")
 				return nil
 			}
 
@@ -13877,7 +13882,6 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 					UUID: node3.Name + "-UUID",
 					Name: node3.Name,
 				}
-				defaultRoute := getReRouteStaticRoute(v4ClusterSubnet, nodeLogicalRouterIPv4[0])
 				fakeOvn.startWithDBSetup(
 					libovsdbtest.TestSetup{
 						NBData: []libovsdbtest.TestData{
@@ -14050,7 +14054,6 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 						UUID: types.OVNClusterRouter + "-UUID",
 						Policies: []string{"no-reroute-UUID", "no-reroute-service-UUID", "default-no-reroute-node-UUID",
 							"default-v6-no-reroute-node-UUID", "default-no-reroute-reply-traffic"},
-						StaticRoutes: []string{defaultRoute.UUID},
 					},
 					&nbdb.LogicalRouter{
 						Name:  types.GWRouterPrefix + node1.Name,
@@ -14115,7 +14118,6 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 					node1Switch,
 					node2Switch,
 					node3Switch,
-					defaultRoute,
 					getDefaultQoSRule(false, types.DefaultNetworkName, fakeOvn.controller.eIPC.controllerName),
 					getDefaultQoSRule(true, types.DefaultNetworkName, fakeOvn.controller.eIPC.controllerName),
 					egressSVCServedPodsASv4, egressSVCServedPodsASv6, egressIPServedPodsASv4, egressIPServedPodsASv6, egressNodeIPsASv4, egressNodeIPsASv6,
@@ -14219,7 +14221,6 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 						UUID: types.OVNClusterRouter + "-UUID",
 						Policies: []string{"no-reroute-UUID", "no-reroute-service-UUID", "default-no-reroute-node-UUID",
 							"default-v6-no-reroute-node-UUID", "default-no-reroute-reply-traffic", "reroute-UUID1"},
-						StaticRoutes: []string{defaultRoute.UUID},
 					},
 					&nbdb.LogicalRouter{
 						Name:  types.GWRouterPrefix + node1.Name,
@@ -14285,7 +14286,6 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 					node1Switch,
 					node2Switch,
 					node3Switch,
-					defaultRoute,
 					getDefaultQoSRule(false, types.DefaultNetworkName, fakeOvn.controller.eIPC.controllerName),
 					getDefaultQoSRule(true, types.DefaultNetworkName, fakeOvn.controller.eIPC.controllerName),
 					egressSVCServedPodsASv4, egressSVCServedPodsASv6, egressIPServedPodsASv4, egressIPServedPodsASv6, egressNodeIPsASv4, egressNodeIPsASv6,
@@ -14394,7 +14394,6 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 						UUID: types.OVNClusterRouter + "-UUID",
 						Policies: []string{"no-reroute-UUID", "no-reroute-service-UUID", "default-no-reroute-node-UUID",
 							"default-v6-no-reroute-node-UUID", "default-no-reroute-reply-traffic", "reroute-UUID1"},
-						StaticRoutes: []string{defaultRoute.UUID},
 					},
 					&nbdb.LogicalRouter{
 						Name:  types.GWRouterPrefix + node1.Name,
@@ -14460,7 +14459,6 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 					node1Switch,
 					node2Switch,
 					node3Switch,
-					defaultRoute,
 					getDefaultQoSRule(false, types.DefaultNetworkName, fakeOvn.controller.eIPC.controllerName),
 					getDefaultQoSRule(true, types.DefaultNetworkName, fakeOvn.controller.eIPC.controllerName),
 					egressSVCServedPodsASv4, egressSVCServedPodsASv6, egressIPServedPodsASv4, egressIPServedPodsASv6, egressNodeIPsASv4, egressNodeIPsASv6,
@@ -15972,15 +15970,6 @@ func getReRoutePolicySecondaryHost(podIP, ipFamily, uuid string, nextHops []stri
 		Options:     map[string]string{"pkt_mark": types.EgressIPSecondaryInterfaceMark},
 		ExternalIDs: externalID,
 		UUID:        uuid,
-	}
-}
-
-func getReRouteStaticRoute(clusterSubnet, nextHop string) *nbdb.LogicalRouterStaticRoute {
-	return &nbdb.LogicalRouterStaticRoute{
-		Nexthop:  nextHop,
-		Policy:   &nbdb.LogicalRouterStaticRoutePolicySrcIP,
-		IPPrefix: clusterSubnet,
-		UUID:     "reroute-static-route-UUID",
 	}
 }
 

@@ -15,8 +15,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
-	"github.com/ovn-kubernetes/libovsdb/ovsdb"
-
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/pod"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	nodecontroller "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controllers/node"
@@ -190,7 +188,6 @@ type Layer3UserDefinedNetworkController struct {
 	nodeClusterRouterPortFailed sync.Map
 	syncZoneICFailed            sync.Map
 	gatewaysFailed              sync.Map
-	syncEIPNodeRerouteFailed    sync.Map
 
 	gatewayManagers        sync.Map
 	gatewayTopologyFactory *topology.GatewayTopologyFactory
@@ -212,9 +209,6 @@ type Layer3UserDefinedNetworkController struct {
 
 	// Shared controller in charge of services. Nil for cleanup-only controllers.
 	svcController *svccontroller.Controller
-
-	// EgressIP controller utilized only to initialize a network with OVN polices to support EgressIP functionality.
-	eIPController *EgressIPController
 }
 
 // NewLayer3UserDefinedNetworkController create a new OVN controller for the given layer3 NAD
@@ -241,6 +235,7 @@ func NewLayer3UserDefinedNetworkController(
 
 	oc := &Layer3UserDefinedNetworkController{
 		BaseUserDefinedNetworkController: BaseUserDefinedNetworkController{
+			eIPController: eIPController,
 			BaseNetworkController: BaseNetworkController{
 				CommonNetworkControllerInfo:  *cnci,
 				controllerName:               getNetworkControllerName(netInfo.GetNetworkName()),
@@ -270,7 +265,6 @@ func NewLayer3UserDefinedNetworkController(
 		gatewaysFailed:              sync.Map{},
 		gatewayTopologyFactory:      topology.NewGatewayTopologyFactory(cnci.nbClient),
 		gatewayManagers:             sync.Map{},
-		eIPController:               eIPController,
 	}
 
 	if oc.IsPrimaryNetwork() {
@@ -365,6 +359,7 @@ func (oc *Layer3UserDefinedNetworkController) Start(ctx context.Context) error {
 		oc.DeregisterNodeHandler()
 		return err
 	}
+	oc.egressIPPodsSynced()
 	return nil
 }
 
@@ -375,9 +370,9 @@ func (oc *Layer3UserDefinedNetworkController) Stop() {
 		return
 	}
 	klog.Infof("Stop %s UDN controller of network %s", oc.TopologyType(), oc.GetNetworkName())
-	oc.unregisterEgressIPNetwork()
 	oc.DeregisterServiceNetwork()
 	oc.DeregisterNodeHandler()
+	oc.unregisterEgressIPNetwork()
 	close(oc.stopChan)
 	oc.stopChan = nil
 	oc.cancelableCtx.Cancel()
@@ -403,10 +398,6 @@ func (oc *Layer3UserDefinedNetworkController) Stop() {
 // Cleanup cleans up logical entities for the given network, called from the
 // net-attach-def routine or stale network cleanup.
 func (oc *Layer3UserDefinedNetworkController) Cleanup(_ context.Context) error {
-	// cleans up related OVN logical entities
-	var ops []ovsdb.Operation
-	var err error
-
 	// Note : Cluster manager removes the subnet annotation for the node.
 	netName := oc.GetNetworkName()
 	klog.Infof("Delete OVN logical entities for %s network controller of network %s", types.Layer3Topology, netName)
@@ -416,42 +407,26 @@ func (oc *Layer3UserDefinedNetworkController) Cleanup(_ context.Context) error {
 		oc.logicalPortCache.removeAllForNetwork(netName)
 	}
 
-	// For primary L3 UDN only: when this is a cleanup-only controller (dummy for stale UDN
-	// cleanup; GetNetworkID() is InvalidID because netInfo was never reconciled from a NAD),
-	// discover and cleanup all gateway routers from the NB DB. DB-driven cleanup works even
-	// when nodes are already gone.
-	if oc.IsPrimaryNetwork() && oc.GetNetworkID() == types.InvalidID {
-		if err := cleanupGatewayRoutersForNetworkFromDB(oc.nbClient, oc.GetNetInfo(),
-			oc.GetNetworkScopedClusterRouterName(), oc.GetNetworkScopedJoinSwitchName()); err != nil {
-			return fmt.Errorf("failed to cleanup gateway routers for network %s: %w", netName, err)
-		}
+	gatewayErr := oc.cleanupGateways(&oc.gatewayManagers)
+	if gatewayErr != nil {
+		gatewayErr = fmt.Errorf("failed to clean up gateways for network %s: %w", netName, gatewayErr)
 	}
 
-	// Node switches (which hold management port LSPs) are deleted below; LSPs are cascade-deleted with the logical switch.
-	// first delete node logical switches
-	ops, err = libovsdbops.DeleteLogicalSwitchesWithPredicateOps(oc.nbClient, ops,
+	ops, err := libovsdbops.DeleteLogicalSwitchesWithPredicateOps(oc.nbClient, nil,
 		func(item *nbdb.LogicalSwitch) bool {
 			return item.ExternalIDs[types.NetworkExternalID] == netName
 		})
 	if err != nil {
-		return fmt.Errorf("failed to get ops for deleting switches of network %s: %v", netName, err)
+		return utilerrors.Join(gatewayErr, fmt.Errorf("failed to get ops for deleting switches of network %s: %w", netName, err))
 	}
-
-	oc.gatewayManagers.Range(func(nodeName, value any) bool {
-		gwManager, isGWManagerType := value.(*GatewayManager)
-		if !isGWManagerType {
-			klog.Errorf(
-				"Failed to cleanup GW manager for network %q on node %s: could not retrieve GWManager",
-				netName,
-				nodeName,
-			)
-			return true
+	if gatewayErr != nil {
+		// Gateway retries need the router ports to identify next hops.
+		// Delete the switches but keep the routers and their address sets.
+		if _, err := libovsdbops.TransactAndCheck(oc.nbClient, ops); err != nil {
+			return utilerrors.Join(gatewayErr, fmt.Errorf("failed to delete switches of network %s: %w", netName, err))
 		}
-		if err := gwManager.Cleanup(); err != nil {
-			klog.Errorf("Failed to cleanup GW manager for network %q on node %s: %v", netName, nodeName, err)
-		}
-		return true
-	})
+		return gatewayErr
+	}
 
 	// now delete cluster router
 	ops, err = libovsdbops.DeleteLogicalRoutersWithPredicateOps(oc.nbClient, ops,
@@ -557,8 +532,6 @@ func (oc *Layer3UserDefinedNetworkController) run(ctx context.Context) error {
 		return err
 	}
 
-	oc.enqueueEgressIPNetwork()
-
 	if util.IsMultiNetworkPoliciesSupportEnabled() && !oc.IsPrimaryNetwork() {
 		// WatchMultiNetworkPolicy depends on WatchPods and WatchNamespaces
 		if err := oc.WatchMultiNetworkPolicy(); err != nil {
@@ -599,30 +572,6 @@ func (oc *Layer3UserDefinedNetworkController) run(ctx context.Context) error {
 	return nil
 }
 
-func (oc *Layer3UserDefinedNetworkController) enqueueEgressIPNetwork() {
-	if !config.OVNKubernetesFeature.EnableEgressIP || !util.IsNetworkSegmentationSupportEnabled() ||
-		!oc.IsPrimaryNetwork() || oc.eIPController == nil {
-		return
-	}
-	oc.eIPController.EnqueueNetwork(oc.GetNetworkName())
-}
-
-func (oc *Layer3UserDefinedNetworkController) unregisterEgressIPNetwork() {
-	if !config.OVNKubernetesFeature.EnableEgressIP || !util.IsNetworkSegmentationSupportEnabled() ||
-		!oc.IsPrimaryNetwork() || oc.eIPController == nil {
-		return
-	}
-	oc.eIPController.UnregisterNetwork(oc.GetNetworkName())
-}
-
-func (oc *Layer3UserDefinedNetworkController) cleanupEgressIPAddressSet() error {
-	if !config.OVNKubernetesFeature.EnableEgressIP || !util.IsNetworkSegmentationSupportEnabled() ||
-		!oc.IsPrimaryNetwork() || oc.eIPController == nil {
-		return nil
-	}
-	return oc.eIPController.DestroyNetworkServedPodsAddressSet(oc.GetNetworkName())
-}
-
 func (oc *Layer3UserDefinedNetworkController) waitForLocalZoneNodeLogicalSwitches(ctx context.Context) error {
 	node, err := oc.GetLocalNode()
 	if err != nil {
@@ -645,6 +594,11 @@ func (oc *Layer3UserDefinedNetworkController) Reconcile(ctx context.Context, net
 		func(node string) {
 			oc.addNodeFailed.Store(node, true)
 			oc.gatewaysFailed.Store(node, true)
+			// A new cluster subnet needs EgressIP exemptions even when
+			// the local node keeps its existing host subnet.
+			if config.OVNKubernetesFeature.EnableEgressIP && oc.IsPrimaryNetwork() {
+				oc.syncEIPNodeRerouteFailed.Store(node, true)
+			}
 		},
 	); err != nil {
 		return err
@@ -944,6 +898,7 @@ func (oc *Layer3UserDefinedNetworkController) addUpdateLocalNodeEvent(_ context.
 			} else {
 				if err := gwManager.SyncGateway(node,
 					gwConfig,
+					oc.nodeName,
 				); err != nil {
 					errs = append(errs, fmt.Errorf(
 						"failed to sync node GW for network %q: %v",
@@ -976,20 +931,9 @@ func (oc *Layer3UserDefinedNetworkController) addUpdateLocalNodeEvent(_ context.
 		}
 	}
 
-	if config.OVNKubernetesFeature.EnableEgressIP && util.IsNetworkSegmentationSupportEnabled() && oc.IsPrimaryNetwork() && nSyncs.syncReroute {
-		rerouteFailed := false
-		if err = oc.eIPController.ensureRouterPoliciesForNetwork(oc.GetNetInfo(), node); err != nil {
-			errs = append(errs, fmt.Errorf("failed to ensure EgressIP router polices for network %s: %v", oc.GetNetworkName(), err))
-			rerouteFailed = true
-		}
-		if err = oc.eIPController.ensureSwitchPoliciesForNode(oc.GetNetInfo(), node.Name); err != nil {
-			errs = append(errs, fmt.Errorf("failed to ensure EgressIP switch policies for network %s: %v", oc.GetNetworkName(), err))
-			rerouteFailed = true
-		}
-		if rerouteFailed {
-			oc.syncEIPNodeRerouteFailed.Store(node.Name, true)
-		} else {
-			oc.syncEIPNodeRerouteFailed.Delete(node.Name)
+	if nSyncs.syncReroute {
+		if err := oc.syncEgressIPPolicies(node.Name); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
@@ -1086,13 +1030,16 @@ func (oc *Layer3UserDefinedNetworkController) deleteNodeEvent(node *corev1.Node)
 		"various caches", node.Name, oc.GetNetworkName())
 
 	if oc.isLocalNode(node) {
+		// Reply marking belongs to this switch. If pod sync finishes
+		// during deletion, it must wait for the replacement switch.
+		oc.unregisterEgressIPNetwork()
 		if err := oc.deleteNode(node.Name); err != nil {
 			return err
 		}
 
 		if gwObj, ok := oc.gatewayManagers.Load(node.Name); ok {
 			if gw, ok := gwObj.(*GatewayManager); ok {
-				if err := gw.Cleanup(); err != nil {
+				if err := gw.Cleanup(oc.nodeName); err != nil {
 					return fmt.Errorf("failed to cleanup gateway on node %q: %w", node.Name, err)
 				}
 			} else {
@@ -1100,7 +1047,6 @@ func (oc *Layer3UserDefinedNetworkController) deleteNodeEvent(node *corev1.Node)
 			}
 			oc.gatewayManagers.Delete(node.Name)
 		}
-		oc.lsManager.DeleteSwitch(oc.GetNetworkScopedName(node.Name))
 		oc.addNodeFailed.Delete(node.Name)
 		oc.mgmtPortFailed.Delete(node.Name)
 		oc.nodeClusterRouterPortFailed.Delete(node.Name)
