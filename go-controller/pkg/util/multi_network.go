@@ -2192,6 +2192,25 @@ func IsPodNetworkAdvertisedAtNodeDefaultVRF(netInfo NetInfo, node string) bool {
 	}
 }
 
+// IsAdvertisedNetworkIsolatedAtExternalBridge returns true if, at the given
+// node, only the flows on the external bridge keep the network isolated from
+// other advertised networks, and OVN ACLs are not needed.
+//
+// That holds when all traffic the provider network can route between this
+// network and another one crosses the default external bridge: a user
+// defined network advertised into the default VRF and nowhere else. A
+// network that is also reachable over its own VRF, an EVPN fabric or its own
+// uplink can receive traffic on other interfaces, so it keeps the ACLs. The
+// default network keeps them as well: it is a single logical switch per
+// zone, and its EgressIP SNAT happens before the bridge sees the packet.
+func IsAdvertisedNetworkIsolatedAtExternalBridge(netInfo NetInfo, node string) bool {
+	if netInfo.IsDefault() || netInfo.Uplink() != "" || netInfo.Transport() == types.NetworkTransportEVPN {
+		return false
+	}
+	vrfs := netInfo.GetPodNetworkAdvertisedOnNodeVRFs(node)
+	return len(vrfs) == 1 && vrfs[0] == types.DefaultNetworkName
+}
+
 func GetNetworkVRFName(netInfo NetInfo) string {
 	if netInfo.GetNetworkName() == types.DefaultNetworkName {
 		return types.DefaultNetworkName

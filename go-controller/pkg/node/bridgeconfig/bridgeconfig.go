@@ -56,6 +56,10 @@ type BridgeUDNConfiguration struct {
 	OutboundSNAT string
 	// UplinkName is the name of the uplink associated with the UDN configuration
 	UplinkName string
+	// AdvertisedDefaultVRF is set when the network is advertised into the
+	// default VRF at this node, so traffic the provider network routes to or
+	// from its pods crosses this bridge.
+	AdvertisedDefaultVRF atomic.Bool
 }
 
 func (netConfig *BridgeUDNConfiguration) ShallowCopy() *BridgeUDNConfiguration {
@@ -73,6 +77,7 @@ func (netConfig *BridgeUDNConfiguration) ShallowCopy() *BridgeUDNConfiguration {
 		UplinkName:   netConfig.UplinkName,
 	}
 	copy.Advertised.Store(netConfig.Advertised.Load())
+	copy.AdvertisedDefaultVRF.Store(netConfig.AdvertisedDefaultVRF.Load())
 	return copy
 }
 
@@ -567,6 +572,7 @@ func (b *BridgeConfiguration) AddNetworkConfig(nInfo util.NetInfo, nodeSubnets, 
 			UplinkName:    nInfo.Uplink(),
 		}
 		netConfig.Advertised.Store(util.IsPodNetworkAdvertisedAtNode(nInfo, b.nodeName))
+		netConfig.AdvertisedDefaultVRF.Store(util.IsPodNetworkAdvertisedAtNodeDefaultVRF(nInfo, b.nodeName))
 		if len(b.netConfig) == 0 {
 			b.sourceNetConfigName = netName
 		}

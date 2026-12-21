@@ -405,4 +405,80 @@ var _ = Describe("UDN Isolation", func() {
 		Expect(strings.Count(passACLMatch, "ip4.src ==")).To(Equal(2))
 		Expect(strings.Count(passACLMatch, "ip4.dst ==")).To(Equal(2))
 	})
+
+	It("leaves isolation to the external bridge for a primary Layer3 UDN advertised only into the default VRF", func() {
+		config.OVNKubernetesFeature.EnableMultiNetwork = true
+		config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+		config.OVNKubernetesFeature.AdvertisedUDNIsolationMode = config.AdvertisedUDNIsolationModeStrict
+		config.IPv4Mode = true
+		config.IPv6Mode = false
+
+		fakeOVN := NewFakeOVN(false, nodeName)
+
+		netInfo := dummyPrimaryLayer3UserDefinedNetwork("192.168.0.0/16", "192.168.1.0/24")
+		nad, err := newNetworkAttachmentDefinition(ns, nadName, *netInfo.netconf())
+		Expect(err).NotTo(HaveOccurred())
+		node, err := newNodeWithUserDefinedNetworks(nodeName, "192.168.126.202/24", netInfo)
+		Expect(err).NotTo(HaveOccurred())
+
+		fakeOVN.startWithDBSetup(
+			libovsdbtest.TestSetup{},
+			node,
+			&nettypes.NetworkAttachmentDefinitionList{Items: []nettypes.NetworkAttachmentDefinition{*nad}},
+		)
+		defer fakeOVN.shutdown()
+
+		l3Controller, ok := fakeOVN.fullL3UDNControllers[netInfo.netName]
+		Expect(ok).To(BeTrue())
+		advertiseOn := func(vrfs ...string) {
+			mutableNetInfo := util.NewMutableNetInfo(l3Controller.GetNetInfo())
+			mutableNetInfo.SetNetworkID(2)
+			mutableNetInfo.SetPodNetworkAdvertisedVRFs(map[string][]string{nodeName: vrfs})
+			Expect(util.ReconcileNetInfo(l3Controller.ReconcilableNetInfo, mutableNetInfo)).To(Succeed())
+			Expect(l3Controller.addAdvertisedNetworkIsolation(nodeName)).To(Succeed())
+		}
+
+		Expect(ConfigureAdvertisedNetworkIsolation(fakeOVN.nbClient)).To(Succeed())
+		switchName := l3Controller.GetNetworkScopedSwitchName(nodeName)
+		Expect(libovsdbops.CreateOrUpdateLogicalSwitch(fakeOVN.nbClient, &nbdb.LogicalSwitch{
+			Name: switchName,
+		})).To(Succeed())
+		Expect(libovsdbops.CreateOrUpdateLogicalSwitchPortsOnSwitch(fakeOVN.nbClient,
+			&nbdb.LogicalSwitch{Name: switchName},
+			&nbdb.LogicalSwitchPort{Name: types.SwitchToRouterPrefix + switchName, Type: "router"},
+		)).To(Succeed())
+
+		switchACLs := func() []string {
+			sw, err := libovsdbops.GetLogicalSwitch(fakeOVN.nbClient, &nbdb.LogicalSwitch{Name: switchName})
+			Expect(err).NotTo(HaveOccurred())
+			return sw.ACLs
+		}
+		dropPortGroupPorts := func() []string {
+			pg, err := libovsdbops.GetPortGroup(fakeOVN.nbClient, &nbdb.PortGroup{Name: GetAdvertisedNetworkSubnetsDropPGName()})
+			Expect(err).NotTo(HaveOccurred())
+			return pg.Ports
+		}
+		advertisedSubnets := func() []string {
+			addrSet, err := l3Controller.addressSetFactory.GetAddressSet(GetAdvertisedNetworkSubnetsAddressSetDBIDs())
+			Expect(err).NotTo(HaveOccurred())
+			v4Addrs, _ := addrSet.GetAddresses()
+			return v4Addrs
+		}
+
+		// Reachable over its own VRF, traffic does not cross the external
+		// bridge: ACLs. This is also the state a previous version leaves behind.
+		advertiseOn("vrf")
+		Expect(switchACLs()).To(HaveLen(1))
+		Expect(dropPortGroupPorts()).To(HaveLen(1))
+
+		// The ACLs go away, but the network stays a peer of the others.
+		advertiseOn(types.DefaultNetworkName)
+		Expect(switchACLs()).To(BeEmpty())
+		Expect(dropPortGroupPorts()).To(BeEmpty())
+		Expect(advertisedSubnets()).To(ConsistOf("192.168.0.0/16"))
+
+		advertiseOn(types.DefaultNetworkName, "vrf")
+		Expect(switchACLs()).To(HaveLen(1))
+		Expect(dropPortGroupPorts()).To(HaveLen(1))
+	})
 })

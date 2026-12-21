@@ -1147,6 +1147,64 @@ func TestIsDefault(t *testing.T) {
 	}
 }
 
+func TestIsAdvertisedNetworkIsolatedAtExternalBridge(t *testing.T) {
+	const node = "node1"
+	udn := &ovncnitypes.NetConf{
+		NetConf:  cnitypes.NetConf{Name: "l2-network"},
+		Topology: ovntypes.Layer2Topology,
+		Role:     ovntypes.NetworkRolePrimary,
+	}
+	defaultNetwork := &ovncnitypes.NetConf{
+		NetConf:  cnitypes.NetConf{Name: ovntypes.DefaultNetworkName},
+		Topology: ovntypes.Layer3Topology,
+	}
+
+	tests := []struct {
+		desc     string
+		netConf  *ovncnitypes.NetConf
+		vrfs     map[string][]string
+		expected bool
+	}{
+		{
+			desc:     "UDN advertised only into the default VRF",
+			netConf:  udn,
+			vrfs:     map[string][]string{node: {ovntypes.DefaultNetworkName}},
+			expected: true,
+		},
+		{
+			desc:    "UDN also advertised over its own VRF can be reached without crossing the bridge",
+			netConf: udn,
+			vrfs:    map[string][]string{node: {ovntypes.DefaultNetworkName, "l2-network"}},
+		},
+		{
+			desc:    "UDN advertised only over its own VRF",
+			netConf: udn,
+			vrfs:    map[string][]string{node: {"l2-network"}},
+		},
+		{
+			desc:    "UDN advertised into the default VRF on another node only",
+			netConf: udn,
+			vrfs:    map[string][]string{"node2": {ovntypes.DefaultNetworkName}},
+		},
+		{
+			desc:    "default network keeps its ACLs",
+			netConf: defaultNetwork,
+			vrfs:    map[string][]string{node: {ovntypes.DefaultNetworkName}},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.desc, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			netInfo, err := NewNetInfo(test.netConf)
+			g.Expect(err).ToNot(gomega.HaveOccurred())
+			mutableNetInfo := NewMutableNetInfo(netInfo)
+			mutableNetInfo.SetPodNetworkAdvertisedVRFs(test.vrfs)
+			g.Expect(IsAdvertisedNetworkIsolatedAtExternalBridge(mutableNetInfo, node)).To(gomega.Equal(test.expected))
+		})
+	}
+}
+
 func TestGetPodNADToNetworkMapping(t *testing.T) {
 	const (
 		attachmentName = "attachment1"

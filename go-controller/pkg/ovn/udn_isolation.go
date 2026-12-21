@@ -484,14 +484,21 @@ func BuildAdvertisedNetworkSubnetsDropACL(advertisedNetworkSubnetsAddressSet add
 }
 
 // addAdvertisedNetworkIsolation adds advertised network isolation rules to the given node.
-// We end up with the following ACLs:
+// The network subnets are always added to the global advertised networks address set, so
+// that every network isolated with ACLs treats this one as a peer.
+//
+// A network that the external bridge keeps isolated needs nothing else, see
+// util.IsAdvertisedNetworkIsolatedAtExternalBridge. ACLs left on its switch by a previous
+// version, or from before it met that condition, are removed in the same transaction.
+//
+// Otherwise we end up with the following ACLs:
 // action match                                                                       priority
 // ------ --------------------------------------------------------------------------- --------
 // pass   "(ip[4|6].src == <UDN_SUBNET> && ip[4|6].dst == <UDN_SUBNET>)"                1100
 // drop   "(ip[4|6].src == $<ALL_ADV_SUBNETS> && ip[4|6].dst == $<ALL_ADV_SUBNETS>)"    1050
 // The pass ACL is added to the node switch. The drop ACL is on a port group shared by all
-// advertised networks. The stor port of this network's switch is added to that port group
-// so the drop ACL applies to the whole switch.
+// networks isolated this way. The stor port of this network's switch is added to that port
+// group so the drop ACL applies to the whole switch.
 // On upgrade from switch-based drop ACL, stale switch references are removed in the same transaction.
 func (bnc *BaseNetworkController) addAdvertisedNetworkIsolation(nodeName string) error {
 	var passMatches, cidrs []string
@@ -534,6 +541,17 @@ func (bnc *BaseNetworkController) addAdvertisedNetworkIsolation(nodeName string)
 		return fmt.Errorf("failed to add addresses %q to the %s address set for network %s: %w", cidrs, GetAdvertisedNetworkSubnetsAddressSetDBIDs(), bnc.GetNetworkName(), err)
 	}
 	ops = append(ops, addrOps...)
+
+	if util.IsAdvertisedNetworkIsolatedAtExternalBridge(bnc, nodeName) {
+		ops, err = bnc.deleteAdvertisedNetworkIsolationACLsOps(ops, nodeName)
+		if err != nil {
+			return err
+		}
+		if _, err = libovsdbops.TransactAndCheck(bnc.nbClient, ops); err != nil {
+			return fmt.Errorf("failed to configure network isolation OVN rules for network %s: %w", bnc.GetNetworkName(), err)
+		}
+		return nil
+	}
 
 	switchName := bnc.GetNetworkScopedSwitchName(nodeName)
 
@@ -596,18 +614,29 @@ func (bnc *BaseNetworkController) deleteAdvertisedNetworkIsolation(nodeName stri
 		}
 	}
 
+	ops, err = bnc.deleteAdvertisedNetworkIsolationACLsOps(ops, nodeName)
+	if err != nil {
+		return err
+	}
+	_, err = libovsdbops.TransactAndCheck(bnc.nbClient, ops)
+	return err
+}
+
+// deleteAdvertisedNetworkIsolationACLsOps returns the operations that remove the pass ACL
+// from the node switch and the stor port from the advertised network drop port group.
+func (bnc *BaseNetworkController) deleteAdvertisedNetworkIsolationACLsOps(ops []ovsdb.Operation, nodeName string) ([]ovsdb.Operation, error) {
 	switchName := bnc.GetNetworkScopedSwitchName(nodeName)
 
 	// Remove the pass ACL from the switch
 	passACLIDs := GetAdvertisedNetworkSubnetsPassACLdbIDs(bnc.controllerName, bnc.GetNetworkName(), bnc.GetNetworkID())
 	passACL, err := libovsdbops.GetACL(bnc.nbClient, &nbdb.ACL{ExternalIDs: passACLIDs.GetExternalIDs()})
 	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		return fmt.Errorf("unable to find pass ACL for advertised network %s: %w", bnc.GetNetworkName(), err)
+		return nil, fmt.Errorf("unable to find pass ACL for advertised network %s: %w", bnc.GetNetworkName(), err)
 	}
 	if passACL != nil {
 		ops, err = libovsdbops.RemoveACLsFromLogicalSwitchOps(bnc.nbClient, ops, switchName, passACL)
 		if err != nil {
-			return fmt.Errorf("failed to remove pass ACL from switch %s for network %s: %w", switchName, bnc.GetNetworkName(), err)
+			return nil, fmt.Errorf("failed to remove pass ACL from switch %s for network %s: %w", switchName, bnc.GetNetworkName(), err)
 		}
 	}
 
@@ -615,17 +644,15 @@ func (bnc *BaseNetworkController) deleteAdvertisedNetworkIsolation(nodeName stri
 	storPortName := bnc.GetNetworkScopedSwitchToRouterPortName(nodeName)
 	storLSP, err := libovsdbops.GetLogicalSwitchPort(bnc.nbClient, &nbdb.LogicalSwitchPort{Name: storPortName})
 	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		return fmt.Errorf("failed to get stor port %s: %w", storPortName, err)
+		return nil, fmt.Errorf("failed to get stor port %s: %w", storPortName, err)
 	}
 	if storLSP != nil {
 		ops, err = libovsdbops.DeletePortsFromPortGroupOps(bnc.nbClient, ops, GetAdvertisedNetworkSubnetsDropPGName(), storLSP.UUID)
 		if err != nil {
-			return fmt.Errorf("failed to remove stor port %s from advertised network isolation port group: %w", storPortName, err)
+			return nil, fmt.Errorf("failed to remove stor port %s from advertised network isolation port group: %w", storPortName, err)
 		}
 	}
-
-	_, err = libovsdbops.TransactAndCheck(bnc.nbClient, ops)
-	return err
+	return ops, nil
 }
 
 func (oc *DefaultNetworkController) syncUDNIsolation() error {
