@@ -19,17 +19,35 @@ But if you installed OVS from source, and don't use a startup script,
 this will be empty.  If you clone your VM, then you may endup with
 same system-id for all your VMs - which is a problem.
 
-### All nodes should register with OVN SB database.
+### Check chassis registration in the local OVN SB database.
 
-On the master, run:
+Against the SBDB for the zone being diagnosed, run:
 
 ```
 ovn-sbctl list chassis
 ```
 
-You should see as many records as the number of nodes in your cluster.  The
-"name" column in each record represents the system-id of each host and they
-should all be unique.
+The SBDB runs in the `sb-ovsdb` container of the node's `ovnkube-node` pod, for
+example
+`kubectl -n ovn-kubernetes exec <ovnkube-node-pod> -c sb-ovsdb -- ovn-sbctl list chassis`.
+In DPU-host mode the host's `ovnkube-node` pod has no SBDB. Run the command in
+the `sb-ovsdb` container of the `ovnkube-node-dpu` pod on that node's DPU, in
+the DPU's cluster.
+
+In the interconnect architecture, each node has its own zone and SB database.
+This command lists the local chassis and synchronized remote-node chassis in
+that database. The `name` column identifies each chassis; remote-node records
+have `is-remote=true` in `other_config`.
+
+Expect one record for every node in the cluster except hybrid overlay nodes
+(for example, Windows nodes), which have no chassis. The
+`k8s.ovn.org/node-name` key in `external_ids` names the node that owns each
+record. If no record carries a node's name, check whether the node has
+registered without that ownership key yet before concluding that it is
+missing: compare each record's `name` with the node's OVS system ID
+(`ovs-vsctl get Open_vSwitch . external_ids:system-id` on that node, also
+published as the node's `k8s.ovn.org/node-chassis-id` annotation), and look
+for chassis adoption errors in the `ovnkube-controller` logs.
 
 ## Hosts should have unique node names.
 
@@ -63,10 +81,17 @@ modprobe vport-geneve  # or vport-stt for "stt".
 
 ### Sanity check cross host ping.
 
-Since on each host, an OVS internal device named "k8s-$NODENAME" is created
-with the second IP address in the subnet assigned for that node, you should be
-able to check cross host connectivity by pinging these internal devices across
-hosts.
+Since on each host a management port named "ovn-k8s-mp0" is created (an OVS
+internal device by default, or a netdev in DPU-host mode or when a
+management-port netdev is configured)
+with the `.2` (subnet base + 2) address in each assigned node subnet (IPv4,
+IPv6, or both), you
+should be able to check cross-host connectivity by pinging these
+devices across hosts. Find the peer's address with
+`ip -4 addr show dev ovn-k8s-mp0` or `ip -6 addr show dev ovn-k8s-mp0`, then
+run `ping -4 <peer-IPv4-address>` or `ping -6 <peer-IPv6-address>` from this
+host. Ignore the IPv6 link-local address; use the address in the peer's
+assigned node subnet.
 
 ### Firewall blocking overlay networks
 
