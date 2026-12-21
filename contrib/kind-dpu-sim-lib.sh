@@ -12,8 +12,8 @@ restart_dpu_sim_multus_after_ovnk() {
   fi
 
   echo "Restarting dpu-simulator Multus after OVN-Kubernetes is ready..."
-  kubectl -n kube-system rollout restart daemonset/kube-multus-ds
-  kubectl -n kube-system rollout status daemonset/kube-multus-ds --timeout 2m
+  kubectl -n kube-system rollout restart daemonset/kube-multus-ds || return 1
+  kubectl -n kube-system rollout status daemonset/kube-multus-ds --timeout 2m || return 1
 }
 
 resume_dpu_sim_system_deployment() {
