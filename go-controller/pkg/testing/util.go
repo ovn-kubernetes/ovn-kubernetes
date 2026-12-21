@@ -9,6 +9,7 @@ import (
 
 	nadapi "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ktesting "k8s.io/client-go/testing"
@@ -150,6 +151,7 @@ func AddVTEPApplyReactor(fakeClient *vtepfake.Clientset) {
 		}
 
 		vtep := existingObj.(*vtepv1.VTEP)
+		var changed bool
 		if patchAction.GetSubresource() == "status" {
 			type StatusPatch struct {
 				Status vtepv1.VTEPStatus `json:"status"`
@@ -160,6 +162,7 @@ func AddVTEPApplyReactor(fakeClient *vtepfake.Clientset) {
 				return true, nil, err
 			}
 
+			changed = !apiequality.Semantic.DeepEqual(vtep.Status, patchData.Status)
 			vtep.Status = patchData.Status
 		} else {
 			type MetadataPatch struct {
@@ -173,11 +176,18 @@ func AddVTEPApplyReactor(fakeClient *vtepfake.Clientset) {
 				return true, nil, err
 			}
 
+			changed = !apiequality.Semantic.DeepEqual(vtep.Finalizers, patchData.Metadata.Finalizers)
 			vtep.Finalizers = patchData.Metadata.Finalizers
 		}
 
-		_ = fakeClient.Tracker().Update(
-			vtepv1.SchemeGroupVersion.WithResource("vteps"), vtep, "")
+		// An informer can lag behind the tracker and reapply the same patch.
+		// Each tracker update sends a watch event, even for an unchanged VTEP.
+		if changed {
+			if err := fakeClient.Tracker().Update(
+				vtepv1.SchemeGroupVersion.WithResource("vteps"), vtep, ""); err != nil {
+				return true, nil, err
+			}
+		}
 
 		// Simulate API server garbage collection: when an object has a
 		// non-zero DeletionTimestamp and no remaining finalizers, the real
