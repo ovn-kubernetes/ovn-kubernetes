@@ -1,3 +1,7 @@
+---
+description: Native BGP routing protocol integration for route advertisements and peering.
+---
+
 # OKEP-5296: OVN-Kubernetes BGP Integration
 
 * Issue: [#5296](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5296)

@@ -1,3 +1,7 @@
+---
+description: Prometheus metrics exported by OVN-Kubernetes components.
+---
+
 # Metrics
 
 OVN-Kubernetes exports Prometheus metrics for its own components and for the

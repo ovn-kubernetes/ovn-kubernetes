@@ -1,3 +1,7 @@
+---
+description: Detect unhealthy DPUs and mark nodes as not-ready for pod scheduling.
+---
+
 # OKEP-5674: DPU Healthcheck
 
 * Issue: [#5674](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5674)

@@ -1,3 +1,7 @@
+---
+description: Scalable multi-tenant networking using Ethernet VPN with BGP control plane.
+---
+
 # EVPN
 
 ## Introduction

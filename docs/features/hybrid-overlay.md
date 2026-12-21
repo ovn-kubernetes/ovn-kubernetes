@@ -1,3 +1,7 @@
+---
+description: Mixed Windows/Linux cluster networking using VXLAN tunnels.
+---
+
 # Hybrid Overlay
 
 ## Introduction

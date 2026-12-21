@@ -1,3 +1,7 @@
+---
+description: Apply network policies to secondary network interfaces on multi-homed pods.
+---
+
 # MultiNetworkPolicies
 ## Introduction
 [multi-networkpolicy](https://github.com/k8snetworkplumbingwg/multi-networkpolicy) provides

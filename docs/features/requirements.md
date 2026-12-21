@@ -1,3 +1,7 @@
+---
+description: Minimum system and software requirements for running OVN-Kubernetes.
+---
+
 # External requirements
 
 OVN-Kubernetes has additional dependencies for the external components, here are the recommended (not necessarily minimal)

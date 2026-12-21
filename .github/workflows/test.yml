@@ -61,7 +61,9 @@ jobs:
             pull_number: context.issue.number,
             per_page: 100,
           });
+          // overrides/ holds the MkDocs theme templates, so it is docs-only too.
           const isDoc = path => path.startsWith('docs/') || path.endsWith('.md') ||
+            path.startsWith('overrides/') ||
             path === 'mkdocs.yml' || path === '.coderabbit.yml' ||
             path.startsWith('.github/ISSUE_TEMPLATE/');
           // The API caps results at 3000 files. Never skip CI on an incomplete list.

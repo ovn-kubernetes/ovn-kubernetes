@@ -1,3 +1,7 @@
+---
+description: Standard Kubernetes NetworkPolicy enforcement via OVN ACLs.
+---
+
 # NetworkPolicy
 
 [Kubernetes NetworkPolicy documentation](https://kubernetes.io/docs/concepts/services-networking/network-policies)

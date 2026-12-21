@@ -1,3 +1,7 @@
+---
+description: Predefined static IP, MAC, and gateway for migrating legacy workloads to UDNs.
+---
+
 # OKEP-5233: Predefined addresses for primary user defined networks workloads
 
 * Issue: [#5233](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5233)

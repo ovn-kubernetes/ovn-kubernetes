@@ -1,3 +1,7 @@
+---
+description: Route pod traffic directly using BGP-learned routes without tunnel encapsulation.
+---
+
 # No-Overlay Mode
 
 ## Introduction

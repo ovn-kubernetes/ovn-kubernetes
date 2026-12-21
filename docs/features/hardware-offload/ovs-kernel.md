@@ -1,3 +1,7 @@
+---
+description: Offload OVS flow processing to SmartNIC hardware using the kernel TC datapath.
+---
+
 # OVS Acceleration with Kernel datapath
 
 The OVS software based solution is CPU intensive, affecting system performance
