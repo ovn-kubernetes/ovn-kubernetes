@@ -604,7 +604,7 @@ func (oc *Layer2UserDefinedNetworkController) ReconcileNode(ctx context.Context,
 			shouldSyncMgmtPort := mgmtUpdateFailed || nodeSubnetChange
 			_, gwUpdateFailed := oc.gatewaysFailed.Load(newNode.Name)
 			shouldSyncGW := gwUpdateFailed ||
-				gatewayChanged(oldNode, newNode, oldState, newState, oc.GetNetworkName()) ||
+				oc.gatewayChanged(oldState, newState) ||
 				nodeChassisChanged(oldNode, newNode) ||
 				hostCIDRsChanged(oldNode, newNode) ||
 				nodeGatewayMTUSupportChanged(oldNode, newNode)
