@@ -720,11 +720,12 @@ A dedicated load balancer on the logical switch translates the masquerade
 VIP to local-only backends. Client IP is preserved because iptables skips
 SNAT on `ovn-k8s-mp0` for this flow.
 
-> **Note:** This path applies to services that allocate NodePorts (the
-> default). A `LoadBalancer` Service with
-> `allocateLoadBalancerNodePorts: false` bypasses the NodePort-based
-> logical-switch load balancer; in that case host nftables DNATs directly
-> to the local endpoint without the masquerade VIP detour.
+> **Note:** This path applies to service ports that have a `nodePort`
+> (the default). A port of a `LoadBalancer` Service without a `nodePort`
+> (`allocateLoadBalancerNodePorts: false` and no `nodePort` set by the
+> user) bypasses the NodePort-based logical-switch load balancer; in that
+> case host nftables DNATs directly to the local endpoint without the
+> masquerade VIP detour.
 
 ```mermaid
 %%{init: {'theme': 'base', 'flowchart': {'nodeSpacing': 60, 'rankSpacing': 50, 'padding': 35}, 'themeVariables': {'fontSize': '50px', 'primaryTextColor': '#000000', 'secondaryTextColor': '#000000', 'tertiaryTextColor': '#000000', 'textColor': '#000000', 'nodeTextColor': '#000000'}}}%%

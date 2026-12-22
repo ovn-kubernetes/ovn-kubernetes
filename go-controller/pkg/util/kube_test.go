@@ -237,45 +237,63 @@ func TestServiceTypeHasClusterIP(t *testing.T) {
 	}
 }
 
-func TestServiceTypeHasNodePort(t *testing.T) {
+func TestServicePortHasNodePort(t *testing.T) {
 	tests := []struct {
-		desc   string
-		inp    corev1.Service
-		expOut bool
+		desc                string
+		serviceType         corev1.ServiceType
+		allocateLBNodePorts *bool
+		nodePort            int32
+		expectedHasNodePort bool
 	}{
 		{
-			desc: "true: test when Type set to `ClusterIP`",
-			inp: corev1.Service{
-				Spec: corev1.ServiceSpec{
-					Type: "ClusterIP",
-				},
-			},
-			expOut: false,
+			desc:                "NodePort service with a nodePort",
+			serviceType:         corev1.ServiceTypeNodePort,
+			nodePort:            31000,
+			expectedHasNodePort: true,
 		},
 		{
-			desc: "true: test when Type set to `NodePort`",
-			inp: corev1.Service{
-				Spec: corev1.ServiceSpec{
-					Type: "NodePort",
-				},
-			},
-			expOut: true,
+			desc:                "LoadBalancer service with a nodePort",
+			serviceType:         corev1.ServiceTypeLoadBalancer,
+			nodePort:            31000,
+			expectedHasNodePort: true,
 		},
 		{
-			desc: "true: test when Type set to `LoadBalancer`",
-			inp: corev1.Service{
-				Spec: corev1.ServiceSpec{
-					Type: "LoadBalancer",
-				},
-			},
-			expOut: true,
+			desc:                "LoadBalancer service without node port allocation and with a nodePort",
+			serviceType:         corev1.ServiceTypeLoadBalancer,
+			allocateLBNodePorts: ptr.To(false),
+			nodePort:            31000,
+			expectedHasNodePort: true,
+		},
+		{
+			desc:                "LoadBalancer service without node port allocation and without a nodePort",
+			serviceType:         corev1.ServiceTypeLoadBalancer,
+			allocateLBNodePorts: ptr.To(false),
+			expectedHasNodePort: false,
+		},
+		{
+			desc:                "ClusterIP service",
+			serviceType:         corev1.ServiceTypeClusterIP,
+			expectedHasNodePort: false,
+		},
+		{
+			desc:                "ExternalName service with a nodePort",
+			serviceType:         corev1.ServiceTypeExternalName,
+			nodePort:            31000,
+			expectedHasNodePort: false,
 		},
 	}
 
-	for i, tc := range tests {
-		t.Run(fmt.Sprintf("%d:%s", i, tc.desc), func(t *testing.T) {
-			res := ServiceTypeHasNodePort(&tc.inp)
-			assert.Equal(t, tc.expOut, res)
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			service := &corev1.Service{
+				Spec: corev1.ServiceSpec{
+					Type:                          tc.serviceType,
+					AllocateLoadBalancerNodePorts: tc.allocateLBNodePorts,
+				},
+			}
+			svcPort := &corev1.ServicePort{Port: 80, NodePort: tc.nodePort}
+			assert.Equal(t, tc.expectedHasNodePort, ServicePortHasNodePort(service, svcPort),
+				"unexpected result for a %s", tc.desc)
 		})
 	}
 }
