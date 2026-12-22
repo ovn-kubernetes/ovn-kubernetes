@@ -1185,9 +1185,10 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 			e2enode.AddOrUpdateLabelOnNode(f.ClientSet, egressNode, "k8s.ovn.org/egress-assignable", "dummy")
 			ginkgo.By("creating secondary network and attaching to all Nodes and external container")
 			// configure and add additional network to worker containers for EIP multi NIC feature
-			subnet := secondaryIPV4Subnet
+			secondaryIPv4Subnet, secondaryIPv6Subnet := allocators.SecondaryHostNetworkSubnets()
+			subnet := secondaryIPv4Subnet
 			if isIPv6Cluster {
-				subnet = secondaryIPV6Subnet
+				subnet = secondaryIPv6Subnet
 			}
 			secondaryProviderNetwork, err := providerCtx.CreateNetwork(secondaryNetworkName, subnet)
 			framework.ExpectNoError(err, "creation of network %s must be available to attach containers", secondaryNetworkName)
@@ -1217,10 +1218,8 @@ var _ = ginkgo.Describe("Services", feature.Service, func() {
 				serverExternalContainerIP = serverExternalContainer.GetIPv4()
 			}
 			ginkgo.By("Create an EgressIP object with one secondary multi NIC egress IP defined")
-			egressIP := "10.10.10.105" // secondary subnet as defined in EIP test suite
-			if isIPv6Cluster {
-				egressIP = "2001:db8:abcd:1234:c001::" // secondary subnet as defined in EIP test suite
-			}
+			egressIP := secondaryHostEgressIP(secondaryProviderNetwork, isIPv6Cluster,
+				secondaryEIPHost(isIPv6Cluster, secondaryEIPHost4, secondaryEIPHost1v6))
 
 			var egressIPConfig = `apiVersion: k8s.ovn.org/v1
 kind: EgressIP
@@ -1316,11 +1315,14 @@ spec:
 					nodeIPs[node.Name] = make(map[int]string)
 				}
 
+				// Host parts are relative to the secondary network subnet. Note
+				// the IPv6 one is decimal digits read as a hex group, which is
+				// how these addresses have always been built.
 				if isIPv6Cluster {
-					newIPIP := fmt.Sprintf("2001:db8:abcd:1234::%d", i+140)
+					newIPIP := secondaryHostEgressIP(secondaryProviderNetwork, true, fmt.Sprintf("::%d", i+140))
 					nodeIPs[node.Name][6] = newIPIP
 				} else {
-					newIPIP := fmt.Sprintf("10.10.10.%d", i+140)
+					newIPIP := secondaryHostEgressIP(secondaryProviderNetwork, false, fmt.Sprintf("0.0.0.%d", i+140))
 					nodeIPs[node.Name][4] = newIPIP
 				}
 			}
