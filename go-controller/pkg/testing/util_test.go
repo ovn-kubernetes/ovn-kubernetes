@@ -8,12 +8,69 @@ import (
 	gotesting "testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
 	metaapply "k8s.io/client-go/applyconfigurations/meta/v1"
 
 	uplinkv1alpha1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1"
 	uplinkapply "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/applyconfiguration/uplink/v1alpha1"
 	uplinkfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/uplink/v1alpha1/apis/clientset/versioned/fake"
+	vtepv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1"
+	vtepapply "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1/apis/applyconfiguration/vtep/v1"
+	vtepfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1/apis/clientset/versioned/fake"
 )
+
+func TestVTEPApplyReactorSkipsNoOpUpdates(t *gotesting.T) {
+	const name = "vtep-a"
+	for _, tc := range []struct {
+		name  string
+		patch *vtepapply.VTEPApplyConfiguration
+	}{
+		{"finalizer", vtepapply.VTEP(name).WithFinalizers("k8s.ovn.org/vtep-protection")},
+		{"status", vtepapply.VTEP(name).WithStatus(vtepapply.VTEPStatus().WithConditions(
+			metaapply.Condition().WithType("Accepted").WithStatus(metav1.ConditionTrue).WithReason("Allocated"),
+		))},
+	} {
+		t.Run(tc.name, func(t *gotesting.T) {
+			client := vtepfake.NewSimpleClientset(&vtepv1.VTEP{ObjectMeta: metav1.ObjectMeta{Name: name}})
+			AddVTEPApplyReactor(client)
+
+			// Watch the tracker directly so only changes after registration are delivered.
+			watcher, err := client.Tracker().Watch(vtepv1.SchemeGroupVersion.WithResource("vteps"), "")
+			if err != nil {
+				t.Fatalf("watch VTEPs: %v", err)
+			}
+			t.Cleanup(watcher.Stop)
+
+			vteps := client.K8sV1().VTEPs()
+			apply := vteps.Apply
+			if tc.patch.Status != nil {
+				apply = vteps.ApplyStatus
+			}
+			opts := metav1.ApplyOptions{FieldManager: "test", Force: true}
+			if _, err := apply(t.Context(), tc.patch, opts); err != nil {
+				t.Fatalf("first apply: %v", err)
+			}
+			// The fake tracker sends events synchronously before Apply returns.
+			select {
+			case event := <-watcher.ResultChan():
+				if event.Type != watch.Modified {
+					t.Fatalf("first apply: expected MODIFIED, got %s", event.Type)
+				}
+			default:
+				t.Fatal("first apply did not emit a watch event")
+			}
+
+			if _, err := apply(t.Context(), tc.patch, opts); err != nil {
+				t.Fatalf("repeat apply: %v", err)
+			}
+			select {
+			case event := <-watcher.ResultChan():
+				t.Fatalf("unchanged apply emitted %s", event.Type)
+			default:
+			}
+		})
+	}
+}
 
 func TestUplinkApplyReactorPreservesUnmentionedStatusFields(t *gotesting.T) {
 	client := uplinkfake.NewSimpleClientset(&uplinkv1alpha1.UplinkState{
