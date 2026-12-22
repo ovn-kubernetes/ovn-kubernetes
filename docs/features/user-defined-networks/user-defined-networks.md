@@ -433,6 +433,20 @@ spec:
       hostSubnet: 24
 ```
 
+### Minimum subnet size of a Primary Layer2 UDN
+
+OVN-Kubernetes takes two addresses from every subnet of a Primary Layer2 UDN
+or CUDN: one for the gateway and one for the node management port. Each subnet
+must be a `/30` or larger for IPv4 and a `/126` or larger for IPv6. A network
+with a smaller subnet is rejected and reports a `NetworkCreated` condition with
+status `False` that names the subnet. A `/30` leaves no address for pods, so
+size the subnet for the workloads that will attach to it.
+
+Secondary Layer2 and Localnet networks do not reserve these addresses, so this
+requirement does not apply to them. They only reject a subnet that starts at the
+last address of its IP family, `255.255.255.255/32` or
+`ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128`.
+
 ### Deleting UserDefinedNetworks
 
 OVN-Kubernetes keeps the `k8s.ovn.org/user-defined-network-protection` finalizer on

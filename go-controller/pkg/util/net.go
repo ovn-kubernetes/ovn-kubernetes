@@ -58,6 +58,15 @@ func GetNodeHybridOverlayIfAddr(subnet *net.IPNet) *net.IPNet {
 	return &net.IPNet{IP: iputils.NextIP(mgmtIfAddr.IP), Mask: subnet.Mask}
 }
 
+// lastIPv6 is the highest IPv6 address, ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff.
+var lastIPv6 = net.IP(net.CIDRMask(128, 128))
+
+// IsLastIPOfFamily returns true if ip is the highest address of its IP family,
+// for which iputils.NextIP panics.
+func IsLastIPOfFamily(ip net.IP) bool {
+	return ip.Equal(net.IPv4bcast) || ip.Equal(lastIPv6)
+}
+
 // IsNodeHybridOverlayIfAddr returns whether the provided IP is a node hybrid
 // overlay address on any of the provided subnets
 func IsNodeHybridOverlayIfAddr(ip net.IP, subnets []*net.IPNet) bool {

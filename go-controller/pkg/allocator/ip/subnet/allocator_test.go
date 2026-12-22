@@ -106,6 +106,28 @@ var _ = ginkgo.Describe("Subnet IP allocator operations", func() {
 			}
 		})
 
+		ginkgo.It("excludes subnets that end at the last address of the IP family", func() {
+			subnets := []string{
+				"255.255.255.0/24",
+				"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ff00/120",
+			}
+			excludes := []string{
+				"255.255.255.128/25",
+				"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ff80/121",
+			}
+
+			err := allocator.AddOrUpdateSubnet(SubnetConfig{
+				Name:           subnetName,
+				Subnets:        ovntest.MustParseIPNets(subnets...),
+				ExcludeSubnets: ovntest.MustParseIPNets(excludes...),
+			})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred(), "should add subnets %v excluding %v", subnets, excludes)
+
+			for _, excluded := range []string{"255.255.255.254/32", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"} {
+				err = allocator.AllocateIPs(subnetName, "test-owner", ovntest.MustParseIPNets(excluded))
+				gomega.Expect(err).To(gomega.MatchError(ipam.ErrAllocatedByOther), "should have reserved excluded IP %s", excluded)
+			}
+		})
 	})
 
 	ginkgo.Context("when allocating IP addresses", func() {

@@ -352,12 +352,13 @@ func (subnetInfo *subnetInfo) allocateIPs(name, owner string, ips []*net.IPNet) 
 func reserveSubnets(subnet *net.IPNet, ipam ipallocator.ContinuousAllocator) error {
 	// FIXME: allocate IP ranges when https://github.com/ovn-kubernetes/ovn-kubernetes/issues/3369 is fixed
 	for ip := subnet.IP; subnet.Contains(ip); ip = iputils.NextIP(ip) {
-		if ipam.Reserved(ip) {
-			continue
+		if !ipam.Reserved(ip) {
+			if err := ipam.Allocate(ip); err != nil {
+				return fmt.Errorf("failed to reserve IP %s: %w", ip, err)
+			}
 		}
-		err := ipam.Allocate(ip)
-		if err != nil {
-			return fmt.Errorf("failed to reserve IP %s: %w", ip, err)
+		if util.IsLastIPOfFamily(ip) {
+			break
 		}
 	}
 	return nil
