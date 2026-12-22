@@ -1,3 +1,7 @@
+---
+description: Model Context Protocol server to accelerate multi-layer network debugging.
+---
+
 # OKEP-5494: Model Context Protocol for Troubleshooting OVN-Kubernetes
 
 ## Problem Statement

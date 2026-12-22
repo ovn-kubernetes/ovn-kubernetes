@@ -1,3 +1,7 @@
+---
+description: Auto-discover the gateway PF interface from the management port VF in DPU deployments.
+---
+
 # From PCI Address Gateway Interface Feature
 
 ## Overview

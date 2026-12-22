@@ -1,3 +1,7 @@
+---
+description: Bring primary network flexibility with tenant isolation and custom topologies.
+---
+
 # OKEP-5193: User Defined Network Segmentation
 
 * Issue: [#5193](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5193)

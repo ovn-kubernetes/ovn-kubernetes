@@ -1,3 +1,7 @@
+---
+description: General debugging strategies and common issues in OVN-Kubernetes clusters.
+---
+
 ## Initial setup issues.
 
 ### Each host should have unique system-ids.

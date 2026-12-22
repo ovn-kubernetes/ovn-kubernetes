@@ -1,3 +1,7 @@
+---
+description: Spin up a local OVN-Kubernetes cluster using KinD for development and testing.
+---
+
 # OVN-Kubernetes KinD Setup
 
 KinD (Kubernetes in Docker) deployment of OVN kubernetes is a fast and easy means to quickly install and test kubernetes with OVN kubernetes CNI. The value proposition is really for developers who want to reproduce an issue or test a fix in an environment that can be brought up locally and within a few minutes.
@@ -234,6 +238,7 @@ usage: kind-helm.sh [--delete]
 -ric | --run-in-container                     Run the script from inside a docker container (adapts kubeconfig API URL).
 -kc  | --kubeconfig                           Output kubeconfig path. DEFAULT: $HOME/$KIND_CLUSTER_NAME.conf
 -nokvipam | --opt-out-kv-ipam                 Skip installing the KubeVirt IPAM controller (requires --install-kubevirt).
+--package-chart <dir>                         Build the image and package the chart into <dir> with it as the default image. Creates no cluster.
 ```
 
 As seen above, if you do not specify any options the script will assume the default values.

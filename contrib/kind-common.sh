@@ -65,7 +65,24 @@ escape_sed_replacement() {
   printf '%s' "$1" | sed 's/[\\|&]/\\&/g'
 }
 
+set_image_default_params() {
+  OCI_BIN=${KIND_EXPERIMENTAL_PROVIDER:-docker}
+  OVN_IMAGE=${OVN_IMAGE:-local}
+  OVN_IMAGE_FAMILY=${OVN_IMAGE_FAMILY:-fedora}
+  OVN_REPO=${OVN_REPO:-""}
+  OVN_GITREF=${OVN_GITREF:-""}
+  case "${OVN_IMAGE_FAMILY}" in
+    fedora|ubuntu)
+      ;;
+    *)
+      echo "Unsupported OVN image family: ${OVN_IMAGE_FAMILY}"
+      exit 1
+      ;;
+  esac
+}
+
 set_common_default_params() {
+  set_image_default_params
   # KIND/cluster params
   KIND_CREATE=${KIND_CREATE:-true}
   KIND_IMAGE=${KIND_IMAGE:-kindest/node}
@@ -81,7 +98,6 @@ set_common_default_params() {
   KIND_INSTALL_PLUGINS=${KIND_INSTALL_PLUGINS:-false}
   KIND_INSTALL_KUBEVIRT=${KIND_INSTALL_KUBEVIRT:-false}
   KIND_REMOVE_TAINT=${KIND_REMOVE_TAINT:-true}
-  OCI_BIN=${KIND_EXPERIMENTAL_PROVIDER:-docker}
   # Setup KUBECONFIG patch based on cluster-name
   export KUBECONFIG=${KUBECONFIG:-${HOME}/${KIND_CLUSTER_NAME}.conf}
   # Scrub any existing kubeconfigs at the path
@@ -89,22 +105,9 @@ set_common_default_params() {
     rm -f "${KUBECONFIG}"
   fi
 
-  # Image/source code params
-  OVN_IMAGE=${OVN_IMAGE:-local}
-  OVN_IMAGE_FAMILY=${OVN_IMAGE_FAMILY:-fedora}
-  OVN_REPO=${OVN_REPO:-""}
-  OVN_GITREF=${OVN_GITREF:-""}
   # Pods to force-delete on --deploy so they respawn with the kind-loaded image.
   # ovs-node excluded: restarting it under live ovnkube-node pods breaks the cluster.
   OVN_DEPLOY_PODS=${OVN_DEPLOY_PODS:-"ovnkube-identity ovnkube-control-plane ovnkube-node"}
-  case "${OVN_IMAGE_FAMILY}" in
-    fedora|ubuntu)
-      ;;
-    *)
-      echo "Unsupported OVN image family: ${OVN_IMAGE_FAMILY}"
-      exit 1
-      ;;
-  esac
 
   # Subnet params
   # Input not currently validated. Modify outside script at your own risk.
@@ -465,6 +468,25 @@ docker_disable_ipv6() {
   done
 }
 
+# kind_keep_node_ip_on_restart makes a Kind node keep its node IP when its
+# container restarts with extra networks attached.
+# Patch the entrypoint to prefer the
+# address saved on the previous boot while the node still has it.
+# Remove once the Kind node image includes
+# https://github.com/kubernetes-sigs/kind/pull/4332.
+kind_keep_node_ip_on_restart() {
+  local node=$1
+  local entrypoint=/usr/local/bin/entrypoint
+  # shellcheck disable=SC2016
+  "$OCI_BIN" exec "$node" sed -i -E \
+    's#head -n1 <\(timeout 5 getent ahosts(v[46]) "\$\(hostname\)"\)#head -n1 <(timeout 5 getent ahosts\1 "$(hostname)" | grep -wF "$(cat /kind/old-ip\1 2>/dev/null || echo .)" || timeout 5 getent ahosts\1 "$(hostname)")#' \
+    "$entrypoint"
+  if ! "$OCI_BIN" exec "$node" grep -q -e '/kind/old-ipv4 2>/dev/null' -e 'detect_node_ip' "$entrypoint"; then
+    echo "failed to patch the Kind entrypoint on node $node: node IP detection not found"
+    return 1
+  fi
+}
+
 kind_connect_extra_network() {
   local network=$1 node=$2 endpoints index
   local -a args=()
@@ -472,6 +494,7 @@ kind_connect_extra_network() {
   if jq -e --arg network "$network" 'has($network)' <<< "$endpoints" >/dev/null; then
     return 0
   fi
+  kind_keep_node_ip_on_restart "$node"
   if [ "$OCI_BIN" = docker ]; then
     # Docker 28+ can reorder endpoints on restart. Pin all extra networks
     # to eth1 and above, leaving the primary Kind network as the only
@@ -489,7 +512,7 @@ docker_create_second_interface() {
   # Create the network as dual stack, regardless of the type of the deployment. Ignore if already exists.
   "$OCI_BIN" network create --ipv6 --driver=bridge xgw --subnet=172.19.0.0/16 --subnet=fc00:f853:ccd:e798::/64 || true
 
-  KIND_NODES=$(kind get nodes --name "${KIND_CLUSTER_NAME}")
+  KIND_NODES=$(kind_get_nodes)
   for n in $KIND_NODES; do
     kind_connect_extra_network xgw "$n"
   done
@@ -1872,7 +1895,6 @@ install_frr_k8s_crds() {
 }
 
 install_frr_k8s() {
-  local bgp_port=${1:-0}
   echo "Installing frr-k8s ..."
   clone_frr
 
@@ -1909,18 +1931,24 @@ install_frr_k8s() {
     "${FRR_K8S_UPSTREAM_FRR_IMAGE}" \
     "${FRR_K8S_FRR_IMAGE}"
 
-  if [ "${bgp_port}" -ne 0 ]; then
-    local frr_yaml="${FRR_TMP_DIR}/frr-k8s/config/all-in-one/frr-k8s.yaml"
-    grep -q 'bgpd_options=.*-p 0' "$frr_yaml" || {
-      echo "expected bgpd_options with '-p 0' not found in $frr_yaml"
-      exit 1
-    }
-    sed -i "s/bgpd_options=\"\(.*\)-p 0\(.*\)\"/bgpd_options=\"\1-p ${bgp_port}\2\"/g" "$frr_yaml"
-    grep -q "bgpd_options=.*-p ${bgp_port}" "$frr_yaml" || {
-      echo "failed to patch bgpd_options to use port ${bgp_port}"
-      exit 1
-    }
-  fi
+  # The manifest starts bgpd with '-p 0', which disables its listening socket.
+  # Enable the standard BGP port instead: no-overlay networks with managed
+  # routing peer the nodes with each other, so FRR has to accept BGP updates
+  # from the other nodes. Any CUDN can request no-overlay transport with
+  # managed routing regardless of the transport the default network uses, so
+  # this cannot be tied to the default network's mode.
+  local bgp_port=179
+  local frr_yaml="${FRR_TMP_DIR}/frr-k8s/config/all-in-one/frr-k8s.yaml"
+  grep -q 'bgpd_options=.*-p 0' "$frr_yaml" || {
+    echo "expected bgpd_options with '-p 0' not found in $frr_yaml"
+    exit 1
+  }
+  sed -i "s/bgpd_options=\"\(.*\)-p 0\(.*\)\"/bgpd_options=\"\1-p ${bgp_port}\2\"/g" "$frr_yaml"
+  grep -q "bgpd_options=.*-p ${bgp_port}" "$frr_yaml" || {
+    echo "failed to patch bgpd_options to use port ${bgp_port}"
+    exit 1
+  }
+
   install_frr_k8s_host_api_crds
   kubectl apply -f "${FRR_TMP_DIR}"/frr-k8s/config/all-in-one/frr-k8s.yaml
   create_frr_k8s_remote_kubeconfig_secret

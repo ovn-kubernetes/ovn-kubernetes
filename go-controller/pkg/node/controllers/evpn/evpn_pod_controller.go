@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"syscall"
 	"time"
 
@@ -38,6 +39,28 @@ type neighEntries struct {
 	// and neighbour tables. Entries are cached before being programmed when a
 	// live migration has not yet made this node the ready target.
 	programmed bool
+}
+
+// A synthetic queue key keeps pod lookups off the netlink device worker.
+const replayNetworkPods = "//network/"
+
+func (c *Controller) requeueNetworkPods(networkName string) error {
+	for _, nadKey := range c.networkMgr.GetNADKeysForNetwork(networkName) {
+		ns, _, err := cache.SplitMetaNamespaceKey(nadKey)
+		if err != nil {
+			return err
+		}
+		pods, err := c.podLister.Pods(ns).List(labels.Everything())
+		if err != nil {
+			return err
+		}
+		for _, pod := range pods {
+			if pod.Spec.NodeName == c.nodeName && !util.PodCompleted(pod) {
+				c.podController.Reconcile(ns + "/" + pod.Name)
+			}
+		}
+	}
+	return nil
 }
 
 // podNeedsUpdate returns true for local pods when the annotation changed, the pod completed, or was deleted.
@@ -86,25 +109,24 @@ func (c *Controller) shouldDeleteNeighbors(migrationStatus *kubevirt.LiveMigrati
 	return migrationStatus.SourcePod.Spec.NodeName == c.nodeName
 }
 
-// shouldEnsureNeighbors returns true when a pod's PERMANENT neighbor entries should be
-// programmed. For non-kubevirt pods (migrationStatus==nil) it always returns true.
-// During live migration, it returns true only on the target node after the target
-// domain is ready, ensuring neighbors are programmed after the source has withdrawn
-// its routes and zebra's extern_learn entries are gone.
-func (c *Controller) shouldEnsureNeighbors(migrationStatus *kubevirt.LiveMigrationStatus) bool {
+// Until the migration target is ready, the source still owns the MAC
+// and must be able to restore its entries after a VTEP outage.
+func (c *Controller) shouldEnsureNeighbors(pod *corev1.Pod, migrationStatus *kubevirt.LiveMigrationStatus) bool {
 	if migrationStatus == nil {
 		return true
 	}
-	if !migrationStatus.IsTargetDomainReady() {
-		return false
+	owner := migrationStatus.SourcePod
+	if migrationStatus.IsTargetDomainReady() {
+		owner = migrationStatus.TargetPod
 	}
-	if migrationStatus.TargetPod == nil {
-		return false
-	}
-	return migrationStatus.TargetPod.Spec.NodeName == c.nodeName
+	return owner.UID == pod.UID && owner.Spec.NodeName == c.nodeName
 }
 
 func (c *Controller) reconcilePod(key string) error {
+	if networkName, ok := strings.CutPrefix(key, replayNetworkPods); ok {
+		return c.requeueNetworkPods(networkName)
+	}
+
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		return err
@@ -134,29 +156,9 @@ func (c *Controller) reconcilePod(key string) error {
 	c.podNeighLock.Lock()
 	existing, hasExisting := c.podNeighbors[key]
 	c.podNeighLock.Unlock()
-	if hasExisting && existing.uid == pod.UID {
-		if c.shouldEnsureNeighbors(migrationStatus) {
-			if err := c.ensurePodNeighbors(existing); err != nil {
-				return fmt.Errorf("failed to program neighbor entries for pod %s: %w", key, err)
-			}
-			// entries cached earlier in a migration are only programmed once
-			// this node becomes the ready target, so the counts change here too
-			c.podNeighLock.Lock()
-			existing.programmed = true
-			c.podNeighLock.Unlock()
-			c.recordPodEntries()
-			return nil
-		}
-		if existing.programmed {
-			// This node is the migration source and the target domain is not
-			// ready yet, so the FDB and neighbour entries are still installed
-			// and still originate Type-2 routes. Keep the cached entry as it
-			// is: rebuilding it from the annotation would clear the programmed
-			// flag, dropping these entries from the counts, and would hand
-			// deletePodNeighbors an IP list that does not match what was
-			// actually installed.
-			return nil
-		}
+	shouldEnsure := c.shouldEnsureNeighbors(pod, migrationStatus)
+	if hasExisting && existing.uid == pod.UID && shouldEnsure {
+		return c.ensurePodNeighbors(key, existing)
 	}
 
 	nadKey, err := c.networkMgr.GetPrimaryNADForNamespace(pod.Namespace)
@@ -192,12 +194,8 @@ func (c *Controller) reconcilePod(key string) error {
 		entries.ips = append(entries.ips, ipNet.IP)
 	}
 
-	if c.shouldEnsureNeighbors(migrationStatus) {
-		if err := c.ensurePodNeighbors(entries); err != nil {
-			return err
-		}
-		// safe without the lock: entries is not published until the insert below
-		entries.programmed = true
+	if shouldEnsure {
+		return c.ensurePodNeighbors(key, entries)
 	}
 
 	c.podNeighLock.Lock()
@@ -211,7 +209,7 @@ func (c *Controller) reconcilePod(key string) error {
 // ensurePodNeighbors programs static FDB and neighbor entries for a pod's MAC/IPs.
 // The static FDB entry on the OVS port prevents the bridge from aging out the MAC,
 // which would cause FRR to withdraw the Type-2 route.
-func (c *Controller) ensurePodNeighbors(entries *neighEntries) (err error) {
+func (c *Controller) ensurePodNeighbors(key string, entries *neighEntries) (err error) {
 	start := time.Now()
 	defer func() {
 		result := "success"
@@ -233,12 +231,21 @@ func (c *Controller) ensurePodNeighbors(entries *neighEntries) (err error) {
 		return fmt.Errorf("failed to set FDB entry for %s on %s: %w", entries.mac, entries.ovsPortName, err)
 	}
 	klog.V(5).Infof("Configured FDB %s vlan %d on %s", entries.mac, entries.macvrfVID, entries.ovsPortName)
+	// The FDB write succeeded. If a neighbor write fails and the pod
+	// disappears before retry, deletion still needs the MAC and IPs.
+	c.podNeighLock.Lock()
+	c.podNeighbors[key] = entries
+	c.podNeighLock.Unlock()
 	for _, ip := range entries.ips {
 		if err := util.LinkNeighSet(svi, ip, entries.mac); err != nil {
 			return fmt.Errorf("failed to add neighbor %s on %s: %w", ip, entries.sviName, err)
 		}
 		klog.V(5).Infof("Configured neighbor %s lladdr %s on %s", ip, entries.mac, entries.sviName)
 	}
+	c.podNeighLock.Lock()
+	entries.programmed = true
+	c.podNeighLock.Unlock()
+	c.recordPodEntries()
 	return nil
 }
 
@@ -332,7 +339,7 @@ func (c *Controller) cleanStalePodEntries() error {
 	type evpnNetworkDevices struct {
 		sviName     string
 		ovsPortName string
-		nadKeys     []string
+		networkName string
 	}
 	var networks []evpnNetworkDevices
 	err := c.networkMgr.DoWithLock(func(netInfo util.NetInfo) error {
@@ -342,7 +349,7 @@ func (c *Controller) cleanStalePodEntries() error {
 		networks = append(networks, evpnNetworkDevices{
 			sviName:     GetEVPNL2SVIName(netInfo),
 			ovsPortName: GetEVPNOVSPortName(netInfo),
-			nadKeys:     c.networkMgr.GetNADKeysForNetwork(netInfo.GetNetworkName()),
+			networkName: netInfo.GetNetworkName(),
 		})
 		return nil
 	})
@@ -354,7 +361,7 @@ func (c *Controller) cleanStalePodEntries() error {
 		desiredIPs := sets.New[string]()
 		desiredMACs := sets.New[string]()
 
-		for _, nadKey := range net.nadKeys {
+		for _, nadKey := range c.networkMgr.GetNADKeysForNetwork(net.networkName) {
 			ns, _, err := cache.SplitMetaNamespaceKey(nadKey)
 			if err != nil {
 				klog.Errorf("Failed to parse nad key %s: %v", nadKey, err)

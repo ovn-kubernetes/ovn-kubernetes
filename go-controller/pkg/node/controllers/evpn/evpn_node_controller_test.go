@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	nadfake "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/fake"
@@ -72,6 +73,19 @@ var _ = Describe("EVPN node controller", func() {
 		nodeName = "node1"
 		vtepName = "vtep1"
 	)
+
+	newTestNetwork := func() *multinetworkmocks.NetInfo {
+		netInfo := &multinetworkmocks.NetInfo{}
+		netInfo.On("EVPNVTEPName").Return(vtepName)
+		netInfo.On("EVPNMACVRFVID").Return(100)
+		netInfo.On("EVPNMACVRFVNI").Return(int32(10100))
+		netInfo.On("EVPNIPVRFVID").Return(200)
+		netInfo.On("EVPNIPVRFVNI").Return(int32(10200))
+		netInfo.On("GetNetworkName").Return("mynet")
+		netInfo.On("GetNetworkID").Return(5)
+		netInfo.On("GetNetworkScopedSwitchName", mock.Anything).Return("mynet_ovn_layer2_switch")
+		return netInfo
+	}
 
 	Describe("reconcile", func() {
 		var (
@@ -233,15 +247,7 @@ var _ = Describe("EVPN node controller", func() {
 		})
 
 		It("creates L3 and L2 SVIs with correct VLAN IDs and VRF master", func() {
-			netInfo := &multinetworkmocks.NetInfo{}
-			netInfo.On("EVPNVTEPName").Return(vtepName)
-			netInfo.On("EVPNMACVRFVID").Return(100)
-			netInfo.On("EVPNMACVRFVNI").Return(int32(10100))
-			netInfo.On("EVPNIPVRFVID").Return(200)
-			netInfo.On("EVPNIPVRFVNI").Return(int32(10200))
-			netInfo.On("GetNetworkName").Return("mynet")
-			netInfo.On("GetNetworkID").Return(5)
-			netInfo.On("GetNetworkScopedSwitchName", mock.Anything).Return("mynet_ovn_layer2_switch")
+			netInfo := newTestNetwork()
 
 			fakeNM := &networkmanager.FakeNetworkManager{
 				PrimaryNetworks: map[string]util.NetInfo{"test-ns": netInfo},
@@ -763,25 +769,34 @@ var _ = Describe("EVPN node controller", func() {
 			}))
 		})
 
-		It("cleans up stale OVS ports for a VTEP", func() {
-			// Create a stale OVS port using the production helper
-			stalePortName := "evovs-stale"
-			Expect(libovsdbops.CreateOrUpdatePortWithInterface(ovsClient, ovsBridgeInt, stalePortName,
-				map[string]string{types.EVPNVTEPExternalID: vtepName}, nil)).To(Succeed())
+		It("disables MAC learning on the OVS port and removes the port when the network is deleted", func() {
+			nlMock := &mocks.NetLinkOps{}
+			util.SetNetLinkOpMockInst(nlMock)
+			defer util.ResetNetLinkOpMockInst()
 
-			// Verify the port exists before cleanup
-			_, err := libovsdbops.GetOVSPort(ovsClient, stalePortName)
-			Expect(err).NotTo(HaveOccurred())
+			bridgeName := GetEVPNBridgeName(vtepName)
+			bridge := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: bridgeName}}
+			port := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ovl2-blue"}}
+			nlMock.On("LinkByName", port.Name).Return(port, nil)
+			nlMock.On("LinkByName", bridgeName).Return(bridge, nil)
+			mock.InOrder(
+				nlMock.On("LinkSetMaster", port, bridge).Return(nil),
+				nlMock.On("LinkSetLearning", port, false).Return(nil),
+				nlMock.On("LinkSetUp", port).Return(nil),
+			)
+			nlMock.On("BridgeVlanAdd", port, uint16(100), true, true, false, true).Return(nil)
 
 			ctrl := &Controller{ovsClient: ovsClient}
+			network := evpnNetworkInfo{ovsPortName: port.Name, macVRFLSPName: "blue-macvrf", macVRFVID: 100}
+			Expect(ctrl.reconcileOVSPorts(vtepName, bridgeName, []evpnNetworkInfo{network})).To(Succeed(), "attach %s with learning disabled", port.Name)
+			nlMock.AssertExpectations(GinkgoT())
+			_, err := libovsdbops.GetOVSPort(ovsClient, port.Name)
+			Expect(err).NotTo(HaveOccurred(), "the active network needs its OVS port")
 
-			By("calling reconcileOVSPorts with no desired ports")
-			err = ctrl.reconcileOVSPorts(vtepName, GetEVPNBridgeName(vtepName), nil)
-			Expect(err).NotTo(HaveOccurred())
-
-			By("verifying the stale OVS port was removed")
-			_, err = libovsdbops.GetOVSPort(ovsClient, stalePortName)
-			Expect(err).To(HaveOccurred())
+			By("removing the stale port when the VTEP no longer serves the network")
+			Expect(ctrl.reconcileOVSPorts(vtepName, bridgeName, nil)).To(Succeed(), "clean up the deleted network")
+			_, err = libovsdbops.GetOVSPort(ovsClient, port.Name)
+			Expect(err).To(MatchError(libovsdbclient.ErrNotFound), "the stale port should be gone from OVS")
 		})
 	})
 
@@ -897,6 +912,125 @@ var _ = Describe("EVPN node controller", func() {
 
 			By("verifying IPv6 VXLAN was deleted (no IPv6 address)")
 			Expect(ndm.AssertCalled(GinkgoT(), "DeleteLink", vxlan6Name)).To(BeTrue())
+		})
+
+		It("restores pod FDB and neighbor entries when the last VTEP address returns", func() {
+			const mac = "0a:58:0a:00:00:05"
+			netInfo := newTestNetwork()
+			netInfo.On("IsPrimaryNetwork").Return(true)
+			bridge := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: GetEVPNBridgeName(vtepName)}}
+			port := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: GetEVPNOVSPortName(netInfo), Index: 10}}
+			svi := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: GetEVPNL2SVIName(netInfo), Index: 20}}
+			nl := &mocks.NetLinkOps{}
+			util.SetNetLinkOpMockInst(nl)
+			DeferCleanup(util.ResetNetLinkOpMockInst)
+			nl.On("LinkByName", bridge.Name).Return(bridge, nil)
+			nl.On("LinkByName", port.Name).Return(port, nil)
+			var mu sync.Mutex
+			var onReady func()
+			nl.On("LinkByName", svi.Name).Return(func(string) netlink.Link {
+				mu.Lock()
+				defer mu.Unlock()
+				return svi
+			}, nil)
+			nl.On("LinkSetMaster", port, bridge).Return(nil)
+			nl.On("LinkSetLearning", port, false).Return(nil)
+			nl.On("LinkSetUp", port).Return(nil)
+			nl.On("BridgeVlanAdd", port, uint16(100), true, true, false, true).Return(nil)
+
+			entries := sets.New[string]()
+			var portDetached bool
+			nl.On("NeighSet", mock.Anything).Return(func(n *netlink.Neigh) error {
+				mu.Lock()
+				defer mu.Unlock()
+				if n.HardwareAddr.String() != mac {
+					return nil
+				}
+				switch {
+				case n.LinkIndex == port.Index && n.Vlan == 100 && n.State == netlink.NUD_NOARP:
+					if portDetached {
+						portDetached = false
+						return syscall.EOPNOTSUPP
+					}
+					entries.Insert(mac)
+				case n.LinkIndex == svi.Index && n.State == netlink.NUD_PERMANENT:
+					entries.Insert(n.IP.String())
+				}
+				return nil
+			})
+			ndm.On("EnsureLink", mock.Anything).Return(nil).Run(func(args mock.Arguments) {
+				cfg := args.Get(0).(netlinkdevicemanager.DeviceConfig)
+				mu.Lock()
+				defer mu.Unlock()
+				if cfg.Link.Attrs().Name == svi.Name {
+					onReady = cfg.OnLinkReady
+				}
+			})
+			ndm.On("DeleteLink", mock.Anything).Return(nil).Run(func(args mock.Arguments) {
+				if args.String(0) == bridge.Name {
+					mu.Lock()
+					onReady = nil
+					entries.Clear()
+					mu.Unlock()
+				}
+			})
+			installed := func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				return entries.UnsortedList()
+			}
+
+			fakeNM.Lock()
+			fakeNM.NADNetworks = map[string]util.NetInfo{"test-ns/test-nad": netInfo}
+			fakeNM.PrimaryNetworks = map[string]util.NetInfo{"test-ns": netInfo}
+			fakeNM.Unlock()
+			ips := []net.IP{net.ParseIP("100.64.0.1")}
+			am.SetIPs(ips)
+			_, err := vtepClient.K8sV1().VTEPs().Create(context.Background(), &vtepv1.VTEP{
+				ObjectMeta: metav1.ObjectMeta{Name: vtepName},
+				Spec:       vtepv1.VTEPSpec{CIDRs: []vtepv1.CIDR{"100.64.0.0/24"}, Mode: vtepv1.VTEPModeUnmanaged},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "create VTEP %s", vtepName)
+			Eventually(func() error {
+				_, err := libovsdbops.GetOVSPort(ctrl.ovsClient, port.Name)
+				return err
+			}, 5*time.Second, 100*time.Millisecond).Should(Succeed(), "wait for OVS port %s before adding the pod", port.Name)
+
+			_, err = kubeClient.CoreV1().Pods("test-ns").Create(context.Background(), &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-pod", Namespace: "test-ns", UID: "pod-1",
+					Annotations: map[string]string{types.OvnPodAnnotationName: `{"test-ns/test-nad":{"ip_addresses":["10.0.0.5/24","fd00::5/64"],"mac_address":"0a:58:0a:00:00:05"}}`},
+				},
+				Spec: corev1.PodSpec{NodeName: nodeName},
+			}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "create the local dual-stack pod")
+			Eventually(installed, 5*time.Second, 100*time.Millisecond).Should(ConsistOf(mac, "10.0.0.5", "fd00::5"), "program the pod before the outage")
+
+			By("removing the only VTEP address")
+			am.SetIPs(nil)
+			ctrl.vtepController.Reconcile(reconcileNodeAddressChange)
+			Eventually(installed, 5*time.Second, 100*time.Millisecond).Should(BeEmpty(), "discard the original entries")
+
+			By("restoring the address while the old SVI is still visible")
+			am.SetIPs(ips)
+			ctrl.vtepController.Reconcile(reconcileNodeAddressChange)
+			var notify func()
+			Eventually(func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				notify = onReady
+				return notify != nil
+			}, 5*time.Second, 100*time.Millisecond).Should(BeTrue(), "wait for the new SVI request")
+
+			By("completing the delayed deletion and replacement without updating the pod")
+			mu.Lock()
+			svi = &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: svi.Name, Index: 21}}
+			// The first FDB write sees the OVS port before it joins the bridge.
+			portDetached = true
+			entries.Clear()
+			mu.Unlock()
+			notify()
+			Eventually(installed, 5*time.Second, 100*time.Millisecond).Should(ConsistOf(mac, "10.0.0.5", "fd00::5"), "restore the MAC and both neighbors on the replacement SVI")
 		})
 
 		It("reconciles when VTEP exists before addresses are available", func() {
@@ -1029,35 +1163,34 @@ var _ = Describe("EVPN node controller", func() {
 			ctrl.vtepController.Reconcile(reconcileNodeAddressChange)
 
 			vxlan4Name := GetEVPNVXLANName(vtepName, utilnet.IPv4)
-			Eventually(func() bool {
+			vxlan4SrcIPs := func() []net.IP {
 				ensuredMu.Lock()
 				defer ensuredMu.Unlock()
+				var srcIPs []net.IP
 				for _, cfg := range ensuredCfgs {
-					if cfg.Link.Attrs().Name == vxlan4Name {
-						return true
+					if vxlan, ok := cfg.Link.(*netlink.Vxlan); ok && cfg.Link.Attrs().Name == vxlan4Name {
+						srcIPs = append(srcIPs, vxlan.SrcAddr)
 					}
 				}
-				return false
-			}).Should(BeTrue())
+				return srcIPs
+			}
+
+			// Discovery writes the annotation before programming devices, so
+			// seeing the old source IP proves the annotation is set. The
+			// number of reconciliation passes is not deterministic: informer
+			// adds and the annotation write each enqueue one, and they may
+			// coalesce or queue an extra pass.
+			Eventually(vxlan4SrcIPs).Should(ContainElement(net.ParseIP("100.64.0.1")))
 
 			By("changing node IP — should reconcile with new source IP")
-			ensuredMu.Lock()
-			ensuredCfgs = nil
-			ensuredMu.Unlock()
-
 			am.SetIPs([]net.IP{net.ParseIP("100.64.0.5")})
 			ctrl.vtepController.Reconcile(reconcileNodeAddressChange)
 
-			Eventually(func() net.IP {
-				ensuredMu.Lock()
-				defer ensuredMu.Unlock()
-				for _, cfg := range ensuredCfgs {
-					if vxlan, ok := cfg.Link.(*netlink.Vxlan); ok && cfg.Link.Attrs().Name == vxlan4Name {
-						return vxlan.SrcAddr
-					}
-				}
-				return nil
-			}).Should(Equal(net.ParseIP("100.64.0.5")))
+			// Passes run on a single worker and only append to ensuredCfgs, so
+			// an update with the new source IP cannot be hidden by an earlier
+			// one. Checking every recorded update avoids depending on how many
+			// passes ran or on reading the first entry after a reset.
+			Eventually(vxlan4SrcIPs).Should(ContainElement(net.ParseIP("100.64.0.5")))
 		})
 
 		It("reconciles when a required IP family becomes available", func() {
@@ -1244,15 +1377,7 @@ var _ = Describe("EVPN node controller", func() {
 			am.SetIPs([]net.IP{net.ParseIP("100.64.0.1")})
 
 			By("simulating a network add with EVPN VID/VNI mappings")
-			netInfo := &multinetworkmocks.NetInfo{}
-			netInfo.On("EVPNVTEPName").Return(vtepName)
-			netInfo.On("EVPNMACVRFVID").Return(100)
-			netInfo.On("EVPNMACVRFVNI").Return(int32(10100))
-			netInfo.On("EVPNIPVRFVID").Return(200)
-			netInfo.On("EVPNIPVRFVNI").Return(int32(10200))
-			netInfo.On("GetNetworkName").Return("mynet")
-			netInfo.On("GetNetworkID").Return(5)
-			netInfo.On("GetNetworkScopedSwitchName", mock.Anything).Return("mynet_ovn_layer2_switch")
+			netInfo := newTestNetwork()
 			fakeNM.Lock()
 			fakeNM.NADNetworks = map[string]util.NetInfo{nadKey: netInfo}
 			fakeNM.PrimaryNetworks = map[string]util.NetInfo{"test-ns": netInfo}

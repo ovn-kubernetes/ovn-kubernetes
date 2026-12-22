@@ -1,3 +1,7 @@
+---
+description: Code conventions, patterns, and best practices for OVN-Kubernetes development.
+---
+
 # Developer Documentation
 
 This file aims to have information that is useful to the people contributing to this repo.
@@ -60,8 +64,55 @@ socket, whose directory must be shared between these processes. Files remain
 in place after unlocking to avoid creating competing locks on different inodes;
 process exit releases the kernel lock. After acquiring it, read ownership from
 OVS directly because another client's monitor may still show the old sandbox.
-Release the lock before waiting for OVN flow installation. Ordinary veth
-attachments do not use these locks.
+Release the lock before waiting for OVN flow installation.
+
+If local CNI DEL cannot open the container namespace, it still cleans up
+OVS ports and orphaned QoS but skips the conntrack flush. Another Pod may
+already be using the IPs cached in `prevResult`. VFIO skips the namespace
+lookup and retains its normal conntrack cleanup.
+
+Local DEL treats a missing path or an unmounted namespace file as already
+gone. It returns other open errors after host cleanup so the runtime can
+retry. DPU-host device recovery accepts a missing path but returns an
+error immediately if the file is unmounted or opening it otherwise fails.
+
+If a secondary veth's container link is unavailable, local DEL looks up its
+OVS interface by sandbox ID, container interface name, and base NAD name.
+It skips ambiguous matches. For a secondary VF, local DEL uses the same
+lookup to avoid relying on a replacement Pod's attachment order. It reads
+`vf-netdev-name` only from a unique match. DPU-host DEL uses the Pod's
+connection details for the matching sandbox when available. If the original
+name is unknown when moving the VF back to the host, DEL tries the link
+alias, then a placeholder derived from the sandbox ID and link index.
+
+Default DEL first removes its own port, then sweeps the sandbox for
+remaining ports. Multus calls it last even if a secondary DEL failed.
+The sweep also covers the primary UDN, which has no separate DEL.
+
+The default request's device ID describes only its own attachment. A
+vhost-vDPA representor can lack VF metadata in OVS, so DEL checks the host
+link type for unmarked ports. Local CNI attaches only veths and representors.
+DEL deletes confirmed veths and brings down representors after verifying
+ownership under the lock. If the link lookup fails, DEL limits cleanup to
+OVS for that port. DEL finishes the scan before reporting OVS or locking
+failures for retry.
+
+VF cleanup reads the Interface directly under the representor lock. The OVS
+monitor may be missing the Port or show an older Interface UUID. DEL retries
+only if OVSDB confirms a same-named Port containing just that Interface.
+This retry applies even to a Port on another bridge, such as `br-ex`.
+DEL skips bond members.
+
+Once the monitor shows the matching Port, DEL retries if `br-int` is missing.
+If the monitor shows `br-int` without the Port, DEL checks both rows in one
+OVSDB transaction. It skips cleanup only if `br-int` still excludes the Port
+and the Port still has the same UUID, name, and sole Interface UUID.
+Otherwise, DEL retries.
+
+If representor lookup fails, DEL checks OVSDB for interfaces missed by
+the monitor. Default DEL excludes rows already considered by the sweep
+so a deliberately skipped port cannot block teardown. Secondary DEL
+checks only its own container interface in the sandbox.
 
 Periodic failed-ofport cleanup only removes same-named, single-interface pod
 ports on `br-int` with sandbox, pod UID, and logical interface ownership metadata.

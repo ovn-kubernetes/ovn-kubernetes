@@ -12,8 +12,6 @@ import (
 
 	nadclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kapitypes "k8s.io/apimachinery/pkg/types"
@@ -880,20 +878,6 @@ func findInterfaceByIP(targetIP string) (string, error) {
 	}
 
 	return "", fmt.Errorf("Interface with IP %s not found", targetIP)
-}
-
-func getNetworkGateway(cli *client.Client, networkName string) (string, error) {
-	network, err := cli.NetworkInspect(context.Background(), networkName, network.InspectOptions{})
-	if err != nil {
-		return "", err
-	}
-
-	if network.IPAM.Config != nil && len(network.IPAM.Config) > 0 {
-		gatewayIP := network.IPAM.Config[0].Gateway
-		return gatewayIP, nil
-	}
-
-	return "", fmt.Errorf("Gateway not found for network %q", networkName)
 }
 
 func getPodAnnotationForAttachment(pod *v1.Pod, attachmentName string) (PodAnnotation, error) {

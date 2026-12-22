@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -654,15 +655,35 @@ var _ = Describe("Healthcheck tests", func() {
 			err = testNS.Do(func(ns.NetNS) error {
 				defer GinkgoRecover()
 				By("Add stale kernel mpx interface")
-				ovntest.AddLink(staleMgtPort)
+				stale := ovntest.AddLink(staleMgtPort)
+				Expect(netlink.LinkSetAlias(stale, "vf0")).To(Succeed(), "save the original VF name")
 
 				By("Add active UDN kernel mpx interface")
 				validMgtPort := fmt.Sprintf("%s%d", types.K8sMgmtIntfNamePrefix, netID)
 				ovntest.AddLink(validMgtPort)
+				Expect(util.SetSysctlNet("ipv6/conf/default/accept_dad", "1")).To(Succeed(), "set the namespace DAD default")
+				for _, name := range []string{staleMgtPort, validMgtPort} {
+					Expect(util.SetSysctlNet("ipv6/conf/"+name+"/accept_dad", "0")).To(Succeed(), "disable DAD on %s", name)
+				}
 
 				mutableNetInfo.SetNetworkID(int(netID))
 
-				By("Cleaning up stale networks")
+				By("leaving the first VF in place if its DAD policy is unreadable")
+				other := ovntest.AddLink(types.K8sMgmtIntfNamePrefix + "999")
+				Expect(netlink.LinkSetAlias(other, "vf1")).To(Succeed(), "save the second VF name")
+				func() {
+					defer util.SetProcSysNetForTesting(GinkgoT().TempDir())()
+					// Opening a directory as a sysctl fails even when the test runs as root.
+					path := util.SysctlNetPath("ipv6/conf/" + staleMgtPort + "/accept_dad")
+					Expect(os.MkdirAll(path, 0o755)).To(Succeed(), "make the first VF's policy unreadable")
+					Expect(ncm.CleanupStaleNetworks(mutableNetInfo)).To(Succeed(), "allow startup to continue")
+					_, err := netlink.LinkByName(staleMgtPort)
+					Expect(err).NotTo(HaveOccurred(), "preserve the failed VF for a later cleanup")
+					_, err = netlink.LinkByName("vf1")
+					Expect(err).NotTo(HaveOccurred(), "restore the other VF independently")
+				}()
+
+				By("retrying cleanup with the real sysctls")
 				err = ncm.CleanupStaleNetworks(mutableNetInfo)
 				Expect(err).NotTo(HaveOccurred())
 
@@ -674,6 +695,13 @@ var _ = Describe("Healthcheck tests", func() {
 				By("Valid mpx interface should NOT have been removed")
 				_, err = util.GetNetLinkOps().LinkByName(validMgtPort)
 				Expect(err).NotTo(HaveOccurred())
+
+				dad, err := os.ReadFile(util.SysctlNetPath("ipv6/conf/vf0/accept_dad"))
+				Expect(err).NotTo(HaveOccurred(), "read the released VF's DAD policy")
+				Expect(string(dad)).To(Equal("1\n"), "the released VF should regain the host default")
+				dad, err = os.ReadFile(util.SysctlNetPath("ipv6/conf/" + validMgtPort + "/accept_dad"))
+				Expect(err).NotTo(HaveOccurred(), "read the active management port's DAD policy")
+				Expect(string(dad)).To(Equal("0\n"), "startup cleanup must preserve the active port's DAD policy")
 
 				return nil
 			})

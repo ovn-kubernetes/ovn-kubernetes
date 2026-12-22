@@ -1198,10 +1198,10 @@ func (nc *DefaultNodeNetworkController) reconcileConntrackUponEndpointSliceEvent
 					errors = append(errors, err)
 				}
 
-				// Flush UDP conntrack entries for NodePort (and LoadBalancer services that allocate NodePorts)
+				// Flush UDP conntrack entries for the NodePort, if the service port has one
 				// TODO: Once vishvananda/netlink support ConntrackFilterType '--reply-port-src', we can use one DeleteConntrackServicePort() call
 				//       conntrack entries for both ClusterIP and NodePort.
-				if util.ServiceTypeHasNodePort(svc) && servicePort.NodePort > 0 {
+				if util.ServicePortHasNodePort(svc, servicePort) {
 					if _, err := util.DeleteConntrackServicePort(oldIPStr, servicePort.NodePort, *oldPort.Protocol,
 						netlink.ConntrackReplyAnyIP, nil); err != nil {
 						klog.Errorf("Failed to delete conntrack entry for %s NodePort %d: %v", oldIPStr, servicePort.NodePort, err)

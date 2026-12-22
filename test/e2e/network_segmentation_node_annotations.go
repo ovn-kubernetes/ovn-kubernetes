@@ -47,39 +47,10 @@ var _ = Describe("Network Segmentation: Node Annotations", feature.NetworkSegmen
 	})
 
 	Context("Tunnel ID Annotations", func() {
-		// NOTE: These tests validate the behavior based on the Layer2UsesTransitRouter configuration.
-		// The configuration is determined by the k8s.ovn.org/layer2-topology-version annotation on nodes.
-		// Version "2.0" indicates transit router topology (Layer2UsesTransitRouter=true).
-		// Missing or other values indicate legacy topology (Layer2UsesTransitRouter=false).
-
-		// Serial() is required because this test modifies cluster-wide state (node annotations)
-		// that controls Layer2UsesTransitRouter and affects ovnkube-control-plane behavior.
+		// Run serially because the test patches annotations on every schedulable node.
 		It("should clean up tunnel ID annotations when UDN is deleted with transit router topology", Serial, func(ctx SpecContext) {
-			// This test verifies that tunnel ID annotations are cleaned up when a UDN is deleted
-			// in transit router topology. The test simulates a migration scenario by:
-			// 1. Creating an L2 primary network
-			// 2. Ensuring all nodes have transit router topology annotation
-			// 3. Manually injecting tunnel ID annotations on nodes (simulating legacy state)
-			// 4. Deleting the UDN
-			// 5. Verifying that tunnel ID annotations are cleaned up during UDN deletion
 			testUdnName := "node-annotation-l2-tunnel-id-cleanup"
-
-			By("ensuring all nodes have transit router topology annotation")
-			nodeList, err := e2enode.GetReadySchedulableNodes(context.TODO(), cs)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(len(nodeList.Items)).To(BeNumerically(">", 0), "should have at least one node")
-
-			for i := range nodeList.Items {
-				node := &nodeList.Items[i]
-				if node.Annotations[ovnkubeutil.Layer2TopologyVersion] != ovnkubeutil.TransitRouterTopoVersion {
-					node.Annotations[ovnkubeutil.Layer2TopologyVersion] = ovnkubeutil.TransitRouterTopoVersion
-					_, err = cs.CoreV1().Nodes().Update(context.TODO(), node, metav1.UpdateOptions{})
-					Expect(err).NotTo(HaveOccurred(), "failed to set transit router topology on node %s", node.Name)
-					framework.Logf("Set transit router topology on node %s", node.Name)
-				} else {
-					framework.Logf("Node %s already has transit router topology", node.Name)
-				}
-			}
+			networkKey := f.Namespace.Name + "_" + testUdnName
 
 			By("creating an L2 primary network")
 			netConfig := &networkAttachmentConfigParams{
@@ -91,21 +62,22 @@ var _ = Describe("Network Segmentation: Node Annotations", feature.NetworkSegmen
 			}
 			udnManifest := generateUserDefinedNetworkManifest(netConfig, f.ClientSet)
 			cleanup, err := createManifest(f.Namespace.Name, udnManifest)
-			Expect(err).NotTo(HaveOccurred())
+			if cleanup != nil {
+				defer cleanup()
+			}
+			Expect(err).NotTo(HaveOccurred(), "failed to create UDN %s", testUdnName)
 
 			By("waiting for network to be ready")
 			Eventually(ctx, userDefinedNetworkReadyFunc(ctx, f.DynamicClient, f.Namespace.Name, testUdnName), 30*time.Second, time.Second).Should(Succeed())
 
 			By("verifying no tunnel ID annotations are allocated in transit router topology")
 
-			nodeList, err = e2enode.GetReadySchedulableNodes(context.TODO(), cs)
-			Expect(err).NotTo(HaveOccurred())
+			nodeList, err := e2enode.GetReadySchedulableNodes(ctx, cs)
+			Expect(err).NotTo(HaveOccurred(), "failed to list ready schedulable nodes")
+			Expect(nodeList.Items).NotTo(BeEmpty(), "should have at least one node")
 			for i := range nodeList.Items {
 				node := &nodeList.Items[i]
-				node, err = cs.CoreV1().Nodes().Get(context.TODO(), node.Name, metav1.GetOptions{})
-				Expect(err).NotTo(HaveOccurred())
-
-				_, err := ovnkubeutil.ParseUDNLayer2NodeGRLRPTunnelIDs(node, f.Namespace.Name+"_"+testUdnName)
+				_, err := ovnkubeutil.ParseUDNLayer2NodeGRLRPTunnelIDs(node, networkKey)
 				Expect(ovnkubeutil.IsAnnotationNotSetError(err)).To(BeTrue(),
 					"node %s should NOT have tunnel ID annotation with transit router topology", node.Name)
 				framework.Logf("Node %s correctly has no tunnel ID annotation (transit router)", node.Name)
@@ -119,60 +91,67 @@ var _ = Describe("Network Segmentation: Node Annotations", feature.NetworkSegmen
 					deploymentconfig.Get().OVNKubernetesNamespace()),
 			}
 			clusterManagerClient, err := clientset.NewForConfig(clusterManagerConfig)
-			Expect(err).NotTo(HaveOccurred())
-			patchCtx, cancelPatch := context.WithTimeout(ctx, retryTimeout)
-			defer cancelPatch()
-			networkKey := f.Namespace.Name + "_" + testUdnName
-			injectedTunnelIDs := make(map[string]int)
-			nodeList, err = e2enode.GetReadySchedulableNodes(context.TODO(), cs)
-			Expect(err).NotTo(HaveOccurred())
-
-			for i := range nodeList.Items {
-				node := &nodeList.Items[i]
-				// Inject a unique tunnel ID for each node (starting from 100 to avoid conflicts)
-				tunnelID := 10 + i
-				injectedTunnelIDs[node.Name] = tunnelID
-
-				err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			Expect(err).NotTo(HaveOccurred(), "failed to create cluster manager client")
+			patchTunnelID := func(ctx context.Context, nodeName string, tunnelID int) error {
+				patchCtx, cancel := context.WithTimeout(ctx, retryTimeout)
+				defer cancel()
+				return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 					// Rebuild from current annotations to preserve concurrent allocations.
-					currentNode, err := cs.CoreV1().Nodes().Get(patchCtx, node.Name, metav1.GetOptions{})
+					currentNode, err := cs.CoreV1().Nodes().Get(patchCtx, nodeName, metav1.GetOptions{})
 					if err != nil {
 						return err
 					}
+					const key = ovntypes.UDNLayer2NodeGRLRPTunnelIDAnnotation
+					previous := currentNode.Annotations[key]
 					annotations, err := ovnkubeutil.UpdateUDNLayer2NodeGRLRPTunnelIDs(currentNode.Annotations, networkKey, tunnelID)
 					if err != nil {
 						return err
 					}
+					if annotations[key] == previous {
+						return nil
+					}
+					// A merge patch needs null to remove the last network's annotation.
+					var value *string
+					if updated, ok := annotations[key]; ok {
+						value = &updated
+					}
 					annotationPatch, err := json.Marshal(map[string]any{
 						"metadata": map[string]any{
 							"resourceVersion": currentNode.ResourceVersion,
-							"annotations": map[string]string{
-								ovntypes.UDNLayer2NodeGRLRPTunnelIDAnnotation: annotations[ovntypes.UDNLayer2NodeGRLRPTunnelIDAnnotation],
-							},
+							"annotations":     map[string]*string{key: value},
 						},
 					})
 					if err != nil {
 						return err
 					}
-					_, err = clusterManagerClient.CoreV1().Nodes().Patch(patchCtx, node.Name,
+					_, err = clusterManagerClient.CoreV1().Nodes().Patch(patchCtx, nodeName,
 						k8stypes.MergePatchType, annotationPatch, metav1.PatchOptions{}, "status")
 					return err
 				})
+			}
+
+			injectedTunnelIDs := make(map[string]int)
+			for i := range nodeList.Items {
+				node := &nodeList.Items[i]
+				tunnelID := 10 + i
+				injectedTunnelIDs[node.Name] = tunnelID
+				DeferCleanup(func(ctx SpecContext) {
+					err := patchTunnelID(ctx, node.Name, ovntypes.InvalidID)
+					Expect(err).NotTo(HaveOccurred(), "failed to remove injected tunnel ID on node %s", node.Name)
+				})
+				err = patchTunnelID(ctx, node.Name, tunnelID)
 				Expect(err).NotTo(HaveOccurred(), "failed to inject tunnel ID on node %s", node.Name)
 				framework.Logf("Injected tunnel ID %s: %d on node %s (simulating legacy state)", networkKey, tunnelID, node.Name)
 			}
 
 			By("verifying injected tunnel ID annotations are present")
-			nodeList, err = e2enode.GetReadySchedulableNodes(context.TODO(), cs)
-			Expect(err).NotTo(HaveOccurred())
-			for i := range nodeList.Items {
-				node := &nodeList.Items[i]
-				node, err = cs.CoreV1().Nodes().Get(context.TODO(), node.Name, metav1.GetOptions{})
-				Expect(err).NotTo(HaveOccurred())
+			for nodeName, expectedID := range injectedTunnelIDs {
+				node, err := cs.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+				Expect(err).NotTo(HaveOccurred(), "failed to get node %s after injection", nodeName)
 
 				tunnelID, err := ovnkubeutil.ParseUDNLayer2NodeGRLRPTunnelIDs(node, networkKey)
 				Expect(err).NotTo(HaveOccurred(), "should be able to parse injected tunnel ID on node %s", node.Name)
-				Expect(tunnelID).To(Equal(injectedTunnelIDs[node.Name]), "injected tunnel ID should match on node %s", node.Name)
+				Expect(tunnelID).To(Equal(expectedID), "injected tunnel ID should match on node %s", node.Name)
 				framework.Logf("Verified injected tunnel ID %d on node %s", tunnelID, node.Name)
 			}
 
@@ -180,9 +159,6 @@ var _ = Describe("Network Segmentation: Node Annotations", feature.NetworkSegmen
 			err = f.DynamicClient.Resource(udnGVR).Namespace(f.Namespace.Name).Delete(context.TODO(), testUdnName, metav1.DeleteOptions{})
 			Expect(err).NotTo(HaveOccurred(), "failed to delete UDN %s", testUdnName)
 			framework.Logf("Initiated deletion of UDN %s", testUdnName)
-
-			// Clean up the temporary manifest files
-			cleanup()
 
 			By("verifying UDN is completely deleted")
 			Eventually(func() error {
@@ -197,20 +173,13 @@ var _ = Describe("Network Segmentation: Node Annotations", feature.NetworkSegmen
 
 			By("verifying tunnel ID annotations are cleaned up after UDN deletion")
 			Eventually(func() error {
-				nodeList, err := e2enode.GetReadySchedulableNodes(context.TODO(), cs)
-				if err != nil {
-					return err
-				}
-
-				for i := range nodeList.Items {
-					node := &nodeList.Items[i]
-					// Refresh node to get latest annotations
-					node, err = cs.CoreV1().Nodes().Get(context.TODO(), node.Name, metav1.GetOptions{})
+				for nodeName := range injectedTunnelIDs {
+					node, err := cs.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 					if err != nil {
-						return fmt.Errorf("failed to get node %s: %v", node.Name, err)
+						return fmt.Errorf("failed to get node %s: %w", nodeName, err)
 					}
 
-					_, err := ovnkubeutil.ParseUDNLayer2NodeGRLRPTunnelIDs(node, networkKey)
+					_, err = ovnkubeutil.ParseUDNLayer2NodeGRLRPTunnelIDs(node, networkKey)
 					if err != nil {
 						if ovnkubeutil.IsAnnotationNotSetError(err) {
 							// Expected: annotation should be removed

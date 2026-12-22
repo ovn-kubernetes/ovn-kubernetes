@@ -1,3 +1,7 @@
+---
+description: Enable controlled connectivity between isolated User-Defined Networks.
+---
+
 # Connecting User Defined Networks
 
 ## Introduction

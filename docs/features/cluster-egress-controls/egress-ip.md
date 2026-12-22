@@ -1,3 +1,7 @@
+---
+description: Assign stable, predictable source IPs to egress traffic from selected pods.
+---
+
 # EgressIP
 
 ## Introduction

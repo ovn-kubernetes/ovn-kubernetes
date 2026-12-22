@@ -1,3 +1,7 @@
+---
+description: Restrict which external destinations pods in a namespace can reach.
+---
+
 # EgressFirewall
 
 ## Introduction

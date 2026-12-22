@@ -1,3 +1,7 @@
+---
+description: DHCP-based IPAM for localnet secondary networks.
+---
+
 # OKEP-6224: DHCP IPAM Support for Localnet Networks
 
 - Issue: [#6224](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/6224)

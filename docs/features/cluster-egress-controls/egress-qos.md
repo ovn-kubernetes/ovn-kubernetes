@@ -1,3 +1,7 @@
+---
+description: Apply DSCP marking rules to egress traffic on a per-namespace basis.
+---
+
 # EgressQoS
 
 ## Introduction

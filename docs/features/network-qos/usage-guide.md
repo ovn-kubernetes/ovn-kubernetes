@@ -1,3 +1,7 @@
+---
+description: Step-by-step guide for configuring NetworkQoS policies.
+---
+
 # Guide to Using Network QoS
 
 ## Contents

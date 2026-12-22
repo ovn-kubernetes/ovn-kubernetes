@@ -505,8 +505,8 @@ func getITPLocalNFTRules(svcPort corev1.ServicePort, clusterIP string, svcHasLoc
 }
 
 // getNoSNATNodePortRules returns elements to add to the "mgmtport-no-snat-nodeports"
-// set to prevent SNAT of sourceIP when passing through the management port, for an
-// `externalTrafficPolicy: Local` service with NodePorts.
+// set to prevent SNAT of sourceIP when passing through the management port, for a
+// port with a NodePort of an `externalTrafficPolicy: Local` service.
 func getNoSNATNodePortRules(svcPort corev1.ServicePort) []knftables.Object {
 	return []knftables.Object{
 		&knftables.Element{
@@ -521,8 +521,8 @@ func getNoSNATNodePortRules(svcPort corev1.ServicePort) []knftables.Object {
 
 // getNoSNATLoadBalancerIPRules returns elements to add to the
 // "mgmtport-no-snat-services-v4" and "mgmtport-no-snat-services-v6" sets to prevent SNAT
-// of sourceIP when passing through the management port, for an `externalTrafficPolicy:
-// Local` service *without* NodePorts.
+// of sourceIP when passing through the management port, for a port *without* a NodePort
+// of an `externalTrafficPolicy: Local` service.
 func getNoSNATLoadBalancerIPRules(svcPort corev1.ServicePort, localEndpoints util.PortToLBEndpoints) []knftables.Object {
 	var nftRules []knftables.Object
 	protocol := strings.ToLower(string(svcPort.Protocol))
@@ -608,7 +608,8 @@ func getGatewayNFTRules(service *corev1.Service, localEndpoints util.PortToLBEnd
 	svcTypeIsETPLocal := util.ServiceExternalTrafficPolicyLocal(service)
 	svcTypeIsITPLocal := util.ServiceInternalTrafficPolicyLocal(service)
 	for _, svcPort := range service.Spec.Ports {
-		if util.ServiceTypeHasNodePort(service) {
+		hasNodePort := util.ServicePortHasNodePort(service, &svcPort)
+		if hasNodePort {
 			err := util.ValidatePort(svcPort.Protocol, svcPort.NodePort)
 			if err != nil {
 				klog.Errorf("Skipping service: %s, invalid service NodePort: %v", svcPort.Name, err)
@@ -647,7 +648,7 @@ func getGatewayNFTRules(service *corev1.Service, localEndpoints util.PortToLBEnd
 					// case1 (see function description for details)
 					// DNAT traffic to masqueradeIP:nodePort instead of clusterIP:Port. We are leveraging the existing rules for NODEPORT
 					// service so no need to add a rule to skip SNAT since the corresponding nodePort svc would have one.
-					if !util.ServiceTypeHasNodePort(service) {
+					if !hasNodePort {
 						rules = append(rules, generateNFTRulesForLoadBalancersWithoutNodePorts(service, svcPort, externalIP, localEndpoints)...)
 						// The SNAT rules are per endpoint and should only be created one time per endpoint and port combination
 						if !snatRulesCreated {
@@ -735,7 +736,7 @@ func getGatewayNFTContainerObjects() []knftables.Object {
 func getUDNNFTRules(service *corev1.Service, netConfig *bridgeconfig.BridgeUDNConfiguration) []knftables.Object {
 	rules := make([]knftables.Object, 0)
 	for _, svcPort := range service.Spec.Ports {
-		if util.ServiceTypeHasNodePort(service) {
+		if util.ServicePortHasNodePort(service, &svcPort) {
 			rules = append(rules, getUDNNodePortMarkNFTRule(svcPort, netConfig))
 		}
 		rules = append(rules, getUDNExternalIPsMarkNFTRules(svcPort, util.GetExternalAndLBIPs(service), netConfig)...)

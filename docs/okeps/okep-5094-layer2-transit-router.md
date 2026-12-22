@@ -1,3 +1,7 @@
+---
+description: Improve primary UDN Layer 2 topology with a transit router for robust live migration.
+---
+
 # OKEP-5094: Primary UDN Layer2 topology improvements
 
 * Issue: [#5094](https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5094)

@@ -136,6 +136,7 @@ func (c *Controller) EnsureLink(cfg DeviceConfig) error {
 
 	if existing := c.store[name]; existing != nil {
 		if existing.cfg.Equal(&managed) {
+			existing.cfg.OnLinkReady = managed.OnLinkReady
 			return nil
 		}
 	}
@@ -441,7 +442,19 @@ func (c *Controller) reconcileDeviceKey(name string) error {
 	// All netlink I/O OUTSIDE lock.
 	// The state pointer is passed through so I/O functions can update
 	// ifindex/masterIfindex atomically during I/O.
+	previousIndex := device.state.getIfindex()
 	err := applyDeviceConfig(&cfg, &device.state)
+	if err == nil && previousIndex != device.state.getIfindex() {
+		// A delete or a configuration change can supersede this apply while
+		// netlink I/O is in progress. The new request gets its own notification.
+		c.mu.RLock()
+		current := c.store[name] == device
+		notify := device.cfg.OnLinkReady
+		c.mu.RUnlock()
+		if current && notify != nil {
+			notify()
+		}
+	}
 	if isDependencyError(err) || isNotOwnedError(err) {
 		// Dependency and ownership errors return nil: no rate-limited retry,
 		// re-triggered by netlink events.

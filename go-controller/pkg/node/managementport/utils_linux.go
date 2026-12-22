@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -26,11 +28,21 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/vswitchd"
 )
 
-// bringupManagementPortLink update the management port interface with the expected mac/name/mtu
 func bringupManagementPortLink(netName string, link netlink.Link, macAddr *net.HardwareAddr, ifName string, mtu int) error {
+	if err := prepareManagementPortLink(netName, link, macAddr, ifName, mtu); err != nil {
+		return err
+	}
+	if err := util.GetNetLinkOps().LinkSetUp(link); err != nil {
+		return fmt.Errorf("failed to set link up for management port %s for network %s: %v", ifName, netName, err)
+	}
+	return nil
+}
+
+// prepareManagementPortLink leaves link-up to the caller so it can apply
+// interface sysctls under the final name before IPv6 creates a link-local address.
+func prepareManagementPortLink(netName string, link netlink.Link, macAddr *net.HardwareAddr, ifName string, mtu int) error {
 	var err error
 
-	// if this is called when deleting the management port, see if its original interface name is saved in the alias
 	klog.V(5).Infof("Create management port link %s mac %+v current name %s mtu %v for network %s",
 		ifName, macAddr, link.Attrs().Name, mtu, netName)
 
@@ -75,19 +87,44 @@ func bringupManagementPortLink(netName string, link netlink.Link, macAddr *net.H
 				return fmt.Errorf("failed to set MTU %d for management port %s for network %s: %v", mtu, ifName, netName, err)
 			}
 		}
-
-	}
-	// needs to bring the link up if this is to create the management port
-	err = util.GetNetLinkOps().LinkSetUp(link)
-	if err != nil {
-		return fmt.Errorf("failed to set link up for management port %s for network %s: %v", ifName, netName, err)
 	}
 	return nil
 }
 
-// TearDownManagementPortLink bring down the management port interface, and rename back to the original link name if needed
-func TearDownManagementPortLink(netName string, link netlink.Link, originalIfName string) error {
+// ErrRestoreDAD means the VF must stay reserved until its DAD policy is restored.
+var ErrRestoreDAD = errors.New("failed to restore DAD")
+
+// At startup the original network may be gone, so leave enabled policies and
+// devices without IPv6 support alone.
+func restoreManagementPortDAD(ifName string) error {
+	path := "ipv6/conf/" + ifName + "/accept_dad"
+	current, err := os.ReadFile(util.SysctlNetPath(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(string(current)) != "0" {
+		return nil
+	}
+	defaultDAD, err := os.ReadFile(util.SysctlNetPath("ipv6/conf/default/accept_dad"))
+	if err != nil {
+		return err
+	}
+	return util.SetSysctlNet(path, string(defaultDAD))
+}
+
+// TearDownManagementPortLink brings down the link and restores its original name.
+// Restore DAD first so a failed attempt leaves the VF under its management port
+// name where cleanup can find it again.
+func TearDownManagementPortLink(netName string, link netlink.Link, originalIfName string, restoreDAD bool) error {
 	attrs := link.Attrs()
+	if restoreDAD {
+		if err := restoreManagementPortDAD(attrs.Name); err != nil {
+			return fmt.Errorf("%w on management port %s for network %s: %w", ErrRestoreDAD, attrs.Name, netName, err)
+		}
+	}
 	// check if the interface's original interface name is saved in the alias,
 	// it overrides the save name in open-vswitch external-id
 	savedName := attrs.Alias
@@ -223,7 +260,7 @@ func DeleteManagementPortRepInterface(ovsClient libovsdbclient.Client, network, 
 		return nil
 	}
 
-	err = TearDownManagementPortLink(network, link, savedName)
+	err = TearDownManagementPortLink(network, link, savedName, false)
 	if err != nil {
 		return fmt.Errorf("cleanup management port %s for network %s failed: %v", repDevice, network, err)
 	}

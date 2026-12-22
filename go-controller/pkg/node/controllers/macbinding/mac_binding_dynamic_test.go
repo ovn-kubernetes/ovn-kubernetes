@@ -131,6 +131,8 @@ func TestReconcileMacBindingsForFollower(t *testing.T) {
 			&sbdb.MACBinding{UUID: "mb2", LogicalPort: cdnPort, IP: "10.0.0.6", MAC: "0a:00:00:00:00:06", Datapath: "src-dp", Timestamp: 100},
 			// IPv6 binding: ignored because the controller has IPv6 disabled.
 			&sbdb.MACBinding{UUID: "mb3", LogicalPort: cdnPort, IP: "fd00::5", MAC: "0a:00:00:00:00:07", Datapath: "src-dp", Timestamp: 100},
+			// Bindings on other ports must not be mirrored to this follower.
+			&sbdb.MACBinding{UUID: "other-mb", LogicalPort: "rtoe-GR_other", IP: "10.0.0.8", MAC: "0a:00:00:00:00:08", Datapath: "src-dp", Timestamp: 100},
 		},
 	}
 	sbClient, cleanup, err := libovsdbtest.NewSBTestHarness(setup, nil)

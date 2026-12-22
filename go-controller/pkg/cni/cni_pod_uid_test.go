@@ -41,6 +41,7 @@ func TestCmdDelDPUPodUIDMismatch(t *testing.T) {
 				name            string
 				staticPod       bool
 				initialReplaced bool
+				networks        string
 				missingUID      bool
 				samePod         bool
 				listerReplaced  bool
@@ -60,6 +61,7 @@ func TestCmdDelDPUPodUIDMismatch(t *testing.T) {
 				{name: "static pod mirror replacement on retry", staticPod: true, patchReplaced: true, replacedOnRetry: true},
 				{name: "static pod new sandbox on retry", staticPod: true, patchReplaced: true, replacedOnRetry: true, samePod: true},
 				{name: "replacement on initial lookup", initialReplaced: true},
+				{name: "replacement on initial lookup with unrelated NAD", initialReplaced: true, networks: `[{"name":"other","interface":"net1"}]`},
 				{name: "replacement sandbox without request UID", initialReplaced: true, missingUID: true},
 				{name: "replacement before update", listerReplaced: true},
 				{name: "replacement during patch with stale informer", patchReplaced: true, wantErr: true},
@@ -113,13 +115,15 @@ func TestCmdDelDPUPodUIDMismatch(t *testing.T) {
 					oldPod.Annotations, err = util.MarshalPodDPUConnDetails(oldPod.Annotations,
 						&util.DPUConnectionDetails{SandboxId: pr.SandboxID, VfNetdevName: "old-vf"}, pr.nadName)
 					require.NoError(t, err)
-					snapshot := oldPod.DeepCopy()
 					replacement := oldPod.DeepCopy()
 					replacement.UID = "new-uid"
 					if tc.samePod {
 						replacement.UID = oldPod.UID
 					}
 					replacement.ResourceVersion = "2"
+					if tc.networks != "" {
+						replacement.Annotations["k8s.v1.cni.cncf.io/networks"] = tc.networks
+					}
 					replacement.Annotations, err = util.MarshalPodDPUConnDetails(replacement.Annotations,
 						&util.DPUConnectionDetails{SandboxId: "new-sandbox", VfNetdevName: "new-vf"}, pr.nadName)
 					require.NoError(t, err)
@@ -135,11 +139,12 @@ func TestCmdDelDPUPodUIDMismatch(t *testing.T) {
 					podLister := &v1mocks.PodLister{}
 					namespaceLister := &v1mocks.PodNamespaceLister{}
 					podLister.On("Pods", pr.PodNamespace).Return(namespaceLister)
+					initialPod := oldPod
 					if tc.initialReplaced {
-						namespaceLister.On("Get", pr.PodName).Return(replacement, nil).Once()
-					} else {
-						namespaceLister.On("Get", pr.PodName).Return(oldPod, nil).Once()
+						initialPod = replacement
 					}
+					snapshot := initialPod.DeepCopy()
+					namespaceLister.On("Get", pr.PodName).Return(initialPod, nil).Once()
 					switch {
 					case tc.initialReplaced:
 						// No annotation update may look up or change the replacement.
@@ -212,11 +217,11 @@ func TestCmdDelDPUPodUIDMismatch(t *testing.T) {
 					require.Equal(t, "0000:05:00.4", pr.CNIConf.DeviceID, "cleanup must retain the request's original device")
 					if tc.listerReplaced || tc.patchReplaced || tc.initialReplaced {
 						got, getErr := client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), pr.PodNamespace, pr.PodName)
-						require.NoError(t, getErr)
+						require.NoError(t, getErr, "read the replacement Pod after DPU cleanup")
 						require.Equal(t, replacement, got, "replacement annotations must be untouched")
 					} else if !tc.apiDeleted && !tc.wantErr {
 						got, getErr := client.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), pr.PodNamespace, pr.PodName)
-						require.NoError(t, getErr)
+						require.NoError(t, getErr, "read the original Pod after DPU cleanup")
 						require.NotContains(t, got.(*corev1.Pod).Annotations, util.DPUConnectionDetailsAnnot,
 							"successful cleanup must remove the sandbox's connection details")
 					}
@@ -231,7 +236,10 @@ func TestCmdDelDPUPodUIDMismatch(t *testing.T) {
 							require.Equal(t, 1, patchCalls, "a stale informer must not cause the same patch to be repeated")
 						}
 					}
-					require.Equal(t, snapshot, oldPod, "informer snapshot must not be mutated")
+					if tc.initialReplaced {
+						require.Empty(t, client.Actions(), "DEL must not access the API for the replacement Pod")
+					}
+					require.Equal(t, snapshot, initialPod, "informer snapshot must not be mutated")
 					namespaceLister.AssertExpectations(t)
 				})
 			}

@@ -3011,7 +3011,7 @@ spec:
 		// Give the test extra time, to ensure we eventually hit all endpoints
 		totalTimeout := retryTimeout * time.Duration(wantEndpoints)
 		_ = wait.PollImmediate(retryInterval, totalTimeout, func() (bool, error) {
-			endpoint, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"curl", "-s", "-g", target})
+			endpoint, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{"curl", "-s", "-g", "--max-time", "10", target})
 			if err != nil {
 				framework.Logf("retrying curl to %s: %v", svcLoadBalancerIP, err)
 				return false, nil
@@ -3025,6 +3025,77 @@ spec:
 		})
 		gomega.Expect(len(gotEndpoints)).NotTo(gomega.BeZero(), "failed to reach any endpoint of service %s", svcLoadBalancerIP)
 		gomega.Expect(len(gotEndpoints)).To(gomega.Equal(wantEndpoints), "failed to reach the expected number of load balancer endpoints")
+	}
+
+	// nodePortServed sends an HTTP request from the external router to a
+	// node port on the node that runs the backends, the only node that serves
+	// the node port with externalTrafficPolicy=Local, and tells whether it
+	// was answered. The error only says that the request could not be run.
+	nodePortServed := func(nodePort int32) (bool, error) {
+		nodeIP, err := getNodeIP(f.ClientSet, backendNodeName)
+		if err != nil {
+			return false, fmt.Errorf("failed to get the IP address of node %s: %w", backendNodeName, err)
+		}
+		url := fmt.Sprintf("http://%s/hostname", util.JoinHostPortInt32(nodeIP, nodePort))
+		externalContainer := infraapi.ExternalContainer{Name: externalRouterContainerName}
+		output, err := infraprovider.Get().ExecExternalContainerCommand(externalContainer, []string{
+			"sh", "-c", fmt.Sprintf("wget -q -T 5 -O /dev/null '%s' && echo served || echo unserved", url),
+		})
+		if err != nil {
+			return false, fmt.Errorf("failed to run the request to %s: %w", url, err)
+		}
+		return strings.TrimSpace(output) == "served", nil
+	}
+
+	// testNodePortRemoval removes the node ports of a service that has
+	// allocateLoadBalancerNodePorts set to false. That setting only stops the
+	// allocation of new node ports: the ones that the service already has are
+	// served until they are removed from its ports. From then on only the
+	// load balancer IP reaches the endpoints.
+	testNodePortRemoval := func(externalContainer infraapi.ExternalContainer, svcLoadBalancerIP string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		svc, err := f.ClientSet.CoreV1().Services(namespaceName).Get(ctx, svcName, metav1.GetOptions{})
+		framework.ExpectNoError(err, "failed to get service %s", svcName)
+		var nodePort int32
+		for _, port := range svc.Spec.Ports {
+			if port.Port == endpointAgnhostPort {
+				nodePort = port.NodePort
+			}
+		}
+		gomega.Expect(nodePort).NotTo(gomega.BeZero(), "service %s should still have the node port of port %d", svcName, endpointAgnhostPort)
+
+		ginkgo.By(fmt.Sprintf("ensuring node port %d of service %s is still served", nodePort, svcName))
+		gomega.Eventually(func(g gomega.Gomega) {
+			served, err := nodePortServed(nodePort)
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to check node port %d", nodePort)
+			g.Expect(served).To(gomega.BeTrue(), "node port %d should be served while it is set", nodePort)
+		}, 30*time.Second, 2*time.Second).Should(gomega.Succeed())
+
+		ginkgo.By("removing the node ports of service " + svcName)
+		err = clearServiceNodePorts(f.ClientSet, svcName, namespaceName)
+		framework.ExpectNoError(err, "failed to remove the node ports of service %s", svcName)
+
+		output := e2ekubectl.RunKubectlOrDie(namespaceName, "get", "svc", svcName, "-o=jsonpath='{.spec.ports[*].nodePort}'")
+		gomega.Expect(output).To(gomega.Equal("''"), "service %s should have no node ports", svcName)
+
+		// The node port stops being served once the node has applied the
+		// removal, which is also when the load balancer IP switches to the
+		// direct path.
+		ginkgo.By(fmt.Sprintf("waiting for node port %d of service %s to no longer be served", nodePort, svcName))
+		nodePortIsUnserved := func(g gomega.Gomega) {
+			served, err := nodePortServed(nodePort)
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "failed to check node port %d", nodePort)
+			g.Expect(served).To(gomega.BeFalse(), "node port %d should not be served after its removal", nodePort)
+		}
+		gomega.Eventually(nodePortIsUnserved, 30*time.Second, 2*time.Second).Should(gomega.Succeed())
+
+		ginkgo.By("by sending TCP packets to service " + svcName + " without node ports and ensuring all endpoints are reached")
+		testLBEndpoints(externalContainer, svcLoadBalancerIP, 4)
+
+		// The node port is gone only if the requests keep failing.
+		ginkgo.By(fmt.Sprintf("ensuring node port %d of service %s stays unserved", nodePort, svcName))
+		gomega.Consistently(nodePortIsUnserved, 10*time.Second, 2*time.Second).Should(gomega.Succeed())
 	}
 
 	ginkgo.It("Should ensure load balancer service works without node ports when ETP=local", func() {
@@ -3065,6 +3136,8 @@ spec:
 
 		ginkgo.By("by sending TCP packets to service " + svcName + " with type=LoadBalancer and ensuring all endpoints are reached")
 		testLBEndpoints(externalContainer, svcLoadBalancerIP, 4)
+
+		testNodePortRemoval(externalContainer, svcLoadBalancerIP)
 
 		ginkgo.By("Scale down endpoints of service: " + svcName + " to ensure rules are also getting recreated correctly")
 		e2ekubectl.RunKubectlOrDie("default", "scale", "deployment", backendName, "--replicas=3")
@@ -3123,6 +3196,8 @@ spec:
 
 		ginkgo.By("by sending TCP packets to service " + svcName + " with type=LoadBalancer and ensuring all endpoints are reached")
 		testLBEndpoints(externalContainer, svcLoadBalancerIP, 4)
+
+		testNodePortRemoval(externalContainer, svcLoadBalancerIP)
 
 		ginkgo.By("Scale down endpoints of service: " + svcName + " to ensure rules are also getting recreated correctly")
 		e2ekubectl.RunKubectlOrDie("default", "scale", "deployment", backendName, "--replicas=3")
@@ -3462,7 +3537,9 @@ func waitForFRRBGPRoute(svcLoadBalancerIP string, frrContainerName string, provi
 }
 
 func getNodeIP(c clientset.Interface, nodeName string) (string, error) {
-	node, err := c.CoreV1().Nodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	node, err := c.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
 		return "", err
 	}

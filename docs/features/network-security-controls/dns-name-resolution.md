@@ -1,3 +1,7 @@
+---
+description: Integrate EgressFirewall DNS rules with CoreDNS for dynamic address resolution.
+---
+
 # DNS name resolver
 
 ## Introduction

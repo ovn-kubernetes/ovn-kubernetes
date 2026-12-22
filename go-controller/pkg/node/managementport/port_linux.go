@@ -818,7 +818,7 @@ func unconfigureMgmtNetdevicePort(ctx context.Context, ovsClient libovsdbclient.
 		}
 	}
 
-	return TearDownManagementPortLink(types.DefaultNetworkName, link, savedName)
+	return TearDownManagementPortLink(types.DefaultNetworkName, link, savedName, false)
 }
 
 // DelLegacyMgtPortIptRules deletes legacy iptables rules for the management port; this is

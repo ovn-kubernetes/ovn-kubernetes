@@ -1,3 +1,7 @@
+---
+description: Connect pods to additional networks beyond the cluster default.
+---
+
 # Multihoming
 ## Introduction
 Multihoming allows the configuration of secondary-network interfaces for K8s pods.

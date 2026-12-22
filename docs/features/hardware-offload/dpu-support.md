@@ -1,3 +1,7 @@
+---
+description: Run OVN-Kubernetes with DPU offload for enhanced acceleration and security.
+---
+
 ## DPU support
 
 With the emergence of [Data Processing Units](https://blogs.nvidia.com/blog/2020/05/20/whats-a-dpu-data-processing-unit/) (DPUs),

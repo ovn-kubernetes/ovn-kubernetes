@@ -66,6 +66,28 @@ const (
 	defaultNetworkRouteAdvertisementNameEnv = "OVN_TEST_DEFAULT_NETWORK_RA_NAME"
 )
 
+// Names and labels owned by the managed BGP controller
+// (go-controller/pkg/clustermanager/managedbgp). In managed routing mode the
+// controller creates and reconciles these objects itself, so tests wait for
+// them instead of creating their own RouteAdvertisements.
+const (
+	managedBGPNamePrefix = "ovnk-managed-bgp"
+	// managedBGPBaseFRRConfigName is the FRRConfiguration the controller
+	// creates in the frr-k8s namespace to peer the nodes in a full mesh.
+	managedBGPBaseFRRConfigName = managedBGPNamePrefix
+	// managedBGPDefaultRAName is the RouteAdvertisements advertising the
+	// cluster default network.
+	managedBGPDefaultRAName = managedBGPNamePrefix + "-default"
+	// managedBGPCUDNRAName is the single RouteAdvertisements shared by every
+	// managed CUDN. It is created with the first managed CUDN and deleted
+	// with the last one.
+	managedBGPCUDNRAName = managedBGPNamePrefix + "-cudn"
+	// managedBGPLabel is set by the controller on every managed CUDN, and is
+	// what the managed RouteAdvertisements selects on. Its value is always
+	// empty.
+	managedBGPLabel = "k8s.ovn.org/managed-bgp"
+)
+
 // Names of the external BGP scaffolding deployed by contrib/kind.sh or
 // contrib/kind-helm.sh. Overridable so that suites can run against clusters
 // whose scaffolding uses non-default names (e.g. the dpu-sim environment,
@@ -1469,6 +1491,9 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 		var cudnA, cudnB *udnv1.ClusterUserDefinedNetwork
 		var ra *rav1.RouteAdvertisements
 		var hostNetworkPort int
+		// both networks are advertised by the managed BGP controller rather
+		// than by a RouteAdvertisements the test creates
+		managedRouting := isNoOverlayManagedRouting(cudnATemplate) && isNoOverlayManagedRouting(cudnBTemplate)
 		ginkgo.Context("", ginkgo.Ordered, ginkgo.ContinueOnFailure, func() {
 			ginkgo.BeforeAll(func(ctx ginkgo.SpecContext) {
 				ginkgo.By("Configuring primary UDN namespaces")
@@ -1665,38 +1690,56 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 				framework.ExpectNoError(err)
 
 				ginkgo.By("Expose networks")
-				ra = &rav1.RouteAdvertisements{
-					ObjectMeta: metav1.ObjectMeta{
-						GenerateName: "advertised-networks-isolation-ra",
-					},
-					Spec: rav1.RouteAdvertisementsSpec{
-						NetworkSelectors: apitypes.NetworkSelectors{
-							apitypes.NetworkSelector{
-								NetworkSelectionType: apitypes.ClusterUserDefinedNetworks,
-								ClusterUserDefinedNetworkSelector: &apitypes.ClusterUserDefinedNetworkSelector{
-									NetworkSelector: metav1.LabelSelector{
-										MatchLabels: map[string]string{"advertised-networks-isolation": ""},
-									},
-								},
-							},
-						},
-						NodeSelector:             metav1.LabelSelector{},
-						FRRConfigurationSelector: metav1.LabelSelector{},
-						Advertisements: []rav1.AdvertisementType{
-							rav1.PodNetwork,
-						},
-					},
-				}
-
 				raClient, err := raclientset.NewForConfig(f.ClientConfig())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-				ra, err = raClient.K8sV1().RouteAdvertisements().Create(context.TODO(), ra, metav1.CreateOptions{})
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				// With managed routing the managed BGP controller owns a single
+				// RouteAdvertisements selecting every managed CUDN, so both
+				// networks are already advertised: wait for it instead of
+				// creating one. Leaving `ra` nil also keeps AfterAll from
+				// deleting an object the test does not own.
+				raName := managedBGPCUDNRAName
+				if !managedRouting {
+					ra = &rav1.RouteAdvertisements{
+						ObjectMeta: metav1.ObjectMeta{
+							GenerateName: "advertised-networks-isolation-ra",
+						},
+						Spec: rav1.RouteAdvertisementsSpec{
+							NetworkSelectors: apitypes.NetworkSelectors{
+								apitypes.NetworkSelector{
+									NetworkSelectionType: apitypes.ClusterUserDefinedNetworks,
+									ClusterUserDefinedNetworkSelector: &apitypes.ClusterUserDefinedNetworkSelector{
+										NetworkSelector: metav1.LabelSelector{
+											MatchLabels: map[string]string{"advertised-networks-isolation": ""},
+										},
+									},
+								},
+							},
+							NodeSelector:             metav1.LabelSelector{},
+							FRRConfigurationSelector: metav1.LabelSelector{},
+							Advertisements: []rav1.AdvertisementType{
+								rav1.PodNetwork,
+							},
+						},
+					}
+
+					ra, err = raClient.K8sV1().RouteAdvertisements().Create(context.TODO(), ra, metav1.CreateOptions{})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					raName = ra.Name
+				} else {
+					ginkgo.By("ensure the managed BGP controller labelled both CUDNs")
+					for _, cudnName := range []string{cudnA.Name, cudnB.Name} {
+						gomega.Eventually(func(g gomega.Gomega) {
+							cudn, err := udnClient.K8sV1().ClusterUserDefinedNetworks().Get(context.TODO(), cudnName, metav1.GetOptions{})
+							g.Expect(err).NotTo(gomega.HaveOccurred())
+							g.Expect(cudn.Labels).To(gomega.HaveKeyWithValue(managedBGPLabel, ""))
+						}, 30*time.Second, time.Second).Should(gomega.Succeed())
+					}
+				}
 
 				ginkgo.By("ensure route advertisement matching both networks was created successfully")
 				gomega.Eventually(func() string {
-					ra, err := raClient.K8sV1().RouteAdvertisements().Get(context.TODO(), ra.Name, metav1.GetOptions{})
+					ra, err := raClient.K8sV1().RouteAdvertisements().Get(context.TODO(), raName, metav1.GetOptions{})
 					if err != nil {
 						return ""
 					}
@@ -1706,6 +1749,20 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 					}
 					return condition.Reason
 				}, 30*time.Second, time.Second).Should(gomega.Equal("Accepted"))
+
+				if managedRouting {
+					ginkgo.By("ensure the managed route advertisement selects every managed network and the managed FRRConfiguration")
+					managedRA, err := raClient.K8sV1().RouteAdvertisements().Get(context.TODO(), raName, metav1.GetOptions{})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					gomega.Expect(managedRA.Spec.Advertisements).To(gomega.ContainElement(rav1.PodNetwork))
+					gomega.Expect(managedRA.Spec.FRRConfigurationSelector.MatchLabels).To(gomega.HaveKeyWithValue(managedBGPLabel, ""))
+					gomega.Expect(managedRA.Spec.NetworkSelectors).To(gomega.ContainElement(apitypes.NetworkSelector{
+						NetworkSelectionType: apitypes.ClusterUserDefinedNetworks,
+						ClusterUserDefinedNetworkSelector: &apitypes.ClusterUserDefinedNetworkSelector{
+							NetworkSelector: metav1.LabelSelector{MatchLabels: map[string]string{managedBGPLabel: ""}},
+						},
+					}))
+				}
 
 				// Check CUDN TransportAccepted condition is True after RA is created
 				expectedTransportMsg := func(t udnv1.TransportOption) string {
@@ -1750,23 +1807,37 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 					nodesNetB = []corev1.Node{nodes.Items[1]}
 				}
 
-				ginkgo.By("ensure routes from UDNs are learned by the external FRR router")
-				serverContainerIPs := getBGPServerContainerIPs(f)
-				for _, serverContainerIP := range serverContainerIPs {
-					for _, node := range nodes.Items {
-						if cudnA.Spec.Network.Topology == udnv1.NetworkTopologyLayer3 {
-							checkL3NodePodRoute(node, serverContainerIP, routerContainerName, types.CUDNPrefix+cudnA.Name)
-						} else {
-							checkL2NodePodRoute(node, serverContainerIP, routerContainerName, cudnATemplate.Spec.Network.Layer2.Subnets)
+				// The managed BGP controller only peers the nodes with each
+				// other: the FRRConfiguration it owns lists node IPs as its
+				// only neighbours, so the pod subnets never reach the external
+				// FRR router. Managed routing supports east-west traffic only;
+				// advertising a managed network off-cluster requires the user
+				// to create their own RouteAdvertisements and FRRConfiguration.
+				if !managedRouting {
+					ginkgo.By("ensure routes from UDNs are learned by the external FRR router")
+					serverContainerIPs := getBGPServerContainerIPs(f)
+					for _, serverContainerIP := range serverContainerIPs {
+						for _, node := range nodes.Items {
+							if cudnA.Spec.Network.Topology == udnv1.NetworkTopologyLayer3 {
+								checkL3NodePodRoute(node, serverContainerIP, routerContainerName, types.CUDNPrefix+cudnA.Name)
+							} else {
+								checkL2NodePodRoute(node, serverContainerIP, routerContainerName, cudnATemplate.Spec.Network.Layer2.Subnets)
+							}
+						}
+						for _, node := range nodesNetB {
+							if cudnB.Spec.Network.Topology == udnv1.NetworkTopologyLayer3 {
+								checkL3NodePodRoute(node, serverContainerIP, routerContainerName, types.CUDNPrefix+cudnB.Name)
+							} else {
+								checkL2NodePodRoute(node, serverContainerIP, routerContainerName, cudnBTemplate.Spec.Network.Layer2.Subnets)
+							}
 						}
 					}
-					for _, node := range nodesNetB {
-						if cudnB.Spec.Network.Topology == udnv1.NetworkTopologyLayer3 {
-							checkL3NodePodRoute(node, serverContainerIP, routerContainerName, types.CUDNPrefix+cudnB.Name)
-						} else {
-							checkL2NodePodRoute(node, serverContainerIP, routerContainerName, cudnBTemplate.Spec.Network.Layer2.Subnets)
-						}
-					}
+				} else {
+					// Gate on the nodes' own FRR instead: there is no external
+					// router to observe.
+					ginkgo.By("ensure the nodes learned each other's pod subnets over the managed BGP mesh")
+					expectManagedMeshPodRoutes(f, nodes.Items, nodes.Items, cudnA, types.CUDNPrefix+cudnA.Name)
+					expectManagedMeshPodRoutes(f, nodesNetB, nodesNetB, cudnB, types.CUDNPrefix+cudnB.Name)
 				}
 
 				if isDynamicUDNEnabled() && cudnB.Spec.Network.Topology == udnv1.NetworkTopologyLayer3 {
@@ -2533,6 +2604,59 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 						NoOverlay: &udnv1.NoOverlayConfig{
 							OutboundSNAT: udnv1.SNATDisabled,
 							Routing:      udnv1.RoutingUnmanaged,
+						},
+					},
+				},
+			},
+		),
+		ginkgo.Entry("Layer3 no-overlay SNAT disabled managed routing", feature.NoOverlay, feature.NoOverlayManagedRouting,
+			&udnv1.ClusterUserDefinedNetwork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "bgp-l3-noovl-mgd-net-a",
+					Labels: map[string]string{"bgp-l3-noovl-mgd-net-a": ""},
+				},
+				Spec: udnv1.ClusterUserDefinedNetworkSpec{
+					Network: udnv1.NetworkSpec{
+						Topology: udnv1.NetworkTopologyLayer3,
+						Layer3: &udnv1.Layer3Config{
+							Role: "Primary",
+							Subnets: []udnv1.Layer3Subnet{{
+								CIDR:       "109.109.0.0/16",
+								HostSubnet: 24,
+							}, {
+								CIDR:       "2019:100:200::0/60",
+								HostSubnet: 64,
+							}},
+						},
+						Transport: udnv1.TransportOptionNoOverlay,
+						NoOverlay: &udnv1.NoOverlayConfig{
+							OutboundSNAT: udnv1.SNATDisabled,
+							Routing:      udnv1.RoutingManaged,
+						},
+					},
+				},
+			}, &udnv1.ClusterUserDefinedNetwork{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "bgp-l3-noovl-mgd-net-b",
+					Labels: map[string]string{"bgp-l3-noovl-mgd-net-b": ""},
+				},
+				Spec: udnv1.ClusterUserDefinedNetworkSpec{
+					Network: udnv1.NetworkSpec{
+						Topology: udnv1.NetworkTopologyLayer3,
+						Layer3: &udnv1.Layer3Config{
+							Role: "Primary",
+							Subnets: []udnv1.Layer3Subnet{{
+								CIDR:       "110.110.0.0/16",
+								HostSubnet: 24,
+							}, {
+								CIDR:       "2020:100:200::0/60",
+								HostSubnet: 64,
+							}},
+						},
+						Transport: udnv1.TransportOptionNoOverlay,
+						NoOverlay: &udnv1.NoOverlayConfig{
+							OutboundSNAT: udnv1.SNATDisabled,
+							Routing:      udnv1.RoutingManaged,
 						},
 					},
 				},
@@ -3689,6 +3813,95 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 		networksToTest,
 	)
 
+	ginkgo.It("restores EVPN pod routes when the last VTEP address returns", feature.EVPN, func(ctx context.Context) {
+		if !ipFamilySet.Has(utilnet.IPv4) {
+			e2eskipper.Skipf("the EVPN test infrastructure provisions IPv4 VTEPs")
+		}
+		// Use a dedicated loopback address so removing it cannot disrupt the
+		// node's underlay or other networks using the shared VTEP.
+		bgpAlloc, err := allocators.AllocateBGP(f, ictx)
+		framework.ExpectNoError(err, "allocating a dedicated VTEP")
+		spec := layer2MACVRFIPVRFNetworkSpecGen(bgpAlloc.UDNSubnet, bgpAlloc.UDNSubnet6, bgpAlloc)
+		spec.Layer2.Subnets = matchL2SubnetsByIPFamilies(ipFamilySet, spec.Layer2.Subnets...)
+		ns, servers, _ := configureNetworkWithInfra(f, ictx, testBaseName, ipFamilySet,
+			testNetworkName, cudnAdvertisedEVPNUnmanagedRandomVTEP, spec, bgpAlloc)
+		pod := e2epod.PodClientNS(f, ns.Name).CreateSync(ctx, e2epod.NewAgnhostPod(ns.Name, "vtep-pod", nil, nil, nil, "netexec"))
+		network, err := ovnutil.UnmarshalPodAnnotation(pod.Annotations, namespacedName(ns.Name, testNetworkName))
+		framework.ExpectNoError(err, "reading the pod's primary network")
+		gomega.Expect(network.IPs).To(gomega.HaveLen(ipFamilySet.Len()), "one pod address per IP family")
+		node, err := f.ClientSet.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
+		framework.ExpectNoError(err, "reading the pod node")
+		vteps, err := ovnutil.ParseNodeVTEPs(node)
+		framework.ExpectNoError(err, "reading the VTEP address on %s", node.Name)
+		ips := vteps[testNetworkName+"-vtep"].IPs
+		gomega.Expect(ips).To(gomega.HaveLen(1), "the test must remove the only VTEP address")
+		prefix := ips[0] + "/32"
+		onNode := func(g gomega.Gomega, args ...string) string {
+			ginkgo.GinkgoHelper()
+			out, err := infraprovider.Get().ExecK8NodeCommand(node.Name, args)
+			g.Expect(err).NotTo(gomega.HaveOccurred(), "running %v on %s", args, node.Name)
+			return strings.TrimSpace(out)
+		}
+		if ipFamilySet.Has(utilnet.IPv6) {
+			id, err := strconv.Atoi(getNADNetworkID(ctx, f, ns.Name, testNetworkName))
+			framework.ExpectNoError(err, "looking up the management port for %s", testNetworkName)
+			mp := ovnutil.GetNetworkScopedK8sMgmtHostIntfName(uint(id))
+			gomega.Expect(onNode(gomega.Default, "cat", "/proc/sys/net/ipv6/conf/"+mp+"/accept_dad")).To(gomega.Equal("0"), "DAD on %s", mp)
+		}
+
+		port, svi := "ovl2-"+testNetworkName, "svl2-"+testNetworkName
+		mac := network.MAC.String()
+		// Unknown-unicast flooding can mask missing routes. Check the kernel
+		// entries and the advertisements on the peer before sending traffic.
+		checkPod := func() {
+			ginkgo.GinkgoHelper()
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(onNode(g, "cat", "/sys/class/net/"+port+"/brport/learning")).To(gomega.Equal("0"), "learning on %s", port)
+				g.Expect(onNode(g, "bridge", "fdb", "show", "dev", port)).To(gomega.MatchRegexp(mac+" .*static"), "static FDB entry on %s", port)
+				neighbors := onNode(g, "ip", "neigh", "show", "dev", svi, "nud", "permanent")
+				routes, err := infraprovider.Get().ExecExternalContainerCommand(infraapi.ExternalContainer{Name: routerContainerName},
+					[]string{"vtysh", "-c", "show bgp l2vpn evpn route type macip"})
+				g.Expect(err).NotTo(gomega.HaveOccurred(), "reading Type 2 routes on external FRR")
+				for _, addr := range network.IPs {
+					ip := addr.IP.String()
+					g.Expect(neighbors).To(gomega.ContainSubstring(ip+" lladdr "+mac), "permanent neighbor on %s", svi)
+					g.Expect(routes).To(gomega.ContainSubstring(evpnType2MACIPNLRI(mac, ip, utilnet.IPFamilyOf(addr.IP))), "external Type 2 route for %s", ip)
+				}
+			}, timeout, polling).Should(gomega.Succeed(), "waiting for pod routes on %s", node.Name)
+			for _, addr := range network.IPs {
+				for _, server := range servers {
+					gomega.Eventually(func() (string, error) {
+						return infraprovider.Get().ExecExternalContainerCommand(infraapi.ExternalContainer{Name: server},
+							[]string{"curl", "-gsSf", "--max-time", curlMaxTimeStr, agnhostNetexecURL(addr.IP.String())})
+					}, timeout, polling).Should(gomega.Equal(pod.Name), "reaching %s from %s", addr.IP, server)
+				}
+			}
+		}
+		ginkgo.By("checking the pod before the outage")
+		checkPod()
+		ginkgo.By("removing the VTEP address and waiting for the kernel devices to disappear")
+		onNode(gomega.Default, "ip", "addr", "del", prefix, "dev", "lo")
+		// The infrastructure cleanup expects the address to be present.
+		ginkgo.DeferCleanup(func() {
+			if prefix != "" {
+				onNode(gomega.Default, "ip", "addr", "replace", prefix, "dev", "lo")
+			}
+		})
+		gomega.Eventually(func(g gomega.Gomega) {
+			devices := strings.Fields(onNode(g, "ls", "/sys/class/net"))
+			g.Expect(devices).NotTo(gomega.ContainElement(port), "waiting for OVS port removal")
+			g.Expect(devices).NotTo(gomega.ContainElement(svi), "waiting for SVI removal")
+		}, timeout, polling).Should(gomega.Succeed(), "waiting for VTEP teardown on %s", node.Name)
+		ginkgo.By("restoring the VTEP address without touching the pod")
+		onNode(gomega.Default, "ip", "addr", "add", prefix, "dev", "lo")
+		prefix = ""
+		checkPod()
+		current, err := f.ClientSet.CoreV1().Pods(ns.Name).Get(ctx, pod.Name, metav1.GetOptions{})
+		framework.ExpectNoError(err, "reading the pod after VTEP recovery")
+		gomega.Expect(current.UID).To(gomega.Equal(pod.UID), "the original pod must survive the outage")
+		gomega.Expect(current.Annotations[types.OvnPodAnnotationName]).To(gomega.Equal(pod.Annotations[types.OvnPodAnnotationName]), "recovery must not depend on a pod network update")
+	})
+
 	// The node annotation is shared by all EVPN networks on that node, so this
 	// test must not overlap other tests that configure or depend on those networks.
 	ginkgo.It("withdraws and restores VTEP advertisements after an invalid node annotation", feature.EVPN, ginkgo.Serial, func() {
@@ -4059,7 +4272,7 @@ var _ = ginkgo.Describe("BGP: For BGP configured networks", feature.RouteAdverti
 				gomega.Expect(supErrB).NotTo(gomega.HaveOccurred(),
 					fmt.Sprintf("node %s: expected tcpdump to time out without matching broadcast ARP/NS for PodA %s or external %s on %s (suppression failed)", nodeB, podAIP, extMACVRFIPs[fam], l2SVI))
 				gomega.Expect(<-floodErrCh).NotTo(gomega.HaveOccurred(),
-					"%s: PodA should reach external MAC-VRF agnhost at %s", familyStr, bumE2EAgnhostNetexecURL(extMACVRFIPs[fam]))
+					"%s: PodA should reach external MAC-VRF agnhost at %s", familyStr, agnhostNetexecURL(extMACVRFIPs[fam]))
 			}
 			framework.Logf("BUM suppression: done for all families for network %q", bumTestNetworkName)
 		},
@@ -4103,8 +4316,8 @@ func bumE2EQuoteTcpdumpFilter(f string) string {
 	return `'` + strings.ReplaceAll(f, `'`, `'"'"'`) + `'`
 }
 
-// bumE2EAgnhostNetexecURL is the in-pod URL for the default agnhost netexec --http-port=%d/hostname (see netexecPort). Uses net.JoinHostPort for IPv4/IPv6.
-func bumE2EAgnhostNetexecURL(host string) string {
+// agnhostNetexecURL returns the hostname endpoint for an IPv4 or IPv6 address.
+func agnhostNetexecURL(host string) string {
 	return fmt.Sprintf("http://%s/hostname", net.JoinHostPort(host, strconv.Itoa(netexecPort)))
 }
 
@@ -4112,7 +4325,7 @@ func bumE2EAgnhostNetexecURL(host string) string {
 // on targetIP in a background goroutine, running until ctx is cancelled.
 // The returned channel receives the last error (nil on success) when the goroutine exits.
 func bumE2EStartFloodAgnhostHTTP(ctx context.Context, namespace, podAName, targetIP string) <-chan error {
-	url := bumE2EAgnhostNetexecURL(targetIP)
+	url := agnhostNetexecURL(targetIP)
 	errCh := make(chan error, 1)
 	go func() {
 		var lastErr error
@@ -4740,6 +4953,16 @@ func isNoOverlayOutboundSNATEnabled(f *framework.Framework) bool {
 	return re.MatchString(conf)
 }
 
+// isNoOverlayManagedRouting reports whether the CUDN is advertised by the
+// managed BGP controller, which owns the RouteAdvertisements for every
+// no-overlay CUDN configured with managed routing.
+func isNoOverlayManagedRouting(cudn *udnv1.ClusterUserDefinedNetwork) bool {
+	return cudn != nil &&
+		cudn.Spec.Network.Transport == udnv1.TransportOptionNoOverlay &&
+		cudn.Spec.Network.NoOverlay != nil &&
+		cudn.Spec.Network.NoOverlay.Routing == udnv1.RoutingManaged
+}
+
 // checkL3NodePodRoute checks that the BGP route for the given node's pod subnet is present in the FRR router.
 // It takes the node to check, a serverContainerIP to determine the IP family in use, and the router container name.
 func checkL3NodePodRoute(node corev1.Node, serverContainerIP, routerContainerName, netName string) {
@@ -4774,6 +4997,83 @@ func checkL2NodePodRoute(node corev1.Node, serverContainerIP, routerContainerNam
 		}
 		checkRouteInFRR(node, string(podCIDR), routerContainerName, isPodCIDRv6)
 	}
+}
+
+// expectManagedMeshPodRoutes waits until every node in observers has learned,
+// over the managed BGP full mesh, the pod subnet that each node in origins owns
+// for the given network. It is the managed counterpart of checkL3NodePodRoute,
+// which observes the external FRR router the managed mesh never peers with.
+//
+// Only layer3 networks allocate the per-node subnet the mesh exchanges, so
+// other topologies are left ungated rather than gated incorrectly.
+func expectManagedMeshPodRoutes(f *framework.Framework, observers, origins []corev1.Node, cudn *udnv1.ClusterUserDefinedNetwork, netName string) {
+	ginkgo.GinkgoHelper()
+	if cudn.Spec.Network.Topology != udnv1.NetworkTopologyLayer3 {
+		framework.Logf("skipping the managed BGP mesh route check for network %s: topology %s has no per-node subnet",
+			netName, cudn.Spec.Network.Topology)
+		return
+	}
+	expectMeshPodRoutes(f, observers, origins, netName)
+}
+
+func expectMeshPodRoutes(f *framework.Framework, observers, origins []corev1.Node, netName string) {
+	ginkgo.GinkgoHelper()
+
+	type expectedRoute struct {
+		observer string
+		origin   string
+		family   string
+		prefix   string
+	}
+	var expected []expectedRoute
+	for _, origin := range origins {
+		var v4CIDR, v6CIDR string
+		gomega.Eventually(func() error {
+			var err error
+			v4CIDR, v6CIDR, err = getNodePodCIDRs(origin.Name, netName)
+			return err
+		}, 30*time.Second, time.Second).Should(gomega.Succeed(),
+			"node %s should have a subnet allocated for network %s", origin.Name, netName)
+		for _, observer := range observers {
+			if observer.Name == origin.Name {
+				continue
+			}
+			for family, prefix := range map[string]string{"ipv4": v4CIDR, "ipv6": v6CIDR} {
+				if prefix == "" {
+					continue
+				}
+				expected = append(expected, expectedRoute{
+					observer: observer.Name,
+					origin:   origin.Name,
+					family:   family,
+					prefix:   prefix,
+				})
+			}
+		}
+	}
+
+	gomega.Eventually(func() error {
+		for _, route := range expected {
+			out, err := execVtyshOnFRRK8s(f, route.observer,
+				fmt.Sprintf("show bgp %s unicast %s json", route.family, route.prefix))
+			if err != nil {
+				return fmt.Errorf("querying FRR on node %s for %s: %w", route.observer, route.prefix, err)
+			}
+			var learned struct {
+				Prefix string            `json:"prefix"`
+				Paths  []json.RawMessage `json:"paths"`
+			}
+			if err := json.Unmarshal([]byte(out), &learned); err != nil {
+				return fmt.Errorf("decoding FRR output on node %s for %s: %w, output: %s",
+					route.observer, route.prefix, err, out)
+			}
+			if learned.Prefix != route.prefix || len(learned.Paths) == 0 {
+				return fmt.Errorf("node %s has not learned %s (network %s, owned by node %s) over BGP yet",
+					route.observer, route.prefix, netName, route.origin)
+			}
+		}
+		return nil
+	}, 3*time.Minute, 5*time.Second).Should(gomega.Succeed())
 }
 
 // checkRouteInFRR verifies that a route for a given podCIDR exists in the specified FRR container,

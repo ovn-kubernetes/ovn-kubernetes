@@ -737,6 +737,51 @@ var _ = Describe("Management Port tests", func() {
 		})
 
 		Context("Syncing netdevice interface", func() {
+			It("preserves DAD on the original device when the management port rename fails", func() {
+				config.OvnKubeNode.Mode = types.NodeModeDPUHost
+				config.OvnKubeNode.SimulateDPU = true
+				const ifName = "ovn-k8s-mp1"
+				const path = "ipv6/conf/" + netdevName + "/accept_dad"
+				Expect(util.SetSysctlNet(path, "1")).To(Succeed(), "enable DAD on the original VF")
+
+				netInfo := &multinetworkmocks.NetInfo{}
+				netInfo.On("GetNetworkName").Return("blue")
+				netInfo.On("IPMode").Return(false, true)
+				netInfo.On("EVPNMACVRFVNI").Return(int32(100))
+				netInfo.On("MTU").Return(1400)
+				mp := newUDNManagementPortNetdev(&udnManagementPortConfig{NetInfo: netInfo}, ifName, netdevName)
+				linkMock.On("Attrs").Return(&netlink.LinkAttrs{Name: netdevName, MTU: 1400})
+				netlinkOpsMock.On("LinkByName", netdevName).Return(linkMock, nil)
+				netlinkOpsMock.On("LinkSetDown", linkMock).Return(nil)
+				netlinkOpsMock.On("LinkSetName", linkMock, ifName).Return(netlinkMockErr)
+
+				Expect(mp.create()).To(MatchError(ContainSubstring("failed to rename")), "fail before changing the VF's DAD policy")
+				expectSysctl(path, "1")
+			})
+
+			It("restores the host DAD default before releasing an EVPN management device", func() {
+				const ifName = "ovn-k8s-mp1"
+				const path = "ipv6/conf/" + ifName + "/accept_dad"
+				Expect(util.SetSysctlNet("ipv6/conf/default/accept_dad", "2")).To(Succeed(), "set a nonstandard host DAD default")
+				Expect(util.SetSysctlNet(path, "0")).To(Succeed(), "disable DAD on the management device")
+
+				netInfo := &multinetworkmocks.NetInfo{}
+				netInfo.On("GetNetworkName").Return("blue")
+				netInfo.On("IPMode").Return(false, true)
+				netInfo.On("EVPNMACVRFVNI").Return(int32(100))
+				mp := newUDNManagementPortNetdev(&udnManagementPortConfig{NetInfo: netInfo}, ifName, "0000:05:00.1")
+				linkMock.On("Attrs").Return(&netlink.LinkAttrs{Name: ifName, Alias: netdevName})
+				netlinkOpsMock.On("LinkByName", ifName).Return(linkMock, nil)
+				netlinkOpsMock.On("LinkByName", netdevName).Return(nil, netlinkMockErr)
+				netlinkOpsMock.On("AddrList", linkMock, netlink.FAMILY_ALL).Return([]netlink.Addr{}, nil)
+				netlinkOpsMock.On("LinkSetDown", linkMock).Return(nil)
+				netlinkOpsMock.On("LinkSetName", linkMock, netdevName).Run(func(mock.Arguments) {
+					expectSysctl(path, "2")
+				}).Return(nil)
+
+				Expect(mp.delete()).To(Succeed(), "release the EVPN management device")
+			})
+
 			It("rejects a nil OVS client outside DPU-host mode", func() {
 				err := syncMgmtPortInterface(context.Background(), nil, mgmtPortName, false)
 				Expect(err).To(MatchError(ContainSubstring("OVS client is required")))
@@ -744,6 +789,8 @@ var _ = Describe("Management Port tests", func() {
 
 			It("cleans up a stale DPU-host netdevice without querying OVS", func() {
 				config.OvnKubeNode.Mode = types.NodeModeDPUHost
+				path := "ipv6/conf/" + mgmtPortName + "/accept_dad"
+				Expect(util.SetSysctlNet(path, "0")).To(Succeed(), "start with DAD disabled on the default network VF")
 				linkMock.On("Attrs").Return(&netlink.LinkAttrs{
 					Name:  mgmtPortName,
 					Alias: netdevName,
@@ -757,6 +804,7 @@ var _ = Describe("Management Port tests", func() {
 
 				err := syncMgmtPortInterface(context.Background(), nil, mgmtPortName, false)
 				Expect(err).NotTo(HaveOccurred())
+				expectSysctl(path, "0")
 			})
 
 			It("fails to look up a stale netdevice link", func() {
@@ -825,6 +873,28 @@ var _ = Describe("Management Port tests", func() {
 		})
 
 		Context("Syncing an OVS-backed management port", func() {
+			DescribeTable("configures IPv6 DAD before bringing up the UDN management port", func(ipv6 bool, macVNI int32, wantDAD string) {
+				const ifName = "ovn-k8s-mp1"
+				const path = "ipv6/conf/" + ifName + "/accept_dad"
+				Expect(util.SetSysctlNet(path, "1")).To(Succeed(), "start with DAD enabled")
+
+				netInfo := &multinetworkmocks.NetInfo{}
+				netInfo.On("GetNetworkName").Return("blue")
+				netInfo.On("IPMode").Return(true, ipv6)
+				netInfo.On("EVPNMACVRFVNI").Return(macVNI)
+				mp := newUDNManagementPortOVS(&udnManagementPortConfig{NetInfo: netInfo}, ifName)
+				netlinkOpsMock.On("LinkByName", ifName).Return(linkMock, nil)
+				netlinkOpsMock.On("LinkSetUp", linkMock).Run(func(mock.Arguments) {
+					expectSysctl(path, wantDAD)
+				}).Return(nil)
+
+				Expect(mp.configureLink()).To(Succeed(), "configure %s before bringing it up", ifName)
+			},
+				Entry("disables DAD for a dual-stack EVPN MAC-VRF", true, int32(100), "0"),
+				Entry("preserves DAD without a MAC-VRF", true, int32(0), "1"),
+				Entry("preserves DAD for an IPv4-only EVPN MAC-VRF", false, int32(100), "1"),
+			)
+
 			DescribeTable("scopes legacy port cleanup to br-int", func(legacyBridge string) {
 				if legacyBridge != "br-int" {
 					Expect(ovsops.CreateOrUpdateBridge(ovsClient, legacyBridge, vswitchd.BridgeFailModeSecure, 1400)).To(Succeed())

@@ -13,16 +13,20 @@ source "${DIR}/kind-common.sh"
 source "${DIR}/kind-dpu-sim-lib.sh"
 
 OVN_HELM_EXTRA_VALUES=()
+PACKAGE_CHART_DIR=
 
-set_default_params() {
-  set_common_default_params
-  check_ipv6
-  set_cluster_cidr_ip_families
+set_dpu_mode() {
   DPU_MODE=${DPU_MODE:-none}
   if [[ "${DPU_MODE}" != "none" && "${DPU_MODE}" != "host" && "${DPU_MODE}" != "dpu" ]]; then
     echo "Invalid DPU_MODE: ${DPU_MODE}. Expected one of: none, host, dpu"
     exit 1
   fi
+}
+
+set_default_params() {
+  set_common_default_params
+  set_cluster_cidr_ip_families
+  set_dpu_mode
   local ovnkube_identity_default=true
   if [ "${DPU_MODE}" != "none" ]; then
     ovnkube_identity_default=false
@@ -65,6 +69,7 @@ usage() {
     echo "       [ -mtu <mtu> ]"
     echo "       [ --dpu-mode <none|host|dpu> ]"
     echo "       [ -f | --extra-values <file> ]"
+    echo "       [ --package-chart <dir> ]"
     echo "       [ --frr-k8s-remote-kubeconfig <file> ]"
     echo "       [ --frr-k8s-host-kubeconfig <file> ]"
     echo "       [ --frr-k8s-remote-node-map <host=dpu[,host=dpu...]> ]"
@@ -168,6 +173,7 @@ usage() {
     echo "--bgp-server-net-subnet-ipv6                  IPv6 subnet of the external BGP server network. DEFAULT: fc00:f853:ccd:e796::/64"
     echo "--bgp-server-host-port                        Host port published by the external BGP server container. DEFAULT: 18080"
     echo "-nokvipam | --opt-out-kv-ipam                 Skip installing the KubeVirt IPAM controller (requires --install-kubevirt)."
+    echo "--package-chart <dir>                         Build the image and package the chart into <dir> with it as the default image. Creates no cluster."
     echo ""
 
 }
@@ -494,6 +500,14 @@ parse_args() {
                                                   ;;
             -nokvipam | --opt-out-kv-ipam )       KIND_OPT_OUT_KUBEVIRT_IPAM=true
                                                   ;;
+            --package-chart )                     shift
+                                                  if [ -z "$1" ]; then
+                                                    echo "Missing value for --package-chart" >&2
+                                                    usage
+                                                    exit 1
+                                                  fi
+                                                  PACKAGE_CHART_DIR=$1
+                                                  ;;
             * )                                   usage
                                                   exit 1
         esac
@@ -631,6 +645,29 @@ helm_extra_values_args() {
     printf '%s' "${args}"
 }
 
+package_chart() {
+    local value_file=values-single-node-zone.yaml image_key=image stage
+    if [ "${DPU_MODE}" == "dpu" ]; then
+      value_file=values-single-node-zone-dpu.yaml image_key=dpuImage
+    fi
+    build_ovn_image
+    if [[ "${OVN_IMAGE##*/}" != *:* || "${OVN_IMAGE}" == *@* ]]; then
+      echo "OVN_IMAGE ${OVN_IMAGE} must be <repository>:<tag>" >&2
+      exit 1
+    fi
+    local repo=${OVN_IMAGE%:*} tag=${OVN_IMAGE##*:}
+    local image_block="/^  ${image_key}:/,/^    tag:/"
+    stage=$(mktemp -d)
+    cp -R "${DIR}/../helm/ovn-kubernetes" "${stage}/"
+    # The chart has no values.yaml; use the values file kind deploys with.
+    sed -e "${image_block}s|^    repository: .*|    repository: ${repo}|" \
+        -e "${image_block}s|^    tag: .*|    tag: \"${tag}\"|" \
+        "${DIR}/../helm/ovn-kubernetes/${value_file}" > "${stage}/ovn-kubernetes/values.yaml"
+    helm package "${stage}/ovn-kubernetes" -d "${PACKAGE_CHART_DIR}"
+    rm -rf "${stage}"
+    echo "Image: ${OVN_IMAGE}"
+}
+
 skip_ovn_image_build_load() {
     [ "${DPU_MODE}" != "none" ] && [ "${#OVN_HELM_EXTRA_VALUES[@]}" -gt 0 ] && [ "${OVN_IMAGE}" == "local" ]
 }
@@ -762,9 +799,16 @@ install_online_ovn_kubernetes_crds() {
   run_kubectl apply -f https://raw.githubusercontent.com/kubernetes-sigs/network-policy-api/v0.1.5/config/crd/experimental/policy.networking.k8s.io_baselineadminnetworkpolicies.yaml
 }
 
-check_dependencies
 parse_args "$@"
+if [ -n "${PACKAGE_CHART_DIR}" ]; then
+  set_image_default_params
+  set_dpu_mode
+  package_chart
+  exit
+fi
+check_dependencies
 set_default_params
+check_ipv6
 # --delete runs only after all arguments are parsed and defaults are set, so
 # that name flags (e.g. --frr-container-name) select which BGP scaffolding to
 # tear down.
@@ -853,11 +897,7 @@ if [ "$OVN_ENABLE_DNSNAMERESOLVER" == true ]; then
     update_coredns_deployment_image
 fi
 if [ "$ENABLE_ROUTE_ADVERTISEMENTS" == true ]; then
-  frr_port=0
-  if [ "$ENABLE_NO_OVERLAY_MANAGED_ROUTING" == true ]; then
-    # Enable bgp port listening on node, required for managed mode. FRR will listen on port 179 to receive BGP updates from other nodes.
-    frr_port=179
-  elif [ "${DPU_MODE}" != "host" ]; then
+  if [ "$ENABLE_NO_OVERLAY_MANAGED_ROUTING" != true ] && [ "${DPU_MODE}" != "host" ]; then
     # external FRR is required for unmanaged mode where the FRR-K8S speakers run.
     deploy_frr_external_container
     deploy_bgp_external_server
@@ -865,7 +905,7 @@ if [ "$ENABLE_ROUTE_ADVERTISEMENTS" == true ]; then
   if [ "${DPU_MODE}" == "host" ]; then
     install_frr_k8s_crds
   else
-    install_frr_k8s $frr_port
+    install_frr_k8s
   fi
 fi
 if [ "$KIND_REMOVE_TAINT" == true ]; then
