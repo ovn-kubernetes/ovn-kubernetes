@@ -2283,6 +2283,23 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 
 			ginkgo.DescribeTable("connectivity between networks",
 				func(connInfo func(ipFamily utilnet.IPFamily) (clientName string, clientNamespace string, dst string, expectedOutput string, expectErr bool)) {
+					// TEMPORARY DEBUG INSTRUMENTATION - remove before merge.
+					// See route_advertisements_debug.go: on failure, dump the
+					// host state that decides whether a remote NodePort packet
+					// ever enters a UDN. Recorded here rather than in the dump
+					// itself because only this body knows what was probed.
+					var attempted []debugTarget
+					ginkgo.DeferCleanup(func(ctx context.Context) {
+						if !ginkgo.CurrentSpecReport().Failed() {
+							return
+						}
+						var nodeItems []corev1.Node
+						if nodes != nil {
+							nodeItems = nodes.Items
+						}
+						dumpBGPIsolationDebug(ctx, f, nodeItems, attempted)
+					})
+
 					// checkConnectivity performs a curl command from a specified client (pod or node)
 					// to targetAddress. If clientNamespace is empty the function assumes clientName is a node that will be used as the
 					// client.
@@ -2315,6 +2332,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 					}
 					for _, ipFamily := range getSupportedIPFamiliesSlice(f.ClientSet) {
 						clientName, clientNamespace, dst, expectedOutput, expectErr := connInfo(ipFamily)
+						attempted = append(attempted, debugTarget{clientName: clientName, clientNamespace: clientNamespace, dst: dst})
 						asyncAssertion := gomega.Eventually
 						timeout := time.Second * 30
 						if expectErr {
