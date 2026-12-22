@@ -1798,8 +1798,10 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 		var ra *rav1.RouteAdvertisements
 		var hostNetworkPort int
 		// both networks are advertised by the managed BGP controller rather
-		// than by a RouteAdvertisements the test creates
-		managedRouting := isNoOverlayManagedRouting(cudnATemplate) && isNoOverlayManagedRouting(cudnBTemplate)
+		// than by a RouteAdvertisements the test creates. Assigned in BeforeAll
+		// once the generators have built the templates: this body runs while
+		// the spec tree is being built, when they are still nil.
+		var managedRouting bool
 		// releases hostNetworkPort, invoked in AfterAll once the pods binding it
 		// are gone
 		var releaseHostPort func() error
@@ -1836,6 +1838,7 @@ var _ = ginkgo.Describe("BGP: isolation", feature.RouteAdvertisements, func() {
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				cudnBTemplate, err = cudnBGen(f, &allocCleanUp)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				managedRouting = isNoOverlayManagedRouting(cudnATemplate) && isNoOverlayManagedRouting(cudnBTemplate)
 				networkA, err := json.Marshal(cudnATemplate.Spec.Network)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				networkB, err := json.Marshal(cudnBTemplate.Spec.Network)
