@@ -48,6 +48,12 @@ kubeadmConfigPatches:
     kubeletExtraArgs:
       - name: "v"
         value: "{{ cluster_log_level }}"
+{%- if kind_max_pods is defined and kind_max_pods %}
+  ---
+  kind: KubeletConfiguration
+  apiVersion: kubelet.config.k8s.io/v1beta1
+  maxPods: {{ kind_max_pods | int }}
+{%- endif %}
 nodes:
  - role: control-plane
    kubeadmConfigPatches:

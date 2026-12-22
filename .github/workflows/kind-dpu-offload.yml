@@ -23,6 +23,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  KIND_ENABLE_OPTIMIZED_WATCHES: "true"
   DPU_SIM_REF: main
   OVN_KUBERNETES_PATH: ${{ github.workspace }}/ovn-kubernetes
   KIND_EXPERIMENTAL_PROVIDER: docker
