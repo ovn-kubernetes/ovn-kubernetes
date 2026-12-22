@@ -498,6 +498,13 @@ func (b *BridgeConfiguration) GetStaticFDBPort() string {
 	return b.bridgeName
 }
 
+// SetInterfaceIPAddresses updates the addresses used to generate bridge flows.
+func (b *BridgeConfiguration) SetInterfaceIPAddresses(ips []*net.IPNet) {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	b.ips = util.CopyIPNets(ips)
+}
+
 // UpdateInterfaceIPAddresses sets and returns the bridge's current ips
 func (b *BridgeConfiguration) UpdateInterfaceIPAddresses(node *corev1.Node) ([]*net.IPNet, error) {
 	b.mutex.Lock()

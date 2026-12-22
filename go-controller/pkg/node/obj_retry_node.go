@@ -160,8 +160,17 @@ func (h *nodeEventHandler) AddResource(ctx context.Context, obj interface{}, _ b
 
 	case factory.NodeType:
 		node := obj.(*corev1.Node)
-		// if it's our node that is changing, then nothing to do as we dont add our own IP to the nftables rules
+		// Handle local annotations without adding our own IP to the nftables rules.
 		if node.Name == h.nc.name {
+			if config.IsModeDPU() {
+				// The host address can change while gateway readiness delays this watch.
+				// Reconcile the initial event to catch changes missed during startup.
+				if gw, ok := h.nc.Gateway.(*gateway); ok && gw.nodeIPManager != nil {
+					if err := gw.nodeIPManager.updateGatewayAddressAnnotations(ctx); err != nil {
+						return fmt.Errorf("failed to reconcile initial gateway annotations for node %s: %w", node.Name, err)
+					}
+				}
+			}
 			if config.IsModeDPUHost() || config.IsModeFull() {
 				if util.NodeDontSNATSubnetAnnotationExist(node) {
 					err := managementport.UpdateNoSNATSubnetsSets(ctx, node, util.ParseNodeDontSNATSubnetsList)
@@ -196,7 +205,7 @@ func (h *nodeEventHandler) AddResource(ctx context.Context, obj interface{}, _ b
 // the specified object in the cluster to its version in newObj according to its type
 // and returns the error, if any, yielded during the object update. The inRetryCache
 // boolean argument is to indicate if the given resource is in the retryCache or not.
-func (h *nodeEventHandler) UpdateResource(ctx context.Context, oldObj, newObj interface{}, _ bool) error {
+func (h *nodeEventHandler) UpdateResource(ctx context.Context, oldObj, newObj interface{}, inRetryCache bool) error {
 	switch h.objType {
 	case factory.EndpointSliceForStaleConntrackRemovalType:
 		oldEndpointSlice := oldObj.(*discovery.EndpointSlice)
@@ -240,10 +249,11 @@ func (h *nodeEventHandler) UpdateResource(ctx context.Context, oldObj, newObj in
 			// OVS/OVN state (chassis, bridge, MAC, ofport) required to author l3-gateway-config,
 			// so the host cannot do it. We piggyback on this existing local-node watch rather
 			// than registering a separate node informer handler.
-			if config.OvnKubeNode.Mode == types.NodeModeDPU && util.NodePrimaryDPUHostAddrAnnotationChanged(oldNode, newNode) {
+			// An unrelated update must not discard a failed gateway reconciliation.
+			if config.IsModeDPU() && (inRetryCache || util.NodePrimaryDPUHostAddrAnnotationChanged(oldNode, newNode)) {
 				if gw, ok := h.nc.Gateway.(*gateway); ok && gw.nodeIPManager != nil {
 					if err := gw.nodeIPManager.updateGatewayAddressAnnotations(ctx); err != nil {
-						return fmt.Errorf("failed to update gateway annotations after primary-dpu-host-addr change for node %s: %w", newNode.Name, err)
+						return fmt.Errorf("failed to reconcile gateway annotations for node %s: %w", newNode.Name, err)
 					}
 				}
 			}

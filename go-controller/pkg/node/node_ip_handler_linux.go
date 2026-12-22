@@ -410,7 +410,15 @@ func (c *addressManager) updateGatewayAddressAnnotations(ctx context.Context) er
 	}
 
 	// push all updates to the node
-	return c.nodeAnnotator.Run(ctx)
+	if err = c.nodeAnnotator.Run(ctx); err != nil {
+		return err
+	}
+	if config.IsModeDPU() {
+		// OpenFlow uses the bridge's cached addresses, not the node annotations.
+		c.gatewayBridge.SetInterfaceIPAddresses(ifAddrs)
+		c.notifyAddressesChanged()
+	}
+	return nil
 }
 
 func (c *addressManager) updateHostCIDRs() error {

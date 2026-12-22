@@ -5,8 +5,10 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,8 +20,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	clienttesting "k8s.io/client-go/testing"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
@@ -346,6 +350,160 @@ var _ = Describe("Node IP Handler DPUHost event filtering", func() {
 			return nodeHasAddress(tc.fakeClient, nodeName, ovntest.MustParseIPNet(someAddr))
 		}, 3).Should(BeFalse())
 	})
+})
+
+var _ = It("reconciles the DPU gateway on the initial node event", func(ctx SpecContext) {
+	Expect(config.PrepareTestConfig()).To(Succeed(), "prepare the DPU test configuration")
+	DeferCleanup(config.PrepareTestConfig)
+	config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
+	config.Gateway.Mode = config.GatewayModeShared
+	config.IPv4Mode = true
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "worker1",
+		Annotations: map[string]string{
+			util.OVNNodePrimaryDPUHostAddr: `{"ipv4":"10.0.120.2/29"}`,
+			util.OvnNodeIfAddr:             `{"ipv4":"10.0.110.217/24"}`,
+			util.OvnNodeL3GatewayConfig:    `{"default":{"mode":"shared","mac-address":"52:54:00:e2:ed:d0","ip-addresses":["10.0.110.217/24"],"next-hops":["10.0.120.3"]}}`,
+			util.OvnNodeChassisID:          "chassis-id",
+		},
+	}}
+	client := fake.NewSimpleClientset(node)
+	wf, err := factory.NewNodeWatchFactory(&util.OVNNodeClientset{KubeClient: client}, node.Name)
+	Expect(err).NotTo(HaveOccurred(), "create the node watch factory")
+	DeferCleanup(wf.Shutdown)
+	Expect(wf.Start()).To(Succeed(), "start the node watch factory")
+
+	ovsClient, ovsCleanup, err := libovsdbtest.NewOVSTestHarness(libovsdbtest.TestSetup{
+		OVSData: []libovsdbtest.TestData{
+			&vswitchd.OpenvSwitch{UUID: "root-ovs", Bridges: []string{"bridge-uuid"}},
+			&vswitchd.Bridge{UUID: "bridge-uuid", Name: "breth0"},
+		},
+	})
+	Expect(err).NotTo(HaveOccurred(), "create the OVS test harness")
+	DeferCleanup(ovsCleanup.Cleanup)
+	bridge := bridgeconfig.TestDefaultBridgeConfigWithOVSClient(ovsClient,
+		[]*net.IPNet{ovntest.MustParseIPNet("10.0.110.217/24")},
+		ovntest.MustParseMAC("52:54:00:e2:ed:d0"))
+	ofManager, err := newGatewayOpenFlowManager(bridge, nil, ovsClient)
+	Expect(err).NotTo(HaveOccurred(), "create the gateway OpenFlow manager")
+	Expect(ofManager.updateBridgeFlowCache(nil, nil)).To(Succeed(), "initialize flows with the old host address")
+	Expect(strings.Join(ofManager.getFlowsByKey("DEFAULT"), "\n")).To(ContainSubstring("nat(dst=10.0.110.217)"), "verify the initial hairpin flow uses the old host address")
+
+	nc := &DefaultNodeNetworkController{Gateway: &gateway{nodeIPManager: &addressManager{
+		nodeName:      node.Name,
+		watchFactory:  wf,
+		nodeAnnotator: kube.NewNodeAnnotator(&kube.Kube{KClient: client}, node.Name),
+		gatewayBridge: bridge,
+	}}}
+	ipManager := nc.Gateway.(*gateway).nodeIPManager
+	ipManager.AddOnAddressesChangedHandler(func() {
+		Expect(ofManager.updateBridgeFlowCache(ipManager.ListAddresses())).To(Succeed(), "regenerate gateway flows")
+		ofManager.requestFlowSync()
+	})
+	checkFlows := func(ip string) {
+		GinkgoHelper()
+		flows := strings.Join(ofManager.getFlowsByKey("DEFAULT"), "\n")
+		Expect(flows).To(ContainSubstring("nat(dst="+ip+")"), "update hairpin DNAT")
+		Expect(flows).To(ContainSubstring("nat(src="+ip+")"), "update node-IP SNAT")
+		Expect(flows).NotTo(ContainSubstring("10.0.110.217"), "remove the startup address from gateway flows")
+		Expect(ofManager.flowChan).To(Receive(), "request an OVS flow sync")
+	}
+	nc.name = node.Name
+	handler := &nodeEventHandler{objType: factory.NodeType, nc: nc}
+	Expect(handler.AddResource(ctx, node, false)).To(Succeed(), "reconcile the initial DPU node event")
+
+	updated, err := client.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred(), "read the reconciled node annotations")
+	Expect(updated.Annotations[util.OvnNodeIfAddr]).To(MatchJSON(`{"ipv4":"10.0.120.2/29"}`), "publish the current host address")
+	gatewayConfig, err := util.ParseNodeL3GatewayAnnotation(updated)
+	Expect(err).NotTo(HaveOccurred(), "parse the reconciled gateway configuration")
+	Expect(gatewayConfig.IPAddresses).To(ConsistOf(ovntest.MustParseIPNet("10.0.120.2/29")), "update the gateway address")
+	Expect(gatewayConfig.NextHops).To(Equal([]net.IP{net.ParseIP("10.0.120.3")}), "preserve the gateway next hop")
+	checkFlows("10.0.120.2")
+
+	newNode := updated.DeepCopy()
+	newNode.Annotations[util.OVNNodePrimaryDPUHostAddr] = `{"ipv4":"10.0.120.4/29"}`
+	_, err = client.CoreV1().Nodes().Update(ctx, newNode, metav1.UpdateOptions{})
+	Expect(err).NotTo(HaveOccurred(), "publish a later host address change")
+	Eventually(func() string {
+		cached, err := wf.GetNode(node.Name)
+		Expect(err).NotTo(HaveOccurred(), "read the node from the watch cache")
+		return cached.Annotations[util.OVNNodePrimaryDPUHostAddr]
+	}).Should(Equal(newNode.Annotations[util.OVNNodePrimaryDPUHostAddr]), "observe the address change in the node cache")
+	Expect(handler.UpdateResource(ctx, updated, newNode, false)).To(Succeed(), "reconcile a later host address change")
+	checkFlows("10.0.120.4")
+	Expect(strings.Join(ofManager.getFlowsByKey("DEFAULT"), "\n")).NotTo(ContainSubstring("10.0.120.2"), "remove the previous host address from gateway flows")
+})
+
+var _ = It("skips DPU gateway reconciliation when the gateway is disabled", func(ctx SpecContext) {
+	Expect(config.PrepareTestConfig()).To(Succeed(), "prepare the DPU test configuration")
+	DeferCleanup(config.PrepareTestConfig)
+	config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
+	config.Gateway.Mode = config.GatewayModeDisabled
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker1"}}
+	nc := &DefaultNodeNetworkController{Gateway: &gateway{}}
+	nc.name = node.Name
+	handler := &nodeEventHandler{objType: factory.NodeType, nc: nc}
+	Expect(handler.AddResource(ctx, node, false)).To(Succeed(), "ignore a disabled DPU gateway")
+})
+
+var _ = It("retries initial DPU gateway reconciliation after an unrelated node update", func(ctx SpecContext) {
+	Expect(config.PrepareTestConfig()).To(Succeed(), "prepare the DPU test configuration")
+	DeferCleanup(config.PrepareTestConfig)
+	config.OvnKubeNode.Mode = ovntypes.NodeModeDPU
+	config.Gateway.Mode = config.GatewayModeShared
+
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Name: "worker1",
+		Annotations: map[string]string{
+			util.OVNNodePrimaryDPUHostAddr: `{"ipv4":"10.0.120.2/29"}`,
+			util.OvnNodeIfAddr:             `{"ipv4":"10.0.110.217/24"}`,
+			util.OvnNodeL3GatewayConfig:    `{"default":{"mode":"shared","mac-address":"52:54:00:e2:ed:d0","ip-addresses":["10.0.110.217/24"],"next-hops":["10.0.120.3"]}}`,
+			util.OvnNodeChassisID:          "chassis-id",
+		},
+	}}
+	client := fake.NewSimpleClientset(node)
+	patchErr := errors.New("temporary node patch failure")
+	failPatch := true
+	client.PrependReactor("patch", "nodes", func(clienttesting.Action) (bool, runtime.Object, error) {
+		if failPatch {
+			return true, nil, patchErr
+		}
+		return false, nil, nil
+	})
+	wf, err := factory.NewNodeWatchFactory(&util.OVNNodeClientset{KubeClient: client}, node.Name)
+	Expect(err).NotTo(HaveOccurred(), "create the node watch factory")
+	DeferCleanup(wf.Shutdown)
+	Expect(wf.Start()).To(Succeed(), "start the node watch factory")
+
+	nc := &DefaultNodeNetworkController{Gateway: &gateway{nodeIPManager: &addressManager{
+		nodeName:      node.Name,
+		watchFactory:  wf,
+		nodeAnnotator: kube.NewNodeAnnotator(&kube.Kube{KClient: client}, node.Name),
+		gatewayBridge: bridgeconfig.TestDefaultBridgeConfig(),
+	}}}
+	var refreshCount int
+	nc.Gateway.(*gateway).nodeIPManager.AddOnAddressesChangedHandler(func() { refreshCount++ })
+	nc.name = node.Name
+	handler := &nodeEventHandler{objType: factory.NodeType, nc: nc}
+	Expect(handler.AddResource(ctx, node, false)).To(MatchError(ContainSubstring(patchErr.Error())), "surface the failed initial PATCH")
+	Expect(refreshCount).To(BeZero(), "defer flow refresh until annotation publication succeeds")
+
+	failPatch = false
+	newNode := node.DeepCopy()
+	newNode.Annotations["example.com/unrelated"] = "changed"
+	Expect(handler.UpdateResource(ctx, node, newNode, true)).To(Succeed(), "retry the gateway PATCH on an unrelated node update")
+	Expect(refreshCount).To(Equal(1), "refresh flows after the annotation retry succeeds")
+
+	updated, err := client.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+	Expect(err).NotTo(HaveOccurred(), "read the reconciled node annotations")
+	Expect(updated.Annotations[util.OvnNodeIfAddr]).To(MatchJSON(`{"ipv4":"10.0.120.2/29"}`), "publish the current host address")
+	gatewayConfig, err := util.ParseNodeL3GatewayAnnotation(updated)
+	Expect(err).NotTo(HaveOccurred(), "parse the reconciled gateway configuration")
+	Expect(gatewayConfig.IPAddresses).To(ConsistOf(ovntest.MustParseIPNet("10.0.120.2/29")), "update the gateway address")
+	Expect(gatewayConfig.NextHops).To(Equal([]net.IP{net.ParseIP("10.0.120.3")}), "preserve the gateway next hop")
 })
 
 var _ = Describe("addressManager.updateOVNEncapIPAndReconnect", func() {
