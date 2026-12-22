@@ -726,6 +726,11 @@ These rules look like this:
 	}
 ```
 
+For Primary UDN pods, the default-network IP and open-port entries are
+removed from host isolation when the pod reaches `Succeeded` or `Failed`.
+A pod that is still `Running` during its termination grace period retains
+its host-isolation entries until it stops.
+
 The only exception to this is when users annotate
 the UDN pod using the `open-default-ports` annotation:
 ```

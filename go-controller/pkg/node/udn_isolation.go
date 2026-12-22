@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/moby/sys/userns"
@@ -52,7 +53,9 @@ const (
 	kubeletCgroupName = "kubelet.service"
 	// throwaway chain used to check kernel support for the socket cgroupv2 match. It
 	// only exists inside the checking transaction.
-	socketMatchProbeChain = "udn-isolation-socket-probe"
+	socketMatchProbeChain    = "udn-isolation-socket-probe"
+	udnIsolationResyncKey    = "udn-host-isolation-resync"
+	udnIsolationResyncPeriod = 5 * time.Minute
 )
 
 // UDNHostIsolationManager manages the host isolation for user defined networks.
@@ -262,7 +265,11 @@ func (m *UDNHostIsolationManager) Start(ctx context.Context) error {
 			return fmt.Errorf("failed to run kubelet restart tracker: %w", err)
 		}
 	}
-	return controller.StartWithInitialSync(func() error { return m.podInitialSync(ctx) }, m.podController)
+	if err = controller.StartWithInitialSync(func() error { return m.podInitialSync(ctx) }, m.podController); err != nil {
+		return err
+	}
+	m.podController.ReconcileAfter(udnIsolationResyncKey, udnIsolationResyncPeriod)
+	return nil
 }
 
 func (m *UDNHostIsolationManager) Stop() {
@@ -618,6 +625,10 @@ func (m *UDNHostIsolationManager) podInitialSync(ctx context.Context) error {
 	}
 
 	for _, pod := range pods {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			// Terminal pods do not need host-isolation entries.
+			continue
+		}
 		podKey, err := cache.MetaNamespaceKeyFunc(pod)
 		if err != nil {
 			klog.Warningf("UDNHostIsolationManager failed to get key for pod %s in namespace %s: %v", pod.Name, pod.Namespace, err)
@@ -675,6 +686,11 @@ func podNeedsUpdate(oldObj, newObj *corev1.Pod) bool {
 }
 
 func (m *UDNHostIsolationManager) reconcilePod(ctx context.Context, key string) error {
+	if key == udnIsolationResyncKey {
+		err := m.reconcileOrphanedPods(ctx)
+		m.podController.ReconcileAfter(udnIsolationResyncKey, udnIsolationResyncPeriod)
+		return err
+	}
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		klog.Errorf("UDNHostIsolationManager failed to split meta namespace cache key %s for pod: %v", key, err)
@@ -688,6 +704,14 @@ func (m *UDNHostIsolationManager) reconcilePod(ctx context.Context, key string) 
 		}
 		return fmt.Errorf("failed to fetch pod %s in namespace %s", name, namespace)
 	}
+	// Terminal pods no longer need host isolation entries.
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		desiredIPv4, desiredIPv6, err := m.activePodIPs()
+		if err != nil {
+			return err
+		}
+		return m.updateWithPodInfoPreservingIPs(ctx, key, &podInfo{}, desiredIPv4, desiredIPv6)
+	}
 	pi, parseErr, err := m.getPodInfo(key, pod)
 	if err != nil {
 		return err
@@ -698,6 +722,177 @@ func (m *UDNHostIsolationManager) reconcilePod(ctx context.Context, key string) 
 	}
 	err = m.updateWithPodInfo(ctx, key, pi)
 	return errors.Join(err, parseErr)
+}
+
+func (m *UDNHostIsolationManager) activePodIPs() (sets.Set[string], sets.Set[string], error) {
+	desiredIPv4 := sets.New[string]()
+	desiredIPv6 := sets.New[string]()
+	pods, err := m.podLister.List(labels.Everything())
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list pods for UDN host-isolation cleanup: %w", err)
+	}
+	for _, pod := range pods {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		podKey, err := cache.MetaNamespaceKeyFunc(pod)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to get key for pod %s/%s during UDN host-isolation cleanup: %w", pod.Namespace, pod.Name, err)
+		}
+		pi, _, err := m.getPodInfo(podKey, pod)
+		if err != nil {
+			return nil, nil, err
+		}
+		if pi == nil {
+			continue
+		}
+		desiredIPv4.Insert(pi.ipsv4.UnsortedList()...)
+		desiredIPv6.Insert(pi.ipsv6.UnsortedList()...)
+	}
+	return desiredIPv4, desiredIPv6, nil
+}
+
+func (m *UDNHostIsolationManager) reconcileOrphanedPods(ctx context.Context) error {
+	pods, err := m.podLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("failed to list pods for UDN host-isolation resync: %w", err)
+	}
+
+	currentPods := sets.New[string]()
+	desiredIPv4 := sets.New[string]()
+	desiredIPv6 := sets.New[string]()
+	var reconcileErrors []error
+	podInfoIncomplete := false
+	for _, pod := range pods {
+		podKey, keyErr := cache.MetaNamespaceKeyFunc(pod)
+		if keyErr != nil {
+			podInfoIncomplete = true
+			klog.Warningf("UDNHostIsolationManager failed to get key for pod %s/%s during resync: %v", pod.Namespace, pod.Name, keyErr)
+			reconcileErrors = append(reconcileErrors, keyErr)
+			continue
+		}
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		pi, parseErr, infoErr := m.getPodInfo(podKey, pod)
+		if infoErr != nil {
+			podInfoIncomplete = true
+			currentPods.Insert(podKey)
+			reconcileErrors = append(reconcileErrors, infoErr)
+			continue
+		}
+		if pi == nil {
+			// Keep a tracked running Primary UDN pod while its IP information is
+			// temporarily unavailable. Host-network and non-UDN pods are allowed
+			// to fall through so stale ownership can still be removed.
+			if !util.PodWantsHostNetwork(pod) && m.isTrackedPod(podKey) {
+				primaryUDN, primaryErr := m.isPodPrimaryUDN(pod)
+				if primaryErr != nil || primaryUDN {
+					currentPods.Insert(podKey)
+				}
+				if primaryErr != nil {
+					podInfoIncomplete = true
+					reconcileErrors = append(reconcileErrors, primaryErr)
+				}
+			}
+			continue
+		}
+		currentPods.Insert(podKey)
+		desiredIPv4.Insert(pi.ipsv4.UnsortedList()...)
+		desiredIPv6.Insert(pi.ipsv6.UnsortedList()...)
+		if parseErr != nil {
+			klog.Warningf("UDNHostIsolationManager failed to parse open ports for pod %s: %v", podKey, parseErr)
+		}
+	}
+
+	knownPods := sets.New[string]()
+	for _, podElements := range []*nftPodElementsSet{
+		m.udnPodIPsv4, m.udnPodIPsv6,
+		m.udnOpenPortsICMPv4, m.udnOpenPortsICMPv6,
+		m.udnOpenPortsv4, m.udnOpenPortsv6,
+	} {
+		for podKey := range podElements.podElements {
+			knownPods.Insert(podKey)
+		}
+	}
+
+	for podKey := range knownPods {
+		if currentPods.Has(podKey) {
+			continue
+		}
+		if cleanupErr := m.updateWithPodInfoPreservingIPs(ctx, podKey, &podInfo{}, desiredIPv4, desiredIPv6); cleanupErr != nil {
+			reconcileErrors = append(reconcileErrors, cleanupErr)
+		}
+	}
+
+	if !podInfoIncomplete {
+		// Keep tracked elements protected from the raw sweep. A queued pod update
+		// may still need to remove an old IP and add a replacement IP atomically.
+		// If the old IP were removed here first, that update could fail on delete
+		// and leave the ownership map stale.
+		for _, podElements := range m.udnPodIPsv4.podElements {
+			desiredIPv4.Insert(podElements.UnsortedList()...)
+		}
+		for _, podElements := range m.udnPodIPsv6.podElements {
+			desiredIPv6.Insert(podElements.UnsortedList()...)
+		}
+		if cleanupErr := m.removeStalePodIPs(ctx, desiredIPv4, desiredIPv6); cleanupErr != nil {
+			reconcileErrors = append(reconcileErrors, cleanupErr)
+		}
+	}
+	return errors.Join(reconcileErrors...)
+}
+
+func (m *UDNHostIsolationManager) isTrackedPod(podKey string) bool {
+	for _, podElements := range []*nftPodElementsSet{
+		m.udnPodIPsv4, m.udnPodIPsv6,
+		m.udnOpenPortsICMPv4, m.udnOpenPortsICMPv6,
+		m.udnOpenPortsv4, m.udnOpenPortsv6,
+	} {
+		if _, ok := podElements.podElements[podKey]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *UDNHostIsolationManager) removeStalePodIPs(ctx context.Context, desiredIPv4, desiredIPv6 sets.Set[string]) error {
+	tx := m.nft.NewTransaction()
+	var staleIPs []string
+	var errs []error
+	for _, set := range []struct {
+		name    string
+		desired sets.Set[string]
+	}{
+		{name: nftablesUDNPodIPsv4, desired: desiredIPv4},
+		{name: nftablesUDNPodIPsv6, desired: desiredIPv6},
+	} {
+		elements, err := m.nft.ListElements(ctx, "set", set.name)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to list nftables set %s: %w", set.name, err))
+			continue
+		}
+		for _, element := range elements {
+			if len(element.Key) != 1 {
+				errs = append(errs, fmt.Errorf("unexpected element in nftables set %s: %v", set.name, element.Key))
+				continue
+			}
+			if set.desired.Has(element.Key[0]) {
+				continue
+			}
+			tx.Delete(&knftables.Element{Set: set.name, Key: element.Key})
+			staleIPs = append(staleIPs, element.Key[0])
+		}
+	}
+	if tx.NumOperations() != 0 {
+		if err := m.nft.Run(ctx, tx); err != nil {
+			return errors.Join(append(errs, fmt.Errorf("failed to remove stale UDN pod IPs: %w", err))...)
+		}
+		for _, ip := range staleIPs {
+			klog.Infof("Removed stale UDN host-isolation IP %s with no active Primary UDN pod", ip)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 type podInfo struct {
@@ -750,30 +945,39 @@ func (m *UDNHostIsolationManager) getPodInfo(podKey string, pod *corev1.Pod) (*p
 // updateWithPodInfo updates the nftables sets with given podInfo for a given pod.
 // empty podInfo will delete the pod from all sets.
 func (m *UDNHostIsolationManager) updateWithPodInfo(ctx context.Context, podKey string, pi *podInfo) error {
+	return m.updateWithPodInfoPreservingIPs(ctx, podKey, pi, nil, nil)
+}
+
+func (m *UDNHostIsolationManager) updateWithPodInfoPreservingIPs(ctx context.Context, podKey string, pi *podInfo, preserveIPv4, preserveIPv6 sets.Set[string]) error {
 	tx := m.nft.NewTransaction()
-	m.udnPodIPsv4.updatePodElementsTX(podKey, pi.ipsv4, tx)
-	m.udnPodIPsv6.updatePodElementsTX(podKey, pi.ipsv6, tx)
+	removedIPsV4 := m.udnPodIPsv4.updatePodElementsTX(podKey, pi.ipsv4, tx, preserveIPv4)
+	removedIPsV6 := m.udnPodIPsv6.updatePodElementsTX(podKey, pi.ipsv6, tx, preserveIPv6)
 	m.udnOpenPortsICMPv4.updatePodElementsTX(podKey, pi.icmpv4, tx)
 	m.udnOpenPortsICMPv6.updatePodElementsTX(podKey, pi.icmpv6, tx)
 	m.udnOpenPortsv4.updatePodElementsTX(podKey, pi.openPortsv4, tx)
 	m.udnOpenPortsv6.updatePodElementsTX(podKey, pi.openPortsv6, tx)
 
-	if tx.NumOperations() == 0 {
-		return nil
+	if tx.NumOperations() != 0 {
+		err := m.nft.Run(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("could not update nftables set for UDN pods: %v", err)
+		}
 	}
 
-	err := m.nft.Run(ctx, tx)
-	if err != nil {
-		return fmt.Errorf("could not update nftables set for UDN pods: %v", err)
-	}
-
-	// update internal state only after successful transaction
+	// Update internal state even when the nftables set itself does not change,
+	// for example when another pod still references the same element.
 	m.udnPodIPsv4.updatePodElementsAfterTX(podKey, pi.ipsv4)
 	m.udnPodIPsv6.updatePodElementsAfterTX(podKey, pi.ipsv6)
 	m.udnOpenPortsICMPv4.updatePodElementsAfterTX(podKey, pi.icmpv4)
 	m.udnOpenPortsICMPv6.updatePodElementsAfterTX(podKey, pi.icmpv6)
 	m.udnOpenPortsv4.updatePodElementsAfterTX(podKey, pi.openPortsv4)
 	m.udnOpenPortsv6.updatePodElementsAfterTX(podKey, pi.openPortsv6)
+	for ip := range removedIPsV4 {
+		klog.Infof("Removed UDN host-isolation IP %s for pod %s", ip, podKey)
+	}
+	for ip := range removedIPsV6 {
+		klog.Infof("Removed UDN host-isolation IP %s for pod %s", ip, podKey)
+	}
 	return nil
 }
 
@@ -842,14 +1046,17 @@ func (n *nftPodElementsSet) getKey(key string) []string {
 
 // updatePodElementsTX adds transaction operations to update pod elements in nftables set.
 // To update internal struct, updatePodElementsAfterTX must be called if transaction is successful.
-func (n *nftPodElementsSet) updatePodElementsTX(namespacedName string, podElements sets.Set[string], tx *knftables.Transaction) {
+func (n *nftPodElementsSet) updatePodElementsTX(namespacedName string, podElements sets.Set[string], tx *knftables.Transaction, preserve ...sets.Set[string]) sets.Set[string] {
+	removedElements := sets.New[string]()
 	if n.podElements[namespacedName].Equal(podElements) {
-		return
+		return removedElements
 	}
 	// always delete all old elements, then add new elements.
 	for existingElem := range n.podElements[namespacedName] {
-		if n.elementToPods[existingElem].Len() == 1 {
+		preserveElement := len(preserve) > 0 && preserve[0].Has(existingElem)
+		if n.elementToPods[existingElem].Len() == 1 && !preserveElement {
 			// only delete element is it referenced by one pod
+			removedElements.Insert(existingElem)
 			tx.Delete(&knftables.Element{
 				Set: n.setName,
 				Key: n.getKey(existingElem),
@@ -863,6 +1070,7 @@ func (n *nftPodElementsSet) updatePodElementsTX(namespacedName string, podElemen
 			Key: n.getKey(newElem),
 		})
 	}
+	return removedElements
 }
 
 func (n *nftPodElementsSet) updatePodElementsAfterTX(namespacedName string, elements sets.Set[string]) {

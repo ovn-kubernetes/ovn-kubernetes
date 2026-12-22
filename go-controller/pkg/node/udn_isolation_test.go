@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 
@@ -378,12 +379,140 @@ add rule inet ovn-kubernetes udn-isolation ip6 daddr @udn-pod-default-ips-v6 dro
 
 	Context("updates pod IPs", func() {
 		It("on restart", func() {
+			terminalSucceeded := newPodWithIPs(nadNamespace, "terminal-succeeded", true, []string{"1.1.1.3"})
+			terminalSucceeded.Status.Phase = corev1.PodSucceeded
+			terminalFailed := newPodWithIPs(nadNamespace, "terminal-failed", true, []string{"1.1.1.4"})
+			terminalFailed.Status.Phase = corev1.PodFailed
 			start(
 				newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1", "2014:100:200::1"}),
 				newPodWithIPs(nadNamespace, "pod2", true, []string{"1.1.1.2"}),
-				newPodWithIPs(defaultNamespace, "pod3", false, []string{"1.1.1.3"}))
+				newPodWithIPs(defaultNamespace, "pod3", false, []string{"1.1.1.5"}),
+				terminalSucceeded, terminalFailed)
 			err := nodenft.MatchNFTRules(getExpectedDump([]string{"1.1.1.1", "1.1.1.2"}, []string{"2014:100:200::1"}), nft.Dump())
 			Expect(err).NotTo(HaveOccurred())
+		})
+
+		DescribeTable("on pod terminal phase", func(phase corev1.PodPhase) {
+			port := 80
+			openPort := util.OpenPort{Protocol: "tcp", Port: &port}
+			pod := newPodWithIPs(nadNamespace, "pod1", true,
+				[]string{"1.1.1.1", "2014:100:200::1"}, openPort)
+			pod.Status.Phase = corev1.PodRunning
+			start(pod)
+			expected := getExpectedDumpWithOpenPorts(
+				[]string{"1.1.1.1"}, []string{"2014:100:200::1"},
+				map[string][]*util.OpenPort{
+					"1.1.1.1":         {&openPort},
+					"2014:100:200::1": {&openPort},
+				})
+			Expect(nodenft.MatchNFTRules(expected, nft.Dump())).To(Succeed(),
+				"initial nftables rules should contain the pod IPs and open port")
+
+			pod, err := fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Get(context.TODO(), pod.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to get pod before terminal phase update")
+			pod.Status.Phase = phase
+			_, err = fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Update(context.TODO(), pod, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to update pod to terminal phase")
+
+			Eventually(func() error {
+				return nodenft.MatchNFTRules(getExpectedDump(nil, nil), nft.Dump())
+			}).WithTimeout(5*time.Second).Should(Succeed(),
+				"terminal pod IPs and open ports should be removed from nftables")
+		},
+			Entry("Succeeded", corev1.PodSucceeded),
+			Entry("Failed", corev1.PodFailed),
+		)
+
+		It("does not reconcile a running pod when only its deletion timestamp changes", func() {
+			oldPod := newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1"})
+			oldPod.Status.Phase = corev1.PodRunning
+			newPod := oldPod.DeepCopy()
+			deletionTimestamp := metav1.Now()
+			newPod.DeletionTimestamp = &deletionTimestamp
+
+			Expect(podNeedsUpdate(oldPod, newPod)).To(BeFalse(),
+				"a running pod must retain host isolation during termination grace period")
+		})
+
+		It("removes ownership when a completed pod shares an IP", func() {
+			pod1 := newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1"})
+			pod1.Status.Phase = corev1.PodRunning
+			pod2 := newPodWithIPs(nadNamespace, "pod2", true, []string{"1.1.1.1"})
+			pod2.Status.Phase = corev1.PodRunning
+			start(pod1, pod2)
+			manager.Stop()
+
+			pod1, err := fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Get(context.TODO(), pod1.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to get shared-IP pod before completion")
+			pod1.Status.Phase = corev1.PodSucceeded
+			_, err = fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Update(context.TODO(), pod1, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to update shared-IP pod to Succeeded")
+
+			Eventually(func() corev1.PodPhase {
+				updatedPod, err := wf.PodCoreInformer().Lister().Pods(nadNamespace).Get(pod1.Name)
+				if err != nil {
+					return corev1.PodUnknown
+				}
+				return updatedPod.Status.Phase
+			}).WithTimeout(5*time.Second).Should(Equal(corev1.PodSucceeded),
+				"pod1 should reach Succeeded in the informer before reconciliation")
+			Expect(manager.reconcilePod(context.Background(), nadNamespace+"/"+pod1.Name)).To(Succeed(),
+				"pod1 terminal cleanup should succeed")
+			Expect(nodenft.MatchNFTRules(getExpectedDump([]string{"1.1.1.1"}, nil), nft.Dump())).To(Succeed(),
+				"the shared IP should remain in nftables for the running pod")
+
+			pod2, err = fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Get(context.TODO(), pod2.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to get second shared-IP pod before completion")
+			pod2.Status.Phase = corev1.PodSucceeded
+			_, err = fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Update(context.TODO(), pod2, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to update second shared-IP pod to Succeeded")
+
+			Eventually(func() corev1.PodPhase {
+				updatedPod, err := wf.PodCoreInformer().Lister().Pods(nadNamespace).Get(pod2.Name)
+				if err != nil {
+					return corev1.PodUnknown
+				}
+				return updatedPod.Status.Phase
+			}).WithTimeout(5*time.Second).Should(Equal(corev1.PodSucceeded),
+				"pod2 should reach Succeeded in the informer before reconciliation")
+			Expect(manager.reconcilePod(context.Background(), nadNamespace+"/"+pod2.Name)).To(Succeed(),
+				"pod2 terminal cleanup should succeed")
+			Expect(nodenft.MatchNFTRules(getExpectedDump(nil, nil), nft.Dump())).To(Succeed(),
+				"the shared IP should be removed after the final owner completes")
+		})
+
+		It("preserves an active pod IP during terminal cleanup", func() {
+			pod1 := newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1"})
+			start(pod1)
+			manager.Stop()
+
+			pod2 := newPodWithIPs(nadNamespace, "pod2", true, []string{"1.1.1.1"})
+			_, err := fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Create(context.Background(), pod2, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to create active pod2")
+			Eventually(func() error {
+				_, err := wf.PodCoreInformer().Lister().Pods(nadNamespace).Get(pod2.Name)
+				return err
+			}).WithTimeout(5*time.Second).Should(Succeed(),
+				"active pod2 should be visible to the cleanup lister")
+
+			pod1, err = fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Get(context.Background(), pod1.Name, metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to get pod1 before completion")
+			pod1.Status.Phase = corev1.PodSucceeded
+			_, err = fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Update(context.Background(), pod1, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to complete pod1")
+			Eventually(func() corev1.PodPhase {
+				updated, err := wf.PodCoreInformer().Lister().Pods(nadNamespace).Get(pod1.Name)
+				if err != nil {
+					return corev1.PodUnknown
+				}
+				return updated.Status.Phase
+			}).WithTimeout(5*time.Second).Should(Equal(corev1.PodSucceeded),
+				"pod1 should be terminal before cleanup")
+
+			Expect(manager.reconcilePod(context.Background(), nadNamespace+"/"+pod1.Name)).To(Succeed(),
+				"terminal cleanup should preserve pod2's shared IP")
+			Expect(nodenft.MatchNFTRules(getExpectedDump([]string{"1.1.1.1"}, nil), nft.Dump())).To(Succeed(),
+				"pod2's active IP should remain in nftables")
 		})
 
 		It("on pod add", func() {
@@ -423,6 +552,65 @@ add rule inet ovn-kubernetes udn-isolation ip6 daddr @udn-pod-default-ips-v6 dro
 			Eventually(func() error {
 				return nodenft.MatchNFTRules(getExpectedDump([]string{"1.1.1.1"}, []string{"2014:100:200::1"}), nft.Dump())
 			}).Should(Succeed())
+		})
+
+		It("cleans orphaned ownership during periodic resync", func() {
+			pod := newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1"})
+			start(pod)
+			Expect(nodenft.MatchNFTRules(getExpectedDump([]string{"1.1.1.1"}, nil), nft.Dump())).To(Succeed(),
+				"initial nftables rules should contain pod1 IP")
+
+			manager.Stop()
+			Expect(fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Delete(context.TODO(), pod.Name, metav1.DeleteOptions{})).To(Succeed(),
+				"failed to delete pod1")
+			Eventually(func() error {
+				_, err := wf.PodCoreInformer().Lister().Pods(nadNamespace).Get(pod.Name)
+				return err
+			}).WithTimeout(5*time.Second).Should(HaveOccurred(),
+				"pod1 should be absent from the informer before resync")
+			tx := nft.NewTransaction()
+			tx.Add(&knftables.Element{Set: nftablesUDNPodIPsv4, Key: []string{"1.1.1.2"}})
+			Expect(nft.Run(context.Background(), tx)).To(Succeed(),
+				"failed to add an unowned IP to the fake nftables set")
+
+			Expect(manager.reconcilePod(context.Background(), udnIsolationResyncKey)).To(Succeed(),
+				"periodic resync should remove orphaned ownership")
+			Expect(nodenft.MatchNFTRules(getExpectedDump(nil, nil), nft.Dump())).To(Succeed(),
+				"orphaned pod1 IP should be removed from nftables")
+		})
+
+		It("preserves tracked IPs during raw resync cleanup", func() {
+			start(newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.1"}))
+			manager.Stop()
+			pod, err := fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Get(context.Background(), "pod1", metav1.GetOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to get pod1 for replacement update")
+			replacement := newPodWithIPs(nadNamespace, "pod1", true, []string{"1.1.1.2"})
+			replacement.ResourceVersion = pod.ResourceVersion
+			_, err = fakeClient.KubeClient.CoreV1().Pods(nadNamespace).Update(context.Background(), replacement, metav1.UpdateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "failed to update pod1 with its replacement IP")
+			Eventually(func() []string {
+				updated, err := wf.PodCoreInformer().Lister().Pods(nadNamespace).Get("pod1")
+				if err != nil {
+					return nil
+				}
+				pi, _, err := manager.getPodInfo(nadNamespace+"/pod1", updated)
+				if err != nil || pi == nil {
+					return nil
+				}
+				return pi.ipsv4.UnsortedList()
+			}).WithTimeout(5*time.Second).Should(ConsistOf("1.1.1.2"),
+				"pod1 should advertise its replacement IP before resync")
+
+			tx := nft.NewTransaction()
+			tx.Add(&knftables.Element{Set: nftablesUDNPodIPsv4, Key: []string{"1.1.1.2"}})
+			tx.Add(&knftables.Element{Set: nftablesUDNPodIPsv4, Key: []string{"1.1.1.3"}})
+			Expect(nft.Run(context.Background(), tx)).To(Succeed(),
+				"failed to add raw resync test IPs to the fake nftables set")
+
+			Expect(manager.reconcilePod(context.Background(), udnIsolationResyncKey)).To(Succeed(),
+				"resync should preserve tracked and desired IPs")
+			Expect(nodenft.MatchNFTRules(getExpectedDump([]string{"1.1.1.1", "1.1.1.2"}, nil), nft.Dump())).To(Succeed(),
+				"tracked and desired IPs should remain while the unowned IP is removed")
 		})
 	})
 
