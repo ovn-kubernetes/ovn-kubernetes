@@ -11,7 +11,7 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// AdminPolicyBasedExternalRoutes returns a AdminPolicyBasedExternalRouteInformer.
+	// AdminPolicyBasedExternalRoutes returns a TypedAdminPolicyBasedExternalRouteInformer.
 	AdminPolicyBasedExternalRoutes() TypedAdminPolicyBasedExternalRouteInformer
 }
 

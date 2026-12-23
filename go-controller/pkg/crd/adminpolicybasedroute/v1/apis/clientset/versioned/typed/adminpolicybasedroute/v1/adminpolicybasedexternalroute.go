@@ -30,6 +30,7 @@ type AdminPolicyBasedExternalRouteInterface interface {
 	// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
 	UpdateStatus(ctx context.Context, adminPolicyBasedExternalRoute *adminpolicybasedroutev1.AdminPolicyBasedExternalRoute, opts metav1.UpdateOptions) (*adminpolicybasedroutev1.AdminPolicyBasedExternalRoute, error)
 	Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts metav1.DeleteOptions) (metav1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts metav1.DeleteOptions, listOpts metav1.ListOptions) error
 	Get(ctx context.Context, name string, opts metav1.GetOptions) (*adminpolicybasedroutev1.AdminPolicyBasedExternalRoute, error)
 	List(ctx context.Context, opts metav1.ListOptions) (*adminpolicybasedroutev1.AdminPolicyBasedExternalRouteList, error)

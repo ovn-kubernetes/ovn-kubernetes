@@ -28,6 +28,7 @@ type UplinkStateInterface interface {
 	Create(ctx context.Context, uplinkState *uplinkv1alpha1.UplinkState, opts v1.CreateOptions) (*uplinkv1alpha1.UplinkState, error)
 	Update(ctx context.Context, uplinkState *uplinkv1alpha1.UplinkState, opts v1.UpdateOptions) (*uplinkv1alpha1.UplinkState, error)
 	Delete(ctx context.Context, name string, opts v1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts v1.DeleteOptions) (v1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts v1.DeleteOptions, listOpts v1.ListOptions) error
 	Get(ctx context.Context, name string, opts v1.GetOptions) (*uplinkv1alpha1.UplinkState, error)
 	List(ctx context.Context, opts v1.ListOptions) (*uplinkv1alpha1.UplinkStateList, error)

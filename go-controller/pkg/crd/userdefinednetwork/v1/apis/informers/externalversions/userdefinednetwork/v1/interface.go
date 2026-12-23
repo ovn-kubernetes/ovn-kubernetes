@@ -11,9 +11,9 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// ClusterUserDefinedNetworks returns a ClusterUserDefinedNetworkInformer.
+	// ClusterUserDefinedNetworks returns a TypedClusterUserDefinedNetworkInformer.
 	ClusterUserDefinedNetworks() TypedClusterUserDefinedNetworkInformer
-	// UserDefinedNetworks returns a UserDefinedNetworkInformer.
+	// UserDefinedNetworks returns a TypedUserDefinedNetworkInformer.
 	UserDefinedNetworks() TypedUserDefinedNetworkInformer
 }
 

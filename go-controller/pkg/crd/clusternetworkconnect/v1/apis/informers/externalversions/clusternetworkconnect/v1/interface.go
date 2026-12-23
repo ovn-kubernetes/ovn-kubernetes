@@ -11,7 +11,7 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// ClusterNetworkConnects returns a ClusterNetworkConnectInformer.
+	// ClusterNetworkConnects returns a TypedClusterNetworkConnectInformer.
 	ClusterNetworkConnects() TypedClusterNetworkConnectInformer
 }
 

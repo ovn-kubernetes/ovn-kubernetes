@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"maps"
 	"net"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -31,11 +30,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	meta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/validation"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	ctesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -781,11 +780,7 @@ func init() {
 	config.OVNKubernetesFeature.EnableEVPN = true
 	config.Metrics.EnableScaleMetrics = true
 
-	// Disable WatchListClient feature gate for tests.
-	// Fake clientsets from third-party libraries don't yet support WatchList semantics
-	// introduced in K8s 1.35, causing informers to hang waiting for bookmark events.
-	// See: https://github.com/kubernetes/kubernetes/issues/135895
-	os.Setenv("KUBE_FEATURE_WatchListClient", "false")
+	ovntest.DisableWatchListClient()
 }
 
 // TestController_reconcile checks generated configuration, cleanup, NAD
@@ -5535,7 +5530,7 @@ func TestController_reconcileHostname(t *testing.T) {
 			cfg := generated["ra/frrConfig/"+name]
 			g.Expect(cfg.Labels[types.OvnRouteAdvertisementsNodeKey]).To(gomega.Equal(util.RouteAdvertisementsNodeLabel(name)))
 			for _, value := range cfg.Labels {
-				g.Expect(validation.IsValidLabelValue(value)).To(gomega.BeEmpty())
+				g.Expect(content.IsLabelValue(value)).To(gomega.BeEmpty())
 			}
 			g.Expect(cfg.Spec.NodeSelector.MatchLabels).To(gomega.Equal(map[string]string{corev1.LabelHostname: hostname}))
 			selector, err := metav1.LabelSelectorAsSelector(&cfg.Spec.NodeSelector)

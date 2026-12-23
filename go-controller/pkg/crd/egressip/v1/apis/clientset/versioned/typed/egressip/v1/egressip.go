@@ -28,6 +28,7 @@ type EgressIPInterface interface {
 	Create(ctx context.Context, egressIP *egressipv1.EgressIP, opts metav1.CreateOptions) (*egressipv1.EgressIP, error)
 	Update(ctx context.Context, egressIP *egressipv1.EgressIP, opts metav1.UpdateOptions) (*egressipv1.EgressIP, error)
 	Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts metav1.DeleteOptions) (metav1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts metav1.DeleteOptions, listOpts metav1.ListOptions) error
 	Get(ctx context.Context, name string, opts metav1.GetOptions) (*egressipv1.EgressIP, error)
 	List(ctx context.Context, opts metav1.ListOptions) (*egressipv1.EgressIPList, error)

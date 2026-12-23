@@ -103,7 +103,7 @@ func NewNetworkQoSInformerWithOptions(client versioned.Interface, namespace stri
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
 func NewTypedNetworkQoSInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) NetworkQoSIndexInformer {
-	gvr := schema.GroupVersionResource{Group: "k8s.ovn.org", Version: "v1alpha1", Resource: "networkqoss"}
+	gvr := schema.GroupVersionResource{Group: "k8s.ovn.org", Version: "v1alpha1", Resource: "networkqoses"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
 	return cache.NewTypedSharedIndexInformer[*crdnetworkqosv1alpha1.NetworkQoS](cache.NewSharedIndexInformerWithOptions(
