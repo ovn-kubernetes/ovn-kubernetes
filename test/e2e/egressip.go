@@ -3147,20 +3147,11 @@ spec:
 					return err
 				}
 			}
-			_, err = infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{"ip", "link", "add", vrfName, "type", "vrf", "table", vrfRoutingTable})
-			framework.ExpectNoError(err, "failed to add VRF to node %s: %v", egress1Node.name)
+			err = infraprovider.Get().CreateK8NodeVRF(egress1Node.name, vrfName, vrfRoutingTable, egressInterface)
+			framework.ExpectNoError(err, "failed to add VRF %s on node %s", vrfName, egress1Node.name)
 			providerCtx.AddCleanUpFn(func() error {
-				_, err := infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{
-					"ip", "link", "del", vrfName,
-				})
-				// The host may have removed the device already.
-				if err != nil && strings.Contains(err.Error(), "Cannot find device") {
-					return nil
-				}
-				return err
+				return infraprovider.Get().DeleteK8NodeVRF(egress1Node.name, vrfName, egressInterface)
 			})
-			_, err = infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{"ip", "link", "set", "dev", egressInterface, "master", vrfName})
-			framework.ExpectNoError(err, "failed to enslave interface %s to VRF %s node %s", egressInterface, vrfName, egress1Node.name)
 
 			if isV6Node {
 				gomega.Expect(restoreLinkIPv6AddrFn()).Should(gomega.Succeed(), "restoring IPv6 address should succeed")
