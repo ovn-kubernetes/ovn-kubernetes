@@ -167,7 +167,7 @@ func (nb *northBoundClient) deleteGatewayIPs(podNsName ktypes.NamespacedName, to
 // This value is used to signal the caller that the gateway IPs were not applied to the pod for reasons that are not errors.
 // The error value is populated when an error occurs as usual.
 func (nb *northBoundClient) addGatewayIPs(pod *corev1.Pod, egress *gateway_info.GatewayInfoList) (bool, error) {
-	if util.PodCompleted(pod) || util.PodWantsHostNetwork(pod) {
+	if util.PodCompleted(pod) || util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) {
 		return false, nil
 	}
 	klog.V(5).Infof("Processing %s/%s with status %s and IPs %+v", pod.Namespace, pod.Name, pod.Status.Phase, pod.Status.PodIPs)

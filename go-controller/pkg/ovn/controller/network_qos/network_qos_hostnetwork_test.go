@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 
 	nqostype "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/networkqos/v1alpha1"
 )
@@ -17,17 +18,19 @@ func TestHostNetworkPodEvents(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		hostNetwork bool
+		podNetwork  *corev1.PodNetwork
 		node        string
 		want        int
 	}{
-		{"host network", true, "local", 0},
-		{"ordinary local pod", false, "local", 1},
-		{"ordinary remote pod", false, "remote", 1},
+		{"host network", true, nil, "local", 0},
+		{"network isolated", false, ptr.To(corev1.PodNetworkIsolated), "local", 0},
+		{"ordinary local pod", false, nil, "local", 1},
+		{"ordinary remote pod", false, nil, "remote", 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", ResourceVersion: "1"},
-				Spec:       corev1.PodSpec{HostNetwork: tt.hostNetwork, NodeName: tt.node},
+				Spec:       corev1.PodSpec{HostNetwork: tt.hostNetwork, PodNetwork: tt.podNetwork, NodeName: tt.node},
 			}
 			updated := pod.DeepCopy()
 			updated.ResourceVersion = "2"
@@ -49,9 +52,9 @@ func TestHostNetworkPodEvents(t *testing.T) {
 					if err := policies.Add(&nqostype.NetworkQoS{ObjectMeta: metav1.ObjectMeta{Name: "qos", Namespace: "ns"}}); err != nil {
 						t.Fatal(err)
 					}
-					if tt.hostNetwork {
-						// A network/IP lookup would panic. Host-network events
-						// must be filtered even when policies exist.
+					if tt.hostNetwork || tt.podNetwork != nil {
+						// A network/IP lookup would panic. Host-network and
+						// network-isolated events must be filtered even when policies exist.
 						c.NetInfo = nil
 					}
 					event.run(c)

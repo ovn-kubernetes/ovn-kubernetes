@@ -729,7 +729,7 @@ func (bnc *BaseNetworkController) addRemotePodsInNamespace(namespace string) err
 	podsAdded := false
 	for _, pod := range pods {
 		pod := *pod
-		if util.PodCompleted(&pod) || util.PodWantsHostNetwork(&pod) || bnc.isPodScheduledOnLocalNode(&pod) {
+		if util.PodCompleted(&pod) || util.PodWantsHostNetwork(&pod) || util.PodIsNetworkIsolated(&pod) || bnc.isPodScheduledOnLocalNode(&pod) {
 			continue
 		}
 		klog.V(5).Infof("Adding remote running pod %s/%s to retryPods for network %s",

@@ -82,6 +82,8 @@ func (oc *DefaultNetworkController) getPortInfo(pod *corev1.Pod) *lpInfo {
 			ips:           []*net.IPNet{},
 			mac:           mac,
 		}
+	} else if util.PodIsNetworkIsolated(pod) {
+		return nil
 	} else {
 		portInfo, _ = oc.logicalPortCache.get(pod, ovntypes.DefaultNetworkName)
 	}
@@ -171,7 +173,7 @@ func (oc *DefaultNetworkController) ensureLocalZonePod(ctx context.Context, pod 
 		}()
 	}
 
-	if !util.PodWantsHostNetwork(pod) && addPort {
+	if !util.PodWantsHostNetwork(pod) && !util.PodIsNetworkIsolated(pod) && addPort {
 		policyReconciled, err = oc.addLogicalPort(ctx, pod)
 		if err != nil {
 			return false, fmt.Errorf("addLogicalPort failed for %s/%s: %w", pod.Namespace, pod.Name, err)
@@ -256,7 +258,7 @@ func (oc *DefaultNetworkController) removeLocalZonePod(_ context.Context, pod *c
 			metrics.RecordPodEvent("delete", duration)
 		}()
 	}
-	if util.PodWantsHostNetwork(pod) {
+	if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) {
 		return nil
 	}
 

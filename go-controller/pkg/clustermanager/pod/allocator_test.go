@@ -31,6 +31,7 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/id"
 	ipallocator "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/ip"
@@ -51,6 +52,7 @@ import (
 type testPod struct {
 	scheduled   bool
 	hostNetwork bool
+	podNetwork  *corev1.PodNetwork
 	completed   bool
 	network     *nadapi.NetworkSelectionElement
 	labels      map[string]string
@@ -72,6 +74,7 @@ func (p testPod) getPod(t *testing.T) *corev1.Pod {
 		},
 		Spec: corev1.PodSpec{
 			HostNetwork: p.hostNetwork,
+			PodNetwork:  p.podNetwork,
 		},
 		Status: corev1.PodStatus{},
 	}
@@ -244,6 +247,19 @@ func TestPodAllocator_reconcileForNAD(t *testing.T) {
 			},
 		},
 		{
+			name: "Pod with isolated network",
+			ipam: true,
+			args: args{
+				new: &testPod{
+					scheduled:  true,
+					podNetwork: ptr.To(corev1.PodNetworkIsolated),
+					network: &nadapi.NetworkSelectionElement{
+						Name: "nad",
+					},
+				},
+			},
+		},
+		{
 			name: "Pod not on network",
 			args: args{
 				new: &testPod{
@@ -391,6 +407,16 @@ func TestPodAllocator_reconcileForNAD(t *testing.T) {
 			args: args{
 				old: &testPod{
 					hostNetwork: true,
+				},
+			},
+		},
+		{
+			name: "Pod deleted, with isolated network",
+			ipam: true,
+			args: args{
+				old: &testPod{
+					scheduled:  true,
+					podNetwork: ptr.To(corev1.PodNetworkIsolated),
 				},
 			},
 		},

@@ -44,7 +44,7 @@ import (
 )
 
 func (bsnc *BaseUserDefinedNetworkController) getPortInfoForUserDefinedNetwork(pod *corev1.Pod) map[string]*lpInfo {
-	if util.PodWantsHostNetwork(pod) {
+	if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) {
 		return nil
 	}
 	portInfoMap, _ := bsnc.logicalPortCache.getAll(pod)
@@ -593,7 +593,7 @@ func (e *podNetworkConfigError) Unwrap() error {
 // podActiveNetworkForUserDefinedNetwork checks pod eligibility and resolves its
 // primary network before attachment selection. Secondary networks need no active network.
 func (bsnc *BaseUserDefinedNetworkController) podActiveNetworkForUserDefinedNetwork(pod *corev1.Pod) (bool, util.NetInfo, error) {
-	if pod == nil || util.PodWantsHostNetwork(pod) || !util.PodScheduled(pod) {
+	if pod == nil || util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) || !util.PodScheduled(pod) {
 		return false, nil, nil
 	}
 
@@ -647,7 +647,7 @@ func (bsnc *BaseUserDefinedNetworkController) podNetworkSelectionForUserDefinedN
 // ensurePodForUserDefinedNetwork sets up the pod's attachments and reports whether
 // setup reconciled their policy membership. Errors are retried by the caller.
 func (bsnc *BaseUserDefinedNetworkController) ensurePodForUserDefinedNetwork(ctx context.Context, pod *corev1.Pod, addPort bool) (bool, error) {
-	if !util.PodScheduled(pod) || util.PodWantsHostNetwork(pod) {
+	if !util.PodScheduled(pod) || util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) {
 		return false, nil
 	}
 
@@ -846,7 +846,7 @@ func (bsnc *BaseUserDefinedNetworkController) removePodForUserDefinedNetwork(_ c
 	if err != nil {
 		return err
 	}
-	if util.PodWantsHostNetwork(pod) || !util.PodScheduled(pod) {
+	if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) || !util.PodScheduled(pod) {
 		if err := bsnc.reconcileNetworkPolicyPortGroupsAfterDelete(pod, replacementPod); err != nil {
 			return fmt.Errorf("failed to reconcile network policy membership while deleting ineligible pod %s/%s network %s: %w",
 				pod.Namespace, pod.Name, bsnc.GetNetworkName(), err)

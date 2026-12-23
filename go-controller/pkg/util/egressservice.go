@@ -27,7 +27,7 @@ func EgressServicePodIPs(svc *corev1.Service, podLister corelisters.PodLister) (
 	}
 	ips := map[string]string{}
 	for _, pod := range pods {
-		if pod.Spec.HostNetwork || pod.Spec.NodeName == "" || PodCompleted(pod) {
+		if pod.Spec.HostNetwork || PodIsNetworkIsolated(pod) || pod.Spec.NodeName == "" || PodCompleted(pod) {
 			continue
 		}
 		podIPs := pod.Status.PodIPs
@@ -69,7 +69,9 @@ func EgressServicePodEventHandler(egressServiceLister egressservicelisters.Egres
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			oldPod, newPod := oldObj.(*corev1.Pod), newObj.(*corev1.Pod)
 			if oldPod.UID != newPod.UID || oldPod.Spec.NodeName != newPod.Spec.NodeName ||
-				oldPod.Spec.HostNetwork != newPod.Spec.HostNetwork || oldPod.Status.Phase != newPod.Status.Phase ||
+				oldPod.Spec.HostNetwork != newPod.Spec.HostNetwork ||
+				PodIsNetworkIsolated(oldPod) != PodIsNetworkIsolated(newPod) ||
+				oldPod.Status.Phase != newPod.Status.Phase ||
 				oldPod.Status.PodIP != newPod.Status.PodIP || !reflect.DeepEqual(oldPod.Status.PodIPs, newPod.Status.PodIPs) {
 				enqueuePod(newPod)
 			}

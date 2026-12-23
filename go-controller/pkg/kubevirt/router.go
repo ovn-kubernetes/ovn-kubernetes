@@ -262,7 +262,7 @@ func virtualMachineReady(watchFactory *factory.WatchFactory, pod *corev1.Pod) (b
 	if err != nil {
 		return false, err
 	}
-	if util.PodWantsHostNetwork(pod) || !IsPodLiveMigratable(pod) || isMigratedSourcePodStale {
+	if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) || !IsPodLiveMigratable(pod) || isMigratedSourcePodStale {
 		return false, nil
 	}
 

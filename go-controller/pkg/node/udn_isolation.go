@@ -719,8 +719,8 @@ func (m *UDNHostIsolationManager) getPodInfo(podKey string, pod *corev1.Pod) (*p
 	if pod == nil {
 		return pi, nil, nil
 	}
-	if util.PodWantsHostNetwork(pod) {
-		// host network pods can't be isolated by IP
+	if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) {
+		// host network and network-isolated pods have no pod network IP to isolate
 		return nil, nil, nil
 	}
 	// only add pods with primary UDN

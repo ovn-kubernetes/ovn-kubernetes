@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -3228,4 +3229,42 @@ func TestGetUDNVRFName(t *testing.T) {
 		"the VRF name of a namespaced UDN is always ID-derived")
 	g.Expect(GetUDNVRFName(ovntypes.InvalidID)).To(gomega.BeEmpty(),
 		"the name can't be derived while the network ID is unknown")
+}
+
+func TestGetPodNADToNetworkMappingIsolatedPod(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "isolated",
+			Namespace:   "ns1",
+			Annotations: map[string]string{nadv1.NetworkAttachmentAnnot: "ns1/sec1"},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:   "node1",
+			PodNetwork: ptr.To(corev1.PodNetworkIsolated),
+		},
+	}
+
+	if on, m, err := GetDefaultPodNADToNetworkMapping(pod); on || len(m) != 0 || err != nil {
+		t.Fatalf("GetDefaultPodNADToNetworkMapping() = (%v, %v, %v), want (false, nil, nil)", on, m, err)
+	}
+
+	udn, err := NewNetInfo(&ovncnitypes.NetConf{
+		NetConf:  cnitypes.NetConf{Name: "primary-udn", Type: "ovn-k8s-cni-overlay"},
+		Topology: ovntypes.Layer3Topology,
+		Role:     ovntypes.NetworkRolePrimary,
+		Subnets:  "10.128.0.0/16/24",
+		NADName:  "ns1/primary",
+	})
+	if err != nil {
+		t.Fatalf("NewNetInfo() error = %v", err)
+	}
+
+	resolver := func(string) string { return "primary-udn" }
+	primaryLookup := func(string) (string, error) { return "ns1/primary", nil }
+	if on, m, err := GetUDNPodNADToNetworkMapping(pod, udn, resolver); on || len(m) != 0 || err != nil {
+		t.Fatalf("GetUDNPodNADToNetworkMapping() = (%v, %v, %v), want (false, nil, nil)", on, m, err)
+	}
+	if on, m, err := GetPodNADToNetworkMappingWithActiveNetwork(pod, udn, udn, resolver, primaryLookup); on || len(m) != 0 || err != nil {
+		t.Fatalf("GetPodNADToNetworkMappingWithActiveNetwork() = (%v, %v, %v), want (false, nil, nil)", on, m, err)
+	}
 }

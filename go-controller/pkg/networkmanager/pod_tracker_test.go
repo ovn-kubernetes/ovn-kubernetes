@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -454,4 +455,27 @@ func TestPodTrackerControllerSyncAll(t *testing.T) {
 			active    bool
 		}{"nodeX", "testns/sec1", true},
 	))
+}
+
+func TestPodTrackerNeedUpdateIsolatedPod(t *testing.T) {
+	c := &PodTrackerController{}
+	isolated := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "isolated",
+			Namespace:   "testns",
+			Annotations: map[string]string{nadv1.NetworkAttachmentAnnot: `[{"name":"sec1","namespace":"testns"}]`},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:   "node1",
+			PodNetwork: ptr.To(corev1.PodNetworkIsolated),
+		},
+	}
+	if c.needUpdate(nil, isolated) {
+		t.Fatal("needUpdate(nil, isolated) = true, want false")
+	}
+	updated := isolated.DeepCopy()
+	updated.ResourceVersion = "2"
+	if c.needUpdate(isolated, updated) {
+		t.Fatal("needUpdate(isolated, updated) = true, want false")
+	}
 }
