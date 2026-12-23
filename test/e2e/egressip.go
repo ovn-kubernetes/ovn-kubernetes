@@ -3153,6 +3153,10 @@ spec:
 				_, err := infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{
 					"ip", "link", "del", vrfName,
 				})
+				// The host may have removed the device already.
+				if err != nil && strings.Contains(err.Error(), "Cannot find device") {
+					return nil
+				}
 				return err
 			})
 			_, err = infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{"ip", "link", "set", "dev", egressInterface, "master", vrfName})
@@ -3202,11 +3206,19 @@ spec:
 			createGenericPodWithLabel(f, pod1Name, pod1Node.name, f.Namespace.Name, getAgnHostHTTPPortBindFullCMD(clusterNetworkHTTPPort), podEgressLabel)
 			_, err = getPodIPWithRetry(f.ClientSet, isIPv6TestRun, f.Namespace.Name, pod1Name)
 			framework.ExpectNoError(err, "Step 4. Create a pod matching the EgressIP, failed, err: %v", err)
-			ginkgo.By("5. Check connectivity from a pod to an external \"node\" hosted on a secondary host network " +
+			ginkgo.By("5. Check the egress interface is still enslaved to the VRF")
+			// A host network manager can undo an enslavement made with plain iproute2,
+			// which would let the connectivity check below pass without the VRF.
+			out, err = infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{"ip", "-d", "link", "show", egressInterface})
+			framework.ExpectNoError(err, "failed to inspect interface %s on node %s", egressInterface, egress1Node.name)
+			gomega.Expect(out).To(gomega.ContainSubstring("master "+vrfName),
+				"interface %s must still be enslaved to VRF %s, otherwise the egress IP does not use routing table %s, got: %s",
+				egressInterface, vrfName, vrfRoutingTable, out)
+			ginkgo.By("6. Check connectivity from a pod to an external \"node\" hosted on a secondary host network " +
 				"and verify the expected IP")
 			err = wait.PollImmediate(retryInterval, retryTimeout, targetExternalContainerAndTest(secondaryTargetExternalContainer,
 				podNamespace.Name, pod1Name, true, []string{egressIP1}))
-			framework.ExpectNoError(err, "5. Check connectivity a pod to an external \"node\" hosted on a secondary host network "+
+			framework.ExpectNoError(err, "6. Check connectivity a pod to an external \"node\" hosted on a secondary host network "+
 				"and verify the expected IP, failed for EgressIP %s: %v", egressIPName, err)
 		})
 
