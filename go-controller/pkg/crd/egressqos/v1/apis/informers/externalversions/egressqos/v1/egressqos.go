@@ -103,7 +103,7 @@ func NewEgressQoSInformerWithOptions(client versioned.Interface, namespace strin
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
 func NewTypedEgressQoSInformerWithOptions(client versioned.Interface, namespace string, options internalinterfaces.InformerOptions) EgressQoSIndexInformer {
-	gvr := schema.GroupVersionResource{Group: "k8s.ovn.org", Version: "v1", Resource: "egressqoss"}
+	gvr := schema.GroupVersionResource{Group: "k8s.ovn.org", Version: "v1", Resource: "egressqoses"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
 	return cache.NewTypedSharedIndexInformer[*crdegressqosv1.EgressQoS](cache.NewSharedIndexInformerWithOptions(

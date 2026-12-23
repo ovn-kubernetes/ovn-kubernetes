@@ -11,7 +11,7 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// EgressServices returns a EgressServiceInformer.
+	// EgressServices returns a TypedEgressServiceInformer.
 	EgressServices() TypedEgressServiceInformer
 }
 

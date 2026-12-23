@@ -12,8 +12,13 @@ import (
 
 	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
+	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
+
+func init() {
+	ovntest.DisableWatchListClient()
+}
 
 func TestGetACLLoggingLevelsForANP(t *testing.T) {
 	tests := []struct {

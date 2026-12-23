@@ -1808,7 +1808,7 @@ add element inet ovn-kubernetes remote-node-ips-v6 { 2002:db8:1::4 }
 				ports[i] = corev1.ServicePort{
 					Name:       pc.name,
 					Port:       pc.port,
-					TargetPort: intstr.FromInt(int(pc.targetPort)),
+					TargetPort: intstr.FromInt32(pc.targetPort),
 					Protocol:   pc.protocol,
 				}
 			}

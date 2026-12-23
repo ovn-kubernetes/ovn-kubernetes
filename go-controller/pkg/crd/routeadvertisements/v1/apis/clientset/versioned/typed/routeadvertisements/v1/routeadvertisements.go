@@ -30,6 +30,7 @@ type RouteAdvertisementsInterface interface {
 	// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
 	UpdateStatus(ctx context.Context, routeAdvertisements *routeadvertisementsv1.RouteAdvertisements, opts metav1.UpdateOptions) (*routeadvertisementsv1.RouteAdvertisements, error)
 	Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts metav1.DeleteOptions) (metav1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts metav1.DeleteOptions, listOpts metav1.ListOptions) error
 	Get(ctx context.Context, name string, opts metav1.GetOptions) (*routeadvertisementsv1.RouteAdvertisements, error)
 	List(ctx context.Context, opts metav1.ListOptions) (*routeadvertisementsv1.RouteAdvertisementsList, error)

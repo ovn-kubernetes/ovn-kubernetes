@@ -11,7 +11,7 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// VTEPs returns a VTEPInformer.
+	// VTEPs returns a TypedVTEPInformer.
 	VTEPs() TypedVTEPInformer
 }
 
