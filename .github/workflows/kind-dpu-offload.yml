@@ -250,7 +250,7 @@ jobs:
           export DYNAMIC_UDN_ALLOCATION=true
           make -C test control-plane WHAT="Uplink"
 
-      # Feature:DPU specs delete and re-register a host node, so they run last,
+      # DPU host lifecycle specs can delete and re-register a host node, so they run last,
       # on the same clusters and with the same environment as the Uplink specs.
       - name: Run DPU host-node e2e tests
         working-directory: ovn-kubernetes
