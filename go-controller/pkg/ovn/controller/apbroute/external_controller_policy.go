@@ -345,7 +345,7 @@ func (m *externalPolicyManager) getPolicyConfigAndUpdatePolicyRefs(policy *admin
 		podsMap := map[ktypes.NamespacedName]*corev1.Pod{}
 		for _, pod := range targetPods {
 			// Ignore completed pods, host networked pods, pods not scheduled or pods without a status IP
-			if util.PodWantsHostNetwork(pod) || util.PodCompleted(pod) || !util.PodScheduled(pod) || len(pod.Status.PodIPs) == 0 {
+			if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) || util.PodCompleted(pod) || !util.PodScheduled(pod) || len(pod.Status.PodIPs) == 0 {
 				continue
 			}
 			podsMap[getPodNamespacedName(pod)] = pod

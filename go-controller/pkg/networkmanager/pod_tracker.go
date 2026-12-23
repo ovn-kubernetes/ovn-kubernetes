@@ -267,6 +267,11 @@ func (c *PodTrackerController) requeuePodsForNAD(key string) error {
 
 // needUpdate return true when the pod has been created or updated.
 func (c *PodTrackerController) needUpdate(old, new *corev1.Pod) bool {
+	// Container runtimes skip CNI plumbing for network-isolated pods.
+	if new != nil && util.PodIsNetworkIsolated(new) {
+		return false
+	}
+
 	// ignore pods that only want hostNetwork with no NADs
 	if new != nil && util.PodWantsHostNetwork(new) {
 		if _, ok := new.Annotations[nadv1.NetworkAttachmentAnnot]; !ok {

@@ -940,6 +940,9 @@ func (m *AddressSetManager) getSelectedNodes(nodeSelector labels.Selector) (sets
 func (m *AddressSetManager) getPodIPs(pods []*corev1.Pod, netInfo util.NetInfo, noHostNetwork bool) ([]string, error) {
 	ips := []string{}
 	for _, pod := range pods {
+		if util.PodIsNetworkIsolated(pod) {
+			continue
+		}
 		if noHostNetwork && pod.Spec.HostNetwork {
 			// skip hostNetwork pods if requested, since they are not selected in legacyNetpolMode
 			continue

@@ -1908,7 +1908,7 @@ func getPodNADToNetworkMapping(
 	nInfo NetInfo,
 	getNetworkNameForNADKey func(nadKey string) string,
 ) (bool, map[string]*nettypes.NetworkSelectionElement, error) {
-	if pod.Spec.HostNetwork {
+	if pod.Spec.HostNetwork || PodIsNetworkIsolated(pod) {
 		return false, nil, nil
 	}
 
@@ -2030,6 +2030,9 @@ func GetPodNADToNetworkMappingWithActiveNetwork(
 	getNetworkNameForNADKey func(nadKey string) string,
 	getPrimaryNADForNamespace func(namespace string) (string, error),
 ) (bool, map[string]*nettypes.NetworkSelectionElement, error) {
+	if PodIsNetworkIsolated(pod) {
+		return false, nil, nil
+	}
 	// scan network selection elements using the resolver to validate attachments
 	on, networkSelections, err := getPodNADToNetworkMapping(pod, nInfo, getNetworkNameForNADKey)
 	if err != nil {
