@@ -47,6 +47,31 @@ download_verified() {
 	exit 1
 }
 
+download_with_sha256() {
+	local url=$1 sha=$2 dest=$3
+	local curl_opts=(-fsSL --connect-timeout 30 --speed-limit 10240 --speed-time 60)
+
+	if ! [[ "${sha}" =~ ^[0-9a-f]{64}$ ]]; then
+		echo "Invalid sha256 '${sha}' for ${url}"
+		exit 1
+	fi
+
+	for retry in $(seq 1 ${DOWNLOAD_RETRIES}); do
+		if ! curl "${curl_opts[@]}" -o "${dest}" "${url}"; then
+			echo "Download of ${url} failed (attempt ${retry}/${DOWNLOAD_RETRIES})"
+		elif echo "${sha}  ${dest}" | sha256sum --check; then
+			return 0
+		else
+			echo "Checksum mismatch for ${url} (attempt ${retry}/${DOWNLOAD_RETRIES})"
+		fi
+		rm -f "${dest}"
+		sleep 5
+	done
+
+	echo "Could not download ${url}"
+	exit 1
+}
+
 install_kind() {
 	download_verified "${KIND_URL}" "${KIND_URL}.sha256sum" ./kind
 	chmod +x ./kind
@@ -54,7 +79,8 @@ install_kind() {
 }
 
 pushd $TMP_DIR
-K8S_VERSION="v1.37.0"
+K8S_VERSION="${K8S_VERSION:-v1.37.0}"
+KIND_IMAGE="${KIND_IMAGE:-kindest/node}"
 
 # Install kubectl for K8S_VERSION in use
 K8S_CLIENT_URL=https://dl.k8s.io/${K8S_VERSION}/kubernetes-client-linux-${ARCH}.tar.gz
@@ -82,6 +108,45 @@ rm helm-${HELM_VERSION}-linux-${ARCH}.tar.gz
 
 install_kind
 popd # go out of $TMP_DIR
+
+if [[ "${KIND_BUILD_NODE_IMAGE:-false}" == "true" ]]; then
+	base_node_image="${KIND_IMAGE}:${K8S_VERSION}"
+	if [[ -n "${CONTAINERD_OVERLAY_URL:-}" ]]; then
+		base_node_image="kindest/node:${K8S_VERSION}-base"
+	fi
+	built=false
+	for retry in $(seq 1 3); do
+		echo "Building kind node image ${base_node_image} for ${K8S_VERSION} (attempt ${retry}/3)..."
+		if kind build node-image --image "${base_node_image}" "${K8S_VERSION}"; then
+			built=true
+			break
+		fi
+		sleep 10
+	done
+	if [[ "${built}" != "true" ]]; then
+		echo "Failed to build kind node image for ${K8S_VERSION}"
+		exit 1
+	fi
+	if [[ -n "${CONTAINERD_OVERLAY_URL:-}" ]]; then
+		overlay_dir="$(mktemp -d)"
+		download_with_sha256 "${CONTAINERD_OVERLAY_URL}" "${CONTAINERD_OVERLAY_SHA256:-}" "${overlay_dir}/containerd.tar.gz"
+		tar -xzf "${overlay_dir}/containerd.tar.gz" -C "${overlay_dir}" \
+			usr/local/bin/containerd \
+			usr/local/bin/ctr \
+			usr/local/bin/containerd-shim-runc-v2 \
+			usr/local/bin/containerd-shim-sandboxed-runc-v2 \
+			usr/local/bin/containerd-sandbox-init
+		rm -f "${overlay_dir}/containerd.tar.gz"
+		docker build -f - -t "${KIND_IMAGE}:${K8S_VERSION}" "${overlay_dir}" <<EOF
+FROM ${base_node_image}
+COPY usr/local/bin/ /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/containerd* /usr/local/bin/ctr && containerd --version
+EOF
+		rm -rf "${overlay_dir}"
+	fi
+fi
+
+export K8S_VERSION KIND_IMAGE
 
 # The cluster runs the official kindest/node image for K8S_VERSION, pulled
 # by kind-helm.sh. If a future Kubernetes bump lands before its kindest/node

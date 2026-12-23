@@ -1120,6 +1120,175 @@ jobs:
         name: kind-ovndbs-${{ env.JOB_NAME }}-${{ github.run_id }}
         path: /tmp/kind/ovndbs
 
+  e2e-network-isolated-pods:
+    name: e2e-network-isolated-pods
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    needs: [ build-pr ]
+    env:
+      JOB_NAME: "NetworkIsolatedPods-shared"
+      K8S_VERSION: "v1.38.0"
+      KIND_IMAGE: "kindest/node-isolated"
+      KIND_BUILD_NODE_IMAGE: "true"
+      # Pinned to a superseded containerd main staging build containing
+      # containerd/containerd#14265 (POD_NETWORK_ISOLATED); ci-containerd-build
+      # overwrites the current HEAD tarball in place every 12h with a new sha256.
+      CONTAINERD_OVERLAY_URL: "https://storage.googleapis.com/k8s-staging-cri-tools/containerd/main/containerd-cni-2.4.0-496-g4480c2277.linux-amd64.tar.gz"
+      CONTAINERD_OVERLAY_SHA256: "4421089b00753f1e2c990a0bf9e11805bd49bb9fb51dabb2a9df63b022681630"
+      KIND_FEATURE_GATES: "NetworkIsolatedPods=true"
+      PLATFORM_IPV4_SUPPORT: "true"
+      PLATFORM_IPV6_SUPPORT: "false"
+      OVN_HYBRID_OVERLAY_ENABLE: "false"
+      OVN_GATEWAY_MODE: "shared"
+      OVN_MULTICAST_ENABLE: "false"
+    steps:
+
+    - name: Check out code into the Go module directory
+      uses: actions/checkout@v6
+
+    - name: Set up Go
+      uses: ./.github/actions/setup-go
+      id: go
+
+    - name: Set up environment
+      run: |
+        export GOPATH=$(go env GOPATH)
+        echo "GOPATH=$GOPATH" >> $GITHUB_ENV
+        echo "$GOPATH/bin" >> $GITHUB_PATH
+
+    - name: Free up disk space
+      uses: ./.github/actions/free-disk-space
+
+    - name: Disable ufw
+      run: |
+        sudo ufw disable
+
+    - name: Download test-image-pr
+      uses: actions/download-artifact@v8
+      with:
+        name: test-image-pr
+
+    - name: Disable containerd image store
+      # Workaround for https://github.com/kubernetes-sigs/kind/issues/3795
+      run: |
+        sudo mkdir -p /etc/docker
+        docker --version || true
+        containerd --version || true
+        [ -s "/etc/docker/daemon.json" ] && {
+          cat "/etc/docker/daemon.json" | jq '. + {"features":{"containerd-snapshotter": false}}' | sudo tee /etc/docker/daemon.$$
+        } || {
+          echo '{"features":{"containerd-snapshotter": false}}' | sudo tee /etc/docker/daemon.$$
+        }
+        sudo mv -f /etc/docker/daemon.$$ /etc/docker/daemon.json
+        sudo systemctl restart docker
+
+    - name: Load docker image
+      run: |
+        docker load --input ${CI_IMAGE_PR_TAR} && rm -rf ${CI_IMAGE_PR_TAR}
+        docker images || true
+
+    - name: kind IPv4 setup (v1.38.0 + containerd overlay)
+      timeout-minutes: 30
+      run: |
+        export OVN_IMAGE="ovn-daemonset-fedora:pr"
+        make -C test install-kind
+
+    - name: Verify NetworkIsolatedPods declared on all nodes
+      run: |
+        set -euo pipefail
+        export KUBECONFIG="${HOME}/ovn.conf"
+        kubectl get nodes -o custom-columns=NAME:.metadata.name,RUNTIME:.status.nodeInfo.containerRuntimeVersion,FEATURES:.status.declaredFeatures
+        for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+          kubectl get node "${node}" -o jsonpath='{.status.declaredFeatures}' | grep -q "NetworkIsolatedPods"
+        done
+
+    - name: Run Network Isolated Pods e2e tests
+      run: |
+        set -euo pipefail
+        # Invoke ginkgo directly so e2e-kind.sh does not filter out [Alpha] on v1.38.0.
+        mkdir -p "${GITHUB_WORKSPACE}/test/_artifacts/junit/network-isolated-pods"
+        KUBERNETES_CONFORMANCE_TEST=y \
+        E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/network-isolated-pods" \
+        E2E_REPORT_PREFIX="${JOB_NAME}_" \
+        ginkgo --nodes=4 \
+          --focus="Network Isolated Pods" \
+          --skip="\[Disruptive\]|\[Flaky\]|\[Serial\]" \
+          --timeout=30m \
+          --fail-on-empty \
+          /usr/local/bin/e2e.test \
+          -- \
+          --kubeconfig="${HOME}/ovn.conf" \
+          --provider=local \
+          --dump-logs-on-failure=false \
+          --report-dir="${GITHUB_WORKSPACE}/test/_artifacts/junit/network-isolated-pods" \
+          --disable-log-dump=true \
+          --num-nodes=3
+
+    - name: Run NetworkPolicy e2e tests
+      run: |
+        make -C test shard-test \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/network-policy" \
+          WHAT="NetworkPolicy"
+
+    - name: Check ovnkube pod health and error logs
+      if: always()
+      run: |
+        export KUBECONFIG="${HOME}/ovn.conf"
+        kubectl -n ovn-kubernetes get pods -o wide || true
+        for pod in $(kubectl -n ovn-kubernetes get pods -o name | grep -E 'ovnkube'); do
+          echo "=== ${pod} errors ==="
+          kubectl -n ovn-kubernetes logs "${pod}" --all-containers --tail=2000 2>&1 | grep -E '^(E[0-9]{4}|F[0-9]{4})|panic:' | head -n 50 || true
+        done
+
+    - name: Upload E2E JUnit reports
+      if: always()
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: junit-${{ env.JOB_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: test/_artifacts/junit/**/junit*.xml
+        if-no-files-found: ignore
+
+    - name: Export kind logs
+      if: always()
+      run: ./contrib/export-kind-logs.sh
+
+    - name: Upload kind logs
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: kind-logs-${{ env.JOB_NAME }}-${{ github.run_id }}
+        path: /tmp/kind/logs
+
+    - name: Upload coredumps for post-processing
+      if: failure()
+      continue-on-error: true
+      timeout-minutes: 5
+      uses: actions/upload-artifact@v7
+      with:
+        name: coredumps-${{ env.JOB_NAME }}-${{ github.run_id }}
+        path: /tmp/kind/logs/coredumps
+        if-no-files-found: ignore
+        retention-days: 1
+
+    - name: Export ovn dbs
+      if: ${{ failure() }}
+      run: |
+        mkdir -p /tmp/kind/ovndbs
+        for node in ovn-control-plane ovn-worker ovn-worker2
+        do for db in ovnnb_db.db ovnsb_db.db
+          do docker cp ${node}:/var/lib/openvswitch/${db} /tmp/kind/ovndbs/${node}_${db} ||:
+          done
+        done
+
+    - name: Upload ovn dbs
+      if: ${{ failure() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: kind-ovndbs-${{ env.JOB_NAME }}-${{ github.run_id }}
+        path: /tmp/kind/ovndbs
+
   coredump-stacktraces:
     name: Collect coredump stack traces
     if: always() && contains(needs.*.result, 'failure')

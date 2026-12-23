@@ -24,6 +24,10 @@ kubeadmConfigPatches:
     extraArgs:
       - name: "v"
         value: "{{ cluster_log_level }}"
+{%- if kind_feature_gates is defined and kind_feature_gates %}
+      - name: "feature-gates"
+        value: "{{ kind_feature_gates }}"
+{%- endif %}
   controllerManager:
     extraArgs:
       - name: "v"
@@ -48,6 +52,16 @@ kubeadmConfigPatches:
     kubeletExtraArgs:
       - name: "v"
         value: "{{ cluster_log_level }}"
+{%- if kind_feature_gates is defined and kind_feature_gates %}
+- |
+  kind: KubeletConfiguration
+  apiVersion: kubelet.config.k8s.io/v1beta1
+  featureGates:
+{%- for entry in kind_feature_gates.split(',') %}
+{%- set kv = entry.split('=', 1) %}
+    "{{ kv[0] }}": {{ kv[1] }}
+{%- endfor %}
+{%- endif %}
 nodes:
  - role: control-plane
    kubeadmConfigPatches:

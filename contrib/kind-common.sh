@@ -2354,6 +2354,7 @@ create_kind_cluster() {
   dns_domain=${KIND_DNS_DOMAIN} \
   ovn_num_worker=${KIND_NUM_WORKER} \
   kind_num_infra=${KIND_NUM_INFRA} \
+  kind_feature_gates=${KIND_FEATURE_GATES:-} \
   cluster_log_level=${KIND_CLUSTER_LOGLEVEL:-4} \
   jinjanate "${KIND_CONFIG}" -o "${KIND_CONFIG_LCL}"
 
