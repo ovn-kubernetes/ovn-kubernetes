@@ -42,19 +42,24 @@ func TestHostNetworkNormalActionFlowsRequireLocalnetPort(t *testing.T) {
 	t.Cleanup(func() {
 		_ = config.PrepareTestConfig()
 	})
+	// The priority 51 flows keep the FDB entries used by the priority 102
+	// NORMAL flows fresh, so they are rendered under the same conditions.
 	tests := []struct {
 		name                   string
 		gatewayMode            config.GatewayMode
 		ipv4Mode               bool
 		ipv6Mode               bool
 		localnetBridge         string
+		withoutDefaultNetwork  bool
 		expectedPriority102Cnt int
+		expectedPriority51Cnt  int
 	}{
 		{
 			name:                   "shared gateway IPv4 without localnet topology port",
 			gatewayMode:            config.GatewayModeShared,
 			ipv4Mode:               true,
 			expectedPriority102Cnt: 0,
+			expectedPriority51Cnt:  0,
 		},
 		{
 			name:                   "shared gateway IPv4 with localnet topology port",
@@ -62,12 +67,14 @@ func TestHostNetworkNormalActionFlowsRequireLocalnetPort(t *testing.T) {
 			ipv4Mode:               true,
 			localnetBridge:         "br0",
 			expectedPriority102Cnt: 2,
+			expectedPriority51Cnt:  1,
 		},
 		{
 			name:                   "shared gateway IPv6 without localnet topology port",
 			gatewayMode:            config.GatewayModeShared,
 			ipv6Mode:               true,
 			expectedPriority102Cnt: 0,
+			expectedPriority51Cnt:  0,
 		},
 		{
 			name:                   "shared gateway IPv6 with localnet topology port",
@@ -75,12 +82,23 @@ func TestHostNetworkNormalActionFlowsRequireLocalnetPort(t *testing.T) {
 			ipv6Mode:               true,
 			localnetBridge:         "br0",
 			expectedPriority102Cnt: 6,
+			expectedPriority51Cnt:  1,
+		},
+		{
+			name:                   "shared gateway dual-stack with localnet topology port",
+			gatewayMode:            config.GatewayModeShared,
+			ipv4Mode:               true,
+			ipv6Mode:               true,
+			localnetBridge:         "br0",
+			expectedPriority102Cnt: 8,
+			expectedPriority51Cnt:  2,
 		},
 		{
 			name:                   "local gateway IPv4 without localnet topology port",
 			gatewayMode:            config.GatewayModeLocal,
 			ipv4Mode:               true,
 			expectedPriority102Cnt: 0,
+			expectedPriority51Cnt:  0,
 		},
 		{
 			name:                   "local gateway IPv4 with localnet topology port",
@@ -88,12 +106,14 @@ func TestHostNetworkNormalActionFlowsRequireLocalnetPort(t *testing.T) {
 			ipv4Mode:               true,
 			localnetBridge:         "br0",
 			expectedPriority102Cnt: 1,
+			expectedPriority51Cnt:  1,
 		},
 		{
 			name:                   "local gateway IPv6 without localnet topology port",
 			gatewayMode:            config.GatewayModeLocal,
 			ipv6Mode:               true,
 			expectedPriority102Cnt: 0,
+			expectedPriority51Cnt:  0,
 		},
 		{
 			name:                   "local gateway IPv6 with localnet topology port",
@@ -101,6 +121,7 @@ func TestHostNetworkNormalActionFlowsRequireLocalnetPort(t *testing.T) {
 			ipv6Mode:               true,
 			localnetBridge:         "br0",
 			expectedPriority102Cnt: 3,
+			expectedPriority51Cnt:  1,
 		},
 		{
 			name:                   "localnet topology port on another bridge does not enable flows",
@@ -108,6 +129,43 @@ func TestHostNetworkNormalActionFlowsRequireLocalnetPort(t *testing.T) {
 			ipv4Mode:               true,
 			localnetBridge:         "br-other",
 			expectedPriority102Cnt: 0,
+			expectedPriority51Cnt:  0,
+		},
+		{
+			name:                   "shared gateway IPv4 localnet topology port without the default network",
+			gatewayMode:            config.GatewayModeShared,
+			ipv4Mode:               true,
+			localnetBridge:         "br0",
+			withoutDefaultNetwork:  true,
+			expectedPriority102Cnt: 0,
+			expectedPriority51Cnt:  0,
+		},
+		{
+			name:                   "shared gateway IPv6 localnet topology port without the default network",
+			gatewayMode:            config.GatewayModeShared,
+			ipv6Mode:               true,
+			localnetBridge:         "br0",
+			withoutDefaultNetwork:  true,
+			expectedPriority102Cnt: 0,
+			expectedPriority51Cnt:  0,
+		},
+		{
+			name:                   "local gateway IPv4 localnet topology port without the default network",
+			gatewayMode:            config.GatewayModeLocal,
+			ipv4Mode:               true,
+			localnetBridge:         "br0",
+			withoutDefaultNetwork:  true,
+			expectedPriority102Cnt: 0,
+			expectedPriority51Cnt:  0,
+		},
+		{
+			name:                   "local gateway IPv6 localnet topology port without the default network",
+			gatewayMode:            config.GatewayModeLocal,
+			ipv6Mode:               true,
+			localnetBridge:         "br0",
+			withoutDefaultNetwork:  true,
+			expectedPriority102Cnt: 0,
+			expectedPriority51Cnt:  0,
 		},
 	}
 
@@ -190,20 +248,43 @@ func TestHostNetworkNormalActionFlowsRequireLocalnetPort(t *testing.T) {
 					},
 				},
 			}
+			if test.withoutDefaultNetwork {
+				delete(bridge.netConfig, types.DefaultNetworkName)
+			}
 
 			flows, err := bridge.commonFlows(hostSubnets, types.DefaultNetworkName)
 			if err != nil {
 				t.Fatalf("failed to render bridge flows: %v", err)
 			}
-			priority102Cnt := 0
+			priority102Cnt, priority51Cnt := 0, 0
 			for _, flow := range flows {
 				if strings.Contains(flow, "priority=102") {
 					priority102Cnt++
+				}
+				if strings.Contains(flow, "priority=51,") {
+					priority51Cnt++
 				}
 			}
 			if priority102Cnt != test.expectedPriority102Cnt {
 				t.Fatalf("expected %d priority-102 flows, got %d: %v",
 					test.expectedPriority102Cnt, priority102Cnt, flows)
+			}
+			if priority51Cnt != test.expectedPriority51Cnt {
+				t.Fatalf("expected %d priority-51 flows, got %d: %v",
+					test.expectedPriority51Cnt, priority51Cnt, flows)
+			}
+			if test.expectedPriority51Cnt == 0 {
+				return
+			}
+			for _, hostSubnet := range hostSubnets {
+				ipFamily, srcField := "ip", "nw_src"
+				if hostSubnet.IP.To4() == nil {
+					ipFamily, srcField = "ipv6", "ipv6_src"
+				}
+				expectFlow(t, flows, fmt.Sprintf("cookie=%s, priority=51, in_port=ens8, %s, "+
+					"dl_src=00:00:00:00:00:00/01:00:00:00:00:00, dl_dst=48:b0:2d:00:00:04, %s=%s, "+
+					"actions=clone(move:NXM_OF_ETH_SRC[]->NXM_OF_ETH_DST[], output:NORMAL), ct(zone=%d, nat, table=1)",
+					nodetypes.DefaultOpenFlowCookie, ipFamily, srcField, hostSubnet, config.Default.ConntrackZone))
 			}
 		})
 	}
