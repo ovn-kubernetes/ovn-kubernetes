@@ -20,6 +20,45 @@ Each new release of OVN-Kubernetes is defined with a "version" that represents t
 * scripts used to deploy OVN-Kubernetes including helm charts
 * Images for [fedora](https://github.com/ovn-kubernetes/ovn-kubernetes/pkgs/container/ovn-kubernetes%2Fovn-kube-fedora) and [ubuntu](https://github.com/ovn-kubernetes/ovn-kubernetes/pkgs/container/ovn-kubernetes%2Fovn-kube-ubuntu)
 
+## Roadmap
+
+The [public roadmap board](https://github.com/orgs/ovn-kubernetes/projects/1/views/4)
+tracks the features and other significant work planned for upcoming releases.
+Together with the release [milestones](https://github.com/ovn-kubernetes/ovn-kubernetes/milestones)
+and the [enhancement proposals (OKEPs)](../okeps/index.md), it is how the project
+plans its direction in the open.
+
+### Adding work to the roadmap
+
+1. Open a GitHub issue that describes the feature or change.
+2. For a new feature or another significant change, propose an OKEP, using the
+   [OKEP template](../okeps/okep-4368-template.md) and the issue number.
+3. To get the request added to the roadmap, bring it up at a
+   [community meeting](../governance/MEETINGS.md), or in a thread in the
+   [#ovn-kubernetes Slack channel](https://cloud-native.slack.com/archives/C08452HR8V6)
+   that tags the maintainers. Do this while the OKEP is still in review, so
+   that it can be prioritized early. The maintainers then add the issue to
+   the roadmap board and to the milestone of the release it targets.
+
+### Prioritization
+
+The maintainers prioritize roadmap items based on their impact on users and
+adopters, their feasibility, whether there are contributors to implement and
+maintain them, and how well they fit the project's goals. Priorities are
+discussed in the open: in GitHub issues and OKEPs, at the
+[community meetings](../governance/MEETINGS.md) and in the
+[#ovn-kubernetes Slack channel](https://cloud-native.slack.com/archives/C08452HR8V6).
+
+### Changing the roadmap
+
+Anyone can propose adding, re-prioritizing, moving or removing a roadmap item,
+by commenting on its issue, opening a new issue, or raising it at a community
+meeting. The maintainers decide, following the
+[governance](../governance/GOVERNANCE.md). Changes can be proposed and made
+at the community meetings. When a release is cut, items that
+did not make it into the release move to a later release milestone or to the
+[Unplanned Backlog](https://github.com/ovn-kubernetes/ovn-kubernetes/milestone/9).
+
 ## Release Planning
 
 * OVN-Kubernetes uses [milestones](https://github.com/ovn-kubernetes/ovn-kubernetes/milestones) to track release planning
@@ -29,7 +68,7 @@ Each new release of OVN-Kubernetes is defined with a "version" that represents t
 * If you are unsure which release a feature or fix will land in, tag it under the
   [Unplanned Backlog](https://github.com/ovn-kubernetes/ovn-kubernetes/milestone/9) milestone — a maintainer
   will triage and assign it to the correct release
-* Please check our [roadmap](https://github.com/orgs/ovn-kubernetes/projects/5/views/4) for more details on our release tracking process
+* See the [Roadmap](#roadmap) section for how work is planned across releases
 
 ## Release Cadence
 
@@ -37,24 +76,108 @@ Each new release of OVN-Kubernetes is defined with a "version" that represents t
 * The release timings have been fixed roughly to be 3 or so months after a major Kubernetes release (allowing time for that to stabilize and for us to consume that kube release before we cut our own release)
 * At a given time we will maintain only two active major releases
   (So when 1.2.0 is released we will stop maintaining and backporting fixes into 1.0.0)
-* For a supported major release we will continue to do backports for backfixes and offer
-  support. A minor patch release will be done at a cadence of 4 weeks for every major release.
-  Ex. Once 1.0.0 is released, we will do 1.0.1, 1.0.2, 1.0.3 etc. This also depends on a case-by-case
-  basis based on demands from end-users and backport statuses.
+* For a supported major release we will continue to do backports for bug fixes and offer
+  support. Patch releases (for example 1.0.1, 1.0.2) do not follow a fixed schedule: they are
+  cut case by case, at the maintainers' discretion, based on the fixes that have been backported
+  and on demand from end users. Fixes for security vulnerabilities (CVEs) may lead to patch
+  releases more frequently.
 
 ## Release Process
 
 * You can find our current releases [here](https://github.com/ovn-kubernetes/ovn-kubernetes/releases).
-* Every major release cut will be preceded by an alpha prerelease and beta prerelease.
-* See [sample release PR](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/4333) which
-  will become the head commit for a given release.
-* Branch will be cut on the day of release once the release PR merges.
-* Create the `backport:release-X.Y` label for the new branch, and delete the
-  label of the release that goes out of support.
-* Mark the release that goes out of support as not maintained anymore in
-  [Information on Past Releases](#information-on-past-releases).
-* Add a row for the new release to the tables in
-  [External requirements](../features/requirements.md).
+* A major release cut may optionally be preceded by an alpha prerelease and a
+  beta prerelease.
+
+### Version strings
+
+A release sets the same version string in several places. Steps 1 and 3 below
+change all of them together, because the image checks at startup that its
+version matches the `OVN_DAEMONSET_VERSION` set by the chart:
+
+* `Version` in `go-controller/pkg/config/config.go` (reported by `--version`)
+* `dist/images/ovnkube.sh`: `ovnkube_version`, the default
+  `OVN_DAEMONSET_VERSION`, every `check_ovn_daemonset_version` call and the
+  version comments
+* `OVN_DAEMONSET_VERSION` in `dist/images/run-ovn-dpu.sh` and
+  `dist/images/run-ovnkube-node-dpu.sh`
+* `version` and `appVersion` in `helm/ovn-kubernetes/Chart.yaml` (including the
+  subchart dependency versions), in each subchart's `Chart.yaml` and in
+  `helm/sdn-dashboard/Chart.yaml`
+* the `OVN_DAEMONSET_VERSION` values in the chart templates
+* the version badge in `helm/ovn-kubernetes/README.md` (see
+  [regenerating the chart README](#regenerating-the-chart-readme))
+
+These PRs change `OVN_DAEMONSET_VERSION`, so `ovn-upgrade-e2e` is expected to
+fail on them: the node it keeps on the old image starts with the new version
+and fails the startup version check in `ovnkube.sh`.
+
+### Regenerating the chart README
+
+`helm/ovn-kubernetes/README.md` is generated by
+[helm-docs](https://github.com/norwoodj/helm-docs) from `README.md.gotmpl`. The
+chart has no `values.yaml`, so a default `helm-docs` run skips it. Point
+helm-docs at the values file instead:
+
+```
+cd helm/ovn-kubernetes && helm-docs --chart-search-root . --chart-to-generate . --values-file values-single-node-zone.yaml
+```
+
+### Steps for releasing X.Y.0
+
+1. **Release PR on `master`:** in one PR (see the
+   [sample release PR](https://github.com/ovn-kubernetes/ovn-kubernetes/pull/4333)):
+    * set all the [version strings](#version-strings) to the release version,
+      for example from `1.5.0-dev` to `1.5.0`;
+    * change the default image tags and install instructions from `master` to
+      `release-X.Y`, so that the release chart and docs deploy the release
+      image:
+        * `global.image.tag` in `helm/ovn-kubernetes/values-single-node-zone.yaml`
+        * `global.dpuImage.tag` in `helm/ovn-kubernetes/values-single-node-zone-dpu.yaml`
+        * the `global.image.tag` default in `helm/ovn-kubernetes/README.md` (see
+          [regenerating the chart README](#regenerating-the-chart-readme))
+        * the default `TAG` in `helm/basic-deploy.sh`, which passes it to
+          `helm install` with `--set` and would otherwise override the chart
+          default, and the same tag in the `BUILD_IMAGE` check below it, which
+          stops a local build from being deployed without being pushed
+        * the example `helm install` command in
+          `docs/installation/launching-ovn-kubernetes-with-helm.md`
+        * the `global.image` and `global.dpuImage` examples in
+          `docs/installation/launching-ovn-kubernetes-with-dpu.md`
+        * in `docs/installation/INSTALL.KUBEADM.md`, the public image it
+          refers to, and the `git clone` command (add `-b release-X.Y` so that
+          the release chart is used)
+
+    Release images are published per branch and are multi-arch (for example
+    `ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu:release-X.Y`), so
+    without the tag change the release chart deploys the development image.
+    The `vX.Y.0` tag and GitHub release are created from this commit.
+
+2. **Cut the branch:** once the release PR merges, cut `release-X.Y` from that
+   commit on the same day. The branch starts with the release version and the
+   `release-X.Y` image tags, so no changes are needed on the branch.
+
+3. **Back on `master`:** in one PR, set all the
+   [version strings](#version-strings) to the next development version, for
+   example from `1.5.0` to `1.6.0-dev`, and change the image tags and install
+   instructions from step 1 back to `master` (including removing
+   `-b release-X.Y` from the kubeadm `git clone`). This makes it clear that
+   charts and binaries built from `master` are development code, not the
+   previous release.
+
+4. **Housekeeping:**
+    * Create the `backport:release-X.Y` label for the new branch, and delete
+      the label of the release that goes out of support.
+    * Mark the release that goes out of support as not maintained anymore in
+      [Information on Past Releases](#information-on-past-releases).
+    * Add a row for the new release to the tables in
+      [External requirements](../features/requirements.md).
+
+### Patch releases
+
+Patch releases (`vX.Y.Z`) are made from the `release-X.Y` branch, which carries
+the backported fixes and the `release-X.Y` image tags from step 1. Create the
+`vX.Y.Z` tag and GitHub release on `release-X.Y`, never on `master`, and make
+any version updates for the patch release on that branch.
 
 ### Release Notes
 
