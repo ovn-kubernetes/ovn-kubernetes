@@ -3147,16 +3147,11 @@ spec:
 					return err
 				}
 			}
-			_, err = infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{"ip", "link", "add", vrfName, "type", "vrf", "table", vrfRoutingTable})
-			framework.ExpectNoError(err, "failed to add VRF to node %s: %v", egress1Node.name)
+			err = infraprovider.Get().CreateK8NodeVRF(egress1Node.name, vrfName, vrfRoutingTable, egressInterface)
+			framework.ExpectNoError(err, "failed to add VRF %s on node %s", vrfName, egress1Node.name)
 			providerCtx.AddCleanUpFn(func() error {
-				_, err := infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{
-					"ip", "link", "del", vrfName,
-				})
-				return err
+				return infraprovider.Get().DeleteK8NodeVRF(egress1Node.name, vrfName, egressInterface)
 			})
-			_, err = infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{"ip", "link", "set", "dev", egressInterface, "master", vrfName})
-			framework.ExpectNoError(err, "failed to enslave interface %s to VRF %s node %s", egressInterface, vrfName, egress1Node.name)
 
 			if isV6Node {
 				gomega.Expect(restoreLinkIPv6AddrFn()).Should(gomega.Succeed(), "restoring IPv6 address should succeed")
@@ -3202,11 +3197,19 @@ spec:
 			createGenericPodWithLabel(f, pod1Name, pod1Node.name, f.Namespace.Name, getAgnHostHTTPPortBindFullCMD(clusterNetworkHTTPPort), podEgressLabel)
 			_, err = getPodIPWithRetry(f.ClientSet, isIPv6TestRun, f.Namespace.Name, pod1Name)
 			framework.ExpectNoError(err, "Step 4. Create a pod matching the EgressIP, failed, err: %v", err)
-			ginkgo.By("5. Check connectivity from a pod to an external \"node\" hosted on a secondary host network " +
+			ginkgo.By("5. Check the egress interface is still enslaved to the VRF")
+			// A host network manager can undo an enslavement made with plain iproute2,
+			// which would let the connectivity check below pass without the VRF.
+			out, err = infraprovider.Get().ExecK8NodeCommand(egress1Node.name, []string{"ip", "-d", "link", "show", egressInterface})
+			framework.ExpectNoError(err, "failed to inspect interface %s on node %s", egressInterface, egress1Node.name)
+			gomega.Expect(out).To(gomega.ContainSubstring("master "+vrfName),
+				"interface %s must still be enslaved to VRF %s, otherwise the egress IP does not use routing table %s, got: %s",
+				egressInterface, vrfName, vrfRoutingTable, out)
+			ginkgo.By("6. Check connectivity from a pod to an external \"node\" hosted on a secondary host network " +
 				"and verify the expected IP")
 			err = wait.PollImmediate(retryInterval, retryTimeout, targetExternalContainerAndTest(secondaryTargetExternalContainer,
 				podNamespace.Name, pod1Name, true, []string{egressIP1}))
-			framework.ExpectNoError(err, "5. Check connectivity a pod to an external \"node\" hosted on a secondary host network "+
+			framework.ExpectNoError(err, "6. Check connectivity a pod to an external \"node\" hosted on a secondary host network "+
 				"and verify the expected IP, failed for EgressIP %s: %v", egressIPName, err)
 		})
 
