@@ -3826,16 +3826,18 @@ spec:
 			}
 
 			ginkgo.By("11. Update both egressIP objects such that they have same namespace selector but different pod selector")
-			egressLabelsJSON, err := json.Marshal(egressLabels)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			egressLabels2JSON, err := json.Marshal(egressLabels2)
-			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			specString := fmt.Sprintf("{\"spec\":{\"podSelector\":{\"matchLabels\":%s},\"namespaceSelector\": {\"matchLabels\":%s}}}",
-				string(egressLabelsJSON), string(egressLabelsJSON))
-			e2ekubectl.RunKubectlOrDie("default", "patch", "EgressIP/"+egressIPName, "-p", specString, "--type=merge")
-			specString = fmt.Sprintf("{\"spec\":{\"podSelector\":{\"matchLabels\":%s},\"namespaceSelector\": {\"matchLabels\":%s}}}",
-				string(egressLabels2JSON), string(egressLabelsJSON))
-			e2ekubectl.RunKubectlOrDie("default", "patch", "EgressIP/"+egressIPName2, "-p", specString, "--type=merge")
+			patchEgressIPSelectors := func(name string, podLabels, namespaceLabels map[string]string) {
+				patch, err := json.Marshal(map[string]any{
+					"spec": map[string]any{
+						"podSelector":       map[string]any{"matchLabels": podLabels},
+						"namespaceSelector": map[string]any{"matchLabels": namespaceLabels},
+					},
+				})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				e2ekubectl.RunKubectlOrDie("default", "patch", "EgressIP/"+name, "-p", string(patch), "--type=merge")
+			}
+			patchEgressIPSelectors(egressIPName, egressLabels, egressLabels)
+			patchEgressIPSelectors(egressIPName2, egressLabels2, egressLabels)
 
 			ginkgo.By("12. Check that status of both EgressIP objects is of length one")
 			verifySpecificEgressIPStatusLengthEquals(egressIPName, 1, nil)
@@ -3890,12 +3892,8 @@ spec:
 			// Run EIP object updates multiple times to ensure EIP reassignment works well
 			for i := 1; i <= 5; i++ {
 				ginkgo.By(fmt.Sprintf("21.%d. Update EgressIP %s selectors to match pod labels and EgressIP %s not matching pod labels,(iteration %d)", i, egressIPName, egressIPName2, i))
-				specString = fmt.Sprintf("{\"spec\":{\"podSelector\":{\"matchLabels\":%s},\"namespaceSelector\": {\"matchLabels\":%s}}}",
-					string(egressLabels2JSON), string(egressLabelsJSON))
-				e2ekubectl.RunKubectlOrDie("default", "patch", "EgressIP/"+egressIPName, "-p", specString, "--type=merge")
-				specString = fmt.Sprintf("{\"spec\":{\"podSelector\":{\"matchLabels\":%s},\"namespaceSelector\": {\"matchLabels\":%s}}}",
-					string(egressLabelsJSON), string(egressLabelsJSON))
-				e2ekubectl.RunKubectlOrDie("default", "patch", "EgressIP/"+egressIPName2, "-p", specString, "--type=merge")
+				patchEgressIPSelectors(egressIPName, egressLabels2, egressLabels)
+				patchEgressIPSelectors(egressIPName2, egressLabels, egressLabels)
 				ginkgo.By(fmt.Sprintf("22.%d. Check connectivity from pod to an external container and verify that the srcIP is the expected egressIP from object1 %s (iteration %d)", i, egressIPName, i))
 				err = wait.PollUntilContextTimeout(context.TODO(), retryInterval, retryTimeout,
 					true, targetExternalContainerAndTest(primaryTargetExternalContainer,
@@ -3908,12 +3906,8 @@ spec:
 				gomega.Expect(err).To(gomega.HaveOccurred(), "Node IP should NOT be used as source IP - connection should succeed but node IP should not be found")
 
 				ginkgo.By(fmt.Sprintf("24.%d. Update EgressIP %s selectors to match pod labels and EgressIP %s not matching pod labels,(iteration %d)", i, egressIPName2, egressIPName, i))
-				specString = fmt.Sprintf("{\"spec\":{\"podSelector\":{\"matchLabels\":%s},\"namespaceSelector\": {\"matchLabels\":%s}}}",
-					string(egressLabelsJSON), string(egressLabelsJSON))
-				e2ekubectl.RunKubectlOrDie("default", "patch", "EgressIP/"+egressIPName, "-p", specString, "--type=merge")
-				specString = fmt.Sprintf("{\"spec\":{\"podSelector\":{\"matchLabels\":%s},\"namespaceSelector\": {\"matchLabels\":%s}}}",
-					string(egressLabels2JSON), string(egressLabelsJSON))
-				e2ekubectl.RunKubectlOrDie("default", "patch", "EgressIP/"+egressIPName2, "-p", specString, "--type=merge")
+				patchEgressIPSelectors(egressIPName, egressLabels, egressLabels)
+				patchEgressIPSelectors(egressIPName2, egressLabels2, egressLabels)
 				ginkgo.By(fmt.Sprintf("25.%d. Check connectivity from pod to an external container and verify that the srcIP is the expected egressIP from %s (iteration %d)", i, egressIPName2, i))
 				err = wait.PollUntilContextTimeout(context.TODO(), retryInterval, retryTimeout,
 					true, targetExternalContainerAndTest(primaryTargetExternalContainer,
