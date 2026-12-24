@@ -83,5 +83,6 @@ The chart uses `values-single-node-zone.yaml` by default.
 
 ## Values
 
-See the [helm chart README](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/helm/ovn-kubernetes/README.md#values)
-for the full list of helm values supported by this chart.
+See the Values section of the chart README, `helm/ovn-kubernetes/README.md`, in the
+branch or release you are installing from, for the full list of helm values
+supported by this chart.
