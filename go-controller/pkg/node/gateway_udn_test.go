@@ -1200,6 +1200,20 @@ func noOverlayLayer3NetInfo(t *testing.T) util.NetInfo {
 	return netInfo
 }
 
+// overlayLayer3NetInfo is noOverlayLayer3NetInfo's encapsulated counterpart,
+// for assertions that a behaviour is specific to the no-overlay transport.
+func overlayLayer3NetInfo(t *testing.T) util.NetInfo {
+	t.Helper()
+	nad := ovntest.GenerateNAD("bluenet", "rednad", "greenamespace",
+		types.Layer3Topology, "100.128.0.0/16/24,ae70::/60/64", types.NetworkRolePrimary)
+	ovntest.AnnotateNADWithNetworkID("3", nad)
+	netInfo, err := util.ParseNADInfo(nad)
+	if err != nil {
+		t.Fatalf("failed to parse NAD: %v", err)
+	}
+	return netInfo
+}
+
 // TestShouldAddUDNServiceMarkRules checks eligibility for the primary network's
 // default-VRF service path across transports and advertisement targets.
 func TestShouldAddUDNServiceMarkRules(t *testing.T) {
@@ -3110,15 +3124,40 @@ func TestNoOverlayLocalGatewayUsesNoPrefixRouteManagementPortIPs(t *testing.T) {
 	g.Expect(udnGateway.useNoPrefixRouteManagementPortIPs()).To(BeFalse())
 }
 
+// gatewayInterfaceIndex is the link index the no-overlay route tests pretend
+// the gateway bridge has; mockGatewayInterfaceAddrs serves its addresses.
+const gatewayInterfaceIndex = 11
+
+// mockGatewayInterfaceAddrs makes the gateway bridge answer address lookups
+// with the given CIDRs, so that tests exercising computeRoutesForUDN do not
+// need a real link. Secondary and deprecated addresses are filtered out by
+// production code, so they are passed through as-is here.
+func mockGatewayInterfaceAddrs(t *testing.T, cidrs ...string) {
+	t.Helper()
+	gwLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "breth0", Index: gatewayInterfaceIndex}}
+	addrs := make([]netlink.Addr, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		addrs = append(addrs, netlink.Addr{IPNet: ovntest.MustParseIPNet(cidr)})
+	}
+	netlinkMock := &utilmocks.NetLinkOps{}
+	netlinkMock.On("LinkByIndex", gatewayInterfaceIndex).Return(gwLink, nil)
+	netlinkMock.On("AddrList", mock.Anything, mock.Anything).Return(addrs, nil)
+	orig := util.GetNetLinkOps()
+	util.SetNetLinkOpMockInst(netlinkMock)
+	t.Cleanup(func() { util.SetNetLinkOpMockInst(orig) })
+}
+
 func TestNoOverlayLocalGatewayUDNGatewayRoutesUseLocalSubnet(t *testing.T) {
 	prepareNoOverlayLocalGatewayTestConfig(t)
+	// The /32 is ignored: a host address carries no subnet to mirror.
+	mockGatewayInterfaceAddrs(t, "172.18.0.3/16", "fc00:f853:ccd:e793::3/64", "192.168.7.7/32")
 	g := NewWithT(t)
 
 	udnGateway := &UserDefinedNetworkGateway{
 		NetInfo:          noOverlayLayer3NetInfo(t),
 		gateway:          &gateway{},
 		vrfTableId:       1007,
-		gwInterfaceIndex: 11,
+		gwInterfaceIndex: gatewayInterfaceIndex,
 	}
 	localSubnets := ovntest.MustParseIPNets("100.128.0.0/24", "ae70::/64")
 
@@ -3126,42 +3165,61 @@ func TestNoOverlayLocalGatewayUDNGatewayRoutesUseLocalSubnet(t *testing.T) {
 
 	routes, err := udnGateway.computeRoutesForUDN(mpLink, localSubnets)
 	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(routes).To(HaveLen(12))
-	// routes[0]: IPv4 service CIDR route.
-	g.Expect(routes[0].Flags).To(Equal(0))
+	g.Expect(routes).To(HaveLen(14))
 
-	// routes[4]: IPv4 gateway host route.
-	g.Expect(*routes[4].Dst).To(Equal(*ovntest.MustParseIPNet("100.128.0.1/32")))
-	g.Expect(routes[4].Gw).To(BeNil())
-	g.Expect(routes[4].Scope).To(Equal(netlink.SCOPE_LINK))
-	g.Expect(routes[4].Flags).To(Equal(0))
+	// routes[0]: IPv4 machine network route. Without it a peer node's IP
+	// resolves through the VRF default route while the peer answers
+	// directly, and the asymmetric flow is dropped by a stateful gateway.
+	g.Expect(*routes[0].Dst).To(Equal(*ovntest.MustParseIPNet("172.18.0.0/16")))
+	g.Expect(routes[0].Gw).To(BeNil())
+	g.Expect(routes[0].Scope).To(Equal(netlink.SCOPE_LINK))
+	g.Expect(routes[0].LinkIndex).To(Equal(gatewayInterfaceIndex))
+	g.Expect(routes[0].Table).To(Equal(1007))
 
-	// routes[5]: IPv4 ETP/local service masquerade IP route.
-	g.Expect(*routes[5].Dst).To(Equal(*ovntest.MustParseIPNet("169.254.169.3/32")))
-	g.Expect(routes[5].Gw.Equal(ovntest.MustParseIP("100.128.0.1"))).To(BeTrue())
-	g.Expect(routes[5].Flags).To(Equal(0))
+	// routes[1]: IPv6 machine network route.
+	g.Expect(*routes[1].Dst).To(Equal(*ovntest.MustParseIPNet("fc00:f853:ccd:e793::/64")))
+	g.Expect(routes[1].Gw).To(BeNil())
+	g.Expect(routes[1].Scope).To(Equal(netlink.SCOPE_LINK))
+	g.Expect(routes[1].LinkIndex).To(Equal(gatewayInterfaceIndex))
+	g.Expect(routes[1].Table).To(Equal(1007))
 
-	// routes[6]: IPv4 node pod CIDR route.
-	g.Expect(*routes[6].Dst).To(Equal(*ovntest.MustParseIPNet("100.128.0.0/24")))
-	g.Expect(routes[6].Gw.Equal(ovntest.MustParseIP("100.128.0.1"))).To(BeTrue())
+	// routes[2]: IPv4 service CIDR route.
+	g.Expect(routes[2].Flags).To(Equal(0))
+
+	// routes[6]: IPv4 gateway host route.
+	g.Expect(*routes[6].Dst).To(Equal(*ovntest.MustParseIPNet("100.128.0.1/32")))
+	g.Expect(routes[6].Gw).To(BeNil())
+	g.Expect(routes[6].Scope).To(Equal(netlink.SCOPE_LINK))
 	g.Expect(routes[6].Flags).To(Equal(0))
 
-	// routes[7]: IPv6 gateway host route.
-	g.Expect(*routes[7].Dst).To(Equal(*ovntest.MustParseIPNet("ae70::1/128")))
-	g.Expect(routes[7].Gw).To(BeNil())
-	g.Expect(routes[7].Scope).To(Equal(netlink.SCOPE_LINK))
+	// routes[7]: IPv4 ETP/local service masquerade IP route.
+	g.Expect(*routes[7].Dst).To(Equal(*ovntest.MustParseIPNet("169.254.169.3/32")))
+	g.Expect(routes[7].Gw.Equal(ovntest.MustParseIP("100.128.0.1"))).To(BeTrue())
 	g.Expect(routes[7].Flags).To(Equal(0))
 
-	// routes[8]: IPv6 ETP/local service masquerade IP route.
-	g.Expect(*routes[8].Dst).To(Equal(*ovntest.MustParseIPNet("fd69::3/128")))
-	g.Expect(routes[8].Gw.Equal(ovntest.MustParseIP("ae70::1"))).To(BeTrue())
+	// routes[8]: IPv4 node pod CIDR route.
+	g.Expect(*routes[8].Dst).To(Equal(*ovntest.MustParseIPNet("100.128.0.0/24")))
+	g.Expect(routes[8].Gw.Equal(ovntest.MustParseIP("100.128.0.1"))).To(BeTrue())
 	g.Expect(routes[8].Flags).To(Equal(0))
 
-	// routes[9]: IPv6 node pod CIDR route.
-	g.Expect(*routes[9].Dst).To(Equal(*ovntest.MustParseIPNet("ae70::/64")))
-	g.Expect(routes[9].Gw.Equal(ovntest.MustParseIP("ae70::1"))).To(BeTrue())
+	// routes[9]: IPv6 gateway host route.
+	g.Expect(*routes[9].Dst).To(Equal(*ovntest.MustParseIPNet("ae70::1/128")))
+	g.Expect(routes[9].Gw).To(BeNil())
+	g.Expect(routes[9].Scope).To(Equal(netlink.SCOPE_LINK))
 	g.Expect(routes[9].Flags).To(Equal(0))
 
+	// routes[10]: IPv6 ETP/local service masquerade IP route.
+	g.Expect(*routes[10].Dst).To(Equal(*ovntest.MustParseIPNet("fd69::3/128")))
+	g.Expect(routes[10].Gw.Equal(ovntest.MustParseIP("ae70::1"))).To(BeTrue())
+	g.Expect(routes[10].Flags).To(Equal(0))
+
+	// routes[11]: IPv6 node pod CIDR route.
+	g.Expect(*routes[11].Dst).To(Equal(*ovntest.MustParseIPNet("ae70::/64")))
+	g.Expect(routes[11].Gw.Equal(ovntest.MustParseIP("ae70::1"))).To(BeTrue())
+	g.Expect(routes[11].Flags).To(Equal(0))
+
+	// Shared gateway resolves the destination in OVN rather than in the VRF
+	// table, so it gets no machine network route.
 	config.Gateway.Mode = config.GatewayModeShared
 	routes, err = udnGateway.computeRoutesForUDN(mpLink, localSubnets)
 	g.Expect(err).NotTo(HaveOccurred())
@@ -3182,13 +3240,16 @@ func TestNoOverlayLocalGatewayUDNGatewayRoutesUseLocalSubnet(t *testing.T) {
 
 func TestAdvertisedNoOverlayLocalGatewayRoutesDoNotUseConnectedSubnetPrefix(t *testing.T) {
 	prepareNoOverlayLocalGatewayTestConfig(t)
+	// Served, but not expected to be used: the network is advertised to its
+	// own VRF, so it must leave through its Uplink and not the bridge.
+	mockGatewayInterfaceAddrs(t, "172.18.0.3/16", "fc00:f853:ccd:e793::3/64")
 	g := NewWithT(t)
 
 	udnGateway := &UserDefinedNetworkGateway{
 		NetInfo:             noOverlayLayer3NetInfo(t),
 		gateway:             &gateway{},
 		vrfTableId:          1007,
-		gwInterfaceIndex:    11,
+		gwInterfaceIndex:    gatewayInterfaceIndex,
 		isNetworkAdvertised: true,
 	}
 
@@ -3198,6 +3259,10 @@ func TestAdvertisedNoOverlayLocalGatewayRoutesDoNotUseConnectedSubnetPrefix(t *t
 	routes, err := udnGateway.computeRoutesForUDN(mpLink, localSubnets)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(routes).To(HaveLen(12))
+	for _, route := range routes {
+		g.Expect(route.Dst.String()).NotTo(Equal("172.18.0.0/16"))
+		g.Expect(route.Dst.String()).NotTo(Equal("fc00:f853:ccd:e793::/64"))
+	}
 	g.Expect(*routes[4].Dst).To(Equal(*ovntest.MustParseIPNet("100.128.0.1/32")))
 	g.Expect(routes[4].Gw).To(BeNil())
 	g.Expect(routes[4].Scope).To(Equal(netlink.SCOPE_LINK))
@@ -3208,6 +3273,51 @@ func TestAdvertisedNoOverlayLocalGatewayRoutesDoNotUseConnectedSubnetPrefix(t *t
 	g.Expect(routes[7].Scope).To(Equal(netlink.SCOPE_LINK))
 	g.Expect(*routes[9].Dst).To(Equal(*ovntest.MustParseIPNet("ae70::/64")))
 	g.Expect(routes[9].Gw.Equal(ovntest.MustParseIP("ae70::1"))).To(BeTrue())
+}
+
+// A network advertised to the default VRF still leaves through the gateway
+// bridge, so unlike the VRF-lite case it keeps the machine network routes.
+func TestNoOverlayLocalGatewayRoutesAdvertisedToDefaultVRFKeepMachineNetwork(t *testing.T) {
+	prepareNoOverlayLocalGatewayTestConfig(t)
+	mockGatewayInterfaceAddrs(t, "172.18.0.3/16", "fc00:f853:ccd:e793::3/64")
+	g := NewWithT(t)
+
+	udnGateway := &UserDefinedNetworkGateway{
+		NetInfo:                         noOverlayLayer3NetInfo(t),
+		gateway:                         &gateway{},
+		vrfTableId:                      1007,
+		gwInterfaceIndex:                gatewayInterfaceIndex,
+		isNetworkAdvertised:             true,
+		isNetworkAdvertisedToDefaultVRF: true,
+	}
+
+	routes, err := udnGateway.computeRoutesForUDN(
+		&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ovn-k8s-mp3", Index: 23}},
+		ovntest.MustParseIPNets("100.128.0.0/24", "ae70::/64"))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(routes).To(HaveLen(14))
+	g.Expect(*routes[0].Dst).To(Equal(*ovntest.MustParseIPNet("172.18.0.0/16")))
+	g.Expect(*routes[1].Dst).To(Equal(*ovntest.MustParseIPNet("fc00:f853:ccd:e793::/64")))
+}
+
+// Overlay networks reach a peer node through the tunnel, so they must not get
+// a machine network route even in local gateway mode.
+func TestOverlayLocalGatewayRoutesHaveNoMachineNetworkRoute(t *testing.T) {
+	prepareNoOverlayLocalGatewayTestConfig(t)
+	mockGatewayInterfaceAddrs(t, "172.18.0.3/16", "fc00:f853:ccd:e793::3/64")
+	g := NewWithT(t)
+
+	udnGateway := &UserDefinedNetworkGateway{
+		NetInfo:          overlayLayer3NetInfo(t),
+		gateway:          &gateway{},
+		vrfTableId:       1007,
+		gwInterfaceIndex: gatewayInterfaceIndex,
+	}
+
+	g.Expect(udnGateway.needsMachineNetworkRoutes()).To(BeFalse())
+	machineNetworkRoutes, err := udnGateway.getMachineNetworkRoutes()
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(machineNetworkRoutes).To(BeEmpty())
 }
 
 func TestConstructUDNVRFIPRules(t *testing.T) {

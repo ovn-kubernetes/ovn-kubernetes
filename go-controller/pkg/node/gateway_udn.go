@@ -1237,6 +1237,15 @@ func (udng *UserDefinedNetworkGateway) computeRoutesForUDN(mpLink netlink.Link, 
 		networkMTU = config.Default.MTU
 	}
 	var retVal []netlink.Route
+
+	// Route0: Add the gateway interface's own subnets: 172.18.0.0/16 dev breth0 scope link mtu 1400
+	// so that a destination on the machine network is not resolved through Route2 below.
+	machineNetworkRoutes, err := udng.getMachineNetworkRoutesExceptIfVRFLite()
+	if err != nil {
+		return nil, fmt.Errorf("unable to add machine network routes for network %s, err: %v", udng.GetNetworkName(), err)
+	}
+	retVal = append(retVal, machineNetworkRoutes...)
+
 	serviceRouteLinkIndex := udng.gwInterfaceIndex
 	serviceRouteUsesUplink := udng.Uplink() != ""
 	// Route1: Add serviceCIDR route: 10.96.0.0/16 via 169.254.169.4 dev breth0 mtu 1400
@@ -1440,6 +1449,107 @@ func (udng *UserDefinedNetworkGateway) getDefaultRoute() ([]netlink.Route, error
 		})
 	}
 	return retVal, nil
+}
+
+// needsMachineNetworkRoutes reports whether this network's VRF has to carry a
+// copy of the gateway interface's connected subnets.
+//
+// A VRF table only answers with the routes that were put in it, and the UDN
+// tables never carried the machine network. In local gateway no-overlay mode
+// the host looks up UDN traffic in that table: a packet addressed to another
+// node's IP finds no connected prefix, falls through to the VRF default route
+// and leaves via the external gateway, while the peer's reply is looked up in
+// the default VRF, finds the connected prefix there and comes back directly
+// over the shared L2. Any stateful device at the gateway address sees only one
+// direction of such a flow and drops it, which surfaces as a connection that
+// one side considers established and the other times out.
+//
+// Other modes are unaffected: with an overlay the peer node is reached through
+// the tunnel, and in shared gateway mode the lookup happens in OVN rather than
+// in the VRF.
+func (udng *UserDefinedNetworkGateway) needsMachineNetworkRoutes() bool {
+	return config.Gateway.Mode == config.GatewayModeLocal &&
+		udng.TopologyType() == types.Layer3Topology &&
+		udng.Transport() == types.NetworkTransportNoOverlay
+}
+
+// getMachineNetworkRoutes returns the VRF copies of the subnets the gateway
+// interface is on, one route per distinct prefix. Mirroring whatever the
+// interface carries, rather than listing node IPs, also covers the non-node
+// hosts that share the machine network, and keeps working when a node gains or
+// loses an address without needing to know about every peer.
+func (udng *UserDefinedNetworkGateway) getMachineNetworkRoutes() ([]netlink.Route, error) {
+	if !udng.needsMachineNetworkRoutes() {
+		return nil, nil
+	}
+	networkMTU := udng.NetInfo.MTU()
+	if networkMTU == 0 {
+		networkMTU = config.Default.MTU
+	}
+	link, err := util.GetNetLinkOps().LinkByIndex(udng.gwInterfaceIndex)
+	if err != nil {
+		return nil, fmt.Errorf("failed to look up gateway interface with index %d: %w", udng.gwInterfaceIndex, err)
+	}
+	hasV4Subnet, hasV6Subnet := udng.IPMode()
+	addrs, err := util.GetFilteredInterfaceAddrs(link, hasV4Subnet, hasV6Subnet)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get addresses of gateway interface %s: %w", link.Attrs().Name, err)
+	}
+	var retVal []netlink.Route
+	seen := make(map[string]struct{}, len(addrs))
+	for _, addr := range addrs {
+		if addr.IPNet == nil {
+			continue
+		}
+		ipNet := addr.IPNet
+		// Where the IPv6 address comes from an RA or DHCPv6, as it does on
+		// metal-ipi and OpenShift baremetal, NetworkManager configures it on
+		// the bridge as a /128 with noprefixroute. The machine network prefix
+		// then exists only as the on-link route the RA installed - on those
+		// nodes br-ex holds fd2e:6f44:5dd8:c956::17/128 while the subnet is
+		// the /120 of "fd2e:6f44:5dd8:c956::/120 dev br-ex proto ra". Read it
+		// back the same way the node's primary-ifaddr annotation does, or the
+		// VRF gets an IPv4 route and no IPv6 one and only half the traffic
+		// stops crossing the external gateway.
+		if utilnet.IsIPv6CIDR(ipNet) {
+			onSubnet, err := util.GetIPv6OnSubnet(link.Attrs().Name, ipNet)
+			if err != nil {
+				return nil, fmt.Errorf("failed to find the subnet of address %s on gateway interface %s: %w",
+					ipNet.String(), link.Attrs().Name, err)
+			}
+			ipNet = onSubnet
+		}
+		// A /32 or /128 with no on-link route to widen it carries no subnet
+		// to mirror; the default route remains the only way out for those.
+		if ones, bits := ipNet.Mask.Size(); ones == bits {
+			continue
+		}
+		prefix := &net.IPNet{IP: ipNet.IP.Mask(ipNet.Mask), Mask: ipNet.Mask}
+		if _, ok := seen[prefix.String()]; ok {
+			continue
+		}
+		seen[prefix.String()] = struct{}{}
+		retVal = append(retVal, netlink.Route{
+			LinkIndex: udng.gwInterfaceIndex,
+			Dst:       prefix,
+			Scope:     netlink.SCOPE_LINK,
+			MTU:       networkMTU,
+			Table:     udng.vrfTableId,
+		})
+	}
+	return retVal, nil
+}
+
+// getMachineNetworkRoutesExceptIfVRFLite is getMachineNetworkRoutes for
+// networks that follow the default routing domain. A network advertised to its
+// own VRF must leave through its Uplink, so pointing it at the gateway bridge
+// would be the leak that getDefaultRouteExceptIfVRFLite already avoids for the
+// default route.
+func (udng *UserDefinedNetworkGateway) getMachineNetworkRoutesExceptIfVRFLite() ([]netlink.Route, error) {
+	if udng.isNetworkAdvertised && !udng.isNetworkAdvertisedToDefaultVRF {
+		return nil, nil
+	}
+	return udng.getMachineNetworkRoutes()
 }
 
 func (udng *UserDefinedNetworkGateway) getDefaultRouteExceptIfVRFLite() ([]netlink.Route, error) {
@@ -1829,9 +1939,21 @@ func (udng *UserDefinedNetworkGateway) updateUDNVRFIPRules() error {
 }
 
 // Add or remove default route from a vrf device based on the network is
-// advertised on its own network or the default network
+// advertised on its own network or the default network. The machine network
+// routes follow the same rule: they are only correct while the network uses
+// the gateway bridge, so a network that moves to its own VRF has to lose them
+// together with the default route.
 func (udng *UserDefinedNetworkGateway) updateUDNVRFIPRoute() error {
 	vrfName := util.GetNetworkVRFName(udng.NetInfo)
+
+	// Computed without the VRF-lite exception so that the routes installed
+	// while the network still followed the default routing domain can be
+	// identified for removal below.
+	machineNetworkRoutes, err := udng.getMachineNetworkRoutes()
+	if err != nil {
+		return fmt.Errorf("failed to get machine network routes for network %s: %v",
+			udng.GetNetworkName(), err)
+	}
 
 	switch {
 	case udng.isNetworkAdvertised && !udng.isNetworkAdvertisedToDefaultVRF:
@@ -1840,18 +1962,23 @@ func (udng *UserDefinedNetworkGateway) updateUDNVRFIPRoute() error {
 			return fmt.Errorf("failed to remove default route from VRF %s for network %s: %v",
 				vrfName, udng.GetNetworkName(), err)
 		}
+		if err := udng.vrfManager.DeleteVRFRoutes(vrfName, machineNetworkRoutes); err != nil {
+			return fmt.Errorf("failed to remove machine network routes from VRF %s for network %s: %v",
+				vrfName, udng.GetNetworkName(), err)
+		}
 
 	default:
 		// Add default route for networks that are either:
 		// - not advertised
 		// - advertised to default VRF
-		defaultRoute, err := udng.getDefaultRouteExceptIfVRFLite()
+		var defaultRoute []netlink.Route
+		defaultRoute, err = udng.getDefaultRouteExceptIfVRFLite()
 		if err != nil {
 			return fmt.Errorf("failed to get default route for network %s: %v",
 				udng.GetNetworkName(), err)
 		}
 
-		if err = udng.vrfManager.AddVRFRoutes(vrfName, defaultRoute); err != nil {
+		if err = udng.vrfManager.AddVRFRoutes(vrfName, append(machineNetworkRoutes, defaultRoute...)); err != nil {
 			return fmt.Errorf("failed to add default route to VRF %s for network %s: %v",
 				vrfName, udng.GetNetworkName(), err)
 		}

@@ -1358,6 +1358,20 @@ func (npw *nodePortWatcher) SyncServices(ctx context.Context, services []interfa
 // readiness. Only ETP=Local host backends change its forwarding actions. Host
 // nftables rules can still depend on other endpoint changes (ITP=Local and load
 // balancers without NodePorts), so reconcile those separately.
+//
+// The UDN service marks are refreshed here as well, even though endpoints never
+// change them. They are the other half of the same service's host state, and
+// the half whose correct value is not a function of the Service object: it
+// depends on where the network is advertised at this node. A primary UDN is
+// programmed on the node before the advertisement reaches it - with managed
+// routing ovn-kubernetes creates the RouteAdvertisements only once the CUDN
+// exists, so every node has a window where the network is up and its advertised
+// VRFs are still unknown. A Service reconciled inside that window gets its
+// NodePort DNAT rules but no mark, and the Service object never changes again,
+// so the gateway half keeps being refreshed by endpoint events while the mark
+// stays missing and the NodePort times out. Reconciling both halves together
+// makes the next endpoint event converge them.
+//
 // The caller must hold serviceInfoLock while updating the cached state.
 func (npw *nodePortWatcher) updateEndpointRules(ctx context.Context, service *corev1.Service, netInfo util.NetInfo,
 	old *serviceConfig, localEndpoints util.PortToLBEndpoints, hasLocalHostNetworkEp bool) error {
@@ -1386,6 +1400,14 @@ func (npw *nodePortWatcher) updateEndpointRules(ctx context.Context, service *co
 			if err := nodenft.AddObjects(ctx, newRules); err != nil {
 				errors = append(errors, err)
 				return utilerrors.Join(errors...)
+			}
+		}
+		if util.IsNetworkSegmentationSupportEnabled() && netInfo.IsPrimaryNetwork() {
+			netConfig := npw.ofm.getActiveNetwork(netInfo)
+			if netConfig == nil {
+				errors = append(errors, fmt.Errorf("missing bridge configuration for network %s", netInfo.GetNetworkName()))
+			} else if err := reconcileUDNServiceMarkRules(ctx, service, netInfo, npw.nodeIPManager.nodeName, netConfig); err != nil {
+				errors = append(errors, err)
 			}
 		}
 	}

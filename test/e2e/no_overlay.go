@@ -22,6 +22,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -549,6 +550,56 @@ var _ = ginkgo.Describe("No-Overlay: CUDN with managed routing", feature.NoOverl
 			return apierrors.IsNotFound(err)
 		}, 60*time.Second, time.Second).Should(gomega.BeTrue(),
 			"FRRConfiguration %s should be deleted once no managed network is left", managedBGPBaseFRRConfigName)
+	})
+
+	// This asserts on the routing table rather than on connectivity on
+	// purpose. Whether the asymmetry is fatal depends on what answers at the
+	// gateway address: a host that relays out-of-state packets hides it
+	// completely, so a connectivity test passes on some clusters and fails on
+	// others with the identical misconfiguration.
+	ginkgo.It("should reach other node IPs inside the network VRF the way the default VRF does", func() {
+		if !IsGatewayModeLocal(f.ClientSet) {
+			e2eskipper.Skipf("shared gateway resolves these destinations in OVN, not in the network VRF")
+		}
+
+		vrfName := waitForCUDNVRFName(f, cudnName)
+
+		nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.TODO(), f.ClientSet, 3)
+		framework.ExpectNoError(err, "Failed to list nodes")
+		if len(nodes.Items) < 2 {
+			e2eskipper.Skipf("test requires at least 2 nodes, found %d", len(nodes.Items))
+		}
+
+		// The VRF is per-node network infrastructure created with the
+		// network, not with its pods, so every node has it and none of them
+		// needs a pod of this network for the lookup to work.
+		for _, node := range nodes.Items {
+			for _, peer := range nodes.Items {
+				if peer.Name == node.Name {
+					continue
+				}
+				for _, peerIP := range e2enode.GetAddresses(&peer, corev1.NodeInternalIP) {
+					ginkgo.By(fmt.Sprintf("Checking how %s resolves %s (%s) in VRF %s", node.Name, peer.Name, peerIP, vrfName))
+					gomega.Eventually(func(g gomega.Gomega) {
+						out, err := infraprovider.Get().ExecK8NodeCommand(node.Name, []string{
+							"ip", "route", "get", peerIP, "vrf", vrfName,
+						})
+						g.Expect(err).NotTo(gomega.HaveOccurred(),
+							"ip route get %s vrf %s failed on node %s: %s", peerIP, vrfName, node.Name, out)
+						// "via" means the lookup landed on the VRF
+						// default route: the packet leaves through the
+						// external gateway while the peer, resolving the
+						// reverse direction in the default VRF where the
+						// machine network is connected, answers directly.
+						g.Expect(out).NotTo(gomega.ContainSubstring(" via "),
+							"node %s resolves peer node IP %s through a gateway inside VRF %s "+
+								"while the default VRF reaches it directly; the resulting asymmetric "+
+								"flow is dropped by any stateful device at the gateway address: %s",
+							node.Name, peerIP, vrfName, out)
+					}, 60*time.Second, 2*time.Second).Should(gomega.Succeed())
+				}
+			}
+		}
 	})
 })
 
