@@ -50,7 +50,7 @@ ovn-kubernetes image to be used in the containers should be provided in the imag
 global:
   image:
     repository: ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-fedora
-    tag: master
+    tag: release-1.5
 ```
 
 Management port netdevice information should be provided in values.yaml file under helm/ovn-kubernetes/charts/ovnkube-node-dpu-host. For example,
@@ -187,7 +187,7 @@ ovn-kubernetes image to be used in the containers should be provided in the dpuI
 global:
   dpuImage:
     repository: ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu
-    tag: master
+    tag: release-1.5
 ```
 
 The rest of the fields can be set as needed.

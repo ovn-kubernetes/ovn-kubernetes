@@ -484,7 +484,7 @@ false
 			<td>global.image.tag</td>
 			<td>string</td>
 			<td><pre lang="json">
-"master"
+"release-1.5"
 </pre>
 </td>
 			<td>Specify image tag to run</td>

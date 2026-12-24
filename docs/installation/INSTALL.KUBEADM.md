@@ -422,7 +422,7 @@ Now, deploy OVN-Kubernetes - see below.
 
 ### Deploying OVN-Kubernetes on node1
 
-Several of the next sub-steps — **install build dependencies, install Go, build the OVN-Kubernetes image, and push it to the local registry** — are **optional**: they're only needed if you want to build a custom OVN-Kubernetes image and serve it from `gw1`'s registry. The **clone step in between is required either way**, because `helm install` runs from the chart directory inside the clone. If you're happy using the public `ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu:master` image, run only the clone step below, then jump to the `helm install` step further down and adjust `--set global.image.repository` / `--set global.image.tag` accordingly.
+Several of the next sub-steps — **install build dependencies, install Go, build the OVN-Kubernetes image, and push it to the local registry** — are **optional**: they're only needed if you want to build a custom OVN-Kubernetes image and serve it from `gw1`'s registry. The **clone step in between is required either way**, because `helm install` runs from the chart directory inside the clone. If you're happy using the public `ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu:release-1.5` image, run only the clone step below, then jump to the `helm install` step further down and adjust `--set global.image.repository` / `--set global.image.tag` accordingly.
 
 Install build dependencies and create a softlink for `pip` to `pip3`:
 ~~~
@@ -444,7 +444,7 @@ Now, clone the OVN-Kubernetes repository:
 yum install -y git
 mkdir -p $HOME/work/src/github.com/ovn-kubernetes
 cd $HOME/work/src/github.com/ovn-kubernetes
-git clone https://github.com/ovn-kubernetes/ovn-kubernetes
+git clone -b release-1.5 https://github.com/ovn-kubernetes/ovn-kubernetes
 cd $HOME/work/src/github.com/ovn-kubernetes/ovn-kubernetes/dist/images
 ~~~
 
