@@ -6,9 +6,11 @@ package egressip
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net"
+	"net/http"
 	"net/netip"
 	"runtime"
 	"strings"
@@ -22,13 +24,18 @@ import (
 	"github.com/onsi/gomega"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+	jsonpatch "gopkg.in/evanphx/json-patch.v4"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	utilnet "k8s.io/utils/net"
 	"sigs.k8s.io/knftables"
@@ -232,6 +239,15 @@ func initController(namespaces []corev1.Namespace, pods []corev1.Pod, egressIPs 
 	nodenft.SetFakeNFTablesHelper()
 	kubeClient := fake.NewSimpleClientset(&corev1.NodeList{Items: []corev1.Node{getNodeObj(node, createEIPAnnot)}},
 		&corev1.NamespaceList{Items: namespaces}, &corev1.PodList{Items: pods})
+	patchNode := ktesting.ObjectReaction(kubeClient.Tracker())
+	kubeClient.PrependReactor("patch", "nodes", func(action ktesting.Action) (bool, k8sruntime.Object, error) {
+		handled, obj, err := patchNode(action)
+		// Match the API server's response to a failed JSON Patch test.
+		if errors.Is(err, jsonpatch.ErrTestFailed) {
+			err = apierrors.NewGenericServerResponse(http.StatusUnprocessableEntity, "", schema.GroupResource{}, "", err.Error(), 0, false)
+		}
+		return handled, obj, err
+	})
 	egressIPClient := egressipfake.NewSimpleClientset(&egressipv1.EgressIPList{Items: egressIPs})
 	nadClient := nadfake.NewSimpleClientset()
 	ovnNodeClient := &util.OVNNodeClientset{KubeClient: kubeClient, EgressIPClient: egressIPClient, NetworkAttchDefClient: nadClient}
@@ -255,6 +271,7 @@ func initController(namespaces []corev1.Namespace, pods []corev1.Pod, egressIPs 
 	if err := watchFactory.Start(); err != nil {
 		return nil, nil, err
 	}
+	ginkgo.DeferCleanup(watchFactory.Shutdown)
 	linkManager := linkmanager.NewController(node1Name, v4, v6, nil)
 	// only CDN network is supported
 	getActiveNetForNsFn := func(string) (util.NetInfo, error) {
@@ -405,6 +422,43 @@ func runSubControllers(testNS ns.NetNS, c *Controller, wg *sync.WaitGroup, stopC
 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
 	}()
 }
+
+var _ = ginkgo.Describe("EgressIP annotation updates", func() {
+	ginkgo.It("retries deletion after a concurrent annotation update", func(ctx ginkgo.SpecContext) {
+		c, _, err := initController(nil, nil, nil, nodeConfig{
+			linkConfigs: []linkConfig{{
+				linkName: dummyLink1Name,
+				address:  []address{{egressIP1IPV6Compressed + "/128", true}},
+			}},
+		}, false, true, true)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		node, err := c.nodeLister.Get(node1Name)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		updatedNode := node.DeepCopy()
+		updatedIPs := sets.New(egressIP1IPV6Compressed, egressIP2IPV6Compressed)
+		annotation, err := json.Marshal(sets.List(updatedIPs))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		updatedNode.Annotations[util.OVNNodeSecondaryHostEgressIPs] = string(annotation)
+
+		kubeClient := c.kube.(*ovnkube.Kube).KClient.(*fake.Clientset)
+		patchAttempts := 0
+		kubeClient.PrependReactor("patch", "nodes", func(action ktesting.Action) (bool, k8sruntime.Object, error) {
+			patchAttempts++
+			if patchAttempts == 1 {
+				// The first patch is already built. Update the tracker to make it
+				// stale and wait for the informer so the retry sees the new IP.
+				gomega.Expect(kubeClient.Tracker().Update(action.GetResource(), updatedNode, "")).To(gomega.Succeed())
+				gomega.Eventually(c.getAnnotation).Should(gomega.Equal(updatedIPs))
+			}
+			return false, nil, nil
+		})
+
+		gomega.Expect(c.deleteIPFromAnnotation(ctx, egressIP1IPV6Compressed)).To(gomega.Succeed())
+		gomega.Expect(patchAttempts).To(gomega.Equal(2))
+		gomega.Eventually(c.getAnnotation).Should(gomega.Equal(sets.New(egressIP2IPV6Compressed)))
+	})
+})
 
 // FIXME(mk) - Within GH VM, if I need to create a new NetNs. I see the following error:
 // "failed to create new network namespace: mount --make-rshared /run/user/1001/netns failed: "operation not permitted""
