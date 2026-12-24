@@ -242,8 +242,7 @@ func (oc *DefaultNetworkController) deleteStaleNodeChassis(node *corev1.Node) er
 	return nil
 }
 
-// cleanupNodeResources deletes the node resources from the OVN Northbound database
-func (oc *DefaultNetworkController) cleanupNodeResources(nodeName string) error {
+func (oc *DefaultNetworkController) cleanupNodeTopology(nodeName string) error {
 	if err := oc.deleteNodeLogicalNetwork(nodeName); err != nil {
 		return fmt.Errorf("error deleting node %s logical network: %v", nodeName, err)
 	}
@@ -251,7 +250,10 @@ func (oc *DefaultNetworkController) cleanupNodeResources(nodeName string) error 
 	if err := oc.newGatewayManager(nodeName).Cleanup(); err != nil {
 		return fmt.Errorf("failed to clean up node %s gateway: (%w)", nodeName, err)
 	}
+	return nil
+}
 
+func (oc *DefaultNetworkController) cleanupNodeChassis(nodeName string) error {
 	chassisTemplateVars := make([]*nbdb.ChassisTemplateVar, 0)
 	p := func(item *sbdb.Chassis) bool {
 		if libovsdbops.ChassisOwnedByNode(item, nodeName) {
@@ -382,10 +384,11 @@ func (oc *DefaultNetworkController) syncNodes(_ context.Context, kNodes []interf
 		klog.Warning("Failed trying to find stale gateway routers")
 	}
 
-	// Cleanup stale nodes (including gateway routers and external logical switches)
+	// A remote node can still have local switches or a gateway router left
+	// behind. Leave its chassis for syncChassis, which also sees remote nodes.
 	for _, staleSwitch := range staleSwitches.UnsortedList() {
-		if err := oc.cleanupNodeResources(staleSwitch); err != nil {
-			return fmt.Errorf("failed to cleanup node resources:%s, err:%w", staleSwitch, err)
+		if err := oc.cleanupNodeTopology(staleSwitch); err != nil {
+			return fmt.Errorf("failed to clean up topology for node %s: %w", staleSwitch, err)
 		}
 	}
 
@@ -429,13 +432,10 @@ func (oc *DefaultNetworkController) syncChassis(localNode *corev1.Node, remoteZo
 		return fmt.Errorf("failed to get chassis private list: %v", err)
 	}
 
-	templateVarList := []*nbdb.ChassisTemplateVar{}
-
-	if oc.svcTemplateSupport {
-		templateVarList, err = libovsdbops.ListTemplateVar(oc.nbClient)
-		if err != nil {
-			return fmt.Errorf("failed to get template var list: error: %w", err)
-		}
+	// Service templates may have been disabled since these rows were created.
+	templateVarList, err := libovsdbops.ListTemplateVar(oc.nbClient)
+	if err != nil {
+		return fmt.Errorf("failed to list chassis template variables: %w", err)
 	}
 
 	chassisNameMap := map[string]*sbdb.Chassis{}
@@ -773,7 +773,10 @@ func (oc *DefaultNetworkController) deleteOVNNodeEvent(node *corev1.Node) error 
 		}
 	}
 
-	if err := oc.cleanupNodeResources(node.Name); err != nil {
+	if err := oc.cleanupNodeTopology(node.Name); err != nil {
+		return err
+	}
+	if err := oc.cleanupNodeChassis(node.Name); err != nil {
 		return err
 	}
 
