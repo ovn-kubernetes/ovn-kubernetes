@@ -137,5 +137,6 @@ steps below in that case.
 * [v1.0.0](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/release-1.0) - [release-notes](https://github.com/ovn-kubernetes/ovn-kubernetes/releases/tag/v1.0.0) - not maintained anymore.
 * [v1.1.0](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/release-1.1) - [release-notes](https://github.com/ovn-kubernetes/ovn-kubernetes/releases/tag/v1.1.0) - not maintained anymore.
 * [v1.2.0](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/release-1.2) - [release-notes](https://github.com/ovn-kubernetes/ovn-kubernetes/releases/tag/v1.2.0) - not maintained anymore.
-* [v1.3.0](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/release-1.3) - [release-notes](https://github.com/ovn-kubernetes/ovn-kubernetes/releases/tag/v1.3.0) - actively maintained
+* [v1.3.0](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/release-1.3) - [release-notes](https://github.com/ovn-kubernetes/ovn-kubernetes/releases/tag/v1.3.0) - not maintained anymore.
 * [v1.4.0](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/release-1.4) - [release-notes](https://github.com/ovn-kubernetes/ovn-kubernetes/releases/tag/v1.4.0) - actively maintained
+* [v1.5.0](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/release-1.5) - [release-notes](https://github.com/ovn-kubernetes/ovn-kubernetes/releases/tag/v1.5.0) - actively maintained
