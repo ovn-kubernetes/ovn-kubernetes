@@ -52,11 +52,93 @@ const (
 	DEFAULT_OVN_EGRESSIP_GRPC_HEALTHCHECK_PORT = "9107"
 	OVN_EGRESSIP_LEGACY_HEALTHCHECK_PORT_ENV   = "0" // the env value to enable legacy health check
 	OVN_EGRESSIP_LEGACY_HEALTHCHECK_PORT       = "9" // the actual port used by legacy health check
-	secondaryIPV4Subnet                        = "10.10.10.0/24"
-	secondaryIPV6Subnet                        = "2001:db8:abcd:1234::/64"
 	secondaryNetworkName                       = "secondarynetwork"
 	aghHostNetexecSrcIPPath                    = "/clientip"
 )
+
+// Host parts of the egress IPs placed inside the secondary host network subnet.
+// They are relative to the subnet, so they hold whatever subnet the provider
+// reports. Specs that can run against the same network need different ones,
+// hence the single list. The IPv6 parts sit high in the subnet to stay clear
+// of the node and container addresses assigned at the bottom of it.
+const (
+	secondaryEIPHost1   = "0.0.0.100"
+	secondaryEIPHost2   = "0.0.0.200"
+	secondaryEIPHost3   = "0.0.0.220"
+	secondaryEIPHost4   = "0.0.0.105"
+	secondaryEIPHost1v6 = "::c001:0:0:0"
+	secondaryEIPHost2v6 = "::c002:0:0:0"
+	secondaryEIPHost3v6 = "::200"
+)
+
+// secondaryEIPHost picks the IPv4 or IPv6 host part for the family under test.
+func secondaryEIPHost(isIPv6 bool, ipv4Host, ipv6Host string) string {
+	if isIPv6 {
+		return ipv6Host
+	}
+	return ipv4Host
+}
+
+// secondaryHostSubnet returns the subnet of the secondary host network for the
+// IP family under test. The subnet is read from the network instead of a
+// constant because a provider may hand back a pre-existing network whose
+// subnet it chose rather than one created on request.
+func secondaryHostSubnet(network infraapi.Network, isIPv6 bool) string {
+	ipv4Subnet, ipv6Subnet, err := network.IPv4IPv6Subnets()
+	framework.ExpectNoError(err, "must get subnets of network %s", network.Name())
+	if isIPv6 {
+		return ipv6Subnet
+	}
+	return ipv4Subnet
+}
+
+// secondaryHostEgressIP places hostPart inside the secondary host network
+// subnet and returns the result as a string.
+func secondaryHostEgressIP(network infraapi.Network, isIPv6 bool, hostPart string) string {
+	return secondaryHostEgressIPIn(secondaryHostSubnet(network, isIPv6), hostPart).String()
+}
+
+// secondaryHostEgressIPIn combines a subnet with a host part. The host part is
+// an address whose network bits are zero, so the same one yields the equivalent
+// address in whatever subnet the provider reports.
+func secondaryHostEgressIPIn(subnet, hostPart string) net.IP {
+	_, ipNet, err := net.ParseCIDR(subnet)
+	framework.ExpectNoError(err, "must parse secondary host network subnet %q", subnet)
+	host := net.ParseIP(hostPart)
+	if host == nil {
+		framework.Failf("cannot parse host part %q", hostPart)
+	}
+	base, hostBytes := ipNet.IP.To4(), host.To4()
+	if base == nil || hostBytes == nil {
+		base, hostBytes = ipNet.IP.To16(), host.To16()
+	}
+	if base == nil || hostBytes == nil {
+		framework.Failf("subnet %q and host part %q are not the same IP family", subnet, hostPart)
+	}
+	ip := make(net.IP, len(base))
+	for i := range base {
+		ip[i] = base[i] | hostBytes[i]
+	}
+	if !ipNet.Contains(ip) {
+		framework.Failf("address %s built from host part %q falls outside subnet %q", ip, hostPart, subnet)
+	}
+	return ip
+}
+
+// expandIPv6 writes an IPv6 address without eliding any group. The EgressIP API
+// accepts both this form and the compressed one and a test covers each, so this
+// spelling has to be built explicitly: net.IP.String always compresses.
+func expandIPv6(ip net.IP) string {
+	ip16 := ip.To16()
+	if ip16 == nil {
+		framework.Failf("address %s is not an IPv6 address", ip)
+	}
+	groups := make([]string, 0, 8)
+	for i := 0; i < net.IPv6len; i += 2 {
+		groups = append(groups, strconv.FormatUint(uint64(ip16[i])<<8|uint64(ip16[i+1]), 16))
+	}
+	return strings.Join(groups, ":")
+}
 
 func labelNodeForEgress(f *framework.Framework, nodeName string) {
 	framework.Logf("Labeling node %s with k8s.ovn.org/egress-assignable", nodeName)
@@ -587,6 +669,7 @@ var _ = ginkgo.Describe("e2e egress IP validation", feature.EgressIP, func() {
 			primaryTargetExternalContainer               infraapi.ExternalContainer
 			primaryDeniedExternalContainer               infraapi.ExternalContainer
 			secondaryTargetExternalContainer             infraapi.ExternalContainer
+			secondaryProviderNetwork                     infraapi.Network
 			pod1Name                                     = "e2e-egressip-pod-1"
 			pod2Name                                     = "e2e-egressip-pod-2"
 			usedEgressNodeAvailabilityHandler            egressNodeAvailabilityHandler
@@ -802,18 +885,6 @@ var _ = ginkgo.Describe("e2e egress IP validation", feature.EgressIP, func() {
 			}, 30*time.Second, 2*time.Second).Should(gomega.Succeed())
 		}
 
-		getIPVersions := func(ips ...string) (bool, bool) {
-			var v4, v6 bool
-			for _, ip := range ips {
-				if utilnet.IsIPv6String(ip) {
-					v6 = true
-				} else {
-					v4 = true
-				}
-			}
-			return v4, v6
-		}
-
 		getNodesInternalAddresses := func(nodes *corev1.NodeList, family corev1.IPFamily) []string {
 			ips := make([]string, 0, 3)
 			for _, node := range nodes.Items {
@@ -997,18 +1068,19 @@ var _ = ginkgo.Describe("e2e egress IP validation", feature.EgressIP, func() {
 			framework.ExpectNoError(err, "failed to create external denied container on primary network", primaryDeniedExternalContainer.String())
 
 			// Setup secondary provider network
-			secondarySubnet := secondaryIPV4Subnet
+			secondaryIPv4Subnet, secondaryIPv6Subnet := allocators.SecondaryHostNetworkSubnets()
+			secondarySubnet := secondaryIPv4Subnet
 			if isIPv6TestRun {
-				secondarySubnet = secondaryIPV6Subnet
+				secondarySubnet = secondaryIPv6Subnet
 			}
 			// configure and add additional network to worker containers for EIP multi NIC feature
-			secondaryProviderNetwork, err := providerCtx.CreateNetwork(secondaryNetworkName, secondarySubnet)
+			secondaryProviderNetwork, err = providerCtx.CreateNetwork(secondaryNetworkName, secondarySubnet)
 			framework.ExpectNoError(err, "creation of network %q with subnet %s must succeed", secondaryNetworkName, secondarySubnet)
 			nodes, err = f.ClientSet.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
 			framework.ExpectNoError(err, "must list all Nodes")
 			for _, node := range nodes.Items {
 				_, err = providerCtx.AttachNetwork(secondaryProviderNetwork, node.Name)
-				framework.ExpectNoError(err, "network %s must attach to node %s", secondaryProviderNetwork.Name, node.Name)
+				framework.ExpectNoError(err, "network %s must attach to node %s", secondaryProviderNetwork.Name(), node.Name)
 			}
 			secondaryTargetExternalContainerPort := infraprovider.Get().GetExternalContainerPort()
 			secondaryTargetExternalContainerSpec := infraapi.ExternalContainer{
@@ -2473,19 +2545,28 @@ spec:
 		   25. Check that correct Egress IP is assigned
 		   26. Check connectivity from the other pod to an external "node" on the secondary host network and verify the expected src IPs
 		*/
-		table.DescribeTable("[secondary-host-eip] Using different methods to disable a node or pod availability for egress", func(egressIPIP1, egressIPIP2 string) {
+		// The entries carry the IP family and, for IPv6, which spelling of the
+		// address to put in the EgressIP object. The addresses themselves are
+		// derived here rather than in the entries because the secondary host
+		// network only exists once BeforeEach has run.
+		table.DescribeTable("[secondary-host-eip] Using different methods to disable a node or pod availability for egress", func(entryIsIPv6, uncompressed bool) {
 			if isUserDefinedNetwork(netConfigParams) {
 				ginkgo.Skip("Unsupported for UDNs")
 			}
-			// get v4, v6 from eips
-			// check that node has both of them
-			v4, v6 := getIPVersions(egressIPIP1, egressIPIP2)
-			if v4 && isIPv6TestRun {
+			if !entryIsIPv6 && isIPv6TestRun {
 				ginkgo.Skip("IPv4 EIP but IPv6 test run")
 			}
-			if v6 && !isIPv6TestRun {
+			if entryIsIPv6 && !isIPv6TestRun {
 				ginkgo.Skip("IPv6 EIP but IPv4 test run")
 			}
+			subnet := secondaryHostSubnet(secondaryProviderNetwork, entryIsIPv6)
+			ip1 := secondaryHostEgressIPIn(subnet, secondaryEIPHost(entryIsIPv6, secondaryEIPHost1, secondaryEIPHost1v6))
+			ip2 := secondaryHostEgressIPIn(subnet, secondaryEIPHost(entryIsIPv6, secondaryEIPHost2, secondaryEIPHost2v6))
+			egressIPIP1, egressIPIP2 := ip1.String(), ip2.String()
+			if uncompressed {
+				egressIPIP1, egressIPIP2 = expandIPv6(ip1), expandIPv6(ip2)
+			}
+			framework.Logf("Using secondary host network egress IPs %s and %s from subnet %s", egressIPIP1, egressIPIP2, subnet)
 			egressNodeAvailabilityHandler := egressNodeAvailabilityHandlerViaLabel{f}
 			ginkgo.By("0. Set two nodes as available for egress")
 			egressNodeAvailabilityHandler.Enable(egress1Node.name)
@@ -2514,10 +2595,11 @@ spec:
         matchLabels:
             name: ` + f.Namespace.Name + `
 `
-			// IPv6 EIP statuses are represented as 'compressed' IPv6 strings. Switch to that for comparison.
-			if v6 {
-				egressIPIP1 = net.ParseIP(egressIPIP1).String()
-				egressIPIP2 = net.ParseIP(egressIPIP2).String()
+			// The object above may carry the uncompressed spelling, but EgressIP
+			// statuses always report the compressed one. Switch to it now that
+			// the object is written, so the comparisons below match.
+			if entryIsIPv6 {
+				egressIPIP1, egressIPIP2 = ip1.String(), ip2.String()
 			}
 			if err := os.WriteFile(egressIPYaml, []byte(egressIPConfig), 0644); err != nil {
 				framework.Failf("Unable to write CRD config to disk: %v", err)
@@ -2681,9 +2763,9 @@ spec:
 				podNamespace.Name, pod2Name, true, []string{egressIPIP1, egressIPIP2}))
 			framework.ExpectNoError(err, "26. Check connectivity from the other pod (%s/%s) to an external \"node\" on the "+
 				"secondary host network and verify the expected IPs, failed, err: %v", podNamespace, pod2Name, err)
-		}, table.Entry("IPv4", "10.10.10.100", "10.10.10.200"),
-			table.Entry("IPv6 uncompressed", "2001:db8:abcd:1234:c001:0000:0000:0000", "2001:db8:abcd:1234:c002:0000:0000:0000"),
-			table.Entry("IPv6 compressed", "2001:db8:abcd:1234:c001::", "2001:db8:abcd:1234:c002::"))
+		}, table.Entry("IPv4", false, false),
+			table.Entry("IPv6 uncompressed", true, true),
+			table.Entry("IPv6 compressed", true, false))
 
 		/* This test does the following:
 		   Note: 'OVN network' here means that OVN directly controls an interface that is attached to a network. This is
@@ -2750,7 +2832,8 @@ spec:
 			}
 			gomega.Expect(err).ShouldNot(gomega.HaveOccurred(), "must allocate new Node IP")
 			egressIPOVN := egressIP.String()
-			egressIPSecondaryHost := "10.10.10.200"
+			egressIPSecondaryHost := secondaryHostEgressIP(secondaryProviderNetwork, isIPv6TestRun,
+				secondaryEIPHost(isIPv6TestRun, secondaryEIPHost2, secondaryEIPHost2v6))
 			egressIPConfig := `apiVersion: k8s.ovn.org/v1
 kind: EgressIP
 metadata:
@@ -2982,15 +3065,12 @@ spec:
 			if isUserDefinedNetwork(netConfigParams) {
 				ginkgo.Skip("Unsupported for UDNs")
 			}
-			var egressIP1, egressIP2 string
-			if utilnet.IsIPv6(net.ParseIP(egress1Node.nodeIP)) {
-				egressIP1 = "2001:db8:abcd:1234:c001::"
-				egressIP2 = "2001:db8:abcd:1234:c002::"
-
-			} else {
-				egressIP1 = "10.10.10.100"
-				egressIP2 = "10.10.10.200"
-			}
+			isV6Node := utilnet.IsIPv6(net.ParseIP(egress1Node.nodeIP))
+			secondarySubnet := secondaryHostSubnet(secondaryProviderNetwork, isV6Node)
+			egressIP1 := secondaryHostEgressIPIn(secondarySubnet,
+				secondaryEIPHost(isV6Node, secondaryEIPHost1, secondaryEIPHost1v6)).String()
+			egressIP2 := secondaryHostEgressIPIn(secondarySubnet,
+				secondaryEIPHost(isV6Node, secondaryEIPHost2, secondaryEIPHost2v6)).String()
 			egressNodeAvailabilityHandler := egressNodeAvailabilityHandlerViaLabel{f}
 			ginkgo.By("0. Set one nodes as available for egress")
 			egressNodeAvailabilityHandler.Enable(egress1Node.name)
@@ -3101,13 +3181,9 @@ spec:
 			if isUserDefinedNetwork(netConfigParams) {
 				ginkgo.Skip("Unsupported for UDNs")
 			}
-			var egressIP1 string
 			isV6Node := utilnet.IsIPv6(net.ParseIP(egress1Node.nodeIP))
-			if isV6Node {
-				egressIP1 = "2001:db8:abcd:1234:c001::"
-			} else {
-				egressIP1 = "10.10.10.100"
-			}
+			egressIP1 := secondaryHostEgressIP(secondaryProviderNetwork, isV6Node,
+				secondaryEIPHost(isV6Node, secondaryEIPHost1, secondaryEIPHost1v6))
 			ginkgo.By("0. create VRF and enslave expected egress interface")
 			vrfName := "egress-vrf"
 			vrfRoutingTable := "99999"
@@ -3215,11 +3291,9 @@ spec:
 				ginkgo.Skip("Unsupported for UDNs")
 			}
 
-			egressIPSecondaryHost := "10.10.10.220"
 			isV6Node := utilnet.IsIPv6(net.ParseIP(egress1Node.nodeIP))
-			if isV6Node {
-				egressIPSecondaryHost = "2001:db8:abcd:1234:c001::"
-			}
+			egressIPSecondaryHost := secondaryHostEgressIP(secondaryProviderNetwork, isV6Node,
+				secondaryEIPHost(isV6Node, secondaryEIPHost3, secondaryEIPHost1v6))
 
 			// flush any potentially stale MACs
 			_, err := infraprovider.Get().ExecExternalContainerCommand(secondaryTargetExternalContainer,
@@ -3359,12 +3433,11 @@ spec:
 
 				ginkgo.By("Step 0: Setting up egress IP address")
 
-				// Determine egress IP based on IP family
-				// Use SubTree's existing secondary network infrastructure
-				egressIPAddr := "10.10.10.200" // IPv4 egress IP (different from other test)
-				if isIPv6TestRun {
-					egressIPAddr = "2001:db8:abcd:1234::200" // IPv6 egress IP (different from other test)
-				}
+				// Use SubTree's existing secondary network infrastructure. The
+				// host part differs from the other specs so the two can share
+				// the network.
+				egressIPAddr := secondaryHostEgressIP(secondaryProviderNetwork, isIPv6TestRun,
+					secondaryEIPHost(isIPv6TestRun, secondaryEIPHost2, secondaryEIPHost3v6))
 
 				targetIP := secondaryTargetExternalContainer.GetIPv4()
 				if isIPv6TestRun {
@@ -5510,10 +5583,8 @@ spec:
 			// exercise this.
 			// Secondary-host IP is picked from the appropriate subnet based on IP family.
 			eipOVN := newEgressIP()
-			eipSecondaryHost := "10.10.10.200" // secondaryIPV4Subnet
-			if isIPv6TestRun {
-				eipSecondaryHost = "2001:db8:abcd:1234:c001::" // secondaryIPV6Subnet
-			}
+			eipSecondaryHost := secondaryHostEgressIP(secondaryProviderNetwork, isIPv6TestRun,
+				secondaryEIPHost(isIPv6TestRun, secondaryEIPHost2, secondaryEIPHost1v6))
 
 			selectorSecPool := &metav1.LabelSelector{MatchLabels: map[string]string{secPoolKey: secPoolVal}}
 
