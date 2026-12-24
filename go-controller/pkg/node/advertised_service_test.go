@@ -143,6 +143,68 @@ func TestExistingServiceRefreshesAdvertisementMarks(t *testing.T) {
 	}
 }
 
+// TestEndpointChangeRefreshesAdvertisementMarks covers a no-overlay primary UDN
+// whose Service is programmed before the node learns where the network is
+// advertised. The Service object never changes afterwards, so only an endpoint
+// event is left to converge the marks with the rest of the service's host
+// nftables state.
+func TestEndpointChangeRefreshesAdvertisementMarks(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "reset test configuration")
+	t.Cleanup(func() { g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "reset test configuration") })
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+	config.OVNKubernetesFeature.EnableNetworkSegmentation = true
+	config.IPv4Mode = true
+	config.IPv6Mode = false
+	util.SetFakeIPTablesHelpers()
+	nft := nodenft.SetFakeNFTablesHelper()
+	g.Expect(initGatewayNFTables(context.Background())).To(gomega.Succeed(), "initialize gateway nftables")
+	g.Expect(configureUDNServicesNFTables(context.Background())).To(gomega.Succeed(), "initialize UDN service nftables")
+	info, err := util.NewNetInfo(&ovncnitypes.NetConf{
+		NetConf: cnitypes.NetConf{Name: "blue"}, Role: types.NetworkRolePrimary,
+		Topology: types.Layer3Topology, Transport: types.NetworkTransportNoOverlay,
+	})
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "create blue network info")
+	mutable := util.NewMutableNetInfo(info)
+	npw := initFakeNodePortWatcher()
+	npw.networkManager = &mockNetworkManagerWithActiveUDN{netInfo: mutable}
+	npw.nodeIPManager = &addressManager{nodeName: "node"}
+	g.Expect(npw.ofm.defaultBridge.AddNetworkConfig(mutable, nil, nil, 3, 4099, nil, nil)).To(gomega.Succeed(), "add blue network bridge configuration")
+	bridge := npw.ofm.defaultBridge.GetNetworkConfig("blue")
+	bridge.OfPortPatch = "2"
+	tx := nft.NewTransaction()
+	tx.Add(&knftables.Chain{Name: GetUDNMarkChain(bridge.PktMark)})
+	g.Expect(nft.Run(context.Background(), tx)).To(gomega.Succeed(), "create the network's mark chain")
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "ns"}, Spec: corev1.ServiceSpec{
+		Type: corev1.ServiceTypeNodePort, ClusterIP: "10.96.0.1", ClusterIPs: []string{"10.96.0.1"},
+		Ports: []corev1.ServicePort{{Protocol: corev1.ProtocolTCP, Port: 80, NodePort: 30080}},
+	}}
+
+	// A no-overlay network is always advertised, so an empty per-node mapping
+	// means the advertised VRFs are not known yet rather than "not advertised":
+	// the marks are withheld until the node learns them.
+	mutable.SetPodNetworkAdvertisedVRFs(nil)
+	cfg := &serviceConfig{service: service}
+	g.Expect(addServiceRules(context.Background(), service, mutable, nil, false, npw)).To(gomega.Succeed(), "program the service before the advertisement arrives")
+	elems, err := nft.ListElements(context.Background(), "map", nftablesUDNMarkNodePortsMap)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "list NodePort mark map")
+	g.Expect(elems).To(gomega.BeEmpty(), "marks must not be programmed while the advertised VRFs are unknown")
+
+	// The advertisement lands on a Service nothing else will touch again.
+	mutable.SetPodNetworkAdvertisedVRFs(map[string][]string{"node": {types.DefaultNetworkName}})
+	g.Expect(npw.updateEndpointRules(context.Background(), service, mutable, cfg, nil, false)).To(gomega.Succeed(), "reconcile the service on an endpoint event")
+	elems, err = nft.ListElements(context.Background(), "map", nftablesUDNMarkNodePortsMap)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "list NodePort mark map")
+	g.Expect(elems).To(gomega.HaveLen(1), "the endpoint event must converge the NodePort mark")
+
+	// The same path removes marks the network is no longer eligible for.
+	mutable.SetPodNetworkAdvertisedVRFs(map[string][]string{"node": {"blue"}})
+	g.Expect(npw.updateEndpointRules(context.Background(), service, mutable, cfg, nil, false)).To(gomega.Succeed(), "reconcile after the network moves to its own VRF")
+	elems, err = nft.ListElements(context.Background(), "map", nftablesUDNMarkNodePortsMap)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "list NodePort mark map")
+	g.Expect(elems).To(gomega.BeEmpty(), "a network advertised to its own VRF must not keep NodePort marks")
+}
+
 // TestServiceMarkCleanupPreservesOtherNetworks covers overlapping ExternalIP and
 // LoadBalancer tuples when an unrelated network loses mark eligibility.
 func TestServiceMarkCleanupPreservesOtherNetworks(t *testing.T) {
