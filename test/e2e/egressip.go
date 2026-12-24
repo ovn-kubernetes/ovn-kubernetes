@@ -3087,6 +3087,141 @@ spec:
 			framework.ExpectNoError(err, "7. Check connectivity to the host on the OVN network from the pod not selected by EgressIP, failed: %v", err)
 		})
 
+		// Completed pods keep their IPs in the pod status while the IPs are released for reuse by new pods. The egress
+		// node must remove the IP rule and nftables SNAT mapping of a completed pod, otherwise a new pod reusing the IP
+		// would be routed and SNATed as if it was selected by the EgressIP.
+		// 0. Set one node as available for egress
+		// 1. Create an EgressIP object with one egress IP hosted by a secondary host network
+		// 2. Check that the status of the EgressIP object is of length one
+		// 3. Create a pod matching the EgressIP that exits successfully on request
+		// 4. Check connectivity from the pod to an external "node" hosted on the secondary host network and verify the expected IP
+		// 5. Check that the egress node has an IP rule and nftables SNAT mapping for the pod IP
+		// 6. Complete the pod without deleting it
+		// 7. Check that the egress node removed the IP rule and nftables SNAT mapping for the pod IP
+		ginkgo.It("[secondary-host-eip] removes the configuration of completed pods", func() {
+			if isUserDefinedNetwork(netConfigParams) {
+				ginkgo.Skip("Unsupported for UDNs")
+			}
+			egressIP1 := "10.10.10.100"
+			ipFamilyFlag := "-4"
+			nftMap := types.EgressIPNFTablesMapV4
+			if isIPv6TestRun {
+				egressIP1 = "2001:db8:abcd:1234:c001::"
+				ipFamilyFlag = "-6"
+				nftMap = types.EgressIPNFTablesMapV6
+			}
+			// rulePriority of the node egress IP controller for secondary host networks
+			const eipRulePriority = "6000"
+			nodeHasPodIPRule := func(nodeName, podIP string) (bool, error) {
+				output, err := infraprovider.Get().ExecK8NodeCommand(nodeName,
+					[]string{"ip", "-j", ipFamilyFlag, "rule", "show", "priority", eipRulePriority})
+				if err != nil {
+					return false, err
+				}
+				var rules []struct {
+					Src string `json:"src"`
+				}
+				if err := json.Unmarshal([]byte(output), &rules); err != nil {
+					return false, fmt.Errorf("failed to parse ip rules %q: %w", output, err)
+				}
+				for _, rule := range rules {
+					if rule.Src == podIP {
+						return true, nil
+					}
+				}
+				return false, nil
+			}
+			nodeHasPodIPSNATMapping := func(nodeName string, podIPElement *regexp.Regexp) (bool, error) {
+				output, err := infraprovider.Get().ExecK8NodeCommand(nodeName,
+					[]string{"nft", "list", "map", "inet", "ovn-kubernetes", nftMap})
+				if err != nil {
+					return false, err
+				}
+				return podIPElement.MatchString(output), nil
+			}
+
+			egressNodeAvailabilityHandler := egressNodeAvailabilityHandlerViaLabel{f}
+			ginkgo.By("0. Set one node as available for egress")
+			egressNodeAvailabilityHandler.Enable(egress1Node.name)
+			defer egressNodeAvailabilityHandler.Restore(egress1Node.name)
+			podNamespace := f.Namespace
+			updateNamespaceLabels(f, podNamespace, map[string]string{"name": f.Namespace.Name})
+
+			ginkgo.By("1. Create an EgressIP object with one egress IP hosted by a secondary host network")
+			egressIPConfig := `apiVersion: k8s.ovn.org/v1
+kind: EgressIP
+metadata:
+    name: ` + egressIPName + `
+spec:
+    egressIPs:
+    - "` + egressIP1 + `"
+    podSelector:
+        matchLabels:
+            wants: egress
+    namespaceSelector:
+        matchLabels:
+            name: ` + f.Namespace.Name + `
+`
+			if err := os.WriteFile(egressIPYaml, []byte(egressIPConfig), 0644); err != nil {
+				framework.Failf("Unable to write CRD config to disk: %v", err)
+			}
+			defer func() {
+				if err := os.Remove(egressIPYaml); err != nil {
+					framework.Logf("Unable to remove the CRD config from disk: %v", err)
+				}
+			}()
+			e2ekubectl.RunKubectlOrDie("default", "create", "-f", egressIPYaml)
+
+			ginkgo.By("2. Check that the status of the EgressIP object is of length one")
+			statuses := verifySpecificEgressIPStatusLengthEquals(egressIPName, 1, nil)
+			egressNodeName := statuses[0].Node
+
+			ginkgo.By("3. Create a pod matching the EgressIP that exits successfully on request")
+			_, err := createGenericPodWithLabel(f, pod1Name, pod1Node.name, podNamespace.Name,
+				[]string{"/bin/sh", "-c", "until [ -f /tmp/done ]; do sleep 1; done"}, podEgressLabel)
+			framework.ExpectNoError(err, "Step 3. Create a pod matching the EgressIP, failed: %v", err)
+			podIP, err := getPodIPWithRetry(f.ClientSet, isIPv6TestRun, podNamespace.Name, pod1Name)
+			framework.ExpectNoError(err, "Step 3. Create a pod matching the EgressIP, failed to get pod IP: %v", err)
+			// elements of the SNAT map are printed as "<pod IP> . <interface> : <egress IP>"
+			podIPElement := regexp.MustCompile(`(^|[\s{,])` + regexp.QuoteMeta(podIP.String()) + `\s+\.\s`)
+
+			ginkgo.By("4. Check connectivity from the pod to an external \"node\" hosted on the secondary host network " +
+				"and verify the expected IP")
+			err = wait.PollImmediate(retryInterval, retryTimeout, targetExternalContainerAndTest(secondaryTargetExternalContainer,
+				podNamespace.Name, pod1Name, true, []string{egressIP1}))
+			framework.ExpectNoError(err, "Step 4. Check connectivity from pod (%s/%s) to an external container attached to "+
+				"a network that is a secondary host network and verify that the src IP is the expected egressIP, failed: %v",
+				podNamespace.Name, pod1Name, err)
+
+			ginkgo.By("5. Check that the egress node has an IP rule and nftables SNAT mapping for the pod IP")
+			gomega.Eventually(func(g gomega.Gomega) {
+				hasRule, err := nodeHasPodIPRule(egressNodeName, podIP.String())
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(hasRule).To(gomega.BeTrue(), "expected IP rule for pod IP %s on node %s", podIP, egressNodeName)
+				hasMapping, err := nodeHasPodIPSNATMapping(egressNodeName, podIPElement)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(hasMapping).To(gomega.BeTrue(), "expected nftables SNAT mapping for pod IP %s on node %s", podIP, egressNodeName)
+			}).WithTimeout(retryTimeout).WithPolling(retryInterval).Should(gomega.Succeed())
+
+			ginkgo.By("6. Complete the pod without deleting it")
+			e2ekubectl.RunKubectlOrDie(podNamespace.Name, "exec", pod1Name, "--", "touch", "/tmp/done")
+			err = pod.WaitForPodSuccessInNamespace(context.TODO(), f.ClientSet, pod1Name, podNamespace.Name)
+			framework.ExpectNoError(err, "Step 6. Complete the pod without deleting it, failed: %v", err)
+			completedPod := getPod(f, pod1Name)
+			gomega.Expect(completedPod.Status.PodIPs).To(gomega.ContainElement(corev1.PodIP{IP: podIP.String()}),
+				"completed pod %s/%s is expected to keep its IP %s in the pod status", podNamespace.Name, pod1Name, podIP)
+
+			ginkgo.By("7. Check that the egress node removed the IP rule and nftables SNAT mapping for the pod IP")
+			gomega.Eventually(func(g gomega.Gomega) {
+				hasRule, err := nodeHasPodIPRule(egressNodeName, podIP.String())
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(hasRule).To(gomega.BeFalse(), "unexpected IP rule for completed pod IP %s on node %s", podIP, egressNodeName)
+				hasMapping, err := nodeHasPodIPSNATMapping(egressNodeName, podIPElement)
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(hasMapping).To(gomega.BeFalse(), "unexpected nftables SNAT mapping for completed pod IP %s on node %s", podIP, egressNodeName)
+			}).WithTimeout(retryTimeout).WithPolling(retryInterval).Should(gomega.Succeed())
+		})
+
 		// Single EgressIP object where the Egress IP of object is hosted on a single interface thats enslaved to a VRF device on a secondary host network
 		// 0. create VRF and enslave expected egress interface
 		// 1. Set one node as available for egress
