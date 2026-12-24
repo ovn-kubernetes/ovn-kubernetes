@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	gotesting "testing"
 	"time"
 
 	ipamclaimsapi "github.com/k8snetworkplumbingwg/ipamclaims/pkg/crd/ipamclaims/v1alpha1"
@@ -40,6 +41,43 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
+
+func TestLayer2FirstAddSyncsAllTopology(t *gotesting.T) {
+	const nodeName = "worker1"
+	for _, tc := range []struct {
+		name           string
+		gatewayPending bool
+	}{
+		{name: "no pending gateway sync"},
+		{name: "gateway marked before first add", gatewayPending: true},
+	} {
+		t.Run(tc.name, func(t *gotesting.T) {
+			network := dummyLayer2PrimaryUserDefinedNetwork("100.128.0.0/16")
+			netConf := network.netconf()
+			netInfo, err := util.NewNetInfo(netConf)
+			if err != nil {
+				t.Fatalf("create Layer2 network info: %v", err)
+			}
+			oc := &Layer2UserDefinedNetworkController{
+				BaseLayer2UserDefinedNetworkController: BaseLayer2UserDefinedNetworkController{
+					BaseUserDefinedNetworkController: BaseUserDefinedNetworkController{
+						BaseNetworkController: BaseNetworkController{
+							ReconcilableNetInfo: util.NewReconcilableNetInfo(netInfo),
+						},
+					},
+				},
+			}
+			if tc.gatewayPending {
+				oc.MarkGatewaySyncNeeded(nodeName)
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeName}}
+			want := nodeSyncs{syncMgmtPort: true, syncGw: true, syncReroute: true, syncClusterRouterPort: true}
+			if got := *oc.localNodeSyncs(nil, node, nil, nil); got != want {
+				t.Errorf("first Add on %s selected %+v, want %+v", nodeName, got, want)
+			}
+		})
+	}
+}
 
 type lspEnableValue *bool
 
@@ -593,6 +631,76 @@ var _ = Describe("OVN Multi-Homed pod operations for layer 2 network", func() {
 		}
 		Expect(app.Run([]string{app.Name})).To(Succeed())
 	})
+
+	DescribeTable("primary layer 2 UDN: the first add of the local node connects the network switch to the transit router",
+		func(gatewayMarkedFailed bool) {
+			config.OVNKubernetesFeature.EnableMultiNetwork = true
+			setupConfig(dummyLayer2PrimaryUserDefinedNetwork("192.168.0.0/16"), testConfiguration{}, config.GatewayModeShared)
+			app.Action = func(*cli.Context) error {
+				netInfo := dummyLayer2PrimaryUserDefinedNetwork("192.168.0.0/16")
+				netConf := netInfo.netconf()
+				networkConfig, err := util.NewNetInfo(netConf)
+				Expect(err).NotTo(HaveOccurred())
+				mutableNetInfo := util.NewMutableNetInfo(networkConfig)
+
+				nad, err := newNetworkAttachmentDefinition(ns, nadName, *netConf)
+				Expect(err).NotTo(HaveOccurred())
+				fakeNetworkManager := &testnm.FakeNetworkManager{
+					PrimaryNetworks: map[string]util.NetInfo{},
+				}
+				fakeNetworkManager.PrimaryNetworks[ns] = mutableNetInfo
+
+				const nodeIPv4CIDR = "192.168.126.202/24"
+				testNode, err := newNodeWithUserDefinedNetworks(nodeName, nodeIPv4CIDR, netInfo)
+				Expect(err).NotTo(HaveOccurred())
+				nbZone := &nbdb.NBGlobal{Name: nodeName, UUID: nodeName}
+				initialDB.NBData = append(initialDB.NBData, nbZone)
+
+				fakeOvn.startWithDBSetup(
+					initialDB,
+					&corev1.NamespaceList{Items: []corev1.Namespace{*newUDNNamespace(ns)}},
+					&corev1.NodeList{Items: []corev1.Node{*testNode}},
+					&corev1.PodList{Items: []corev1.Pod{}},
+					&nadapi.NetworkAttachmentDefinitionList{Items: []nadapi.NetworkAttachmentDefinition{*nad}},
+				)
+
+				Expect(fakeOvn.networkManager.Start()).To(Succeed())
+				defer fakeOvn.networkManager.Stop()
+
+				l2Controller, ok := fakeOvn.fullL2UDNControllers[userDefinedNetworkName]
+				Expect(ok).To(BeTrue(), "find Layer2 controller for %s", userDefinedNetworkName)
+				Expect(l2Controller.init(context.Background())).To(Succeed(), "initialize Layer2 controller")
+				udnNetController, ok := fakeOvn.userDefinedNetworkControllers[userDefinedNetworkName]
+				Expect(ok).To(BeTrue(), "find the fake UDN controller for %s", userDefinedNetworkName)
+				udnNetController.bnc.ovnClusterLRPToJoinIfAddrs = dummyJoinIPs()
+
+				if gatewayMarkedFailed {
+					// What reconcile does when the network's advertisement
+					// on this node changes, if that happens before the
+					// node's first add has succeeded.
+					l2Controller.MarkGatewaySyncNeeded(nodeName)
+				}
+				Expect(l2Controller.RegisterNodeHandler()).To(Succeed(), "register local node handler for %s", nodeName)
+				defer l2Controller.DeregisterNodeHandler()
+
+				// A Layer2 network has one switch in the zone, so its port
+				// is named for the Layer2 switch without a node suffix.
+				stotrName := ovntypes.SwitchToTransitRouterPrefix + l2Controller.GetNetworkScopedSwitchName(nodeName)
+				Expect(stotrName).To(Equal(l2Controller.GetNetworkScopedSwitchToRouterPortName(nodeName)))
+				Eventually(func(g Gomega) {
+					ports, err := libovsdbops.FindLogicalSwitchPortWithPredicate(fakeOvn.nbClient, func(lsp *nbdb.LogicalSwitchPort) bool {
+						return lsp.Name == stotrName
+					})
+					g.Expect(err).NotTo(HaveOccurred(), "query the local northbound database for %s", stotrName)
+					g.Expect(ports).To(HaveLen(1), "first Add should create Layer2 switch port %s", stotrName)
+				}).WithTimeout(10 * time.Second).Should(Succeed())
+				return nil
+			}
+			Expect(app.Run([]string{app.Name})).To(Succeed())
+		},
+		Entry("with nothing marked failed", false),
+		Entry("with the gateway marked failed before it", true),
+	)
 
 	It("primary layer 2 UDN: address sets are recreated after controller network recreation", func() {
 		config.OVNKubernetesFeature.EnableMultiNetwork = true
