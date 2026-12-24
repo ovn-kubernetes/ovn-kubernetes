@@ -53,10 +53,10 @@ export DIR="$( cd -- "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )
 cd $DIR
 
 IMG_PREFIX="${IMG_PREFIX:-ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu}"
-TAG="${TAG:-master}"
+TAG="${TAG:-release-1.5}"
 IMG="${IMG_PREFIX}:${TAG}"
 
-if [[ "$BUILD_IMAGE" == "true" && "$IMG_PREFIX" == "ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu" && "$TAG" == "master" ]]; then
+if [[ "$BUILD_IMAGE" == "true" && "$IMG_PREFIX" == "ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu" && "$TAG" == "release-1.5" ]]; then
   echo "BUILD_IMAGE=true requires IMG_PREFIX/TAG to point at a registry you can push to."
   echo "Set them, push the built image after the build step, then re-run this script."
   exit 1
