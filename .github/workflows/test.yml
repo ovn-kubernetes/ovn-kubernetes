@@ -817,17 +817,19 @@ jobs:
           sudo ip a
           sudo ip r
 
-          # Add masquerade rules for both IPv4 and IPv6 networks
+          # Hosted runners use different uplink names. Use the IPv4 default
+          # route to find the uplink even on runners without IPv6 Internet.
+          uplink=$(ip -j -4 route show default | jq -er '.[0].dev')
           echo "Adding masquerade rule for $NET_CIDR_IPV4"
           IFS=',' read -r -a ELEMENTS <<< "$NET_CIDR_IPV4"
           for element in "${ELEMENTS[@]}"; do
-            sudo iptables -t nat -A POSTROUTING -s $element -o eth0 -j MASQUERADE
+            sudo iptables -t nat -A POSTROUTING -s "$element" -o "$uplink" -j MASQUERADE
           done
 
           echo "Adding masquerade rule for $NET_CIDR_IPV6"
           IFS=',' read -r -a ELEMENTS <<< "$NET_CIDR_IPV6"
           for element in "${ELEMENTS[@]}"; do
-            sudo ip6tables -t nat -A POSTROUTING -s $element -o eth0 -j MASQUERADE
+            sudo ip6tables -t nat -A POSTROUTING -s "$element" -o "$uplink" -j MASQUERADE
           done
 
           # Verify the rules were added

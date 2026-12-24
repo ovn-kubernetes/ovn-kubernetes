@@ -270,6 +270,11 @@ spec:
           {{- end }}
         terminationMessagePolicy: FallbackToLogsOnError
         volumeMounts:
+        {{- if and (include "podWatchRelayEnabled" .) (ne .Values.global.podRelayMode "aggregate") }}
+        - name: pod-watch-relay
+          mountPath: /run/ovn-pod-relay
+          readOnly: true
+        {{- end }}
         # Common mounts
         # for the iptables wrapper
         {{- if eq (hasKey .Values.global "unprivilegedMode" | ternary .Values.global.unprivilegedMode false) true }}
@@ -346,6 +351,12 @@ spec:
             {{ .Values.mgmtPortVFResourceName }}: {{ .Values.mgmtPortVFsCount }}
             {{- end }}
         env:
+        {{- if include "podWatchRelayEnabled" . }}
+        - name: OVN_POD_RELAY_MODE
+          value: {{ default "direct" .Values.global.podRelayMode | quote }}
+        - name: OVN_POD_WATCH_RELAY
+          value: {{ default "auto" .Values.global.podWatchRelayAddress | quote }}
+        {{- end }}
         {{ if .Values.global.enableCoredumps -}}
         - name: GOTRACEBACK
           value: "crash"
@@ -486,6 +497,8 @@ spec:
           value: {{ default "" .Values.global.disableUDNARPNDPFlood | quote }}
         - name: OVN_ROUTE_ADVERTISEMENTS_ENABLE
           value: {{ hasKey .Values.global "enableRouteAdvertisements" | ternary .Values.global.enableRouteAdvertisements false | quote }}
+        - name: OVN_ENABLE_OPTIMIZED_WATCHES
+          value: {{ default false .Values.global.enableOptimizedWatches | quote }}
         - name: OVN_UPLINK_ENABLE
           value: {{ hasKey .Values.global "enableUplink" | ternary .Values.global.enableUplink false | quote }}
         - name: OVN_EVPN_ENABLE
@@ -635,6 +648,11 @@ spec:
               - key: k8s.ovn.org/dpu
                 operator: DoesNotExist
       volumes:
+      {{- if and (include "podWatchRelayEnabled" .) (ne .Values.global.podRelayMode "aggregate") }}
+      - name: pod-watch-relay
+        configMap:
+          name: ovn-pod-relay-trust
+      {{- end }}
       # Common volumes
       - name: host-var-run-dbus
         hostPath:

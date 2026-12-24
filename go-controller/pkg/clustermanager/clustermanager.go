@@ -38,6 +38,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/controller/unidling"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/healthcheck"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/podrelay"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
@@ -248,6 +249,13 @@ func (cm *ClusterManager) Start(ctx context.Context) error {
 	// Start and sync the watch factory to begin listening for events
 	if err := cm.wf.Start(); err != nil {
 		return err
+	}
+
+	// In discovery mode every replica already serves the relay before election.
+	if addr := config.Kubernetes.PodWatchRelay; addr != "" && addr != "discover" {
+		if err := podrelay.Start(ctx, addr, config.Kubernetes.PodRelayMode, config.Kubernetes.CAData, cm.client); err != nil {
+			return fmt.Errorf("starting Pod watch relay: %w", err)
+		}
 	}
 
 	// Start networkManager before other controllers

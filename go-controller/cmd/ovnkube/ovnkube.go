@@ -38,6 +38,8 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics"
 	ovnnode "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/routemanager"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/peerstate"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/podrelay"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	utilerrors "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util/errors"
 )
@@ -344,6 +346,15 @@ func startOvnKube(ctx *cli.Context, cancel context.CancelFunc) error {
 	}
 
 	metrics.RegisterClusterManagerBase()
+	if config.Kubernetes.PodWatchRelay == "discover" {
+		// Every replica serves projected Pods, independent of leader election.
+		ovnKubeStartWg.Go(func() {
+			if err := podrelay.Start(ctx.Context, "discover", config.Kubernetes.PodRelayMode, config.Kubernetes.CAData, ovnClientset.KubeClient); err != nil && ctx.Context.Err() == nil {
+				klog.Errorf("Starting Pod relay: %v", err)
+				cancel()
+			}
+		})
+	}
 	haConfig := &config.ClusterMgrHA
 	name := "ovn-kubernetes-master"
 
@@ -478,7 +489,7 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 	// there might be dependencies across components when starting so run them
 	// in separate threads
 	wg := &sync.WaitGroup{}
-	var managerErr, controllerErr, nodeErr, ovsCLIErr error
+	var managerErr, controllerErr, nodeErr, ovsCLIErr, peerErr error
 
 	if runMode.clusterManager {
 		wg.Add(1)
@@ -505,6 +516,15 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 			if err != nil {
 				managerErr = fmt.Errorf("failed to start cluster manager: %w", err)
 				return
+			}
+
+			// Only the elected manager owns the Node peers. All replicas
+			// can serve Pod watches while the publisher is starting.
+			if ovnClientset.ICPeerClient != nil {
+				wg.Go(func() {
+					defer cancel()
+					peerErr = peerstate.Publish(ctx, watchFactory.NodeInformer(), ovnClientset.ICPeerClient, ovnClientset.KubeClient, config.Kubernetes.OVNConfigNamespace)
+				})
 			}
 
 			// record delay until ready
@@ -675,7 +695,7 @@ func runOvnKube(ctx context.Context, runMode *ovnkubeRunMode, ovnClientset *util
 	wg.Wait()
 	klog.Infof("Stopped ovnkube")
 
-	err = utilerrors.Join(managerErr, controllerErr, nodeErr, ovsCLIErr)
+	err = utilerrors.Join(managerErr, controllerErr, nodeErr, ovsCLIErr, peerErr)
 	if err != nil {
 		return fmt.Errorf("failed to run ovnkube: %w", err)
 	}

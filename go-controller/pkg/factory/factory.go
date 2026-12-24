@@ -90,6 +90,7 @@ import (
 	egressservicescheme "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1/apis/clientset/versioned/scheme"
 	egressserviceinformerfactory "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1/apis/informers/externalversions"
 	egressserviceinformer "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressservice/v1/apis/informers/externalversions/egressservice/v1"
+	peerclient "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/icpeer/v1alpha1/apis/clientset/versioned"
 	networkqosapi "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/networkqos/v1alpha1"
 	networkqosscheme "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/networkqos/v1alpha1/apis/clientset/versioned/scheme"
 	networkqosinformerfactory "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/networkqos/v1alpha1/apis/informers/externalversions"
@@ -110,6 +111,8 @@ import (
 	userdefinednetworkinformer "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/informers/externalversions/userdefinednetwork/v1"
 	vtepinformerfactory "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1/apis/informers/externalversions"
 	vtepinformer "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/vtep/v1/apis/informers/externalversions/vtep/v1"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/peerstate"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/podrelay"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
@@ -353,6 +356,17 @@ func newUplinkStateSharedInformerFactory(
 	)
 }
 
+// Register before any Nodes().Informer() call so handlers, listers and
+// indexes all use the same cache during handoff and fallback.
+func (wf *WatchFactory) useNodePeers(peers peerclient.Interface, nodeName string) {
+	if peers == nil || nodeName == "" {
+		return
+	}
+	wf.iFactory.InformerFor(&corev1.Node{}, func(k kubernetes.Interface, period time.Duration) cache.SharedIndexInformer {
+		return peerstate.NewNodeInformer(k, peers, nodeName, config.Kubernetes.OVNConfigNamespace, period)
+	})
+}
+
 // NewOVNKubeControllerWatchFactory initializes a new watch factory for the
 // ovnkube controller process on nodeName.
 func NewOVNKubeControllerWatchFactory(ovnClientset *util.OVNKubeControllerClientset, nodeName string) (*WatchFactory, error) {
@@ -377,6 +391,7 @@ func NewOVNKubeControllerWatchFactory(ovnClientset *util.OVNKubeControllerClient
 		informers:            make(map[reflect.Type]*informer),
 		stopChan:             make(chan struct{}),
 	}
+	wf.useNodePeers(ovnClientset.ICPeerClient, nodeName)
 
 	if err := anpapi.AddToScheme(anpscheme.Scheme); err != nil {
 		return nil, err
@@ -428,6 +443,21 @@ func NewOVNKubeControllerWatchFactory(ovnClientset *util.OVNKubeControllerClient
 
 	if err := networkconnectapi.AddToScheme(networkconnectscheme.Scheme); err != nil {
 		return nil, err
+	}
+
+	// Register before the first Pods().Informer() call so the queued handlers,
+	// indexes and typed listers all see the same local and remote Pods.
+	if addr := config.Kubernetes.PodWatchRelay; addr != "" {
+		mode := config.Kubernetes.PodRelayMode
+		remote, err := podrelay.NewClient(addr, config.Kubernetes.CertDir, mode, nodeName, config.Kubernetes.OVNConfigNamespace, ovnClientset.KubeClient)
+		if err != nil {
+			return nil, fmt.Errorf("creating Pod relay client: %w", err)
+		}
+		wf.iFactory.InformerFor(&corev1.Pod{}, func(c kubernetes.Interface, resync time.Duration) cache.SharedIndexInformer {
+			source := podrelay.NewListWatch(c.CoreV1().Pods(corev1.NamespaceAll), remote, nodeName, mode)
+			return cache.NewSharedIndexInformer(source, &corev1.Pod{}, resync,
+				cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		})
 	}
 
 	// For Services and Endpoints, pre-populate the shared Informer with one that
@@ -855,6 +885,7 @@ func NewNodeWatchFactory(ovnClientset *util.OVNNodeClientset, nodeName string) (
 		informers:            make(map[reflect.Type]*informer),
 		stopChan:             make(chan struct{}),
 	}
+	wf.useNodePeers(ovnClientset.ICPeerClient, nodeName)
 
 	if err := egressserviceapi.AddToScheme(egressservicescheme.Scheme); err != nil {
 		return nil, err
@@ -1228,6 +1259,11 @@ func NewClusterManagerWatchFactory(ovnClientset *util.OVNClusterManagerClientset
 		wf.iFactory.Core().V1().Namespaces().Informer()
 
 		// make sure pod informer cache is initialized and synced when on Start().
+		wf.iFactory.Core().V1().Pods().Informer()
+	}
+
+	// The relay also needs the Pod informer on a default-network-only cluster.
+	if config.Kubernetes.PodWatchRelay != "" {
 		wf.iFactory.Core().V1().Pods().Informer()
 	}
 
