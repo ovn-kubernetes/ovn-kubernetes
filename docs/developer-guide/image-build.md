@@ -19,6 +19,25 @@ Therefore, use the following images and tags to obtain these images:
 - ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu:master
 - ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu:release-1.0
 
+## SBOM and Provenance
+
+Both images are published for `linux/amd64` and `linux/arm64`. Each platform image carries two attestations, stored in the registry next to the image:
+
+- an SBOM in SPDX format, listing the OS packages, Go modules and Python packages in the image
+- SLSA provenance, describing how the image was built
+
+They can be read without pulling the image. Replace the platform with `linux/arm64` for the arm64 image:
+
+{% raw %}
+```bash
+$ IMAGE=ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu:master
+$ docker buildx imagetools inspect $IMAGE --format '{{ json (index .SBOM "linux/amd64").SPDX }}'
+$ docker buildx imagetools inspect $IMAGE --format '{{ json (index .Provenance "linux/amd64").SLSA }}'
+```
+{% endraw %}
+
+The SBOM is available starting with release 1.5. Earlier images have provenance only.
+
 ## Building Images
 
 To build images locally, use the following [Makefile](https://github.com/ovn-kubernetes/ovn-kubernetes/blob/master/dist/images/Makefile) and their respective Dockerfiles from the [dist/images](https://github.com/ovn-kubernetes/ovn-kubernetes/tree/master/dist/images) folder in this repository.
