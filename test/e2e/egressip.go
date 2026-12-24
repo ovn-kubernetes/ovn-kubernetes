@@ -5489,7 +5489,7 @@ spec:
 		// -----------------------------------------------------------------------
 		// secondary-host-eip + egressNodeSelector
 		// -----------------------------------------------------------------------
-		ginkgo.It("[Multi-NIC EgressIP] egressNodeSelector restricts assignment to labeled node", func() {
+		ginkgo.It("[secondary-host-eip] egressNodeSelector restricts assignment to labeled node", func() {
 			if isUserDefinedNetwork(netConfigParams) {
 				ginkgo.Skip("secondary-host-eip is unsupported for UDNs")
 			}
