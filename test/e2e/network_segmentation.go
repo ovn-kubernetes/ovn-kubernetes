@@ -108,6 +108,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				DescribeTable(
 					"creates a networkStatus Annotation with UDN interface",
 					func(ctx SpecContext, netConfig *networkAttachmentConfigParams) {
+						netConfig.resolveCIDR()
 						By("creating the network")
 						netConfig.namespace = f.Namespace.Name
 						netConfig.cidr = filterCIDRsAndJoin(f.ClientSet, netConfig.cidr)
@@ -158,7 +159,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						&networkAttachmentConfigParams{
 							name:     nadName,
 							topology: "layer3",
-							cidr:     primaryLayer3MultiCIDRs(),
+							cidrFn:   primaryLayer3MultiCIDRs,
 							role:     "primary",
 						},
 					),
@@ -171,6 +172,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						clientPodConfig podConfiguration,
 						serverPodConfig podConfiguration,
 					) {
+						netConfig.resolveCIDR()
 						By("ensure 2 scheduable Nodes")
 						nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.TODO(), cs, 2)
 						framework.ExpectNoError(err)
@@ -249,7 +251,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						&networkAttachmentConfigParams{
 							name:     nadName,
 							topology: "layer3",
-							cidr:     primaryLayer3MultiCIDRs(),
+							cidrFn:   primaryLayer3MultiCIDRs,
 							role:     "primary",
 						},
 						*podConfig(
@@ -270,6 +272,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						netConfigParams *networkAttachmentConfigParams,
 						udnPodConfig podConfiguration,
 					) {
+						netConfigParams.resolveCIDR()
 						By("ensure enough schedable nodes exist")
 						nodes, err := e2enode.GetBoundedReadySchedulableNodes(context.Background(), cs, 1)
 						Expect(err).NotTo(HaveOccurred())
@@ -563,7 +566,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						&networkAttachmentConfigParams{
 							name:     nadName,
 							topology: "layer3",
-							cidr:     primaryLayer3MultiCIDRs(),
+							cidrFn:   primaryLayer3MultiCIDRs,
 							role:     "primary",
 						},
 						*podConfig(
@@ -579,9 +582,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 					func(ctx SpecContext,
 						topology string,
 						numberOfPods int,
-						userDefinedv4Subnet string,
-						userDefinedv6Subnet string,
-
+						cidrFn func() string,
 					) {
 
 						red := "red"
@@ -617,7 +618,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 
 							netConfig := &networkAttachmentConfigParams{
 								topology:  topology,
-								cidr:      joinStrings(userDefinedv4Subnet, userDefinedv6Subnet),
+								cidr:      cidrFn(),
 								role:      "primary",
 								namespace: namespace,
 								name:      network,
@@ -715,16 +716,14 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						"with L2 primary UDN",
 						"layer2",
 						4,
-						"172.16.0.0/29",
-						"2014:100:200::0/125",
+						func() string { return joinStrings("172.16.0.0/29", "2014:100:200::0/125") },
 					),
 					// limit the number of pods to 10
 					Entry(
 						"with L3 primary UDN",
 						"layer3",
 						10,
-						primaryLayer3MultiIPv4CIDRs(),
-						primaryLayer3MultiIPv6CIDRs(),
+						primaryLayer3MultiCIDRs,
 					),
 				)
 			},
@@ -886,6 +885,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				enableMulticastForNamespace(f)
 			})
 			DescribeTable("should be able to send multicast UDP traffic between nodes", func(netConfigParams networkAttachmentConfigParams) {
+				netConfigParams.resolveCIDR()
 				ginkgo.By("creating the attachment configuration")
 				netConfigParams.namespace = f.Namespace.Name
 				filterSupportedNetworkConfig(f.ClientSet, &netConfigParams)
@@ -901,7 +901,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				ginkgo.Entry("with primary layer3 UDN", networkAttachmentConfigParams{
 					name:     nadName,
 					topology: "layer3",
-					cidr:     primaryLayer3MultiCIDRs(),
+					cidrFn:   primaryLayer3MultiCIDRs,
 					role:     "primary",
 				}),
 				ginkgo.Entry("with primary layer2 UDN", networkAttachmentConfigParams{
@@ -921,6 +921,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				}),
 			)
 			DescribeTable("should be able to receive multicast IGMP query", func(netConfigParams networkAttachmentConfigParams) {
+				netConfigParams.resolveCIDR()
 				ginkgo.By("creating the attachment configuration")
 				netConfigParams.namespace = f.Namespace.Name
 				filterSupportedNetworkConfig(f.ClientSet, &netConfigParams)
@@ -936,7 +937,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 				ginkgo.Entry("with primary layer3 UDN", networkAttachmentConfigParams{
 					name:     nadName,
 					topology: "layer3",
-					cidr:     primaryLayer3MultiCIDRs(),
+					cidrFn:   primaryLayer3MultiCIDRs,
 					role:     "primary",
 				}),
 				// TODO: this test is broken, see https://github.com/ovn-kubernetes/ovn-kubernetes/issues/5309
@@ -984,6 +985,7 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 						)
 
 						BeforeEach(func(ctx SpecContext) {
+							netConfig.resolveCIDR()
 							By("validate test config")
 							clusterCIDRsv4 = make(map[string]struct{})
 							clusterCIDRsv6 = make(map[string]struct{})
@@ -1254,8 +1256,8 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 							// is just big enough to allocate subnets for
 							// the first two nodes, remaining nodes will be
 							// allocated subnets from the second CIDR.
-							cidr: primaryLayer3MultiCIDRs(),
-							role: "primary",
+							cidrFn: primaryLayer3MultiCIDRs,
+							role:   "primary",
 						},
 					),
 				)
@@ -2366,6 +2368,7 @@ spec:
 				DescribeTable(
 					"can be accessed to from the pods running in the Kubernetes cluster",
 					func(ctx SpecContext, netConfigParams *networkAttachmentConfigParams, clientPodConfig podConfiguration) {
+						netConfigParams.resolveCIDR()
 						clientPodConfig.namespace = f.Namespace.Name
 
 						By("creating the network")
@@ -2426,7 +2429,7 @@ spec:
 						&networkAttachmentConfigParams{
 							name:     userDefinedNetworkName,
 							topology: "layer3",
-							cidr:     primaryLayer3MultiCIDRs(),
+							cidrFn:   primaryLayer3MultiCIDRs,
 							role:     "primary",
 						},
 						*podConfig("client-pod"),
@@ -2626,6 +2629,7 @@ spec:
 				clientPodConfig podConfiguration,
 				serverPodConfig podConfiguration,
 			) {
+				netConfig.resolveCIDR()
 				By("creating the network")
 				netConfig.namespace = f.Namespace.Name
 				udnManifest := generateUserDefinedNetworkManifest(&netConfig, f.ClientSet)
@@ -2666,7 +2670,7 @@ spec:
 				networkAttachmentConfigParams{
 					name:     nadName,
 					topology: "layer3",
-					cidr:     primaryLayer3MultiCIDRs(),
+					cidrFn:   primaryLayer3MultiCIDRs,
 					role:     "primary",
 				},
 				*podConfig(

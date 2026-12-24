@@ -14,16 +14,22 @@ import (
 )
 
 var (
-	udnOnce      sync.Once
+	udnMu        sync.Mutex
+	udnReady     bool
 	udnV4, udnV6 subnetSpec
 )
 
+// Not sync.Once: it would record a panicking call as done and leave the specs empty.
 func initSubnetSpecs() {
-	udnOnce.Do(func() {
-		v4Exclusions, v6Exclusions := infrastructureNetworkExclusions()
-		udnV4 = newSubnetSpec(udnSubnets, v4Exclusions)
-		udnV6 = newSubnetSpec(udnSubnets6, v6Exclusions)
-	})
+	udnMu.Lock()
+	defer udnMu.Unlock()
+	if udnReady {
+		return
+	}
+	v4Exclusions, v6Exclusions := infrastructureNetworkExclusions()
+	udnV4 = newSubnetSpec(udnSubnets, v4Exclusions)
+	udnV6 = newSubnetSpec(udnSubnets6, v6Exclusions)
+	udnReady = true
 }
 
 func infrastructureNetworkExclusions() (ipv4, ipv6 []string) {
