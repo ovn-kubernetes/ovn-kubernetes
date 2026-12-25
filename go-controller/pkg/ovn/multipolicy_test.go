@@ -764,7 +764,7 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdb.HaveData(expectedData2))
 
 				ginkgo.By("Updating the multi network policy ingress and egress rules")
-				intstrPort := intstr.FromInt(int(portNum + 1))
+				intstrPort := intstr.FromInt32(portNum + 1)
 				mpolicy.Spec.Ingress = []mnpapi.MultiNetworkPolicyIngressRule{{
 					Ports: []mnpapi.MultiNetworkPolicyPort{{
 						Port: &intstrPort,

@@ -209,8 +209,8 @@ func (a *PodAllocator) reconcile(ctx context.Context, old, new *corev1.Pod, rele
 	podScheduled := util.PodScheduled(pod)
 	podWantsHostNetwork := util.PodWantsHostNetwork(pod)
 
-	// nothing to do for a unscheduled or host network pods
-	if !podScheduled || podWantsHostNetwork {
+	// nothing to do for unscheduled, host network, or network-isolated pods
+	if !podScheduled || podWantsHostNetwork || util.PodIsNetworkIsolated(pod) {
 		return nil
 	}
 

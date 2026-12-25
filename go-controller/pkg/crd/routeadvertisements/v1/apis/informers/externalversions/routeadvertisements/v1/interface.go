@@ -11,7 +11,7 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// RouteAdvertisements returns a RouteAdvertisementsInformer.
+	// RouteAdvertisements returns a TypedRouteAdvertisementsInformer.
 	RouteAdvertisements() TypedRouteAdvertisementsInformer
 }
 

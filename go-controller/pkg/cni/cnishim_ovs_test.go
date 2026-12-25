@@ -760,8 +760,8 @@ func TestRepresentorDeleteWaitsForOwnerAndRefreshesCache(t *testing.T) {
 		done <- pr.deletePort(&staleRepresentorOwnerClient{Client: c}, "rep0", "ns", "pod")
 	}()
 	select {
-	case <-done:
-		t.Fatal("DEL completed while ADD held the representor lock")
+	case err := <-done:
+		t.Fatalf("DEL completed while ADD held the representor lock (err=%v)", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 	iface, err := ovsops.GetOVSInterface(server, "rep0")

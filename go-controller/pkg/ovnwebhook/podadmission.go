@@ -41,6 +41,9 @@ var interconnectPodAnnotations = map[string]checkPodAnnot{
 		if pod.Spec.HostNetwork {
 			return fmt.Errorf("the annotation is not allowed on host networked pods")
 		}
+		if util.PodIsNetworkIsolated(pod) {
+			return fmt.Errorf("the annotation is not allowed on network-isolated pods")
+		}
 
 		podAnnot, err := util.UnmarshalPodAnnotation(map[string]string{types.OvnPodAnnotationName: v.value}, types.DefaultNetworkName)
 		if err != nil {

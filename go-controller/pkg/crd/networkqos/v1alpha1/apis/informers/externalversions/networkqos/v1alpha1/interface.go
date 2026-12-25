@@ -11,7 +11,7 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// NetworkQoSes returns a NetworkQoSInformer.
+	// NetworkQoSes returns a TypedNetworkQoSInformer.
 	NetworkQoSes() TypedNetworkQoSInformer
 }
 

@@ -148,7 +148,7 @@ func (oc *DefaultNetworkController) deleteLogicalPort(pod *corev1.Pod, portInfo 
 	podDesc := pod.Namespace + "/" + pod.Name
 	klog.Infof("Deleting pod: %s", podDesc)
 
-	if pod.Spec.HostNetwork {
+	if pod.Spec.HostNetwork || util.PodIsNetworkIsolated(pod) {
 		return nil
 	}
 

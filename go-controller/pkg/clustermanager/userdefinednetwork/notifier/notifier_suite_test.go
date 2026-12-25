@@ -6,12 +6,14 @@ package notifier
 import (
 	"testing"
 
+	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
 
 func TestNotifier(t *testing.T) {
-	t.Setenv("KUBE_FEATURE_WatchListClient", "false")
+	ovntest.DisableWatchListClient()
 	RegisterFailHandler(Fail)
 	RunSpecs(t, "Notifier Suite")
 }

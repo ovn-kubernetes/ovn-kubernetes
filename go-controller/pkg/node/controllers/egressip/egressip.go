@@ -561,8 +561,8 @@ func (c *Controller) processEIP(eip *eipv1.EgressIP) (*eIPConfig, sets.Set[strin
 					namespace.Name, err)
 			}
 			for _, pod := range pods {
-				// Ignore completed pods, host networked pods, pods not scheduled
-				if util.PodWantsHostNetwork(pod) || util.PodCompleted(pod) || !util.PodScheduled(pod) {
+				// Ignore completed, host-networked, network-isolated, or unscheduled pods
+				if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) || util.PodCompleted(pod) || !util.PodScheduled(pod) {
 					continue
 				}
 				ips, err := util.DefaultNetworkPodIPs(pod)
@@ -1011,7 +1011,7 @@ func (c *Controller) repairNode(ctx context.Context) error {
 							podSelector.String(), egressIP.Name, err)
 					}
 					for _, pod := range pods {
-						if util.PodCompleted(pod) || util.PodWantsHostNetwork(pod) || len(pod.Status.PodIPs) == 0 {
+						if util.PodCompleted(pod) || util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) || len(pod.Status.PodIPs) == 0 {
 							continue
 						}
 						podIPs, err := util.DefaultNetworkPodIPs(pod)

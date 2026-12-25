@@ -50,6 +50,7 @@ import (
 	networkqos "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/networkqos/v1alpha1"
 	networkqosfake "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/networkqos/v1alpha1/apis/clientset/versioned/fake"
 	crdtypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/types"
+	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 
@@ -58,14 +59,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	// Third-party NAD and FRR fake clients do not send WatchList's initial
-	// bookmark. Disable WatchList before any test uses client-go: it caches
-	// feature-gate environment values on first use, so per-test t.Setenv
-	// calls could be too late and cleanup would not reset the cached value.
-	if err := os.Setenv("KUBE_FEATURE_WatchListClient", "false"); err != nil {
-		fmt.Fprintf(os.Stderr, "disable client-go WatchList for factory tests: %v\n", err)
-		os.Exit(1)
-	}
+	ovntest.DisableWatchListClient()
 	os.Exit(m.Run())
 }
 

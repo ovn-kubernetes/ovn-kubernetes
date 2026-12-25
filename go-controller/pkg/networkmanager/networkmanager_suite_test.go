@@ -6,13 +6,11 @@ package networkmanager
 import (
 	"os"
 	"testing"
+
+	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 )
 
 func TestMain(m *testing.M) {
-	// Disable WatchListClient feature gate for tests.
-	// Fake clientsets from third-party libraries don't yet support WatchList semantics
-	// introduced in K8s 1.35, causing informers to hang waiting for bookmark events.
-	// See: https://github.com/kubernetes/kubernetes/issues/135895
-	os.Setenv("KUBE_FEATURE_WatchListClient", "false")
+	ovntest.DisableWatchListClient()
 	os.Exit(m.Run())
 }

@@ -225,14 +225,14 @@ func TestFindServicePortForEndpointSlicePort(t *testing.T) {
 				},
 				Spec: corev1.ServiceSpec{
 					Ports: []corev1.ServicePort{
-						{Name: "http", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt(8080)},
-						{Name: "https", Protocol: tcp, Port: 443, TargetPort: intstr.FromInt(8443)},
+						{Name: "http", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt32(8080)},
+						{Name: "https", Protocol: tcp, Port: 443, TargetPort: intstr.FromInt32(8443)},
 					},
 				},
 			},
 			endpointslicePortName:     "http",
 			endpointslicePortProtocol: tcp,
-			wantPort:                  &corev1.ServicePort{Name: "http", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt(8080)},
+			wantPort:                  &corev1.ServicePort{Name: "http", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt32(8080)},
 			wantErr:                   false,
 		},
 		{
@@ -244,13 +244,13 @@ func TestFindServicePortForEndpointSlicePort(t *testing.T) {
 				},
 				Spec: corev1.ServiceSpec{
 					Ports: []corev1.ServicePort{
-						{Name: "", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt(8080)},
+						{Name: "", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt32(8080)},
 					},
 				},
 			},
 			endpointslicePortName:     "",
 			endpointslicePortProtocol: tcp,
-			wantPort:                  &corev1.ServicePort{Name: "", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt(8080)},
+			wantPort:                  &corev1.ServicePort{Name: "", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt32(8080)},
 			wantErr:                   false,
 		},
 		{
@@ -262,7 +262,7 @@ func TestFindServicePortForEndpointSlicePort(t *testing.T) {
 				},
 				Spec: corev1.ServiceSpec{
 					Ports: []corev1.ServicePort{
-						{Name: "dns", Protocol: tcp, Port: 53, TargetPort: intstr.FromInt(5353)},
+						{Name: "dns", Protocol: tcp, Port: 53, TargetPort: intstr.FromInt32(5353)},
 					},
 				},
 			},
@@ -280,7 +280,7 @@ func TestFindServicePortForEndpointSlicePort(t *testing.T) {
 				},
 				Spec: corev1.ServiceSpec{
 					Ports: []corev1.ServicePort{
-						{Name: "http", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt(8080)},
+						{Name: "http", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt32(8080)},
 					},
 				},
 			},
@@ -298,15 +298,15 @@ func TestFindServicePortForEndpointSlicePort(t *testing.T) {
 				},
 				Spec: corev1.ServiceSpec{
 					Ports: []corev1.ServicePort{
-						{Name: "http", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt(8080)},
-						{Name: "grpc", Protocol: tcp, Port: 9090, TargetPort: intstr.FromInt(9091)},
-						{Name: "metrics", Protocol: tcp, Port: 8080, TargetPort: intstr.FromInt(8081)},
+						{Name: "http", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt32(8080)},
+						{Name: "grpc", Protocol: tcp, Port: 9090, TargetPort: intstr.FromInt32(9091)},
+						{Name: "metrics", Protocol: tcp, Port: 8080, TargetPort: intstr.FromInt32(8081)},
 					},
 				},
 			},
 			endpointslicePortName:     "grpc",
 			endpointslicePortProtocol: tcp,
-			wantPort:                  &corev1.ServicePort{Name: "grpc", Protocol: tcp, Port: 9090, TargetPort: intstr.FromInt(9091)},
+			wantPort:                  &corev1.ServicePort{Name: "grpc", Protocol: tcp, Port: 9090, TargetPort: intstr.FromInt32(9091)},
 			wantErr:                   false,
 		},
 		{

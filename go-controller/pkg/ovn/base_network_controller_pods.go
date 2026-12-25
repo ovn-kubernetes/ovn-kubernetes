@@ -53,7 +53,7 @@ func (bnc *BaseNetworkController) allocatePodIPsOnSwitch(pod *corev1.Pod,
 
 	// Startup processes live pods before completed pods so stale annotations
 	// cannot take ownership of addresses that have already been reused.
-	if !util.PodScheduled(pod) || util.PodWantsHostNetwork(pod) {
+	if !util.PodScheduled(pod) || util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) {
 		return "", nil
 	}
 
@@ -277,7 +277,7 @@ func findPodWithIPAddresses(watchFactory *factory.WatchFactory, netInfo util.Net
 
 	// iterate through all pods
 	for _, p := range allPods {
-		if util.PodCompleted(p) || util.PodWantsHostNetwork(p) || !util.PodScheduled(p) {
+		if util.PodCompleted(p) || util.PodWantsHostNetwork(p) || util.PodIsNetworkIsolated(p) || !util.PodScheduled(p) {
 			continue
 		}
 
@@ -366,6 +366,7 @@ func (bnc *BaseNetworkController) podExpectedInLogicalCache(pod *corev1.Pod) boo
 		return false
 	}
 	return !util.PodWantsHostNetwork(pod) &&
+		!util.PodIsNetworkIsolated(pod) &&
 		!bnc.isNonHostSubnetSwitch(switchName) &&
 		!util.PodCompleted(pod)
 }

@@ -30,6 +30,7 @@ type VTEPInterface interface {
 	// Add a +genclient:noStatus comment above the type to avoid generating UpdateStatus().
 	UpdateStatus(ctx context.Context, vTEP *vtepv1.VTEP, opts metav1.UpdateOptions) (*vtepv1.VTEP, error)
 	Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error
+	DeleteWithResult(ctx context.Context, name string, opts metav1.DeleteOptions) (metav1.APIResult, error)
 	DeleteCollection(ctx context.Context, opts metav1.DeleteOptions, listOpts metav1.ListOptions) error
 	Get(ctx context.Context, name string, opts metav1.GetOptions) (*vtepv1.VTEP, error)
 	List(ctx context.Context, opts metav1.ListOptions) (*vtepv1.VTEPList, error)
