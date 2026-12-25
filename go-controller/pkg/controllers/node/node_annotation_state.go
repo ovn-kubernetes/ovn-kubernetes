@@ -63,14 +63,9 @@ func (s *NodeAnnotationState) Subnets(netName string) ([]*net.IPNet, error) {
 
 // NodeSubnetAnnotationChangedForNetworkWithState returns true if the node subnet
 // annotation for the given network changed using pre-parsed annotation state.
+// Ignore invalid new values, but reconcile valid repairs of malformed old values.
 func NodeSubnetAnnotationChangedForNetworkWithState(oldState, newState *NodeAnnotationState, netName string) bool {
 	if oldState == nil || newState == nil {
-		return false
-	}
-	if oldState.subnetsErr != nil {
-		if !util.IsAnnotationNotSetError(oldState.subnetsErr) {
-			klog.Errorf("Failed to parse old node %s annotation: %v", oldState.nodeName, oldState.subnetsErr)
-		}
 		return false
 	}
 	if newState.subnetsErr != nil {
@@ -78,6 +73,13 @@ func NodeSubnetAnnotationChangedForNetworkWithState(oldState, newState *NodeAnno
 			klog.Errorf("Failed to parse new node %s annotation: %v", newState.nodeName, newState.subnetsErr)
 		}
 		return false
+	}
+	if oldState.subnetsErr != nil {
+		if !util.IsAnnotationNotSetError(oldState.subnetsErr) {
+			klog.Errorf("Failed to parse old node %s annotation: %v", oldState.nodeName, oldState.subnetsErr)
+		}
+		_, present := newState.subnets[netName]
+		return present
 	}
 	return !equalIPNetSlices(oldState.subnets[netName], newState.subnets[netName])
 }
@@ -88,17 +90,23 @@ func GatewayAnnotationChangedForNetworkWithState(oldState, newState *NodeAnnotat
 	if oldState == nil || newState == nil {
 		return false
 	}
-	if oldState.l3GatewayConfigsErr != nil {
-		if !util.IsAnnotationNotSetError(oldState.l3GatewayConfigsErr) {
-			klog.Errorf("Failed to parse old node %s gateway annotation: %v", oldState.nodeName, oldState.l3GatewayConfigsErr)
-		}
-		return false
-	}
 	if newState.l3GatewayConfigsErr != nil {
 		if !util.IsAnnotationNotSetError(newState.l3GatewayConfigsErr) {
 			klog.Errorf("Failed to parse new node %s gateway annotation: %v", newState.nodeName, newState.l3GatewayConfigsErr)
 		}
 		return false
 	}
-	return !reflect.DeepEqual(oldState.l3GatewayConfigs[netName], newState.l3GatewayConfigs[netName])
+	// A JSON null decodes to a nil pointer. A disabled gateway still
+	// has a config and must be reconciled when it replaces a bad value.
+	newConfig, present := newState.l3GatewayConfigs[netName]
+	if present && newConfig == nil {
+		return false
+	}
+	if oldState.l3GatewayConfigsErr != nil {
+		if !util.IsAnnotationNotSetError(oldState.l3GatewayConfigsErr) {
+			klog.Errorf("Failed to parse old node %s gateway annotation: %v", oldState.nodeName, oldState.l3GatewayConfigsErr)
+		}
+		return present
+	}
+	return !reflect.DeepEqual(oldState.l3GatewayConfigs[netName], newConfig)
 }
