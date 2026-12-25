@@ -1762,3 +1762,39 @@ var _ = ginkgo.Describe("Hybrid SDN Master Operations", func() {
 	})
 
 })
+
+var _ = ginkgo.Describe("Hybrid overlay node reconciliation", func() {
+	ginkgo.It("retains an allocation failure after port setup succeeds and clears it on recovery", func() {
+		gomega.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+		config.HybridOverlay.Enabled = true
+		// An empty cluster-subnet list is supported during SDN migration.
+		// This node already has its DRIP annotation from an earlier run.
+		node := newTestNode("node1", "linux", "10.128.1.0/24", "", "0a:58:0a:80:01:03")
+		node.Annotations[hotypes.HybridOverlayDRIP] = "10.128.1.3"
+		fakeOVN := NewFakeOVN(false, node.Name)
+		fakeOVN.startWithDBSetup(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{
+			&nbdb.LogicalSwitch{Name: node.Name},
+		}}, &node)
+		ginkgo.DeferCleanup(fakeOVN.shutdown)
+		oc := fakeOVN.controller
+		gomega.Expect(oc.lsManager.AddOrUpdateSwitch(node.Name,
+			ovntest.MustParseIPNets("10.128.1.0/24"), nil, nil)).To(gomega.Succeed())
+
+		atomic.StoreUint32(&oc.allInitialPodsProcessed, 0)
+		err := oc.addUpdateLocalNodeEvent(context.Background(), &node, &nodeSyncs{syncHo: true})
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("until all initial pods are processed")))
+		gomega.Eventually(func() (*nbdb.LogicalSwitchPort, error) {
+			return libovsdbops.GetLogicalSwitchPort(oc.nbClient,
+				&nbdb.LogicalSwitchPort{Name: util.GetHybridOverlayPortName(node.Name)})
+		}).Should(gomega.HaveField("Addresses", gomega.Equal([]string{node.Annotations[hotypes.HybridOverlayDRMAC]})),
+			"port setup must succeed despite the earlier allocation failure")
+		failed, present := oc.hybridOverlayFailed.Load(node.Name)
+		gomega.Expect(present).To(gomega.BeTrue(), "successful port setup must retain the allocation failure")
+		gomega.Expect(failed).To(gomega.BeTrue())
+
+		atomic.StoreUint32(&oc.allInitialPodsProcessed, 1)
+		gomega.Expect(oc.addUpdateLocalNodeEvent(context.Background(), &node, &nodeSyncs{syncHo: true})).To(gomega.Succeed())
+		_, present = oc.hybridOverlayFailed.Load(node.Name)
+		gomega.Expect(present).To(gomega.BeFalse(), "clear the failure only after allocation and port setup both succeed")
+	})
+})

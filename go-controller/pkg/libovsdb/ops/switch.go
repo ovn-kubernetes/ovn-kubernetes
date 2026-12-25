@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+	"github.com/ovn-kubernetes/libovsdb/model"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -21,14 +22,39 @@ import (
 type switchPredicate func(*nbdb.LogicalSwitch) bool
 type switchPortPredicate func(port *nbdb.LogicalSwitchPort) bool
 
-// FindLogicalSwitchPortWithPredicate looks up logical switches ports from the cache
-// based on a given predicate
+// FindLogicalSwitchPortWithPredicate returns the cached ports matching p.
 func FindLogicalSwitchPortWithPredicate(nbClient libovsdbclient.Client, p switchPortPredicate) ([]*nbdb.LogicalSwitchPort, error) {
+	return FindLogicalSwitchPortsWithContext(context.Background(), nbClient, p)
+}
+
+// FindLogicalSwitchPortsWithContext honors cancellation while reading the port cache.
+func FindLogicalSwitchPortsWithContext(ctx context.Context, nbClient libovsdbclient.Client, p switchPortPredicate) ([]*nbdb.LogicalSwitchPort, error) {
 	found := []*nbdb.LogicalSwitchPort{}
-	ctx, cancel := context.WithTimeout(context.Background(), ovntypes.OVSDBTimeout)
+	ctx, cancel := context.WithTimeout(ctx, ovntypes.OVSDBTimeout)
 	defer cancel()
-	err := nbClient.WhereCache(p).List(ctx, &found)
-	return found, err
+	if err := listWithTimeout(ctx, nbClient.WhereCache(p), &found); err != nil {
+		return nil, err
+	}
+	return found, nil
+}
+
+// FindLogicalSwitchPortsByNamespaceAndNetwork looks up ports using their namespace
+// and network external IDs. The NB client indexes this pair to avoid a table scan.
+func FindLogicalSwitchPortsByNamespaceAndNetwork(ctx context.Context, nbClient libovsdbclient.Client, namespace, network string) ([]*nbdb.LogicalSwitchPort, error) {
+	port := &nbdb.LogicalSwitchPort{ExternalIDs: map[string]string{
+		"namespace":                namespace,
+		ovntypes.NetworkExternalID: network,
+	}}
+	found := []*nbdb.LogicalSwitchPort{}
+	ctx, cancel := context.WithTimeout(ctx, ovntypes.OVSDBTimeout)
+	defer cancel()
+	query := nbClient.WhereAll(port, model.Condition{
+		Field: &port.ExternalIDs, Function: ovsdb.ConditionIncludes, Value: port.ExternalIDs,
+	})
+	if err := listWithTimeout(ctx, query, &found); err != nil {
+		return nil, err
+	}
+	return found, nil
 }
 
 // FindLogicalSwitchesWithPredicate looks up logical switches from the cache
@@ -43,6 +69,11 @@ func FindLogicalSwitchesWithPredicate(nbClient libovsdbclient.Client, p switchPr
 
 // GetLogicalSwitch looks up a logical switch from the cache
 func GetLogicalSwitch(nbClient libovsdbclient.Client, sw *nbdb.LogicalSwitch) (*nbdb.LogicalSwitch, error) {
+	return GetLogicalSwitchWithContext(context.Background(), nbClient, sw)
+}
+
+// GetLogicalSwitchWithContext looks up a logical switch with the caller's context.
+func GetLogicalSwitchWithContext(ctx context.Context, nbClient libovsdbclient.Client, sw *nbdb.LogicalSwitch) (*nbdb.LogicalSwitch, error) {
 	found := []*nbdb.LogicalSwitch{}
 	opModel := operationModel{
 		Model:          sw,
@@ -52,7 +83,7 @@ func GetLogicalSwitch(nbClient libovsdbclient.Client, sw *nbdb.LogicalSwitch) (*
 	}
 
 	m := newModelClient(nbClient)
-	err := m.Lookup(opModel)
+	err := m.lookupWithContext(ctx, opModel)
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +374,11 @@ func UpdateLogicalSwitchSetOtherConfig(nbClient libovsdbclient.Client, sw *nbdb.
 
 // GetLogicalSwitchPort looks up a logical switch port from the cache
 func GetLogicalSwitchPort(nbClient libovsdbclient.Client, lsp *nbdb.LogicalSwitchPort) (*nbdb.LogicalSwitchPort, error) {
+	return GetLogicalSwitchPortWithContext(context.Background(), nbClient, lsp)
+}
+
+// GetLogicalSwitchPortWithContext honors cancellation while reading the port cache.
+func GetLogicalSwitchPortWithContext(ctx context.Context, nbClient libovsdbclient.Client, lsp *nbdb.LogicalSwitchPort) (*nbdb.LogicalSwitchPort, error) {
 	found := []*nbdb.LogicalSwitchPort{}
 	opModel := operationModel{
 		Model:          lsp,
@@ -352,7 +388,7 @@ func GetLogicalSwitchPort(nbClient libovsdbclient.Client, lsp *nbdb.LogicalSwitc
 	}
 
 	m := newModelClient(nbClient)
-	err := m.Lookup(opModel)
+	err := m.lookupWithContext(ctx, opModel)
 	if err != nil {
 		return nil, err
 	}
@@ -446,6 +482,12 @@ func CreateOrUpdateLogicalSwitchPortsAndSwitchOps(nbClient libovsdbclient.Client
 // DeleteLogicalSwitchPortsOps deletes the provided logical switch ports, removes
 // them from the provided logical switch and returns the corresponding ops
 func DeleteLogicalSwitchPortsOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, sw *nbdb.LogicalSwitch, lsps ...*nbdb.LogicalSwitchPort) ([]ovsdb.Operation, error) {
+	return DeleteLogicalSwitchPortsOpsWithContext(context.Background(), nbClient, ops, sw, lsps...)
+}
+
+// DeleteLogicalSwitchPortsOpsWithContext honors cancellation while preparing port deletions.
+func DeleteLogicalSwitchPortsOpsWithContext(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation,
+	sw *nbdb.LogicalSwitch, lsps ...*nbdb.LogicalSwitchPort) ([]ovsdb.Operation, error) {
 	originalPorts := sw.Ports
 	sw.Ports = make([]string, 0, len(lsps))
 	opModels := make([]operationModel, 0, len(lsps)+1)
@@ -472,7 +514,7 @@ func DeleteLogicalSwitchPortsOps(nbClient libovsdbclient.Client, ops []ovsdb.Ope
 	opModels = append(opModels, opModel)
 
 	m := newModelClient(nbClient)
-	ops, err := m.DeleteOps(ops, opModels...)
+	ops, err := m.deleteOps(ctx, ops, opModels...)
 	sw.Ports = originalPorts
 	return ops, err
 }
@@ -491,12 +533,16 @@ func DeleteLogicalSwitchPorts(nbClient libovsdbclient.Client, sw *nbdb.LogicalSw
 
 type logicalSwitchPortPredicate func(*nbdb.LogicalSwitchPort) bool
 
-// DeleteLogicalSwitchPortsWithPredicateOps looks up logical switch ports from
-// the cache based on a given predicate and removes from them the provided
-// logical switch
+// DeleteLogicalSwitchPortsWithPredicateOps builds operations to remove matching ports from the switch.
 func DeleteLogicalSwitchPortsWithPredicateOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, sw *nbdb.LogicalSwitch, p logicalSwitchPortPredicate) ([]ovsdb.Operation, error) {
+	return DeleteLogicalSwitchPortsByPredicateOpsWithContext(context.Background(), nbClient, ops, sw, p)
+}
+
+// DeleteLogicalSwitchPortsByPredicateOpsWithContext honors cancellation during switch and port lookups.
+func DeleteLogicalSwitchPortsByPredicateOpsWithContext(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation,
+	sw *nbdb.LogicalSwitch, p logicalSwitchPortPredicate) ([]ovsdb.Operation, error) {
 	swName := sw.Name
-	sw, err := GetLogicalSwitch(nbClient, sw)
+	sw, err := GetLogicalSwitchWithContext(ctx, nbClient, sw)
 	if err != nil {
 		if errors.Is(err, libovsdbclient.ErrNotFound) {
 			return ops, nil
@@ -505,9 +551,7 @@ func DeleteLogicalSwitchPortsWithPredicateOps(nbClient libovsdbclient.Client, op
 	}
 
 	var matches []*nbdb.LogicalSwitchPort
-	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
-	defer cancel()
-	err = nbClient.WhereCacheByUUIDs(p, sw.Ports...).List(ctx, &matches)
+	err = listWithTimeout(ctx, nbClient.WhereCacheByUUIDs(p, sw.Ports...), &matches)
 	if err != nil {
 		return nil, fmt.Errorf("error retrieving logical switch ports associated with logical switch %s from libovsdb cache: %w", swName, err)
 	}
@@ -542,5 +586,5 @@ func DeleteLogicalSwitchPortsWithPredicateOps(nbClient libovsdbclient.Client, op
 	opModels = append(opModels, opModel)
 
 	m := newModelClient(nbClient)
-	return m.DeleteOps(ops, opModels...)
+	return m.deleteOps(ctx, ops, opModels...)
 }

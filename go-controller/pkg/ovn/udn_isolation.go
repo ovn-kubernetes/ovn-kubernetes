@@ -4,6 +4,7 @@
 package ovn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -324,7 +325,7 @@ func GetAdvertisedNetworkSubnetsPassACLdbIDs(controller, networkName string, net
 // ConfigureAdvertisedNetworkIsolation ensures the global resources for advertised network isolation exist.
 func ConfigureAdvertisedNetworkIsolation(nbClient libovsdbclient.Client) error {
 	addressSetFactory := addressset.NewOvnAddressSetFactory(nbClient, config.IPv4Mode, config.IPv6Mode)
-	addrSet, ops, err := addressSetFactory.EnsureAddressSetOps(GetAdvertisedNetworkSubnetsAddressSetDBIDs())
+	addrSet, ops, err := addressSetFactory.EnsureAddressSetOps(context.Background(), GetAdvertisedNetworkSubnetsAddressSetDBIDs())
 	if err != nil {
 		return fmt.Errorf("failed to ensure advertised subnets address set: %w", err)
 	}

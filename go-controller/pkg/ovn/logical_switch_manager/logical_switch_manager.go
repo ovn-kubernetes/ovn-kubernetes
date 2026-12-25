@@ -152,6 +152,11 @@ func (manager *LogicalSwitchManager) OwnsIPs(switchName, owner string, ips []*ne
 	return manager.allocator.OwnsIPs(switchName, owner, ips)
 }
 
+// TransferIP hands a reserved address to its new owner without releasing it.
+func (manager *LogicalSwitchManager) TransferIP(switchName, from, to string, ip net.IP) {
+	manager.allocator.TransferIP(switchName, from, to, ip)
+}
+
 func (manager *LogicalSwitchManager) AllocateHybridOverlay(switchName string, hybridOverlayAnnotation []string) ([]*net.IPNet, error) {
 	var err error
 	var allocatedAddresses []*net.IPNet

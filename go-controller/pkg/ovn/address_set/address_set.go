@@ -4,6 +4,7 @@
 package addressset
 
 import (
+	"context"
 	"fmt"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -48,7 +49,7 @@ type AddressSetFactory interface {
 	EnsureAddressSet(dbIDs *libovsdbops.DbObjectIDs) (AddressSet, error)
 	// EnsureAddressSetOps returns ops to make sure that an address set object
 	// exists in ovn with the given dbIDs, without overwriting existing addresses.
-	EnsureAddressSetOps(dbIDs *libovsdbops.DbObjectIDs) (AddressSet, []ovsdb.Operation, error)
+	EnsureAddressSetOps(ctx context.Context, dbIDs *libovsdbops.DbObjectIDs) (AddressSet, []ovsdb.Operation, error)
 	// ProcessEachAddressSet calls the given function for each address set of type dbIDsType owned by given ownerController.
 	ProcessEachAddressSet(ownerController string, dbIDsType *libovsdbops.ObjectIDsType, iteratorFn AddressSetIterFunc) error
 	// DestroyAddressSet deletes the address sets with given dbIDs.
@@ -71,14 +72,20 @@ type AddressSet interface {
 	AddAddressesReturnOps(addresses []string) ([]ovsdb.Operation, error)
 	// GetAddresses gets the list of v4 & v6 addresses from the address set
 	GetAddresses() ([]string, []string)
+	// GetAddressesWithContext reports lookup errors so cleanup can distinguish them from an empty set.
+	GetAddressesWithContext(ctx context.Context) ([]string, []string, error)
 	// SetAddresses sets the address set to the given slice of addresses
 	SetAddresses(addresses []string) error
 	// DeleteAddresses deletes the provided slice of addresses from the address set
 	DeleteAddresses(addresses []string) error
+	// DeleteAddressesWithContext honors cancellation while removing addresses.
+	DeleteAddressesWithContext(ctx context.Context, addresses []string) error
 	// DeleteAddressesReturnOps returns the ops needed to delete the slice of addresses from the address set
 	DeleteAddressesReturnOps(addresses []string) ([]ovsdb.Operation, error)
 	// Destroy deletes the entire address set
 	Destroy() error
+	// DestroyWithContext honors cancellation while deleting the address set.
+	DestroyWithContext(ctx context.Context) error
 }
 
 type ovnAddressSetFactory struct {
@@ -119,13 +126,13 @@ func (asf *ovnAddressSetFactory) NewAddressSet(dbIDs *libovsdbops.DbObjectIDs, a
 // and contains the given addresses, or an error. Internally it creates
 // address set ops for v4Addresses and v6Addresses each.
 func (asf *ovnAddressSetFactory) NewAddressSetOps(dbIDs *libovsdbops.DbObjectIDs, addresses []string) (AddressSet, []ovsdb.Operation, error) {
-	return asf.ensureOvnAddressSetsOps(addresses, dbIDs, true)
+	return asf.ensureOvnAddressSetsOps(context.Background(), addresses, dbIDs, true)
 }
 
 // EnsureAddressSet makes sure that an address set object exists in ovn
 // with the given dbIDs.
 func (asf *ovnAddressSetFactory) EnsureAddressSet(dbIDs *libovsdbops.DbObjectIDs) (AddressSet, error) {
-	as, ops, err := asf.ensureOvnAddressSetsOps(nil, dbIDs, false)
+	as, ops, err := asf.EnsureAddressSetOps(context.Background(), dbIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -138,8 +145,8 @@ func (asf *ovnAddressSetFactory) EnsureAddressSet(dbIDs *libovsdbops.DbObjectIDs
 
 // EnsureAddressSetOps returns ops to make sure that an address set object
 // exists in ovn with the given dbIDs, without overwriting existing addresses.
-func (asf *ovnAddressSetFactory) EnsureAddressSetOps(dbIDs *libovsdbops.DbObjectIDs) (AddressSet, []ovsdb.Operation, error) {
-	return asf.ensureOvnAddressSetsOps(nil, dbIDs, false)
+func (asf *ovnAddressSetFactory) EnsureAddressSetOps(ctx context.Context, dbIDs *libovsdbops.DbObjectIDs) (AddressSet, []ovsdb.Operation, error) {
+	return asf.ensureOvnAddressSetsOps(ctx, nil, dbIDs, false)
 }
 
 func getDbIDsWithIPFamily(dbIDs *libovsdbops.DbObjectIDs, ipFamily string) *libovsdbops.DbObjectIDs {
@@ -238,7 +245,7 @@ func (asf *ovnAddressSetFactory) DestroyAddressSet(dbIDs *libovsdbops.DbObjectID
 
 // if updateAS is false, addresses will be ignored, only empty address sets will be created or existing address sets will
 // be returned
-func (asf *ovnAddressSetFactory) ensureOvnAddressSetsOps(addresses []string, dbIDs *libovsdbops.DbObjectIDs,
+func (asf *ovnAddressSetFactory) ensureOvnAddressSetsOps(ctx context.Context, addresses []string, dbIDs *libovsdbops.DbObjectIDs,
 	updateAS bool) (*ovnAddressSets, []ovsdb.Operation, error) {
 	if err := asf.validateDbIDs(dbIDs); err != nil {
 		return nil, nil, err
@@ -253,13 +260,13 @@ func (asf *ovnAddressSetFactory) ensureOvnAddressSetsOps(addresses []string, dbI
 	}
 	var ops []ovsdb.Operation
 	if asf.v4Mode {
-		v4set, ops, err = asf.ensureOvnAddressSetOps(v4Addresses, dbIDs, ipv4InternalID, updateAS, ops)
+		v4set, ops, err = asf.ensureOvnAddressSetOps(ctx, v4Addresses, dbIDs, ipv4InternalID, updateAS, ops)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
 	if asf.v6Mode {
-		v6set, ops, err = asf.ensureOvnAddressSetOps(v6Addresses, dbIDs, ipv6InternalID, updateAS, ops)
+		v6set, ops, err = asf.ensureOvnAddressSetOps(ctx, v6Addresses, dbIDs, ipv6InternalID, updateAS, ops)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -287,7 +294,7 @@ func (asf *ovnAddressSetFactory) newOvnAddressSet(addrSet *nbdb.AddressSet) *ovn
 	}
 }
 
-func (asf *ovnAddressSetFactory) ensureOvnAddressSetOps(addresses []string, dbIDs *libovsdbops.DbObjectIDs,
+func (asf *ovnAddressSetFactory) ensureOvnAddressSetOps(ctx context.Context, addresses []string, dbIDs *libovsdbops.DbObjectIDs,
 	ipFamily string, updateAS bool, ops []ovsdb.Operation) (*ovnAddressSet, []ovsdb.Operation, error) {
 	addrSet := buildAddressSet(dbIDs, ipFamily)
 	var err error
@@ -297,7 +304,7 @@ func (asf *ovnAddressSetFactory) ensureOvnAddressSetOps(addresses []string, dbID
 		addrSet.Addresses = uniqAddresses
 		ops, err = libovsdbops.CreateOrUpdateAddressSetsOps(asf.nbClient, ops, addrSet)
 	} else {
-		ops, err = libovsdbops.CreateAddressSetsOps(asf.nbClient, ops, addrSet)
+		ops, err = libovsdbops.CreateAddressSetsOps(ctx, asf.nbClient, ops, addrSet)
 	}
 
 	// UUID should always be set if no error, check anyway
@@ -440,17 +447,20 @@ func (as *ovnAddressSets) SetAddresses(addresses []string) error {
 }
 
 func (as *ovnAddressSets) GetAddresses() ([]string, []string) {
-	var v4addresses []string
-	var v6addresses []string
+	v4, v6, _ := as.GetAddressesWithContext(context.Background())
+	return v4, v6
+}
 
+func (as *ovnAddressSets) GetAddressesWithContext(ctx context.Context) ([]string, []string, error) {
+	var v4, v6 []string
+	var v4Err, v6Err error
 	if as.v6 != nil {
-		v6addresses, _ = as.v6.getAddresses()
+		v6, v6Err = as.v6.getAddresses(ctx)
 	}
 	if as.v4 != nil {
-		v4addresses, _ = as.v4.getAddresses()
+		v4, v4Err = as.v4.getAddresses(ctx)
 	}
-
-	return v4addresses, v6addresses
+	return v4, v6, utilerrors.Join(v4Err, v6Err)
 }
 
 func (as *ovnAddressSets) AddAddresses(addresses []string) error {
@@ -496,24 +506,25 @@ func (as *ovnAddressSets) AddAddressesReturnOps(addresses []string) ([]ovsdb.Ope
 }
 
 func (as *ovnAddressSets) DeleteAddresses(addresses []string) error {
-	if len(addresses) == 0 {
-		return nil
-	}
-	var ops []ovsdb.Operation
-	var err error
-	if ops, err = as.DeleteAddressesReturnOps(addresses); err != nil {
+	return as.DeleteAddressesWithContext(context.Background(), addresses)
+}
+
+func (as *ovnAddressSets) DeleteAddressesWithContext(ctx context.Context, addresses []string) error {
+	ops, err := as.deleteAddressesReturnOps(ctx, addresses)
+	if err != nil {
 		return err
 	}
-
-	_, err = libovsdbops.TransactAndCheck(as.nbClient, ops)
-	if err != nil {
-		return fmt.Errorf("failed to delete addresses from address set %s (%v)",
-			as.name, err)
+	if _, err = libovsdbops.TransactAndCheckWithContext(ctx, as.nbClient, ops); err != nil {
+		return fmt.Errorf("failed to delete addresses from address set %s: %w", as.name, err)
 	}
 	return nil
 }
 
 func (as *ovnAddressSets) DeleteAddressesReturnOps(addresses []string) ([]ovsdb.Operation, error) {
+	return as.deleteAddressesReturnOps(context.Background(), addresses)
+}
+
+func (as *ovnAddressSets) deleteAddressesReturnOps(ctx context.Context, addresses []string) ([]ovsdb.Operation, error) {
 	var ops []ovsdb.Operation
 	var err error
 	if len(addresses) == 0 {
@@ -523,13 +534,13 @@ func (as *ovnAddressSets) DeleteAddressesReturnOps(addresses []string) ([]ovsdb.
 	v4addresses, v6addresses := splitAddressesByFamily(addresses)
 	var op []ovsdb.Operation
 	if as.v6 != nil {
-		if op, err = as.v6.deleteAddresses(v6addresses); err != nil {
+		if op, err = as.v6.deleteAddresses(ctx, v6addresses); err != nil {
 			return nil, fmt.Errorf("failed to Delete Addresses from the v6 set: %w", err)
 		}
 		ops = append(ops, op...)
 	}
 	if as.v4 != nil {
-		if op, err = as.v4.deleteAddresses(v4addresses); err != nil {
+		if op, err = as.v4.deleteAddresses(ctx, v4addresses); err != nil {
 			return nil, fmt.Errorf("failed to Delete Addresses from the v4 set: %w", err)
 		}
 		ops = append(ops, op...)
@@ -538,19 +549,18 @@ func (as *ovnAddressSets) DeleteAddressesReturnOps(addresses []string) ([]ovsdb.
 }
 
 func (as *ovnAddressSets) Destroy() error {
+	return as.DestroyWithContext(context.Background())
+}
+
+func (as *ovnAddressSets) DestroyWithContext(ctx context.Context) error {
+	var v4Err, v6Err error
 	if as.v4 != nil {
-		err := as.v4.destroy()
-		if err != nil {
-			return err
-		}
+		v4Err = as.v4.destroy(ctx)
 	}
 	if as.v6 != nil {
-		err := as.v6.destroy()
-		if err != nil {
-			return err
-		}
+		v6Err = as.v6.destroy(ctx)
 	}
-	return nil
+	return utilerrors.Join(v4Err, v6Err)
 }
 
 // setAddresses updates the given address set in OVN to be only the
@@ -576,12 +586,12 @@ func (as *ovnAddressSet) setAddresses(addresses []string) error {
 }
 
 // getAddresses gets the addresses of a given address set in OVN from libovsdb cache
-func (as *ovnAddressSet) getAddresses() ([]string, error) {
+func (as *ovnAddressSet) getAddresses(ctx context.Context) ([]string, error) {
 	addrset := &nbdb.AddressSet{
 		UUID: as.uuid,
 		Name: as.hashName,
 	}
-	addrset, err := libovsdbops.GetAddressSet(as.nbClient, addrset)
+	addrset, err := libovsdbops.GetAddressSetWithContext(ctx, as.nbClient, addrset)
 	if err != nil {
 		return nil, err
 	}
@@ -617,7 +627,7 @@ func (as *ovnAddressSet) addAddresses(addresses []string) ([]ovsdb.Operation, er
 
 // hasAddresses returns true if an address set contains all given Addresses
 func (as *ovnAddressSet) hasAddresses(addresses ...string) bool {
-	existingAddresses, err := as.getAddresses()
+	existingAddresses, err := as.getAddresses(context.Background())
 	if err != nil {
 		return false
 	}
@@ -644,7 +654,7 @@ func (as *ovnAddressSet) hasAddresses(addresses ...string) bool {
 
 // hasOnlyAddresses returns true if an address set contains only the given Addresses and no more
 func (as *ovnAddressSet) hasOnlyAddresses(addresses ...string) bool {
-	existingAddresses, err := as.getAddresses()
+	existingAddresses, err := as.getAddresses(context.Background())
 	if err != nil {
 		return false
 	}
@@ -657,7 +667,7 @@ func (as *ovnAddressSet) hasOnlyAddresses(addresses ...string) bool {
 }
 
 // deleteAddresses removes selected addresses from the existing address_set
-func (as *ovnAddressSet) deleteAddresses(addresses []string) ([]ovsdb.Operation, error) {
+func (as *ovnAddressSet) deleteAddresses(ctx context.Context, addresses []string) ([]ovsdb.Operation, error) {
 	if len(addresses) == 0 {
 		return nil, nil
 	}
@@ -670,23 +680,23 @@ func (as *ovnAddressSet) deleteAddresses(addresses []string) ([]ovsdb.Operation,
 		UUID: as.uuid,
 		Name: as.hashName,
 	}
-	ops, err := libovsdbops.DeleteAddressesFromAddressSetOps(as.nbClient, nil, &addrset, uniqAddresses...)
+	ops, err := libovsdbops.DeleteAddressesFromAddressSetOps(ctx, as.nbClient, nil, &addrset, uniqAddresses...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to delete addresses %v from address set %+v: %v", uniqAddresses, addrset, err)
+		return nil, fmt.Errorf("failed to delete addresses %v from address set %+v: %w", uniqAddresses, addrset, err)
 	}
 
 	return ops, nil
 }
 
-func (as *ovnAddressSet) destroy() error {
+func (as *ovnAddressSet) destroy(ctx context.Context) error {
 	klog.V(5).Infof("Destroy(%s)", asDetail(as))
 	addrset := nbdb.AddressSet{
 		UUID: as.uuid,
 		Name: as.hashName,
 	}
-	err := libovsdbops.DeleteAddressSets(as.nbClient, &addrset)
+	err := libovsdbops.DeleteAddressSetsWithContext(ctx, as.nbClient, &addrset)
 	if err != nil {
-		return fmt.Errorf("failed to delete address set %+v: %v", addrset, err)
+		return fmt.Errorf("failed to delete address set %+v: %w", addrset, err)
 	}
 
 	return nil

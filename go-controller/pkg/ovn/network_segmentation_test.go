@@ -6,6 +6,7 @@ package ovn
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -17,8 +18,9 @@ import (
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
+	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
-	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/retry"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
 	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -129,7 +131,7 @@ var _ = ginkgo.Describe("OVN Pod Operations with network segmentation", func() {
 
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 				// check db values are updated to correlate with test pods settings
@@ -156,7 +158,7 @@ var _ = ginkgo.Describe("OVN Pod Operations with network segmentation", func() {
 			app.Action = func(*cli.Context) error {
 				namespaceT := *testing.NewNamespace("namespace1")
 				t := newTPod(
-					"node1",
+					node1Name,
 					"10.128.1.0/24",
 					"10.128.1.2",
 					"10.128.1.1",
@@ -167,8 +169,6 @@ var _ = ginkgo.Describe("OVN Pod Operations with network segmentation", func() {
 				)
 
 				pod := testing.NewPod(t.namespace, t.podName, t.nodeName, t.podIP)
-				key, err := retry.GetResourceKey(pod)
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 				// Pod informer will see the pod, but the namespace informer will
 				// not have the namespace yet. GetPrimaryNADForNamespace returns
@@ -191,40 +191,33 @@ var _ = ginkgo.Describe("OVN Pod Operations with network segmentation", func() {
 				)
 				t.populateLogicalSwitchCache(fakeOvn)
 
-				err = fakeOvn.controller.WatchNamespaces()
+				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
+				err = fakeOvn.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-				// Pod add fails and is queued for retry while namespace is missing.
-				retry.CheckRetryObjectEventually(key, true, fakeOvn.controller.retryPods)
-
-				// Pod annotation must not be written before namespace is in the informer.
-				gomega.Consistently(func() bool {
-					p, getErr := fakeOvn.fakeClient.KubeClient.CoreV1().Pods(t.namespace).Get(
-						context.TODO(), t.podName, metav1.GetOptions{})
-					gomega.Expect(getErr).NotTo(gomega.HaveOccurred())
-					_, ok := p.Annotations[ovntypes.OvnPodAnnotationName]
-					return ok
-				}, time.Second, 100*time.Millisecond).Should(gomega.BeFalse(),
-					"pod annotation must not be written before namespace is in the informer")
+				// Observe the missing-namespace failure before allowing retry to succeed.
+				gomega.Eventually(fakeOvn.fakeRecorder.Events).Should(gomega.Receive(gomega.And(
+					gomega.ContainSubstring("ErrorAddingResource"),
+					gomega.ContainSubstring(`namespace "namespace1" not found`),
+				)))
+				p, err := fakeOvn.fakeClient.KubeClient.CoreV1().Pods(t.namespace).Get(context.TODO(), t.podName, metav1.GetOptions{})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(p.Annotations).NotTo(gomega.HaveKey(ovntypes.OvnPodAnnotationName))
 
 				// Create namespace so that it is added to the namespace informer.
 				_, err = fakeOvn.fakeClient.KubeClient.CoreV1().Namespaces().Create(
 					context.TODO(), &namespaceT, metav1.CreateOptions{})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-				// Wait until the namespace informer has the object, then retry.
+				// Wait until the namespace is available to the next automatic retry.
 				gomega.Eventually(func() error {
 					_, getErr := fakeOvn.watcher.GetNamespace(namespaceT.Name)
 					return getErr
 				}).Should(gomega.Succeed(), "namespace informer should have the namespace")
 
-				// Set retry object with no backoff to immediately retry the pod.
-				retry.SetRetryObjWithNoBackoff(key, fakeOvn.controller.retryPods)
-				fakeOvn.controller.retryPods.RequestRetryObjs()
-
-				// Pod annotation should be written and should have role=primary.
+				// The shared controller retries automatically. Once the namespace is
+				// observable, the pod annotation should be written with role=primary.
 				var podAnnotation *util.PodAnnotation
 				gomega.Eventually(func() bool {
 					annotations := getPodAnnotations(fakeOvn.fakeClient.KubeClient, t.namespace, t.podName)
@@ -239,15 +232,125 @@ var _ = ginkgo.Describe("OVN Pod Operations with network segmentation", func() {
 						return false
 					}
 					return podAnnotation.Role == ovntypes.NetworkRolePrimary
-				}).Should(gomega.BeTrue(), fmt.Sprintf("pod annotation should be written and should have role=primary: %v", podAnnotation))
-
-				// Pod should not be queued for retry.
-				retry.CheckRetryObjectEventually(key, false, fakeOvn.controller.retryPods)
+				}, 10*time.Second).Should(gomega.BeTrue(), fmt.Sprintf("pod annotation should be written and should have role=primary: %v", podAnnotation))
 
 				return nil
 			}
 
 			gomega.Expect(app.Run([]string{app.Name})).To(gomega.Succeed())
 		})
+	})
+
+	ginkgo.Context("on update", func() {
+		ginkgo.DescribeTable("updates UDN open-port ACLs without recreating the pod logical switch port", func(ipv4, ipv6 bool) {
+			app.Action = func(*cli.Context) error {
+				namespaceT := *testing.NewNamespace("namespace1")
+				nodeSubnet, nodeMgmtIP, nodeGWIP, podIP := "10.128.1.0/24", "10.128.1.2", "10.128.1.1", "10.128.1.3"
+				primarySubnet := "192.168.0.0/16"
+				config.IPv4Mode, config.IPv6Mode = ipv4, ipv6
+				if !ipv4 {
+					config.Default.ClusterSubnets = []config.CIDRNetworkEntry{{CIDR: testing.MustParseIPNet("fd00::/48"), HostSubnetLength: 64}}
+					nodeSubnet, nodeMgmtIP, nodeGWIP, podIP = "fd00:0:0:1::/64", "fd00:0:0:1::2", "fd00:0:0:1::1", "fd00:0:0:1::3"
+					primarySubnet = "fd01::/48"
+				} else if ipv6 {
+					config.Default.ClusterSubnets = append(config.Default.ClusterSubnets, config.CIDRNetworkEntry{CIDR: testing.MustParseIPNet("fd00::/48"), HostSubnetLength: 64})
+					nodeSubnet += " fd00:0:0:1::/64"
+					nodeMgmtIP += " fd00:0:0:1::2"
+					nodeGWIP += " fd00:0:0:1::1"
+					podIP += " fd00:0:0:1::3"
+					primarySubnet += ",fd01::/48"
+				}
+				t := newTPod(
+					node1Name,
+					nodeSubnet,
+					nodeMgmtIP,
+					nodeGWIP,
+					"myPod",
+					podIP,
+					"0a:58:0a:80:01:03",
+					namespaceT.Name,
+				)
+				t.networkRole = ovntypes.NetworkRoleInfrastructure
+
+				oldPod := testing.NewPod(t.namespace, t.podName, t.nodeName, t.podIP)
+				setPodAnnotations(oldPod, t)
+				oldPod.Annotations[util.UDNOpenPortsAnnotationName] = "- protocol: tcp\n  port: 8080"
+
+				primaryNetwork := dummyLayer2PrimaryUserDefinedNetwork(primarySubnet)
+				netInfo, err := util.NewNetInfo(primaryNetwork.netconf())
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				mutableNetInfo := util.NewMutableNetInfo(netInfo)
+				primaryNADKey := namespaceT.Name + "/primary-network"
+				mutableNetInfo.SetNADs(primaryNADKey)
+				fakeOvn.networkManager = &networkmanager.FakeNetworkManager{
+					PrimaryNetworks: map[string]util.NetInfo{namespaceT.Name: mutableNetInfo},
+					NADNetworks:     map[string]util.NetInfo{primaryNADKey: mutableNetInfo},
+				}
+
+				node := newNode(node1Name, "192.168.126.202/24")
+				if !ipv4 {
+					node = newNodeNotEgressableV6Only(node1Name, "fc00::2/64")
+				}
+				node.Annotations, err = util.UpdateNodeHostSubnetAnnotation(node.Annotations, testing.MustParseIPNets(strings.Fields(nodeSubnet)...), ovntypes.DefaultNetworkName)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				fakeOvn.startWithDBSetup(initialDB,
+					&corev1.NamespaceList{Items: []corev1.Namespace{namespaceT}},
+					&corev1.NodeList{Items: []corev1.Node{*node}},
+					&corev1.PodList{Items: []corev1.Pod{*oldPod}},
+				)
+				t.populateLogicalSwitchCache(fakeOvn)
+				gomega.Expect(fakeOvn.controller.WatchNamespaces()).To(gomega.Succeed())
+				gomega.Expect(fakeOvn.controller.setupUDNACLs(nil)).To(gomega.Succeed())
+				_, err = fakeOvn.controller.addLogicalPort(context.Background(), oldPod)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+				appliedState := fakeOvn.controller.GetPodState(oldPod)
+				gomega.Expect(appliedState).NotTo(gomega.BeNil())
+				lspBefore, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient,
+					&nbdb.LogicalSwitchPort{Name: t.portName})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+				getIngressOpenPortACL := func() *nbdb.ACL {
+					acls, err := libovsdbops.FindACLsWithPredicate(fakeOvn.nbClient, func(acl *nbdb.ACL) bool {
+						return acl.Direction == nbdb.ACLDirectionToLport &&
+							strings.Contains(acl.Match, fmt.Sprintf(`outport == "%s"`, t.portName))
+					})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					gomega.Expect(acls).To(gomega.HaveLen(1))
+					return acls[0]
+				}
+				gomega.Expect(getIngressOpenPortACL().Match).To(gomega.ContainSubstring("tcp.dst == 8080"))
+
+				newPod := oldPod.DeepCopy()
+				newPod.Annotations[util.UDNOpenPortsAnnotationName] = "- protocol: udp\n  port: 5353"
+				gomega.Expect(newPod.UID).To(gomega.Equal(oldPod.UID))
+				gomega.Expect(fakeOvn.controller.shouldEnsurePodLogicalPort(newPod, ovntypes.DefaultNetworkName)).To(gomega.BeFalse())
+				newState, err := fakeOvn.controller.ReconcilePod(context.Background(), oldPod, newPod, appliedState)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(newState).NotTo(gomega.BeNil())
+
+				lspAfter, err := libovsdbops.GetLogicalSwitchPort(fakeOvn.nbClient,
+					&nbdb.LogicalSwitchPort{Name: t.portName})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(lspAfter.UUID).To(gomega.Equal(lspBefore.UUID))
+				gomega.Expect(lspAfter.Addresses).To(gomega.ConsistOf(t.podMAC+" "+t.podIP), "the same open-port ACL must cover every address on the pod port")
+				updatedACL := getIngressOpenPortACL()
+				gomega.Expect(updatedACL.Action).To(gomega.Equal(nbdb.ACLActionAllowRelated), "the updated rule must permit traffic")
+				group, err := libovsdbops.GetPortGroup(fakeOvn.nbClient, &nbdb.PortGroup{Name: libovsdbutil.GetPortGroupName(fakeOvn.controller.getSecondaryPodsPortGroupDbIDs())})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred(), "read the secondary pod isolation group")
+				gomega.Expect(group.ACLs).To(gomega.ContainElement(updatedACL.UUID), "attach the allow rule to the pod isolation group")
+				gomega.Expect(updatedACL.Match).To(gomega.Equal(fmt.Sprintf(`outport == "%s" && (arp || nd || (udp.dst == 5353))`, t.portName)),
+					"the ingress rule must allow UDP for both IP families")
+				gomega.Expect(updatedACL.Match).NotTo(gomega.ContainSubstring("tcp.dst == 8080"))
+
+				return nil
+			}
+
+			gomega.Expect(app.Run([]string{app.Name})).To(gomega.Succeed())
+		},
+			ginkgo.Entry("IPv4", true, false),
+			ginkgo.Entry("IPv6", false, true),
+			ginkgo.Entry("dual stack", true, true),
+		)
 	})
 })

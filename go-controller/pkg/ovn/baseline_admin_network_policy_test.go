@@ -171,7 +171,7 @@ var _ = ginkgo.Describe("OVN BANP Operations", func() {
 
 				err := fakeOVN.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOVN.controller.WatchPods()
+				err = fakeOVN.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOVN.InitAndRunANPController()
 				fakeOVN.fakeClient.ANPClient.(*anpfake.Clientset).PrependReactor("update", "baselineadminnetworkpolicies", func(action clienttesting.Action) (handled bool, ret runtime.Object, err error) {
@@ -939,7 +939,7 @@ var _ = ginkgo.Describe("OVN BANP Operations", func() {
 				t2.populateLogicalSwitchCache(fakeOVN)
 				err := fakeOVN.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOVN.controller.WatchPods()
+				err = fakeOVN.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				fakeOVN.InitAndRunANPController()
 
@@ -1257,7 +1257,7 @@ var _ = ginkgo.Describe("OVN BANP Operations", func() {
 				t2.populateLogicalSwitchCache(fakeOVN)
 				err := fakeOVN.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOVN.controller.WatchPods()
+				err = fakeOVN.controller.WatchPods(context.Background())
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				// update namedPorts for constructing right test ACLs
 				namedEPorts := make(map[string][]libovsdbutil.NamedNetworkPolicyPort)

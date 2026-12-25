@@ -4,6 +4,7 @@
 package apbroute
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"regexp"
@@ -130,7 +131,7 @@ func (nb *northBoundClient) delAllLegacyHybridRoutePolicies() error {
 // If a set of gateways is given, only routes for that gateway are deleted. If no gateways
 // are given, all routes for the namespace are deleted.
 func (nb *northBoundClient) deleteGatewayIPs(podNsName ktypes.NamespacedName, toBeDeletedGWIPs, _ sets.Set[string]) error {
-	return nb.externalGatewayRouteInfo.Cleanup(podNsName, func(routeInfo *RouteInfo) error {
+	return nb.externalGatewayRouteInfo.Cleanup(context.Background(), podNsName, func(routeInfo *RouteInfo) error {
 		pod, err := nb.podLister.Pods(routeInfo.PodName.Namespace).Get(routeInfo.PodName.Name)
 		var deletedPod bool
 		if err != nil && apierrors.IsNotFound(err) {
@@ -491,7 +492,7 @@ func (nb *northBoundClient) cleanUpBFDEntry(gatewayIP, gatewayRouter, prefix str
 		LogicalPort: portName,
 		DstIP:       gatewayIP,
 	}
-	err = libovsdbops.DeleteBFDs(nb.nbClient, &bfd)
+	err = libovsdbops.DeleteBFDs(context.Background(), nb.nbClient, &bfd)
 	if err != nil {
 		return fmt.Errorf("error deleting BFD %+v: %v", bfd, err)
 	}

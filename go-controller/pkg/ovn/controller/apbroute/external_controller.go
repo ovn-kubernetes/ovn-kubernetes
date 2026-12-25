@@ -97,8 +97,8 @@ func (e *ExternalGatewayRouteInfoCache) CreateOrLoad(podName ktypes.NamespacedNa
 // Cleanup will lock the key `podName` and use the routeInfo associated to the key to pass it as an argument to function `f`.
 // After the function `f` completes, it will delete any empty PodExternalRoutes references for each given podIP in the routeInfo object,
 // as well as deleting the key itself if it contains no entries in its `PodExternalRoutes` map.
-func (e *ExternalGatewayRouteInfoCache) Cleanup(podName ktypes.NamespacedName, f func(routeInfo *RouteInfo) error) error {
-	return e.routeInfos.DoWithLock(podName, func(key ktypes.NamespacedName) error {
+func (e *ExternalGatewayRouteInfoCache) Cleanup(ctx context.Context, podName ktypes.NamespacedName, f func(routeInfo *RouteInfo) error) error {
+	return e.routeInfos.DoWithLockContext(ctx, podName, func(key ktypes.NamespacedName) error {
 		routeInfo, loaded := e.routeInfos.Load(key)
 		if !loaded {
 			return nil
@@ -121,7 +121,7 @@ func (e *ExternalGatewayRouteInfoCache) Cleanup(podName ktypes.NamespacedName, f
 func (e *ExternalGatewayRouteInfoCache) CleanupNamespace(nsName string, f func(routeInfo *RouteInfo) error) error {
 	for _, podName := range e.routeInfos.GetKeys() {
 		if podName.Namespace == nsName {
-			err := e.Cleanup(podName, f)
+			err := e.Cleanup(context.Background(), podName, f)
 			if err != nil {
 				return err
 			}

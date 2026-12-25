@@ -14,10 +14,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/util/uuid"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/factory"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
+	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
 	ovntypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 
@@ -76,6 +81,14 @@ var _ = Describe("Kubevirt Pod", func() {
 
 		Expect(wf.Start()).To(Succeed())
 		return wf, wf.Shutdown
+	}
+
+	initPodLister := func(pods []corev1.Pod) corelisters.PodLister {
+		indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+		for _, pod := range pods {
+			Expect(indexer.Add(&pod)).To(Succeed())
+		}
+		return corelisters.NewPodLister(indexer)
 	}
 
 	type testParams struct {
@@ -274,6 +287,251 @@ var _ = Describe("Kubevirt Pod", func() {
 		Entry("no pod is eligible when live migration is disabled", true, false),
 	)
 
+	Describe("AllVMPodsAreCompleted", func() {
+		DescribeTable("does not treat a non-launcher as a VM", func(phase corev1.PodPhase) {
+			pod := runningKubevirtPod(t0)
+			pod.Status.Phase = phase
+			pod.Labels = nil
+			pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+			completed, err := AllVMPodsAreCompleted(initPodLister(nil), &pod)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(completed).To(BeFalse())
+		},
+			Entry("a deleted running pod", corev1.PodRunning),
+			Entry("a completed pod", corev1.PodSucceeded),
+		)
+
+		It("treats a missing current pod as completed", func() {
+			deletedPod := runningKubevirtPod(t0)
+
+			completed, err := AllVMPodsAreCompleted(initPodLister(nil), &deletedPod)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(completed).To(BeTrue())
+		})
+
+		It("does not treat a missing current pod as completed while another VM pod is running", func() {
+			deletedPod := runningKubevirtPod(t0)
+			targetPod := runningKubevirtPod(t1)
+
+			completed, err := AllVMPodsAreCompleted(initPodLister([]corev1.Pod{targetPod}), &deletedPod)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(completed).To(BeFalse())
+		})
+	})
+
+	Describe("GetFailedLiveMigrationTargetCleanup", func() {
+		It("uses the supplied terminal target after it leaves the informer", func() {
+			sourcePod := runningKubevirtPod(t0)
+			targetPod := failedKubevirtPod(t1)
+			for _, pod := range []*corev1.Pod{&sourcePod, &targetPod} {
+				pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = "true"
+			}
+
+			failedTarget, sharedIPs, err := GetFailedLiveMigrationTargetCleanup(initPodLister([]corev1.Pod{sourcePod}), &targetPod)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(failedTarget).To(BeTrue())
+			Expect(sharedIPs).To(BeEmpty())
+		})
+
+		It("cleans up a deleted target last observed as running", func() {
+			sourcePod := runningKubevirtPod(t0)
+			targetPod := runningKubevirtPod(t1)
+			for _, pod := range []*corev1.Pod{&sourcePod, &targetPod} {
+				pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = "true"
+			}
+
+			failedTarget, sharedIPs, err := GetFailedLiveMigrationTargetCleanup(initPodLister([]corev1.Pod{sourcePod}), &targetPod)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(failedTarget).To(BeTrue())
+			Expect(sharedIPs).To(BeEmpty())
+		})
+
+		It("preserves a target that is still running in the informer", func() {
+			sourcePod := runningKubevirtPod(t0)
+			targetPod := runningKubevirtPod(t1)
+			for _, pod := range []*corev1.Pod{&sourcePod, &targetPod} {
+				pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = "true"
+			}
+			failedTarget, sharedIPs, err := GetFailedLiveMigrationTargetCleanup(initPodLister([]corev1.Pod{sourcePod, targetPod}), &targetPod)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(failedTarget).To(BeFalse())
+			Expect(sharedIPs).To(BeEmpty())
+		})
+
+		It("preserves node-local state shared with the active source", func() {
+			sourcePod := runningKubevirtPod(t0)
+			targetPod := failedKubevirtPod(t1)
+			for _, pod := range []*corev1.Pod{&sourcePod, &targetPod} {
+				pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = "true"
+				pod.Spec.NodeName = "shared-node"
+				pod.Annotations[ovntypes.OvnPodAnnotationName] = `{"default":{"ip_addresses":["10.0.0.3/24"],"mac_address":"0a:58:0a:00:00:03","role":"primary"}}`
+			}
+			failedTarget, sharedIPs, err := GetFailedLiveMigrationTargetCleanup(initPodLister([]corev1.Pod{sourcePod}), &targetPod)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(failedTarget).To(BeTrue())
+			Expect(sharedIPs.UnsortedList()).To(ConsistOf("10.0.0.3"))
+		})
+
+		It("preserves routes for a source identified by its node label", func() {
+			source := runningKubevirtPod(t0)
+			source.Spec.NodeName = "node"
+			source.Labels[kubevirtv1.NodeNameLabel] = source.Spec.NodeName
+			source.Annotations[ovntypes.OvnPodAnnotationName] = `{"default":{"ip_addresses":["10.128.2.5/24","fd10::5/64"],"mac_address":"0a:58:0a:80:02:05","role":"primary"}}`
+			Expect(source.Annotations).NotTo(HaveKey(kubevirtv1.MigrationTargetReadyTimestamp))
+			failed := failedKubevirtPod(t1)
+			failed.Spec.NodeName = source.Spec.NodeName
+			failed.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+			retired, shared, err := failedTargetCleanup(initPodLister([]corev1.Pod{source}), &failed, true)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(retired).To(BeTrue())
+			Expect(shared.UnsortedList()).To(ConsistOf("10.128.2.5", "fd10::5"))
+		})
+
+		It("does not wait for a same-name replacement to inherit its IPs", func() {
+			failed := failedKubevirtPod(t0)
+			failed.Spec.NodeName, failed.UID = "node", "old"
+			failed.Labels[kubevirtv1.MigrationJobLabel] = "failed"
+			failed.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = ""
+			replacement := failed.DeepCopy()
+			replacement.UID, replacement.Status.Phase = "new", corev1.PodPending
+			retired, shared, err := GetFailedLiveMigrationTargetCleanup(initPodLister([]corev1.Pod{*replacement}), &failed)
+			Expect(err).NotTo(HaveOccurred(), "the old UID must retire before the replacement can be annotated")
+			Expect(retired).To(BeTrue())
+			Expect(shared).To(BeEmpty())
+		})
+
+		DescribeTable("cleans up older failed targets without removing a newer target's SNAT",
+			func(newerTargetPhase corev1.PodPhase, newerTargetReady bool, newerTargetNode string, annotated, canCleanUp bool) {
+				sourcePod := runningKubevirtPod(t0)
+				failedTargetPod := failedKubevirtPod(t1)
+				newerTarget := newKubevirtPod(newerTargetPhase, t2)
+				sourcePod.Spec.NodeName = "source-node"
+				failedTargetPod.Spec.NodeName = "target-node"
+				newerTarget.Spec.NodeName = newerTargetNode
+				if annotated {
+					newerTarget.Annotations[ovntypes.OvnPodAnnotationName] = `{"default":{"ip_addresses":["10.0.0.3/24"],"mac_address":"0a:58:0a:00:00:03","role":"primary"}}`
+				}
+				if newerTargetReady {
+					newerTarget.Annotations[kubevirtv1.MigrationTargetReadyTimestamp] = "some-timestamp"
+				}
+				creationTime := time.Unix(1, 0)
+				sourcePod.CreationTimestamp = metav1.NewTime(creationTime)
+				failedTargetPod.CreationTimestamp = metav1.NewTime(creationTime.Add(time.Second))
+				newerTarget.CreationTimestamp = metav1.NewTime(creationTime.Add(2 * time.Second))
+				for _, pod := range []*corev1.Pod{&sourcePod, &failedTargetPod, &newerTarget} {
+					pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = "true"
+				}
+
+				failedTarget, sharedIPs, err := GetFailedLiveMigrationTargetCleanup(
+					initPodLister([]corev1.Pod{sourcePod, newerTarget}),
+					&failedTargetPod,
+				)
+
+				if !annotated {
+					Expect(err).To(MatchError(ContainSubstring("before handing off cleanup")))
+					failedTarget, sharedIPs, err = GetFailedLiveMigrationTargetCleanup(initPodLister([]corev1.Pod{sourcePod}), &failedTargetPod)
+					Expect(err).NotTo(HaveOccurred(), "retry cleanup after the unconfigured launcher disappears")
+					Expect(failedTarget).To(BeTrue())
+					Expect(sharedIPs).To(BeEmpty())
+					return
+				}
+				Expect(err).NotTo(HaveOccurred())
+				Expect(failedTarget).To(BeTrue(), "the older failed target still needs cleanup")
+				Expect(sharedIPs.Has("10.0.0.3")).To(Equal(!canCleanUp), "preserve addresses used on the same node")
+			},
+			Entry("when the newer target also failed", corev1.PodFailed, false, "another-node", true, true),
+			Entry("when the newer target is ready", corev1.PodRunning, true, "another-node", true, true),
+			Entry("when the newer target is still running", corev1.PodRunning, false, "another-node", true, true),
+			Entry("same node, pending target has no annotation", corev1.PodPending, false, "target-node", false, false),
+			Entry("same node, target pending", corev1.PodPending, false, "target-node", true, false),
+			Entry("same node, target running", corev1.PodRunning, false, "target-node", true, false),
+			Entry("same node, target ready", corev1.PodRunning, true, "target-node", true, false),
+			Entry("same node, target failed", corev1.PodFailed, false, "target-node", true, true),
+		)
+
+		It("does not classify a successfully completed source as a failed target", func() {
+			completedSourcePod := completedKubevirtPod(t0)
+			currentTargetPod := domainReadyKubevirtPod(t1)
+			creationTime := time.Unix(1, 0)
+			completedSourcePod.CreationTimestamp = metav1.NewTime(creationTime)
+			currentTargetPod.CreationTimestamp = metav1.NewTime(creationTime.Add(time.Second))
+			for _, pod := range []*corev1.Pod{&completedSourcePod, &currentTargetPod} {
+				pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = "true"
+			}
+
+			failedTarget, sharedIPs, err := GetFailedLiveMigrationTargetCleanup(
+				initPodLister([]corev1.Pod{currentTargetPod}),
+				&completedSourcePod,
+			)
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(failedTarget).To(BeFalse())
+			Expect(sharedIPs).To(BeEmpty())
+		})
+	})
+
+	Describe("findPodAnnotation", func() {
+		It("waits for an annotation when launcher creation timestamps are equal", func() {
+			sourcePod := runningKvSourcePod.DeepCopy()
+			targetPod := duringMigrationKvTargetPod.DeepCopy()
+			targetPod.CreationTimestamp = sourcePod.CreationTimestamp
+			wf, shutdown := initWatchFactory([]corev1.Pod{*sourcePod, *targetPod})
+			defer shutdown()
+
+			for _, pod := range []*corev1.Pod{targetPod, sourcePod} {
+				annotation, err := findPodAnnotation(wf, pod, ovntypes.DefaultNetworkName)
+				Expect(err).To(MatchError(ContainSubstring("missing virtual machine pod annotation")), "ambiguous launchers must not allocate independently")
+				Expect(annotation).To(BeNil())
+			}
+
+			sourcePod.Annotations[ovntypes.OvnPodAnnotationName] = `{"default":{"ip_addresses":["10.128.1.3/24"],"mac_address":"0a:58:0a:80:01:03","gateway_ips":["10.128.1.1"]}}`
+			Expect(wf.PodCoreInformer().Informer().GetStore().Update(sourcePod)).To(Succeed())
+			expected, err := util.UnmarshalPodAnnotation(sourcePod.Annotations, ovntypes.DefaultNetworkName)
+			Expect(err).NotTo(HaveOccurred())
+			inherited, err := findPodAnnotation(wf, targetPod, ovntypes.DefaultNetworkName)
+			Expect(err).NotTo(HaveOccurred(), "the target must inherit the source addresses once available")
+			Expect(inherited).To(Equal(expected))
+		})
+
+		It("does not inherit a completed launcher's released address", func() {
+			previous := completedKubevirtPod(t0)
+			previous.Annotations[ovntypes.OvnPodAnnotationName] = `{"default":{"ip_addresses":["10.128.1.3/24"],"mac_address":"0a:58:0a:80:01:03"}}`
+			current := runningKubevirtPod(t1)
+			wf, shutdown := initWatchFactory([]corev1.Pod{previous, current})
+			defer shutdown()
+
+			annotation, err := findPodAnnotation(wf, &current, ovntypes.DefaultNetworkName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(annotation).To(BeNil(), "the new launcher must allocate its own address")
+		})
+
+		It("allows the oldest VM pod to allocate when no related pod is annotated", func() {
+			sourcePod := runningKvSourcePod
+			targetPod := duringMigrationKvTargetPod
+			wf, shutdown := initWatchFactory([]corev1.Pod{sourcePod, targetPod})
+			defer shutdown()
+
+			podAnnotation, err := findPodAnnotation(wf, &sourcePod, ovntypes.DefaultNetworkName)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(podAnnotation).To(BeNil())
+		})
+
+		It("returns an error for newer VM pods until an older pod is annotated", func() {
+			sourcePod := runningKvSourcePod
+			targetPod := duringMigrationKvTargetPod
+			wf, shutdown := initWatchFactory([]corev1.Pod{sourcePod, targetPod})
+			defer shutdown()
+
+			podAnnotation, err := findPodAnnotation(wf, &targetPod, ovntypes.DefaultNetworkName)
+			Expect(err).To(MatchError(ContainSubstring("missing virtual machine pod annotation")))
+			Expect(podAnnotation).To(BeNil())
+		})
+	})
+
 	Describe("NewVMDescriptionFromPod", func() {
 		It("returns nil for non-kubevirt pod", func() {
 			pod := nonKubevirtPod()
@@ -422,6 +680,7 @@ func newKubevirtPod(phase corev1.PodPhase, creationOffset time.Duration) corev1.
 			APIVersion: "v1",
 		},
 		ObjectMeta: metav1.ObjectMeta{
+			UID:               uuid.NewUUID(),
 			Name:              "virt-launcher-" + vmName + rand.String(5),
 			Namespace:         corev1.NamespaceDefault,
 			Annotations:       map[string]string{kubevirtv1.DomainAnnotation: vmName},
@@ -442,6 +701,7 @@ func newKubevirtPodWithHostname(phase corev1.PodPhase, creationOffset time.Durat
 			APIVersion: "v1",
 		},
 		ObjectMeta: metav1.ObjectMeta{
+			UID:               uuid.NewUUID(),
 			Name:              "virt-launcher-" + vmName + "-" + rand.String(5),
 			Namespace:         corev1.NamespaceDefault,
 			Annotations:       map[string]string{kubevirtv1.DomainAnnotation: vmName},
@@ -462,6 +722,7 @@ func newKubevirtPodWithLongName(phase corev1.PodPhase, creationOffset time.Durat
 			APIVersion: "v1",
 		},
 		ObjectMeta: metav1.ObjectMeta{
+			UID:               uuid.NewUUID(),
 			Name:              "virt-launcher-" + longVMName[:40] + "-" + rand.String(5),
 			Namespace:         corev1.NamespaceDefault,
 			Annotations:       map[string]string{kubevirtv1.DomainAnnotation: longVMName},
@@ -474,3 +735,161 @@ func newKubevirtPodWithLongName(phase corev1.PodPhase, creationOffset time.Durat
 		},
 	}
 }
+
+var _ = Describe("CleanUpFailedLiveMigrationTargetPod", func() {
+	const (
+		sourceNodeName      = "node2"
+		targetNodeName      = "node3"
+		sourceNodeTransitIP = "100.88.0.2"
+		targetNodeTransitIP = "100.88.0.3"
+	)
+
+	DescribeTable("preserves routes used by a newer migration on the failed target's node", func(zone string, newerTargetNode string, newerTargetPhase corev1.PodPhase, sourceGone bool, newerV6 string) {
+		sourcePod := runningKubevirtPod(time.Duration(0))
+		targetPod := failedKubevirtPod(time.Duration(1))
+		targetPod.Labels[kubevirtv1.MigrationJobLabel] = "failed-migration"
+		newerTargetPod := domainReadyKubevirtPod(time.Duration(2))
+		newerTargetPod.Status.Phase = newerTargetPhase
+		creationTime := time.Unix(1, 0)
+		sourcePod.CreationTimestamp = metav1.NewTime(creationTime)
+		targetPod.CreationTimestamp = metav1.NewTime(creationTime.Add(time.Second))
+		newerTargetPod.CreationTimestamp = metav1.NewTime(creationTime.Add(2 * time.Second))
+		for _, pod := range []*corev1.Pod{&sourcePod, &targetPod, &newerTargetPod} {
+			pod.Annotations[kubevirtv1.AllowPodBridgeNetworkLiveMigrationAnnotation] = "true"
+		}
+		sourcePod.Spec.NodeName = sourceNodeName
+		targetPod.Spec.NodeName = targetNodeName
+		newerTargetPod.Spec.NodeName = newerTargetNode
+		targetPod.Annotations[ovntypes.OvnPodAnnotationName] = `{"default":{"ip_addresses":["10.128.2.5/24","fd10::5/64"],"mac_address":"0a:58:0a:80:02:05","role":"primary"}}`
+		if newerTargetPhase == corev1.PodPending {
+			delete(newerTargetPod.Annotations, kubevirtv1.MigrationTargetReadyTimestamp)
+			delete(newerTargetPod.Labels, kubevirtv1.NodeNameLabel)
+			Expect(isPodReadyForRouting(&newerTargetPod)).To(BeFalse())
+		}
+		newerTargetPod.Annotations[ovntypes.OvnPodAnnotationName] = `{"default":{"ip_addresses":["10.128.2.5/24","` + newerV6 + `/64"],"mac_address":"0a:58:0a:80:02:05","role":"primary"}}`
+
+		Expect(config.PrepareTestConfig()).To(Succeed())
+		fakeClient := util.GetOVNClientset().GetOVNKubeControllerClientset()
+		wf, err := factory.NewOVNKubeControllerWatchFactory(fakeClient, sourceNodeName)
+		Expect(err).ToNot(HaveOccurred())
+		defer wf.Shutdown()
+		// The older failed target has already left the informer by the time its
+		// delete is reconciled. The running source and newer target remain.
+		for _, pod := range []*corev1.Pod{&sourcePod, &newerTargetPod} {
+			if sourceGone && pod == &sourcePod {
+				continue
+			}
+			_, err = fakeClient.KubeClient.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
+			Expect(err).ToNot(HaveOccurred())
+		}
+		targetNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: targetNodeName,
+				Annotations: map[string]string{
+					"k8s.ovn.org/node-transit-switch-port-ifaddr": `{"ipv4":"` + targetNodeTransitIP + `/16","ipv6":"fd88::3/64"}`,
+				},
+			},
+		}
+		_, err = fakeClient.KubeClient.CoreV1().Nodes().Create(context.Background(), targetNode, metav1.CreateOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		sourceNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: sourceNodeName,
+				Annotations: map[string]string{
+					"k8s.ovn.org/node-transit-switch-port-ifaddr": `{"ipv4":"` + sourceNodeTransitIP + `/16","ipv6":"fd88::2/64"}`,
+				},
+			},
+		}
+		_, err = fakeClient.KubeClient.CoreV1().Nodes().Create(context.Background(), sourceNode, metav1.CreateOptions{})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(wf.Start()).To(Succeed())
+
+		vmRouteExternalIDs := map[string]string{
+			OvnZoneExternalIDKey:         zone,
+			VirtualMachineExternalIDsKey: vmName,
+			NamespaceExternalIDsKey:      corev1.NamespaceDefault,
+		}
+		// Source routes must always survive. Target routes also survive if a
+		// newer, still-running target on the same node can use them.
+		sourceRoute := &nbdb.LogicalRouterStaticRoute{
+			UUID:        "source-route-UUID",
+			IPPrefix:    "10.128.2.5",
+			Nexthop:     sourceNodeTransitIP,
+			Policy:      &nbdb.LogicalRouterStaticRoutePolicyDstIP,
+			ExternalIDs: vmRouteExternalIDs,
+		}
+		targetRoute := &nbdb.LogicalRouterStaticRoute{
+			UUID:        "target-route-UUID",
+			IPPrefix:    "10.128.2.5",
+			Nexthop:     targetNodeTransitIP,
+			Policy:      &nbdb.LogicalRouterStaticRoutePolicyDstIP,
+			ExternalIDs: vmRouteExternalIDs,
+		}
+		if sourceGone {
+			// Without the source pod, legacy remote routes cannot be attributed
+			// by nexthop. Current routes record the node that installed them.
+			sourceRoute.ExternalIDs = map[string]string{
+				OvnZoneExternalIDKey: zone, VirtualMachineExternalIDsKey: vmName,
+				NamespaceExternalIDsKey: corev1.NamespaceDefault, ovntypes.NodeExternalID: sourceNodeName,
+			}
+		}
+		sourceRouteV6 := *sourceRoute
+		sourceRouteV6.UUID = "source-route-v6-UUID"
+		sourceRouteV6.IPPrefix = "fd10::5"
+		sourceRouteV6.Nexthop = "fd88::2"
+		targetRouteV6 := *targetRoute
+		targetRouteV6.UUID = "target-route-v6-UUID"
+		targetRouteV6.IPPrefix = "fd10::5"
+		targetRouteV6.Nexthop = "fd88::3"
+		if zone == OvnLocalZone {
+			sourceOutputPort := ovntypes.RouterToSwitchPrefix + sourceNodeName
+			targetOutputPort := ovntypes.RouterToSwitchPrefix + targetNodeName
+			for _, route := range []*nbdb.LogicalRouterStaticRoute{sourceRoute, &sourceRouteV6} {
+				route.OutputPort = &sourceOutputPort
+				route.Nexthop = route.IPPrefix
+			}
+			for _, route := range []*nbdb.LogicalRouterStaticRoute{targetRoute, &targetRouteV6} {
+				route.OutputPort = &targetOutputPort
+				route.Nexthop = route.IPPrefix
+			}
+		}
+		clusterRouter := &nbdb.LogicalRouter{
+			UUID:         "cluster-router-UUID",
+			Name:         ovntypes.OVNClusterRouter,
+			StaticRoutes: []string{sourceRoute.UUID, targetRoute.UUID, sourceRouteV6.UUID, targetRouteV6.UUID},
+		}
+		nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{
+			NBData: []libovsdbtest.TestData{sourceRoute, targetRoute, &sourceRouteV6, &targetRouteV6, clusterRouter},
+		}, nil)
+		Expect(err).ToNot(HaveOccurred())
+		defer cleanup.Cleanup()
+
+		Expect(CleanUpFailedLiveMigrationTargetPod(context.Background(), nbClient, wf, &targetPod, zone)).To(Succeed())
+
+		expectedRouter := *clusterRouter
+		expectedRouter.StaticRoutes = []string{sourceRoute.UUID, sourceRouteV6.UUID}
+		expectedData := []libovsdbtest.TestData{sourceRoute, &sourceRouteV6, &expectedRouter}
+		if newerTargetNode == targetNodeName && newerTargetPhase == corev1.PodRunning {
+			expectedRouter.StaticRoutes = append(expectedRouter.StaticRoutes, targetRoute.UUID)
+			expectedData = append(expectedData, targetRoute)
+			if newerV6 == targetRouteV6.IPPrefix {
+				expectedRouter.StaticRoutes = append(expectedRouter.StaticRoutes, targetRouteV6.UUID)
+				expectedData = append(expectedData, &targetRouteV6)
+			}
+		}
+		Eventually(nbClient).Should(libovsdbtest.HaveData(expectedData...), "failed to clean up migration target routes in zone %s on node %s", zone, targetNodeName)
+	},
+		Entry("local routes, newer target pending on the same node", OvnLocalZone, targetNodeName, corev1.PodPending, false, "fd10::5"),
+		Entry("remote routes, newer target pending on the same node", OvnRemoteZone, targetNodeName, corev1.PodPending, false, "fd10::5"),
+		Entry("local routes, only IPv4 is reused", OvnLocalZone, targetNodeName, corev1.PodRunning, false, "fd10::6"),
+		Entry("remote routes, only IPv4 is reused", OvnRemoteZone, targetNodeName, corev1.PodRunning, false, "fd10::6"),
+		Entry("local routes after the source disappears", OvnLocalZone, "node4", corev1.PodRunning, true, "fd10::5"),
+		Entry("remote routes after the source disappears", OvnRemoteZone, "node4", corev1.PodRunning, true, "fd10::5"),
+		Entry("local routes, newer target on another node", OvnLocalZone, "node4", corev1.PodRunning, false, "fd10::5"),
+		Entry("remote routes, newer target on another node", OvnRemoteZone, "node4", corev1.PodRunning, false, "fd10::5"),
+		Entry("local routes, newer target on the same node", OvnLocalZone, targetNodeName, corev1.PodRunning, false, "fd10::5"),
+		Entry("remote routes, newer target on the same node", OvnRemoteZone, targetNodeName, corev1.PodRunning, false, "fd10::5"),
+		Entry("local routes, newer target also failed", OvnLocalZone, targetNodeName, corev1.PodFailed, false, "fd10::5"),
+		Entry("remote routes, newer target also failed", OvnRemoteZone, targetNodeName, corev1.PodFailed, false, "fd10::5"),
+	)
+})
