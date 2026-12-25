@@ -19,6 +19,10 @@ const (
 	// NetworkSegmentationConfig indicates whether user defined network segmentation is enabled.
 	// The UDN CRDs are always installed, so their presence cannot be used to detect it.
 	NetworkSegmentationConfig Config = "NetworkSegmentation"
+	// RouteAdvertisementsConfig indicates whether the RouteAdvertisements feature is enabled
+	RouteAdvertisementsConfig Config = "RouteAdvertisements"
+	// LoadBalancerProviderConfig indicates whether a LoadBalancer Service provider (MetalLB) is deployed
+	LoadBalancerProviderConfig Config = "LoadBalancerProvider"
 )
 
 type ImageID int
