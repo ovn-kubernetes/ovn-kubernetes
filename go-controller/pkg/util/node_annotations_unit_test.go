@@ -821,6 +821,89 @@ func TestParseUDNLayer2NodeGRLRPTunnelIDs(t *testing.T) {
 	}
 }
 
+func TestNodeNetworkIDAnnotationChanged(t *testing.T) {
+	valid := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{OvnNetworkIDs: `{"rednet":"5"}`},
+	}}
+	sameValid := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{OvnNetworkIDs: `{"rednet":"5"}`},
+	}}
+	changedValid := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{OvnNetworkIDs: `{"rednet":"6"}`},
+	}}
+	unset := &corev1.Node{}
+	// Two differently malformed entries both fail strconv.Atoi and read back
+	// as the same zero value, so comparing values alone without checking for
+	// a genuine (non-missing) parse error would mask this as "no change".
+	malformedA := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{OvnNetworkIDs: `{"rednet":"not-a-number"}`},
+	}}
+	malformedB := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{OvnNetworkIDs: `{"rednet":"also-not-a-number"}`},
+	}}
+
+	if NodeNetworkIDAnnotationChanged(valid, sameValid, "rednet") {
+		t.Error("expected an unchanged valid ID to report no change")
+	}
+	if !NodeNetworkIDAnnotationChanged(valid, changedValid, "rednet") {
+		t.Error("expected a changed valid ID to report a change")
+	}
+	if NodeNetworkIDAnnotationChanged(unset, unset, "rednet") {
+		t.Error("expected an unset annotation on both sides to report no change")
+	}
+	if !NodeNetworkIDAnnotationChanged(unset, malformedA, "rednet") {
+		t.Error("expected a malformed new entry to conservatively report a change against an unset old entry")
+	}
+	if !NodeNetworkIDAnnotationChanged(malformedA, unset, "rednet") {
+		t.Error("expected a malformed old entry to conservatively report a change against an unset new entry")
+	}
+	if !NodeNetworkIDAnnotationChanged(malformedA, malformedB, "rednet") {
+		t.Error("expected two differently malformed entries to conservatively report a change even though both parse to the same zero value")
+	}
+}
+
+func TestNodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged(t *testing.T) {
+	const annotation = "k8s.ovn.org/udn-layer2-node-gateway-router-lrp-tunnel-ids"
+	valid := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{annotation: `{"rednet":"5"}`},
+	}}
+	sameValid := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{annotation: `{"rednet":"5"}`},
+	}}
+	changedValid := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{annotation: `{"rednet":"6"}`},
+	}}
+	unset := &corev1.Node{}
+	// Two differently malformed entries both fail strconv.Atoi and read back
+	// as the same zero value, so comparing values alone without checking for
+	// a genuine (non-missing) parse error would mask this as "no change".
+	malformedA := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{annotation: `{"rednet":"not-a-number"}`},
+	}}
+	malformedB := &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{annotation: `{"rednet":"also-not-a-number"}`},
+	}}
+
+	if NodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged(valid, sameValid, "rednet") {
+		t.Error("expected an unchanged valid tunnel ID to report no change")
+	}
+	if !NodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged(valid, changedValid, "rednet") {
+		t.Error("expected a changed valid tunnel ID to report a change")
+	}
+	if NodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged(unset, unset, "rednet") {
+		t.Error("expected an unset annotation on both sides to report no change")
+	}
+	if !NodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged(unset, malformedA, "rednet") {
+		t.Error("expected a malformed new entry to conservatively report a change against an unset old entry")
+	}
+	if !NodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged(malformedA, unset, "rednet") {
+		t.Error("expected a malformed old entry to conservatively report a change against an unset new entry")
+	}
+	if !NodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged(malformedA, malformedB, "rednet") {
+		t.Error("expected two differently malformed entries to conservatively report a change even though both parse to the same zero value")
+	}
+}
+
 func TestNodeDontSNATSubnetAnnotationChanged(t *testing.T) {
 	tests := []struct {
 		desc    string

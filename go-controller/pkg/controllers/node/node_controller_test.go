@@ -6,6 +6,7 @@ package node
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,22 +18,27 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 
+	"github.com/onsi/gomega"
+
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/syncmap"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
 type fakeNodeHandler struct {
-	netName        string
-	syncErr        error
-	reconcileErr   error
+	netName      string
+	syncErr      error
+	reconcileErr error
+	gatewaySyncs []string
+
+	mu             sync.Mutex
 	syncCalls      int
 	reconcileCalls int
 	deleteCalls    int
 	lastOldNode    *corev1.Node
-	gatewaySyncs   []string
 }
 
 func (f *fakeNodeHandler) GetNetworkName() string {
@@ -40,6 +46,8 @@ func (f *fakeNodeHandler) GetNetworkName() string {
 }
 
 func (f *fakeNodeHandler) ReconcileNode(_ context.Context, oldNode *corev1.Node, newNode *corev1.Node, _, _ *NodeAnnotationState) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if oldNode != nil {
 		f.lastOldNode = oldNode.DeepCopy()
 	} else {
@@ -53,7 +61,15 @@ func (f *fakeNodeHandler) ReconcileNode(_ context.Context, oldNode *corev1.Node,
 	return f.reconcileErr
 }
 
+func (f *fakeNodeHandler) getReconcileCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reconcileCalls
+}
+
 func (f *fakeNodeHandler) SyncNodes(_ []*corev1.Node) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.syncCalls++
 	return f.syncErr
 }
@@ -134,6 +150,12 @@ func TestRegisterNetworkControllerBootstrapFailure(t *testing.T) {
 		nodeCache:          map[string]map[string]*corev1.Node{},
 		annotationCache:    NewNodeAnnotationCache(),
 	}
+	// Simulate a concurrent unscoped pass writing a last-seen baseline for the
+	// network while bootstrap was still in flight (Store happens before
+	// SyncNodes, so the handler was already visible to that check).
+	c.lastSeenLiveNode = map[string]map[string]*corev1.Node{
+		handler.netName: {"node-b": {ObjectMeta: metav1.ObjectMeta{Name: "node-b"}}},
+	}
 
 	err := c.RegisterNetworkController(handler)
 	if err == nil {
@@ -144,6 +166,9 @@ func TestRegisterNetworkControllerBootstrapFailure(t *testing.T) {
 	}
 	if got, ok := c.handlers.Load(handler.netName); ok || got != nil {
 		t.Fatalf("expected failed bootstrap to roll back handler registration for %q", handler.netName)
+	}
+	if got := c.getLastSeenLiveNode(handler.netName, "node-b"); got != nil {
+		t.Fatalf("expected failed bootstrap to clear the network's last-seen baseline, got %v", got)
 	}
 }
 
@@ -178,6 +203,7 @@ func TestDeregisterNetworkControllerClearsNetworkState(t *testing.T) {
 	handler := &fakeNodeHandler{netName: "net-a"}
 	handlers := syncmap.NewSyncMap[NodeHandler]()
 	handlers.Store(handler.netName, handler)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
 	c := &NodeController{
 		networkManager: networkmanager.Default().Interface(),
 		handlers:       handlers,
@@ -186,6 +212,18 @@ func TestDeregisterNetworkControllerClearsNetworkState(t *testing.T) {
 		},
 		nodeActive: map[string]map[string]struct{}{
 			handler.netName: {"node-a": {}},
+		},
+		nodeCache: map[string]map[string]*corev1.Node{
+			handler.netName: {"node-a": node},
+		},
+		latestInformerNodeCache: map[string]map[string]*corev1.Node{
+			handler.netName: {"node-a": node},
+		},
+		// lastSeenLiveNode must be cleared alongside the other per-network
+		// caches, otherwise a re-registered network under the same name could
+		// inherit a stale dispatch-filter baseline from before deregistration.
+		lastSeenLiveNode: map[string]map[string]*corev1.Node{
+			handler.netName: {"node-a": node},
 		},
 	}
 
@@ -199,6 +237,15 @@ func TestDeregisterNetworkControllerClearsNetworkState(t *testing.T) {
 	}
 	if _, ok := c.nodeActive[handler.netName]; ok {
 		t.Fatalf("expected configured state for %q to be removed", handler.netName)
+	}
+	if _, ok := c.nodeCache[handler.netName]; ok {
+		t.Fatalf("expected applied node cache for %q to be removed", handler.netName)
+	}
+	if _, ok := c.latestInformerNodeCache[handler.netName]; ok {
+		t.Fatalf("expected latest informer node cache for %q to be removed", handler.netName)
+	}
+	if _, ok := c.lastSeenLiveNode[handler.netName]; ok {
+		t.Fatalf("expected last-seen-live node cache for %q to be removed", handler.netName)
 	}
 }
 
@@ -511,6 +558,71 @@ func TestReconcileNodeRemoteNodeBecomesInactiveDeletes(t *testing.T) {
 	}
 }
 
+func TestReconcileNodeUnscopedKeyOnlyReconcilesChangedNetwork(t *testing.T) {
+	handlerA := &fakeNodeHandler{netName: "net-a"}
+	handlerB := &fakeNodeHandler{netName: "net-b"}
+	handlers := syncmap.NewSyncMap[NodeHandler]()
+	handlers.Store(handlerA.netName, handlerA)
+	handlers.Store(handlerB.netName, handlerB)
+
+	oldNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-a",
+			Annotations: map[string]string{
+				"k8s.ovn.org/node-subnets": `{"net-a":"10.1.0.0/24","net-b":"10.2.0.0/24"}`,
+			},
+		},
+	}
+	// Only net-a's subnet entry changes.
+	newNode := oldNode.DeepCopy()
+	newNode.Annotations["k8s.ovn.org/node-subnets"] = `{"net-a":"10.1.1.0/24","net-b":"10.2.0.0/24"}`
+
+	c := &NodeController{
+		networkManager:     networkmanager.Default().Interface(),
+		handlers:           handlers,
+		nodeReconciliation: map[string]map[string]bool{},
+		nodeActive: map[string]map[string]struct{}{
+			handlerA.netName: {"node-a": {}},
+			handlerB.netName: {"node-a": {}},
+		},
+		nodeCache: map[string]map[string]*corev1.Node{
+			handlerA.netName: {"node-a": oldNode.DeepCopy()},
+			handlerB.netName: {"node-a": oldNode.DeepCopy()},
+		},
+		// The unscoped dispatch filter compares against lastSeenLiveNode, not
+		// nodeCache (see networkNeedsReconcile); seed it to the same steady
+		// state baseline the test's nodeCache represents.
+		lastSeenLiveNode: map[string]map[string]*corev1.Node{
+			handlerA.netName: {"node-a": oldNode.DeepCopy()},
+			handlerB.netName: {"node-a": oldNode.DeepCopy()},
+		},
+		annotationCache: NewNodeAnnotationCache(),
+	}
+	c.nodeLister = newNodeLister(t, newNode)
+	c.nodeController = controller.NewController("topology-test-node-controller", &controller.ControllerConfig[corev1.Node]{
+		Reconcile:   c.reconcileNode,
+		Threadiness: 1,
+		MaxAttempts: 1,
+	})
+	if err := controller.Start(c.nodeController); err != nil {
+		t.Fatalf("failed to start node controller: %v", err)
+	}
+	defer controller.Stop(c.nodeController)
+
+	g := gomega.NewWithT(t)
+
+	// Feed an unscoped node key, the same key shape delivered for a remote
+	// node event through the shared queue.
+	c.nodeController.Reconcile(scopedNodeQueueKey(newNode.Name, ""))
+
+	g.Eventually(handlerA.getReconcileCalls, 5*time.Second, 5*time.Millisecond).Should(gomega.Equal(1),
+		"expected net-a handler to run once")
+	// Give the (already satisfied) condition above time to settle, then make
+	// sure net-b stays untouched instead of racing a one-shot read.
+	g.Consistently(handlerB.getReconcileCalls, 200*time.Millisecond, 20*time.Millisecond).Should(gomega.Equal(0),
+		"expected net-b handler to not run")
+}
+
 func TestReconcileNodeDeleteCacheMissStillClearsState(t *testing.T) {
 	handler := &fakeNodeHandler{netName: "net-a"}
 	handlers := syncmap.NewSyncMap[NodeHandler]()
@@ -776,4 +888,568 @@ func TestLocalNodeEventsSkipSharedQueue(t *testing.T) {
 	}
 	expectKeys(t, "local", local, scopedNodeQueueKey(localNode.Name, netName))
 	expectKeys(t, "shared", shared)
+}
+
+// TestNetworkNeedsReconcileChassisOnlyChangeDispatches confirms a change to a
+// node-wide annotation (chassis ID) that is not part of any per-network
+// composite blob is not filtered out by the per-network dispatch optimization.
+// nodeActive marks the network active for the node so the active-status check
+// in networkNeedsReconcile matches the fake network manager's always-active
+// response; otherwise that check alone would short-circuit the function
+// before it ever reaches the chassis-annotation comparison being tested.
+func TestNetworkNeedsReconcileChassisOnlyChangeDispatches(t *testing.T) {
+	const netName = "net-a"
+	c := &NodeController{
+		networkManager:  networkmanager.Default().Interface(),
+		nodeActive:      map[string]map[string]struct{}{netName: {"node-a": {}}},
+		annotationCache: NewNodeAnnotationCache(),
+	}
+
+	oldNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-a",
+			Annotations: map[string]string{util.OvnNodeChassisID: "chassis-1"},
+		},
+	}
+	unchangedNode := oldNode.DeepCopy()
+	unchangedState := c.annotationCache.updateNodeAnnotationState(unchangedNode, false)
+	if c.networkNeedsReconcile(netName, oldNode, unchangedNode, unchangedState) {
+		t.Fatal("expected an unchanged node to not require reconciliation")
+	}
+
+	newNode := oldNode.DeepCopy()
+	newNode.Annotations[util.OvnNodeChassisID] = "chassis-2"
+	newState := c.annotationCache.updateNodeAnnotationState(newNode, false)
+	if !c.networkNeedsReconcile(netName, oldNode, newNode, newState) {
+		t.Fatal("expected a chassis-ID-only change to require reconciliation")
+	}
+}
+
+// TestNodeSubnetAnnotationChangedForNetworkWithStateMissingAnnotationIsChanged
+// confirms that a node-subnets annotation going from allocated to missing is
+// treated as a change, so the network is queued for re-allocation or
+// annotation repair instead of being silently skipped.
+func TestNodeSubnetAnnotationChangedForNetworkWithStateMissingAnnotationIsChanged(t *testing.T) {
+	const netName = "net-a"
+	cache := NewNodeAnnotationCache()
+
+	oldNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-a",
+			Annotations: map[string]string{types.NodeSubnetsAnnotation: `{"net-a":"10.1.0.0/24"}`},
+		},
+	}
+	newNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-a",
+		},
+	}
+
+	oldState := cache.updateNodeAnnotationState(oldNode, false)
+	newState := cache.updateNodeAnnotationState(newNode, false)
+
+	if !NodeSubnetAnnotationChangedForNetworkWithState(oldState, newState, netName) {
+		t.Fatal("expected a valid-to-missing node-subnets annotation to be treated as changed")
+	}
+}
+
+// TestNetworkNeedsReconcileNoHostSubnetLabelTransitionDispatches confirms a
+// label-only change that flips util.NoHostSubnet's verdict for a node is not
+// filtered out, even though no annotation or network activity changed. A
+// registered handler (for example the cluster-manager network controller) can
+// key cleanup decisions off this transition alone.
+func TestNetworkNeedsReconcileNoHostSubnetLabelTransitionDispatches(t *testing.T) {
+	if err := config.PrepareTestConfig(); err != nil {
+		t.Fatalf("failed to prepare test config: %v", err)
+	}
+	originalNoHostSubnetNodes := config.Kubernetes.NoHostSubnetNodes
+	t.Cleanup(func() {
+		config.Kubernetes.NoHostSubnetNodes = originalNoHostSubnetNodes
+	})
+	config.Kubernetes.NoHostSubnetNodes = labels.SelectorFromSet(labels.Set{"no-hostsubnet": "true"})
+
+	const netName = "net-a"
+	c := &NodeController{
+		networkManager:  networkmanager.Default().Interface(),
+		nodeActive:      map[string]map[string]struct{}{netName: {"node-a": {}}},
+		annotationCache: NewNodeAnnotationCache(),
+	}
+
+	oldNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-a",
+		},
+	}
+	unchangedNode := oldNode.DeepCopy()
+	unchangedState := c.annotationCache.updateNodeAnnotationState(unchangedNode, false)
+	if c.networkNeedsReconcile(netName, oldNode, unchangedNode, unchangedState) {
+		t.Fatal("expected an unchanged node to not require reconciliation")
+	}
+
+	newNode := oldNode.DeepCopy()
+	newNode.Labels = map[string]string{"no-hostsubnet": "true"}
+	newState := c.annotationCache.updateNodeAnnotationState(newNode, false)
+	if !c.networkNeedsReconcile(netName, oldNode, newNode, newState) {
+		t.Fatal("expected a NoHostSubnet label transition to require reconciliation")
+	}
+}
+
+// TestNetworkNeedsReconcileRevertDuringInFlightReconcileStillDispatches confirms
+// the unscoped dispatch filter does not miss a node reverting to its last
+// *applied* value while a reconcile for a newer value is still in flight for
+// that network. Comparing only against nodeCache (the last applied baseline,
+// which is updated after a reconcile succeeds) would see the revert as "no
+// change" and silently skip dispatch, leaving the handler's applied state
+// permanently diverged from the live node. Comparing against lastSeenLiveNode
+// (updated at filter-decision time, regardless of outcome) catches it.
+func TestNetworkNeedsReconcileRevertDuringInFlightReconcileStillDispatches(t *testing.T) {
+	const netName = "net-a"
+	const nodeName = "node-a"
+
+	handler := &fakeNodeHandler{netName: netName}
+	handlers := syncmap.NewSyncMap[NodeHandler]()
+	handlers.Store(netName, handler)
+
+	v0 := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        nodeName,
+			Annotations: map[string]string{util.OvnNodeChassisID: "chassis-1"},
+		},
+	}
+	v1 := v0.DeepCopy()
+	v1.Annotations[util.OvnNodeChassisID] = "chassis-2"
+	revertToV0 := v0.DeepCopy()
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	if err := indexer.Add(v0); err != nil {
+		t.Fatalf("failed to seed node indexer: %v", err)
+	}
+
+	dispatched := make(chan string, 10)
+	recordingController := controller.NewController("topology-test-recording", &controller.ControllerConfig[corev1.Node]{
+		Reconcile: func(_ context.Context, key string) error {
+			dispatched <- key
+			return nil
+		},
+		Threadiness: 1,
+	})
+	if err := controller.Start(recordingController); err != nil {
+		t.Fatalf("failed to start recording controller: %v", err)
+	}
+	defer controller.Stop(recordingController)
+
+	c := &NodeController{
+		networkManager:  networkmanager.Default().Interface(),
+		nodeLister:      corelisters.NewNodeLister(indexer),
+		nodeController:  recordingController,
+		handlers:        handlers,
+		nodeActive:      map[string]map[string]struct{}{netName: {nodeName: {}}},
+		annotationCache: NewNodeAnnotationCache(),
+		// nodeCache and lastSeenLiveNode both start at the steady-state
+		// baseline (v0), matching a network with no in-flight work.
+		nodeCache: map[string]map[string]*corev1.Node{
+			netName: {nodeName: v0.DeepCopy()},
+		},
+		lastSeenLiveNode: map[string]map[string]*corev1.Node{
+			netName: {nodeName: v0.DeepCopy()},
+		},
+	}
+
+	expectDispatch := func(t *testing.T) {
+		t.Helper()
+		select {
+		case key := <-dispatched:
+			if key != scopedNodeQueueKey(nodeName, netName) {
+				t.Fatalf("expected dispatch for %q, got %q", scopedNodeQueueKey(nodeName, netName), key)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for dispatch")
+		}
+	}
+	expectNoDispatch := func(t *testing.T) {
+		t.Helper()
+		select {
+		case key := <-dispatched:
+			t.Fatalf("expected no dispatch, got %q", key)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	// Node changes v0 -> v1. nodeCache (applied baseline) stays at v0, as it
+	// would while the resulting scoped reconcile for net-a is still running.
+	if err := indexer.Update(v1); err != nil {
+		t.Fatalf("failed to update node indexer: %v", err)
+	}
+	if err := c.reconcileNode(context.Background(), scopedNodeQueueKey(nodeName, "")); err != nil {
+		t.Fatalf("reconcileNode returned error: %v", err)
+	}
+	expectDispatch(t)
+	if got := c.getLastSeenLiveNode(netName, nodeName); got.Annotations[util.OvnNodeChassisID] != "chassis-2" {
+		t.Fatalf("expected lastSeenLiveNode to be updated to v1, got %v", got.Annotations)
+	}
+
+	// Node reverts v1 -> v0, matching nodeCache's still-stale applied baseline
+	// exactly. A filter comparing against nodeCache alone would see "no
+	// change" here and skip dispatch.
+	if err := indexer.Update(revertToV0); err != nil {
+		t.Fatalf("failed to update node indexer: %v", err)
+	}
+	if err := c.reconcileNode(context.Background(), scopedNodeQueueKey(nodeName, "")); err != nil {
+		t.Fatalf("reconcileNode returned error: %v", err)
+	}
+	expectDispatch(t)
+
+	// A third, truly no-op event (same value again) should not dispatch.
+	if err := c.reconcileNode(context.Background(), scopedNodeQueueKey(nodeName, "")); err != nil {
+		t.Fatalf("reconcileNode returned error: %v", err)
+	}
+	expectNoDispatch(t)
+}
+
+// TestNetworkNeedsReconcileStaleScopedApplyStillDispatches confirms the
+// unscoped dispatch filter also catches divergence introduced by a scoped
+// reconcile applying a newer live value than the filter itself has seen.
+//
+// Sequence: node goes A -> B. The unscoped pass dispatches scoped reconcile
+// S1 and records lastSeenLiveNode = B. Before S1 runs, the node moves on to
+// C. S1 reads the node at its own execution time (not the B the unscoped
+// pass saw) and applies C, so nodeCache becomes C. The node then reverts to
+// B before the next unscoped pass runs. That pass's live value (B) now
+// matches lastSeenLiveNode exactly, even though the applied state (C) has
+// diverged from it. Only comparing against nodeCache too catches this.
+func TestNetworkNeedsReconcileStaleScopedApplyStillDispatches(t *testing.T) {
+	const netName = "net-a"
+	const nodeName = "node-a"
+
+	handler := &fakeNodeHandler{netName: netName}
+	handlers := syncmap.NewSyncMap[NodeHandler]()
+	handlers.Store(netName, handler)
+
+	nodeWithChassis := func(chassis string) *corev1.Node {
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        nodeName,
+				Annotations: map[string]string{util.OvnNodeChassisID: chassis},
+			},
+		}
+	}
+	a := nodeWithChassis("chassis-a")
+	b := nodeWithChassis("chassis-b")
+	cNode := nodeWithChassis("chassis-c")
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	if err := indexer.Add(a); err != nil {
+		t.Fatalf("failed to seed node indexer: %v", err)
+	}
+
+	dispatched := make(chan string, 10)
+	recordingController := controller.NewController("topology-test-recording", &controller.ControllerConfig[corev1.Node]{
+		Reconcile: func(_ context.Context, key string) error {
+			dispatched <- key
+			return nil
+		},
+		Threadiness: 1,
+	})
+	if err := controller.Start(recordingController); err != nil {
+		t.Fatalf("failed to start recording controller: %v", err)
+	}
+	defer controller.Stop(recordingController)
+
+	c := &NodeController{
+		networkManager:  networkmanager.Default().Interface(),
+		nodeLister:      corelisters.NewNodeLister(indexer),
+		nodeController:  recordingController,
+		handlers:        handlers,
+		nodeActive:      map[string]map[string]struct{}{netName: {nodeName: {}}},
+		annotationCache: NewNodeAnnotationCache(),
+		nodeCache: map[string]map[string]*corev1.Node{
+			netName: {nodeName: a.DeepCopy()},
+		},
+		lastSeenLiveNode: map[string]map[string]*corev1.Node{
+			netName: {nodeName: a.DeepCopy()},
+		},
+	}
+
+	drainDispatch := func(t *testing.T) {
+		t.Helper()
+		select {
+		case key := <-dispatched:
+			if key != scopedNodeQueueKey(nodeName, netName) {
+				t.Fatalf("expected dispatch for %q, got %q", scopedNodeQueueKey(nodeName, netName), key)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for dispatch")
+		}
+	}
+	expectNoDispatch := func(t *testing.T) {
+		t.Helper()
+		select {
+		case key := <-dispatched:
+			t.Fatalf("expected no dispatch, got %q", key)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	// A -> B: the unscoped pass dispatches S1 and records lastSeenLiveNode = B.
+	if err := indexer.Update(b); err != nil {
+		t.Fatalf("failed to update node indexer: %v", err)
+	}
+	if err := c.reconcileNode(context.Background(), scopedNodeQueueKey(nodeName, "")); err != nil {
+		t.Fatalf("reconcileNode returned error: %v", err)
+	}
+	drainDispatch(t)
+
+	// The node moves on to C before S1 runs.
+	if err := indexer.Update(cNode); err != nil {
+		t.Fatalf("failed to update node indexer: %v", err)
+	}
+
+	// Simulate S1 executing now: it reads the node at its own execution time
+	// (C, not the B the unscoped pass saw) and applies it, caching C.
+	if err := c.reconcileNode(context.Background(), scopedNodeQueueKey(nodeName, netName)); err != nil {
+		t.Fatalf("scoped reconcileNode returned error: %v", err)
+	}
+	if got := c.getCachedNode(netName, nodeName); got.Annotations[util.OvnNodeChassisID] != "chassis-c" {
+		t.Fatalf("expected nodeCache to be applied to c, got %v", got.Annotations)
+	}
+
+	// The node reverts to B before the next unscoped pass runs. B exactly
+	// matches lastSeenLiveNode, but the applied state (C) has diverged from
+	// it, so a follow-up reconcile is still required.
+	if err := indexer.Update(b.DeepCopy()); err != nil {
+		t.Fatalf("failed to update node indexer: %v", err)
+	}
+	if err := c.reconcileNode(context.Background(), scopedNodeQueueKey(nodeName, "")); err != nil {
+		t.Fatalf("reconcileNode returned error: %v", err)
+	}
+	drainDispatch(t)
+
+	// Simulate that follow-up reconcile (S2) actually running and converging
+	// nodeCache back to b, matching the live and last-seen values.
+	if err := c.reconcileNode(context.Background(), scopedNodeQueueKey(nodeName, netName)); err != nil {
+		t.Fatalf("scoped reconcileNode returned error: %v", err)
+	}
+	if got := c.getCachedNode(netName, nodeName); got.Annotations[util.OvnNodeChassisID] != "chassis-b" {
+		t.Fatalf("expected nodeCache to converge back to b, got %v", got.Annotations)
+	}
+
+	// A true no-op (same value again) should not dispatch.
+	if err := c.reconcileNode(context.Background(), scopedNodeQueueKey(nodeName, "")); err != nil {
+		t.Fatalf("reconcileNode returned error: %v", err)
+	}
+	expectNoDispatch(t)
+}
+
+// TestNetworkNeedsReconcileNetworkIDOnlyChangeDispatches confirms a change to
+// netName's own entry in the network-ids annotation dispatches the handler
+// even when no subnet, gateway, or other node-wide state changed. A handler's
+// cleanup path (for example removing a stale network ID left on an inactive
+// node) can depend on this annotation alone.
+func TestNetworkNeedsReconcileNetworkIDOnlyChangeDispatches(t *testing.T) {
+	c := &NodeController{
+		networkManager: networkmanager.Default().Interface(),
+		nodeActive: map[string]map[string]struct{}{
+			"net-a": {"node-a": {}},
+			"net-b": {"node-a": {}},
+		},
+		annotationCache: NewNodeAnnotationCache(),
+	}
+
+	oldNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "node-a",
+			Annotations: map[string]string{util.OvnNetworkIDs: `{"net-a":"5","net-b":"6"}`},
+		},
+	}
+
+	// Only net-a's own entry changes: net-a's handler must dispatch, net-b's
+	// must not.
+	newNode := oldNode.DeepCopy()
+	newNode.Annotations[util.OvnNetworkIDs] = `{"net-a":"7","net-b":"6"}`
+	newState := c.annotationCache.updateNodeAnnotationState(newNode, false)
+	if !c.networkNeedsReconcile("net-a", oldNode, newNode, newState) {
+		t.Fatal("expected a network-ID-only change for net-a to require reconciliation")
+	}
+	if c.networkNeedsReconcile("net-b", oldNode, newNode, newState) {
+		t.Fatal("expected a network-ID change for a different network to not require reconciliation")
+	}
+}
+
+// TestSetLastSeenLiveNodeIfRegisteredSkipsDeregisteredNetwork confirms the
+// combined presence-check-and-write used by the unscoped dispatch filter does
+// not recreate lastSeenLiveNode for a network that has no registered handler,
+// closing the race where a deregistration's cleanup could otherwise be
+// followed by a stale write for the same network name.
+func TestSetLastSeenLiveNodeIfRegisteredSkipsDeregisteredNetwork(t *testing.T) {
+	const netName = "net-a"
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
+
+	c := &NodeController{
+		handlers: syncmap.NewSyncMap[NodeHandler](),
+	}
+
+	// No handler registered for netName: the write must be skipped.
+	c.setLastSeenLiveNodeIfRegistered(netName, node)
+	if got := c.getLastSeenLiveNode(netName, node.Name); got != nil {
+		t.Fatalf("expected no write for an unregistered network, got %v", got)
+	}
+
+	// Once registered, the write must land.
+	c.handlers.Store(netName, &fakeNodeHandler{netName: netName})
+	c.setLastSeenLiveNodeIfRegistered(netName, node)
+	if got := c.getLastSeenLiveNode(netName, node.Name); got != node {
+		t.Fatalf("expected the write to land for a registered network, got %v", got)
+	}
+
+	// After deregistration-style removal, a late write must be skipped again,
+	// even though the map entry already exists from the previous write.
+	c.handlers.Delete(netName)
+	other := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"x": "y"}}}
+	c.setLastSeenLiveNodeIfRegistered(netName, other)
+	if got := c.getLastSeenLiveNode(netName, node.Name); got != node {
+		t.Fatalf("expected the stale entry to be left untouched after deregistration, got %v", got)
+	}
+}
+
+// blockingHandler reports each ReconcileNode call on calls and waits for a
+// signal on proceed before returning, letting a test pause a scoped reconcile
+// mid-flight to control interleaving with the unscoped dispatch filter.
+type blockingHandler struct {
+	netName string
+	calls   chan *corev1.Node
+	proceed chan struct{}
+}
+
+func (h *blockingHandler) GetNetworkName() string { return h.netName }
+
+func (h *blockingHandler) ReconcileNode(_ context.Context, _, newNode *corev1.Node, _, _ *NodeAnnotationState) error {
+	h.calls <- newNode
+	<-h.proceed
+	return nil
+}
+
+func (h *blockingHandler) SyncNodes(_ []*corev1.Node) error { return nil }
+
+// TestUnscopedFilterConvergesWithRealQueueDuringInFlightReconcile is an
+// end-to-end check, using the real workqueue instead of direct method calls,
+// that a scoped reconcile left in flight while the live node changes further
+// does not leave applied state permanently diverged. It relies on the
+// standard workqueue guarantee that a key marked dirty while already being
+// processed is redelivered once that processing finishes, which is what lets
+// the unscoped filter's dispatch calls (rather than a dedicated "in flight"
+// marker) be sufficient.
+func TestUnscopedFilterConvergesWithRealQueueDuringInFlightReconcile(t *testing.T) {
+	const netName = "net-a"
+	const nodeName = "node-a"
+
+	nodeWithChassis := func(chassis string) *corev1.Node {
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        nodeName,
+				Annotations: map[string]string{util.OvnNodeChassisID: chassis},
+			},
+		}
+	}
+	a := nodeWithChassis("chassis-a")
+	b := nodeWithChassis("chassis-b")
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	if err := indexer.Add(a); err != nil {
+		t.Fatalf("failed to seed node indexer: %v", err)
+	}
+
+	handler := &blockingHandler{netName: netName, calls: make(chan *corev1.Node, 10), proceed: make(chan struct{})}
+	handlers := syncmap.NewSyncMap[NodeHandler]()
+	handlers.Store(netName, handler)
+
+	c := &NodeController{
+		networkManager:  networkmanager.Default().Interface(),
+		nodeLister:      corelisters.NewNodeLister(indexer),
+		handlers:        handlers,
+		nodeActive:      map[string]map[string]struct{}{netName: {nodeName: {}}},
+		annotationCache: NewNodeAnnotationCache(),
+		nodeCache: map[string]map[string]*corev1.Node{
+			netName: {nodeName: a.DeepCopy()},
+		},
+		lastSeenLiveNode: map[string]map[string]*corev1.Node{
+			netName: {nodeName: a.DeepCopy()},
+		},
+	}
+	// Threadiness > 1 so the second unscoped pass (step below) can run on a
+	// different worker while the first scoped reconcile is blocked.
+	c.nodeController = controller.NewController("topology-test-converge", &controller.ControllerConfig[corev1.Node]{
+		Reconcile:   c.reconcileNode,
+		Threadiness: 2,
+		MaxAttempts: 1,
+	})
+	if err := controller.Start(c.nodeController); err != nil {
+		t.Fatalf("failed to start node controller: %v", err)
+	}
+	defer controller.Stop(c.nodeController)
+
+	recvCall := func(t *testing.T) *corev1.Node {
+		t.Helper()
+		select {
+		case n := <-handler.calls:
+			return n
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for ReconcileNode call")
+			return nil
+		}
+	}
+	noCall := func(t *testing.T) {
+		t.Helper()
+		select {
+		case n := <-handler.calls:
+			t.Fatalf("expected no ReconcileNode call, got %v", n.Annotations)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	// a -> b: queue the unscoped key. The resulting scoped reconcile reads b
+	// and blocks inside ReconcileNode, holding netName's handler lock.
+	if err := indexer.Update(b); err != nil {
+		t.Fatalf("failed to update node indexer: %v", err)
+	}
+	c.nodeController.Reconcile(scopedNodeQueueKey(nodeName, ""))
+	inFlight := recvCall(t)
+	if inFlight.Annotations[util.OvnNodeChassisID] != "chassis-b" {
+		t.Fatalf("expected in-flight reconcile for b, got %v", inFlight.Annotations)
+	}
+
+	// While that reconcile is still blocked, the node reverts to a. Queue
+	// another unscoped pass for it; it must not call the still-blocked
+	// handler again (same key, already processing), but must mark it dirty.
+	if err := indexer.Update(a.DeepCopy()); err != nil {
+		t.Fatalf("failed to update node indexer: %v", err)
+	}
+	c.nodeController.Reconcile(scopedNodeQueueKey(nodeName, ""))
+	noCall(t)
+
+	// Let the in-flight reconcile for b finish and commit it to nodeCache.
+	handler.proceed <- struct{}{}
+	gomega.NewWithT(t).Eventually(func() string {
+		got := c.getCachedNode(netName, nodeName)
+		if got == nil {
+			return ""
+		}
+		return got.Annotations[util.OvnNodeChassisID]
+	}, 2*time.Second, 10*time.Millisecond).Should(gomega.Equal("chassis-b"),
+		"expected b to be committed before the follow-up runs")
+
+	// The follow-up reconcile the revert queued must now run and read the
+	// live value (a), converging applied state back to it.
+	followUp := recvCall(t)
+	if followUp.Annotations[util.OvnNodeChassisID] != "chassis-a" {
+		t.Fatalf("expected the follow-up reconcile to read a, got %v", followUp.Annotations)
+	}
+	handler.proceed <- struct{}{}
+
+	gomega.NewWithT(t).Eventually(func() string {
+		got := c.getCachedNode(netName, nodeName)
+		if got == nil {
+			return ""
+		}
+		return got.Annotations[util.OvnNodeChassisID]
+	}, 2*time.Second, 10*time.Millisecond).Should(gomega.Equal("chassis-a"))
 }

@@ -1301,11 +1301,37 @@ func GetNodeNetworkIDsAnnotationNetworkIDs(node *corev1.Node) (map[string]int, e
 	return networkIDsMap, nil
 }
 
-// NodeNetworkIDAnnotationChanged returns true if the OvnNetworkIDs annotation in the corev1.Nodes doesn't match
+// NodeNetworkIDAnnotationChanged returns true if the OvnNetworkIDs annotation in
+// the corev1.Nodes doesn't match for netName. A parse error other than the
+// annotation or network entry being absent is treated conservatively as
+// changed, since the value can't be trusted for comparison; an absent
+// annotation or key on both sides is not a change.
 func NodeNetworkIDAnnotationChanged(oldNode, newNode *corev1.Node, netName string) bool {
-	oldNodeNetID, _ := ParseNetworkIDAnnotation(oldNode, netName)
-	newNodeNetID, _ := ParseNetworkIDAnnotation(newNode, netName)
+	oldNodeNetID, oldErr := ParseNetworkIDAnnotation(oldNode, netName)
+	if oldErr != nil && !IsAnnotationNotSetError(oldErr) {
+		return true
+	}
+	newNodeNetID, newErr := ParseNetworkIDAnnotation(newNode, netName)
+	if newErr != nil && !IsAnnotationNotSetError(newErr) {
+		return true
+	}
 	return oldNodeNetID != newNodeNetID
+}
+
+// NodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged returns true if the legacy
+// UDNLayer2NodeGRLRPTunnelIDAnnotation entry for netName doesn't match between
+// oldNode and newNode. See NodeNetworkIDAnnotationChanged for how parse errors
+// and an absent annotation or key are handled.
+func NodeUDNLayer2NodeGRLRPTunnelIDAnnotationChanged(oldNode, newNode *corev1.Node, netName string) bool {
+	oldTunnelID, oldErr := ParseUDNLayer2NodeGRLRPTunnelIDs(oldNode, netName)
+	if oldErr != nil && !IsAnnotationNotSetError(oldErr) {
+		return true
+	}
+	newTunnelID, newErr := ParseUDNLayer2NodeGRLRPTunnelIDs(newNode, netName)
+	if newErr != nil && !IsAnnotationNotSetError(newErr) {
+		return true
+	}
+	return oldTunnelID != newTunnelID
 }
 
 func makeCIDRs(s ...string) (cidrs []netip.Prefix, err error) {
