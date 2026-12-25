@@ -5,16 +5,15 @@ package e2e
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
-	"os"
-	"os/exec"
-	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
 
 	v1 "k8s.io/api/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
@@ -38,48 +37,23 @@ func waitForPodRunningInNamespaceTimeout(c clientset.Interface, podName, namespa
 }
 
 func createStaticPod(nodeName string, podYaml string) {
-	// FIXME; remove need to use a container runtime because its not portable
-	runCommand := func(cmd ...string) (string, error) {
-		output, err := exec.Command(cmd[0], cmd[1:]...).CombinedOutput()
-		if err != nil {
-			return "", fmt.Errorf("failed to run %q: %s (%s)", strings.Join(cmd, " "), err, output)
-		}
-		return string(output), nil
+	// ExecK8NodeCommand has no stdin, so the manifest is passed as base64.
+	encoded := base64.StdEncoding.EncodeToString([]byte(podYaml))
+	cmd := []string{
+		"bash", "-c",
+		fmt.Sprintf("echo '%s' | base64 -d > /etc/kubernetes/manifests/static-pod.yaml", encoded),
 	}
-	//create file
-	var podFile = "static-pod.yaml"
-	if err := os.WriteFile(podFile, []byte(podYaml), 0644); err != nil {
-		framework.Failf("Unable to write static-pod.yaml  to disk: %v", err)
-	}
-	defer func() {
-		if err := os.Remove(podFile); err != nil {
-			framework.Logf("Unable to remove the static-pod.yaml from disk: %v", err)
-		}
-	}()
-	var dst = fmt.Sprintf("%s:/etc/kubernetes/manifests/%s", nodeName, podFile)
-	cmd := []string{"docker", "cp", podFile, dst}
 	framework.Logf("Running command %v", cmd)
-	_, err := runCommand(cmd...)
-	if err != nil {
-		framework.Failf("failed to copy pod file to node %s", nodeName)
+	if _, err := infraprovider.Get().ExecK8NodeCommand(nodeName, cmd); err != nil {
+		framework.Failf("failed to copy pod file to node %s: %v", nodeName, err)
 	}
 }
 
 func removeStaticPodFile(nodeName string, podFile string) {
-	// FIXME; remove need to use a container runtime because its not portable
-	runCommand := func(cmd ...string) (string, error) {
-		output, err := exec.Command(cmd[0], cmd[1:]...).CombinedOutput()
-		if err != nil {
-			return "", fmt.Errorf("failed to run %q: %s (%s)", strings.Join(cmd, " "), err, output)
-		}
-		return string(output), nil
-	}
-
-	cmd := []string{"docker", "exec", nodeName, "bash", "-c", fmt.Sprintf("rm /etc/kubernetes/manifests/%s", podFile)}
+	cmd := []string{"rm", "-f", fmt.Sprintf("/etc/kubernetes/manifests/%s", podFile)}
 	framework.Logf("Running command %v", cmd)
-	_, err := runCommand(cmd...)
-	if err != nil {
-		framework.Failf("failed to remove pod file from node %s", nodeName)
+	if _, err := infraprovider.Get().ExecK8NodeCommand(nodeName, cmd); err != nil {
+		framework.Failf("failed to remove pod file from node %s: %v", nodeName, err)
 	}
 }
 
