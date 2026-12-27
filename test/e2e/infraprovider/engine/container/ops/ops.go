@@ -26,6 +26,10 @@ const (
 	nameFormat = "{{.Name}}"
 )
 
+// ErrExternalContainerRollback indicates that cleanup after a create failure
+// could not remove the container.
+var ErrExternalContainerRollback = errors.New("external container rollback failed")
+
 // ContainerOps provides reusable helper methods for container lifecycle and network management.
 type ContainerOps struct {
 	// runtime string docker or podman
@@ -451,8 +455,8 @@ func (o *ContainerOps) CreateExternalContainer(container api.ExternalContainer) 
 			return
 		}
 		if delErr := o.DeleteExternalContainer(container); delErr != nil {
-			framework.Logf("failed to remove external container %s after create failure: %v (original error: %v)",
-				container.Name, delErr, retErr)
+			retErr = errors.Join(retErr, fmt.Errorf("%w: failed to remove %s: %v",
+				ErrExternalContainerRollback, container.Name, delErr))
 		}
 	}()
 	// fetch IPs for the attached container network. Host networked and --network none containers do not expose IP information.
