@@ -1703,6 +1703,12 @@ func (c *Controller) generateFRRConfiguration(
 				}
 			}
 
+			// Match the CRD default so the API server does not turn an unchanged
+			// neighbor into a spec difference on every reconciliation.
+			if neighbor.ToReceive.Allowed.Mode == "" {
+				neighbor.ToReceive.Allowed.Mode = frrtypes.AllowRestricted
+			}
+
 			vrfNeighbors[matchedVRF] = append(vrfNeighbors[matchedVRF], peer)
 			targetRouter.Neighbors = append(targetRouter.Neighbors, neighbor)
 		}

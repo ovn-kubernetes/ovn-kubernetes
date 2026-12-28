@@ -490,6 +490,9 @@ func (tn testNeighbor) Neighbor() frrapi.Neighbor {
 	if tn.DualStackAddressFamily != nil {
 		n.DualStackAddressFamily = *tn.DualStackAddressFamily
 	}
+	if len(tn.Advertise) > 0 {
+		n.ToReceive.Allowed.Mode = frrapi.AllowRestricted
+	}
 	if len(tn.Receive) > 0 {
 		prefixSelectors := make([]frrapi.PrefixSelector, 0, len(tn.Receive))
 		for _, ps := range tn.Receive {
@@ -7208,4 +7211,24 @@ func TestCleanupFailureStatusAtRetryExhaustion(t *testing.T) {
 	afterCallback := tt.expectRAStatus(false, true)
 	degraded := meta.FindStatusCondition(afterCallback.Status.Conditions, conditionTypeDegraded)
 	g.Expect(degraded.Message).To(gomega.ContainSubstring("injected withdrawal failure"))
+}
+
+// TestReconcileDefaultedReceiveMode verifies that generated neighbors use the
+// CRD default for receive mode so reconciling an unchanged RouteAdvertisements
+// object does not trigger another FRRConfiguration update. The fake client
+// skips CRD defaulting, so we also check the generated mode directly.
+func TestReconcileDefaultedReceiveMode(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	g.Expect(tt.c.reconcile(t.Context(), "ra")).To(gomega.Succeed())
+	tt.waitForFRRCache()
+	cfg := tt.generatedConfigs("ra")["ra/frrConfig/node"]
+	g.Expect(cfg.Spec.BGP.Routers[0].Neighbors[0].ToReceive.Allowed.Mode).To(gomega.Equal(frrapi.AllowRestricted))
+
+	client := tt.fakeClientset.FRRClient.(interface{ Actions() []ctesting.Action })
+	before := len(client.Actions())
+	g.Expect(tt.c.reconcile(t.Context(), "ra")).To(gomega.Succeed())
+	for _, action := range client.Actions()[before:] {
+		g.Expect(action.GetVerb()).NotTo(gomega.Equal("update"))
+	}
 }
