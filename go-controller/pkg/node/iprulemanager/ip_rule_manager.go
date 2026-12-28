@@ -23,10 +23,12 @@ import (
 type Interface interface {
 	Run(stopCh <-chan struct{}, syncPeriod time.Duration)
 	Add(rule IPRule) error
+	EnsureRules(rules ...IPRule) error
 	AddWithMetadata(rule IPRule, metadata string) error
 	Delete(rule IPRule) error
 	DeleteWithMetadata(metadata string) error
-	OwnPriority(priority int) error
+	OwnPriority(priority int, installed ...IPRule) error
+	OwnPriorityWithProtocol(priority int, protocol uint8, installed ...IPRule) error
 }
 
 // This struct should be updated whenever a new netlink.Rule field is used in the codebase.
@@ -69,8 +71,8 @@ type ruleState struct {
 type Controller struct {
 	mu    *sync.Mutex
 	rules map[IPRule]ruleState
-	// only explicit IP rules (via fn Add) are allowed when a priority is owned. Other IP rules will be removed.
-	ownPriorities map[int]bool
+	// Stale rule cleanup is scoped by creator protocol. Zero owns the entire priority.
+	ownPriorities map[int]uint8
 	v4            bool
 	v6            bool
 }
@@ -177,7 +179,7 @@ func NewController(v4, v6 bool) *Controller {
 	return &Controller{
 		mu:            &sync.Mutex{},
 		rules:         make(map[IPRule]ruleState),
-		ownPriorities: make(map[int]bool, 0),
+		ownPriorities: make(map[int]uint8),
 		v4:            v4,
 		v6:            v6,
 	}
@@ -225,6 +227,36 @@ func (rm *Controller) AddWithMetadata(rule IPRule, metadata string) error {
 	return nil
 }
 
+// EnsureRules confirms the requested rules are installed even if the store
+// already tracks them. Read the kernel inventory once for the whole batch.
+func (rm *Controller) EnsureRules(rules ...IPRule) error {
+	if len(rules) == 0 {
+		return nil
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+
+	existing, err := netlink.RuleList(netlink.FAMILY_ALL)
+	if err != nil {
+		return fmt.Errorf("list installed IP rules: %w", err)
+	}
+	installed := make(map[IPRule]struct{}, len(existing))
+	for _, rule := range existing {
+		installed[IPRuleFromNetlinkRule(&rule)] = struct{}{}
+	}
+	for _, rule := range rules {
+		rule = rule.normalized()
+		if _, ok := installed[rule]; !ok {
+			if err := netlink.RuleAdd(rule.toNetlinkRule()); err != nil {
+				return fmt.Errorf("install missing IP rule (%s): %w", rule.String(), err)
+			}
+			installed[rule] = struct{}{}
+		}
+		rm.rules[rule] = ruleState{}
+	}
+	return nil
+}
+
 // Delete stops managed an IP rule and ensures its deleted
 func (rm *Controller) Delete(rule IPRule) error {
 	rule = rule.normalized()
@@ -263,11 +295,21 @@ func (rm *Controller) DeleteWithMetadata(metadata string) error {
 	return utilerrors.Join(errs...)
 }
 
-// OwnPriority ensures any IP rules observed with priority 'priority' must be specified otherwise its removed
-func (rm *Controller) OwnPriority(priority int) error {
+// OwnPriority removes all untracked rules at a reserved priority.
+func (rm *Controller) OwnPriority(priority int, installed ...IPRule) error {
+	return rm.OwnPriorityWithProtocol(priority, 0, installed...)
+}
+
+// OwnPriorityWithProtocol limits stale rule cleanup to the given creator at a
+// shared priority. A zero protocol reserves the entire priority.
+func (rm *Controller) OwnPriorityWithProtocol(priority int, protocol uint8, installed ...IPRule) error {
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	rm.ownPriorities[priority] = true
+	// Retain the caller's validated installed rules before the first stale-rule sweep.
+	for _, rule := range installed {
+		rm.rules[rule.normalized()] = ruleState{}
+	}
+	rm.ownPriorities[priority] = protocol
 	return rm.reconcile()
 }
 
@@ -306,7 +348,7 @@ func (rm *Controller) reconcile() error {
 			} else {
 				rulesToKeep[rule] = state
 			}
-		} else if _, ok := rm.ownPriorities[r.Priority]; ok {
+		} else if protocol, owned := rm.ownPriorities[r.Priority]; owned && (protocol == 0 || protocol == r.Protocol) {
 			klog.Infof("Rule manager: deleting stale IP rule (%s) found at priority %d", rule.String(), r.Priority)
 			if err = netlink.RuleDel(&r); err != nil {
 				errs = append(errs, fmt.Errorf("failed to delete stale IP rule (%s) found at priority %d: %w",
