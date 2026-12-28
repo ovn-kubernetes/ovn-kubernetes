@@ -31,12 +31,34 @@ type Interface interface {
 
 // This struct should be updated whenever a new netlink.Rule field is used in the codebase.
 type IPRule struct {
+	Protocol uint8 // FRA_PROTOCOL identifies the rule creator. IPProto matches packet traffic.
+	IPProto  int
+	Dport    PortRange
+	Sport    PortRange
 	Priority int
 	Table    int
 	Family   int
 	Mark     uint32
 	Src      netip.Prefix
 	Dst      netip.Prefix
+}
+
+// PortRange keeps optional ports comparable by value for IPRule map keys.
+// Set distinguishes an explicit zero interval from an unconstrained port.
+type PortRange struct {
+	netlink.RulePortRange
+	Set bool
+}
+
+// normalized matches Linux readback, which omits wildcard prefixes.
+func (r IPRule) normalized() IPRule {
+	if r.Src.Bits() == 0 {
+		r.Src = netip.Prefix{}
+	}
+	if r.Dst.Bits() == 0 {
+		r.Dst = netip.Prefix{}
+	}
+	return r
 }
 
 type ruleState struct {
@@ -55,11 +77,23 @@ type Controller struct {
 
 func (r IPRule) String() string {
 	s := fmt.Sprintf("priority:%d table:%d family:%d mark:0x%x", r.Priority, r.Table, r.Family, r.Mark)
+	if r.Protocol != 0 {
+		s += fmt.Sprintf(" protocol:%d", r.Protocol)
+	}
 	if r.Src.IsValid() {
 		s += fmt.Sprintf(" src:%s", r.Src)
 	}
 	if r.Dst.IsValid() {
 		s += fmt.Sprintf(" dst:%s", r.Dst)
+	}
+	if r.IPProto != 0 {
+		s += fmt.Sprintf(" ipproto:%d", r.IPProto)
+	}
+	if r.Dport.Set {
+		s += fmt.Sprintf(" dport:%d-%d", r.Dport.Start, r.Dport.End)
+	}
+	if r.Sport.Set {
+		s += fmt.Sprintf(" sport:%d-%d", r.Sport.Start, r.Sport.End)
 	}
 	return s
 }
@@ -68,22 +102,41 @@ func (r IPRule) String() string {
 // This function does not copy a netlink rule one-to-one.
 // If additional fields are needed, they must be added to IPRule.
 func IPRuleFromNetlinkRule(r *netlink.Rule) IPRule {
-	return IPRule{
+	rule := IPRule{
 		Priority: r.Priority,
+		Protocol: r.Protocol,
+		IPProto:  r.IPProto,
 		Table:    r.Table,
 		Family:   r.Family,
 		Mark:     r.Mark,
 		Src:      ipNetToPrefix(r.Src),
 		Dst:      ipNetToPrefix(r.Dst),
 	}
+	if r.Dport != nil {
+		rule.Dport = PortRange{RulePortRange: *r.Dport, Set: true}
+	}
+	if r.Sport != nil {
+		rule.Sport = PortRange{RulePortRange: *r.Sport, Set: true}
+	}
+	return rule.normalized()
 }
 
 func (r IPRule) toNetlinkRule() *netlink.Rule {
 	nl := netlink.NewRule()
 	nl.Priority = r.Priority
+	nl.Protocol = r.Protocol
 	nl.Table = r.Table
 	nl.Family = r.Family
 	nl.Mark = r.Mark
+	nl.IPProto = r.IPProto
+	if r.Dport.Set {
+		port := r.Dport.RulePortRange
+		nl.Dport = &port
+	}
+	if r.Sport.Set {
+		port := r.Sport.RulePortRange
+		nl.Sport = &port
+	}
 	nl.Src = prefixToIPNet(r.Src)
 	nl.Dst = prefixToIPNet(r.Dst)
 	return nl
@@ -157,6 +210,7 @@ func (rm *Controller) Add(rule IPRule) error {
 
 // AddWithMetadata ensures an IP rule along with its metadata is applied even if it is altered by something else, it will be restored
 func (rm *Controller) AddWithMetadata(rule IPRule, metadata string) error {
+	rule = rule.normalized()
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 
@@ -173,6 +227,7 @@ func (rm *Controller) AddWithMetadata(rule IPRule, metadata string) error {
 
 // Delete stops managed an IP rule and ensures its deleted
 func (rm *Controller) Delete(rule IPRule) error {
+	rule = rule.normalized()
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	if _, ok := rm.rules[rule]; !ok {
