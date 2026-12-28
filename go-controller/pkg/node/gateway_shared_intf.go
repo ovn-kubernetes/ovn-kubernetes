@@ -1345,10 +1345,13 @@ func (npw *nodePortWatcher) SyncServices(ctx context.Context, services []interfa
 // readiness. Only ETP=Local host backends change its forwarding actions. Host
 // nftables rules can still depend on other endpoint changes (ITP=Local and load
 // balancers without NodePorts), so reconcile those separately.
+// UDN service marks are reconciled here too: they depend on where the network
+// is advertised, which can change without a Service event.
 // The caller must hold serviceInfoLock while updating the cached state.
 func (npw *nodePortWatcher) updateEndpointRules(ctx context.Context, service *corev1.Service, netInfo util.NetInfo,
 	old *serviceConfig, localEndpoints util.PortToLBEndpoints, hasLocalHostNetworkEp bool) error {
 	var errors []error
+	var markErrors []error
 	dirty := old.endpointRulesDirty
 	old.endpointRulesDirty = true
 	if util.ServiceExternalTrafficPolicyLocal(service) &&
@@ -1375,13 +1378,44 @@ func (npw *nodePortWatcher) updateEndpointRules(ctx context.Context, service *co
 				return utilerrors.Join(errors...)
 			}
 		}
+		if util.IsNetworkSegmentationSupportEnabled() && netInfo.IsPrimaryNetwork() {
+			if err := npw.reconcileServiceMarksForCurrentNetwork(ctx, service); err != nil {
+				markErrors = append(markErrors, err)
+			}
+		}
 	}
 	// nftables now matches the new endpoints. Remember them for cleanup even
 	// if OpenFlow failed; the dirty flag will force another flow replacement.
 	old.localEndpoints = localEndpoints
 	old.hasLocalHostNetworkEp = hasLocalHostNetworkEp
+	// A failed mark must not make the next event replace the gateway rules:
+	// that leaves the service without NodePort rules in between.
 	old.endpointRulesDirty = len(errors) > 0
-	return utilerrors.Join(errors...)
+	return utilerrors.Join(append(errors, markErrors...)...)
+}
+
+// reconcileServiceMarksForCurrentNetwork reconciles a service's UDN mark rules
+// against the network as it is now: the caller resolved it before taking
+// serviceInfoLock, so an advertisement update can have landed since.
+func (npw *nodePortWatcher) reconcileServiceMarksForCurrentNetwork(ctx context.Context, service *corev1.Service) error {
+	netInfo, err := npw.networkManager.GetActiveNetworkForNamespace(service.Namespace)
+	if err != nil {
+		if util.IsInvalidPrimaryNetworkError(err) || apierrors.IsNotFound(err) {
+			// The network or namespace is going away; its teardown removes the marks.
+			klog.V(5).Infof("Skipping UDN service mark reconcile for %s/%s: primary network unavailable: %v",
+				service.Namespace, service.Name, err)
+			return nil
+		}
+		return fmt.Errorf("error getting active network for service %s/%s: %w", service.Namespace, service.Name, err)
+	}
+	if netInfo == nil || !netInfo.IsPrimaryNetwork() {
+		return nil
+	}
+	netConfig := npw.ofm.getActiveNetwork(netInfo)
+	if netConfig == nil {
+		return fmt.Errorf("missing bridge configuration for network %s", netInfo.GetNetworkName())
+	}
+	return reconcileUDNServiceMarkRules(ctx, service, netInfo, npw.nodeIPManager.nodeName, netConfig)
 }
 
 func (npw *nodePortWatcher) AddEndpointSlice(ctx context.Context, epSlice *discovery.EndpointSlice) error {
