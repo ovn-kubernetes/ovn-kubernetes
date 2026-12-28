@@ -561,6 +561,8 @@ type OVNKubernetesFeatureConfig struct {
 	EnableAdminNetworkPolicy bool `gcfg:"enable-admin-network-policy"`
 	// EgressIP feature is enabled
 	EnableEgressIP bool `gcfg:"enable-egress-ip"`
+	// TrafficClass feature is enabled (per-destination egress IP routing)
+	EnableTrafficClass bool `gcfg:"enable-traffic-class"`
 	// EgressIP node reachability total timeout in seconds
 	EgressIPReachabiltyTotalTimeout int  `gcfg:"egressip-reachability-total-timeout"`
 	EnableEgressFirewall            bool `gcfg:"enable-egress-firewall"`
@@ -1305,6 +1307,13 @@ var OVNK8sFeatureFlags = []cli.Flag{
 		Usage:       "Use EgressIP CRD feature with ovn-kubernetes.",
 		Destination: &cliConfig.OVNKubernetesFeature.EnableEgressIP,
 		Value:       OVNKubernetesFeature.EnableEgressIP,
+	},
+	&cli.BoolFlag{
+		Name:        "enable-traffic-class",
+		EnvVars:     []string{"OVN_TRAFFIC_CLASS_ENABLE"},
+		Usage:       "Use TrafficClass CRD feature with ovn-kubernetes for per-destination egress IP routing. Requires --enable-egress-ip.",
+		Destination: &cliConfig.OVNKubernetesFeature.EnableTrafficClass,
+		Value:       OVNKubernetesFeature.EnableTrafficClass,
 	},
 	&cli.IntFlag{
 		Name:        "egressip-reachability-total-timeout",
@@ -2440,7 +2449,7 @@ func IsGatewayStaticMACBindingIP(ip string) bool {
 	return gatewayStaticMACBindingIPs.Has(ip)
 }
 
-func buildOVNKubernetesFeatureConfig(cli, file *config) error {
+func buildOVNKubernetesFeatureConfig(ctx *cli.Context, cli, file *config) error {
 	// Copy config file values over default values
 	if err := overrideFields(&OVNKubernetesFeature, &file.OVNKubernetesFeature, &savedOVNKubernetesFeature); err != nil {
 		return err
@@ -2448,6 +2457,10 @@ func buildOVNKubernetesFeatureConfig(cli, file *config) error {
 	// And CLI overrides over config file and default values
 	if err := overrideFields(&OVNKubernetesFeature, &cli.OVNKubernetesFeature, &savedOVNKubernetesFeature); err != nil {
 		return err
+	}
+	// The generic merge skips false because it equals the default, even when explicitly set.
+	if ctx.IsSet("enable-traffic-class") {
+		OVNKubernetesFeature.EnableTrafficClass = cli.OVNKubernetesFeature.EnableTrafficClass
 	}
 	if OVNKubernetesFeature.AdvertisedUDNIsolationMode != AdvertisedUDNIsolationModeStrict && OVNKubernetesFeature.AdvertisedUDNIsolationMode != AdvertisedUDNIsolationModeLoose {
 		return fmt.Errorf("invalid advertised-udn-isolation-mode %q: expect one of %s or %s",
@@ -2462,6 +2475,10 @@ func buildOVNKubernetesFeatureConfig(cli, file *config) error {
 	if OVNKubernetesFeature.EnableUplink && !OVNKubernetesFeature.EnableNetworkSegmentation {
 		return fmt.Errorf("the Uplink feature cannot be enabled without also enabling Network Segmentation")
 	}
+	if OVNKubernetesFeature.EnableTrafficClass && !OVNKubernetesFeature.EnableEgressIP {
+		return fmt.Errorf("TrafficClass requires --enable-egress-ip")
+	}
+
 	return nil
 }
 
@@ -3019,7 +3036,7 @@ func initConfigWithPath(ctx *cli.Context, exec kexec.Interface, saPath string, d
 		return "", err
 	}
 
-	if err = buildOVNKubernetesFeatureConfig(&cliConfig, &cfg); err != nil {
+	if err = buildOVNKubernetesFeatureConfig(ctx, &cliConfig, &cfg); err != nil {
 		return "", err
 	}
 
