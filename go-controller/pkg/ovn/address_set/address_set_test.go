@@ -4,9 +4,16 @@
 package addressset
 
 import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"github.com/urfave/cli/v2"
+
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
@@ -524,6 +531,86 @@ var _ = ginkgo.Describe("OVN Address Set operations", func() {
 			err := app.Run([]string{app.Name})
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		})
+
+		// Callers such as the AddressSetManager pass the whole desired list on every
+		// reconcile. Sending only the difference makes a one-pod change to a 50k-IP
+		// set cost about 160 bytes instead of about 700 KB (see
+		// BenchmarkAddressSetUpdate).
+		ginkgo.DescribeTable("SetAddresses sends only the difference when it is smaller than the new set",
+			func(initial, desired []string, expectedOps [][]string) {
+				app.Action = func(ctx *cli.Context) error {
+					_, err := config.InitConfig(ctx, nil, nil)
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+					recorder := libovsdbtest.NewRecordingClient(nbClient)
+					asFactory = NewOvnAddressSetFactory(recorder, config.IPv4Mode, config.IPv6Mode)
+					as, err := asFactory.NewAddressSet(addrsetDbIDs, initial)
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+					recorder.Transactions = nil
+
+					gomega.Expect(as.SetAddresses(desired)).To(gomega.Succeed())
+
+					gomega.Expect(describeTransactions(recorder.Transactions)).To(gomega.Equal(expectedOps))
+					expectedDatabaseState := getDbAsV4(addrsetDbIDs, sets.List(sets.New(desired...)))
+					gomega.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(expectedDatabaseState))
+					return nil
+				}
+
+				err := app.Run([]string{app.Name})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			},
+			ginkgo.Entry("one address replaced by another",
+				[]string{"1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4"},
+				[]string{"1.1.1.1", "2.2.2.2", "3.3.3.3", "5.5.5.5"},
+				[][]string{{"mutate insert 5.5.5.5", "mutate delete 4.4.4.4"}}),
+			ginkgo.Entry("same addresses in another order and with duplicates",
+				[]string{"1.1.1.1", "2.2.2.2"},
+				[]string{"2.2.2.2", "1.1.1.1", "2.2.2.2"},
+				[][]string{}),
+			ginkgo.Entry("most addresses replaced",
+				[]string{"1.1.1.1", "2.2.2.2"},
+				[]string{"1.1.1.1", "3.3.3.3"},
+				[][]string{{"update 1.1.1.1 3.3.3.3"}}),
+		)
+
+		ginkgo.DescribeTable("SetAddresses replaces the whole set after a failed transaction",
+			func(retryDesired []string, expectedRetryOps [][]string) {
+				app.Action = func(ctx *cli.Context) error {
+					_, err := config.InitConfig(ctx, nil, nil)
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+					client := &delayedCommitClient{RecordingClient: libovsdbtest.NewRecordingClient(nbClient)}
+					asFactory = NewOvnAddressSetFactory(client, config.IPv4Mode, config.IPv6Mode)
+					as, err := asFactory.NewAddressSet(addrsetDbIDs, []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"})
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+					client.failNext = true
+					gomega.Expect(as.SetAddresses([]string{"1.1.1.1", "2.2.2.2", "3.3.3.3", "7.7.7.7"})).
+						To(gomega.MatchError(context.DeadlineExceeded))
+
+					client.Transactions = nil
+					gomega.Expect(as.SetAddresses(retryDesired)).To(gomega.Succeed())
+					gomega.Expect(describeTransactions(client.Transactions)).To(gomega.Equal(expectedRetryOps))
+					gomega.Eventually(nbClient).Should(libovsdbtest.HaveDataIgnoringUUIDs(
+						getDbAsV4(addrsetDbIDs, sets.List(sets.New(retryDesired...)))))
+
+					// Once a full update succeeded, small changes are sent as a diff again.
+					client.Transactions = nil
+					gomega.Expect(as.SetAddresses(append(retryDesired, "9.9.9.9"))).To(gomega.Succeed())
+					gomega.Expect(describeTransactions(client.Transactions)).To(gomega.Equal([][]string{{"mutate insert 9.9.9.9"}}))
+					return nil
+				}
+
+				err := app.Run([]string{app.Name})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			},
+			ginkgo.Entry("the retry adds another address",
+				[]string{"1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4"},
+				[][]string{{"mutate insert 7.7.7.7"}, {"update 1.1.1.1 2.2.2.2 3.3.3.3 4.4.4.4"}}),
+			ginkgo.Entry("the retry wants the set unchanged",
+				[]string{"1.1.1.1", "2.2.2.2", "3.3.3.3"},
+				[][]string{{"mutate insert 7.7.7.7"}, {"update 1.1.1.1 2.2.2.2 3.3.3.3"}}),
+		)
 	})
 
 	ginkgo.Context("Dual stack : when creating an address set object", func() {
@@ -727,3 +814,62 @@ var _ = ginkgo.Describe("OVN Address Set operations", func() {
 		})
 	})
 })
+
+// describeTransactions renders the address ops of each transaction as
+// "<op> [<mutator>] <sorted addresses>", to assert on what was sent.
+func describeTransactions(txns [][]ovsdb.Operation) [][]string {
+	described := [][]string{}
+	for _, txn := range txns {
+		ops := []string{}
+		for _, op := range txn {
+			switch op.Op {
+			case ovsdb.OperationMutate:
+				for _, mutation := range op.Mutations {
+					ops = append(ops, fmt.Sprintf("mutate %s %s", mutation.Mutator, sortedSetValues(mutation.Value)))
+				}
+			case ovsdb.OperationUpdate:
+				ops = append(ops, "update "+sortedSetValues(op.Row["addresses"]))
+			default:
+				ops = append(ops, op.Op)
+			}
+		}
+		described = append(described, ops)
+	}
+	return described
+}
+
+func sortedSetValues(value any) string {
+	set := value.(ovsdb.OvsSet)
+	values := make([]string, 0, len(set.GoSet))
+	for _, v := range set.GoSet {
+		values = append(values, fmt.Sprintf("%v", v))
+	}
+	sort.Strings(values)
+	return strings.Join(values, " ")
+}
+
+// delayedCommitClient makes the next transaction return
+// context.DeadlineExceeded without sending it, and sends it just before the
+// transaction after it, as a server would that commits a timed-out
+// transaction late.
+type delayedCommitClient struct {
+	*libovsdbtest.RecordingClient
+	failNext bool
+	delayed  []ovsdb.Operation
+}
+
+func (c *delayedCommitClient) Transact(ctx context.Context, ops ...ovsdb.Operation) ([]ovsdb.OperationResult, error) {
+	if c.failNext {
+		c.failNext = false
+		c.delayed = ops
+		return nil, context.DeadlineExceeded
+	}
+	if c.delayed != nil {
+		delayed := c.delayed
+		c.delayed = nil
+		if _, err := c.RecordingClient.Transact(ctx, delayed...); err != nil {
+			return nil, err
+		}
+	}
+	return c.RecordingClient.Transact(ctx, ops...)
+}

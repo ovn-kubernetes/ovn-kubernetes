@@ -37,6 +37,19 @@ import (
 // cost is O(set size) per value and does not exist in the C ovsdb-server, so
 // clientns/op reports the time spent outside Transact: what ovnkube itself
 // spends building the transaction.
+//
+// Since SetAddresses sends only the difference, the "set" cases cost the same
+// on the wire as "incremental" ones. JSON per transaction (txnbytes/txn),
+// before -> after the change:
+//
+//	set size   whole set resent   1 IP changed   100 IPs changed
+//	1k         ~12.7 KB           163 B          1.6 KB
+//	10k        ~133 KB            163 B          1.6 KB
+//	50k        ~700 KB            163 B          1.6 KB
+//
+// For one IP changed, ns/op also dropped (50k: 78 ms -> 23 ms). For 100 IPs it
+// rose (50k: 79 ms -> 305 ms), only because of the test server's mutate cost
+// described above; clientns/op stayed about the same (~11 ms at 50k).
 func BenchmarkAddressSetUpdate(b *testing.B) {
 	for _, size := range []int{1000, 10000, 50000} {
 		for _, delta := range []int{1, 100} {

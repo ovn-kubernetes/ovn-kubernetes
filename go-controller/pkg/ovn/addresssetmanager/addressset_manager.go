@@ -878,8 +878,6 @@ func (m *AddressSetManager) reconcileAddressSet(_ context.Context, key string) e
 			m.hostNetworkNamespaceLock.Unlock()
 		}
 
-		// this operation doesn't check the contents on the address set and will run a db transaction
-		// every time, may be improved.
 		err = psAddrSet.addressSet.SetAddresses(ips)
 		if err != nil {
 			return fmt.Errorf("failed to set addresses for address set %s: %v", key, err)
