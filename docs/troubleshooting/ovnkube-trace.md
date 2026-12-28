@@ -21,7 +21,7 @@ Usage of /tmp/go-build1564673416/b001/exe/ovnkube-trace:
   -dst-namespace string
     	k8s namespace of dest pod (default "default")
   -dst-port string
-    	dst-port: destination port (default "80")
+    	dst-port: destination port, from 1 to 65535 (default "80")
   -dump-udn-vrf-table-ids
     	Dump the VRF table ID per node for all the user defined networks
   -kubeconfig string
@@ -48,6 +48,11 @@ Currently implemented loglevels are:
 * `0` (minimal output)
 * `2` (more verbose output showing results of trace commands) 
 * and `5` (debug output)
+
+ovnkube-trace reads some values of the trace back from the nodes: the MAC address and the OpenFlow port of the management port, the router port MAC addresses, and the OpenFlow port of the pod's OVS interface. If one of them is malformed, ovnkube-trace stops before it runs a trace, with an error that names the value and the node, such as:
+~~~
+invalid ofport of OVS interface "8a5c0e2b1d3f4a6" on node ovn-worker2: "7 || 8" is not an OpenFlow port number or -1
+~~~
 
 #### Example
 

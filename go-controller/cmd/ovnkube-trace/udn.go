@@ -55,7 +55,7 @@ func findUserDefinedNetworkVRFTableID(coreclient *corev1client.CoreV1Client, res
 		return nil, err
 	}
 
-	ipLinksCmd := "ip -j link"
+	ipLinksCmd := []string{"ip", "-j", "link"}
 	stdout, stderr, err := execInPod(coreclient, restconfig, ovnNamespace, ovnKubePodName, ovnKubeNodePodContainers[1], ipLinksCmd, "")
 	if err != nil {
 		return nil, fmt.Errorf("%s: %s: %w", stdout, stderr, err)

@@ -400,6 +400,25 @@ ovnkube_trace() {
     ${cmd}
 }
 
+# Run ovnkube-trace with a -dst-port value that it must refuse with a usage error.
+# parameters: <port> <other ovnkube-trace arguments>
+ovnkube_trace_bad_dst_port() {
+    local port=$1
+    shift
+    local output
+    echo -e "\e[1mRunning: $OVNKUBE_TRACE $* -dst-port '${port}' -loglevel ${LOGLEVEL}\e[0m"
+    if output=$($OVNKUBE_TRACE "$@" -dst-port "${port}" -loglevel ${LOGLEVEL} 2>&1); then
+      echo "${output}"
+      echo "The result of this test should be a failure condition"
+      exit 1
+    fi
+    echo "${output}"
+    if ! grep -q "cannot parse port provided in -dst-port" <<< "${output}"; then
+      echo "The -dst-port usage error is missing from the output"
+      exit 1
+    fi
+}
+
 parse_args "$@"
 
 if [ ! -f ${OVNKUBE_TRACE} ]; then
@@ -500,6 +519,14 @@ if ovnkube_trace ${src_pods[0]} ${dst_svc[0]} -udp; then
   echo "The result of this test should be a failure condition"
   exit 1
 fi
+
+echo "Run ovnkube-trace from a pod-test pod to another pod-test pod on port 8080"
+ovnkube_trace ${src_pods[0]} ${dst_pods[1]} -tcp -dst-port 8080
+
+echo "Run ovnkube-trace with destination ports that are not between 1 and 65535 - this should fail"
+for port in 0 65536 "80 || tcp.dst==443"; do
+  ovnkube_trace_bad_dst_port "${port}" ${src_pods[0]} ${dst_pods[1]} -tcp
+done
 
 echo "Run ovnkube-trace to dump UDN VRF table IDs"
 ovnkube_trace --dump-udn-vrf-table-ids

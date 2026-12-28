@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"regexp"
@@ -113,8 +114,8 @@ type PodInfo struct {
 	InterConnectZoneName string // contains interconnect zone name of the pod's hosting node.
 	NbURI                string // pod's ovn nb db uri string
 	SbURI                string // pod's ovn sb db uri string
-	NbCommand            string // contains subset of nb command string to execute on ovn nbdb
-	SbCommand            string // contains subset of sb command string to execute on ovn sbdb
+	NbCommand            string // the option that points an ovn nb command at the pod's nbdb
+	SbCommand            string // the option that points an ovn sb command at the pod's sbdb
 }
 
 // String returns a JSON representation of the SvcInfo object, or "" on failure.
@@ -152,14 +153,77 @@ func (pi *PodInfo) FullyQualifiedPodName() string {
 	return fmt.Sprintf("%s_%s", pi.PodNamespace, pi.PodName)
 }
 
-// execInPod runs a command inside the given container. Requires bash. Returns Stdout, Stderr, err.
-func execInPod(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, namespace string, podName string, containerName string, cmd string, in string) (string, string, error) {
+// parseMAC returns the canonical form of a 48-bit MAC address.
+func parseMAC(mac string) (string, error) {
+	hwAddr, err := net.ParseMAC(mac)
+	if err != nil || len(hwAddr) != 6 {
+		return "", fmt.Errorf("%q is not a 48-bit MAC address", mac)
+	}
+	return hwAddr.String(), nil
+}
+
+// parseInterfaceMAC parses the output of `ovs-vsctl get Interface <name>
+// mac_in_use`, the address as a quoted string on a line of its own.
+func parseInterfaceMAC(output string) (string, error) {
+	return parseMAC(strings.Trim(strings.TrimSuffix(output, "\n"), "\""))
+}
+
+// parsePortBindingMAC parses the output of `ovn-sbctl --bare --no-heading
+// --column=mac list Port_Binding <name>`, the address followed by the
+// networks of the port: 0a:58:0a:f4:02:01 10.244.2.1/24 fd00:10:244:3::1/64.
+func parsePortBindingMAC(output string) (string, error) {
+	fields := strings.Fields(output)
+	if len(fields) == 0 {
+		return "", fmt.Errorf("no MAC address in %q", output)
+	}
+	return parseMAC(fields[0])
+}
+
+// parseOfport returns the canonical form of an OVS ofport: a 16-bit OpenFlow
+// port number, or -1 for an interface that OVS could not add to the datapath.
+func parseOfport(ofport string) (string, error) {
+	port, err := strconv.ParseInt(ofport, 10, 32)
+	if err != nil || port < -1 || port > math.MaxUint16 {
+		return "", fmt.Errorf("%q is not an OpenFlow port number or -1", ofport)
+	}
+	return strconv.FormatInt(port, 10), nil
+}
+
+// parsePort returns the canonical form of a TCP or UDP port number.
+func parsePort(port string) (string, error) {
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || number == 0 {
+		return "", fmt.Errorf("%q is not a port number between 1 and %d", port, math.MaxUint16)
+	}
+	return strconv.FormatUint(number, 10), nil
+}
+
+// shellSafeArgRegexp matches the arguments that a shell reads as they are.
+var shellSafeArgRegexp = regexp.MustCompile(`^[A-Za-z0-9_./:=@%+,-]+$`)
+
+// commandString returns cmd as a line that can be pasted into a shell, for
+// logs and error messages.
+func commandString(cmd []string) string {
+	quoted := make([]string, len(cmd))
+	for i, arg := range cmd {
+		if shellSafeArgRegexp.MatchString(arg) {
+			quoted[i] = arg
+			continue
+		}
+		quoted[i] = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+	}
+	return strings.Join(quoted, " ")
+}
+
+// execInPod runs cmd inside the given container without a shell: every
+// element of cmd reaches the program as one argument. Returns Stdout, Stderr, err.
+func execInPod(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, namespace string, podName string, containerName string, cmd []string, in string) (string, string, error) {
 	klog.V(5).Infof(
 		"Running command inside container: namespace: %s, podName: %s, containerName: %s, cmd: %s, stdin: %s%s%s",
 		namespace,
 		podName,
 		containerName,
-		cmd,
+		commandString(cmd),
 		italic, in, reset,
 	)
 
@@ -183,7 +247,7 @@ func execInPod(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, n
 		SubResource("exec").
 		VersionedParams(&corev1.PodExecOptions{
 			Container: containerName,
-			Command:   []string{"bash", "-c", cmd},
+			Command:   cmd,
 			Stdin:     useStdin,
 			Stdout:    true,
 			Stderr:    true,
@@ -304,7 +368,7 @@ func getOvnKubePodOnNode(coreclient *corev1client.CoreV1Client, ovnNamespace str
 func getPodOvsInterfaceNameAndOfport(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, podInfo *PodInfo, ovnNamespace, fullyQualifiedPodName string) (*OvsInterface, error) {
 	var interfaceInfo OvsInterface
 
-	findInterfaceCmd := fmt.Sprintf("ovs-vsctl --columns name,ofport find interface external_ids:iface-id=%s", fullyQualifiedPodName)
+	findInterfaceCmd := []string{"ovs-vsctl", "--columns", "name,ofport", "find", "interface", "external_ids:iface-id=" + fullyQualifiedPodName}
 	findInterfaceStdout, findInterfaceStderr, err := execInPod(coreclient, restconfig, ovnNamespace, podInfo.OvnKubePodName, podInfo.OvnKubeContainerName, findInterfaceCmd, "")
 	if err != nil {
 		return nil, err
@@ -335,11 +399,15 @@ func getPodOvsInterfaceNameAndOfport(coreclient *corev1client.CoreV1Client, rest
 			fullyQualifiedPodName,
 			ovnNamespace,
 			podInfo.OvnKubePodName,
-			findInterfaceCmd,
+			commandString(findInterfaceCmd),
 			findInterfaceStdout,
 			findInterfaceStderr,
 			interfaceInfo,
 		)
+	}
+	interfaceInfo.Ofport, err = parseOfport(interfaceInfo.Ofport)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ofport of OVS interface %q on node %s: %w", interfaceInfo.Name, podInfo.NodeName, err)
 	}
 	return &interfaceInfo, nil
 }
@@ -500,13 +568,15 @@ func getPodInfo(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, 
 	// If hostnetwork, use mp0 mac
 	if pod.Spec.HostNetwork {
 		podInfo.OvnK8sMp0PortName = types.K8sMgmtIntfName
-		portCmd := fmt.Sprintf("ovs-vsctl get Interface %s mac_in_use", podInfo.OvnK8sMp0PortName)
+		portCmd := []string{"ovs-vsctl", "get", "Interface", podInfo.OvnK8sMp0PortName, "mac_in_use"}
 		localOutput, localError, err := execInPod(coreclient, restconfig, ovnNamespace, podInfo.OvnKubePodName, podInfo.OvnKubeContainerName, portCmd, "")
 		if err != nil {
 			return nil, fmt.Errorf("execInPod() failed. err: %s, stderr: %s, stdout: %s, podInfo: %v", err, localError, localOutput, podInfo)
 		}
-		localOutput = strings.ReplaceAll(localOutput, "\n", "")
-		podInfo.MAC = strings.ReplaceAll(localOutput, "\"", "")
+		podInfo.MAC, err = parseInterfaceMAC(localOutput)
+		if err != nil {
+			return nil, fmt.Errorf("invalid mac_in_use of interface %s on node %s: %w", podInfo.OvnK8sMp0PortName, podInfo.NodeName, err)
+		}
 	} else {
 		podInfo.MAC, err = getPodMAC(pod)
 		if err != nil {
@@ -530,12 +600,15 @@ func getPodInfo(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, 
 	// Set information specific to ovn-k8s-mp0. This info is required for routingViaHost gateway mode traffic to an external IP
 	// destination.
 	podInfo.OvnK8sMp0PortName = types.K8sMgmtIntfName
-	portCmd := fmt.Sprintf("ovs-vsctl get Interface %s ofport", podInfo.OvnK8sMp0PortName)
+	portCmd := []string{"ovs-vsctl", "get", "Interface", podInfo.OvnK8sMp0PortName, "ofport"}
 	localOutput, localError, err := execInPod(coreclient, restconfig, ovnNamespace, podInfo.OvnKubePodName, podInfo.OvnKubeContainerName, portCmd, "")
 	if err != nil {
 		return nil, fmt.Errorf("execInPod() failed. err: %s, stderr: %s, stdout: %s, podInfo: %v", err, localError, localOutput, podInfo)
 	}
-	podInfo.OvnK8sMp0OfportNum = strings.Replace(localOutput, "\n", "", -1)
+	podInfo.OvnK8sMp0OfportNum, err = parseOfport(strings.TrimSuffix(localOutput, "\n"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid ofport of interface %s on node %s: %w", podInfo.OvnK8sMp0PortName, podInfo.NodeName, err)
+	}
 
 	// Set information specific to host networked pods or non-host networked pods.
 	if podInfo.HostNetwork {
@@ -563,24 +636,21 @@ func getPodInfo(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, 
 }
 
 func getRouterPortMacAddress(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, podInfo *PodInfo, ovnNamespace, portPrefix string) (string, error) {
-	tspCmd := "ovn-sbctl " + podInfo.SbCommand + " --bare --no-heading --column=mac list Port_Binding " + portPrefix + podInfo.NodeName
+	tspCmd := []string{"ovn-sbctl", podInfo.SbCommand, "--bare", "--no-heading", "--column=mac", "list", "Port_Binding", portPrefix + podInfo.NodeName}
 	ipOutput, ipError, err := execInPod(coreclient, restconfig, ovnNamespace, podInfo.OvnKubePodName, podInfo.OvnKubeContainerName, tspCmd, "")
 	if err != nil {
 		return "", fmt.Errorf("execInPod() failed. err: %s, stderr: %s, stdout: %s, podInfo: %v", err, ipError, ipOutput, podInfo)
 	}
-	// The ipOutput is with the following format: 0a:58:a8:fe:00:03 100.88.0.3/16 or
-	// 0a:58:0a:f4:02:01 10.244.2.1/24 fd00:10:244:3::1/64 for dual stack cluster.
-	// Parse the mac address from it.
-	macIP := strings.Split(strings.Replace(ipOutput, "\n", "", -1), " ")
-	if len(macIP) < 1 {
-		return "", fmt.Errorf("invalid mac ip output %s", ipOutput)
+	mac, err := parsePortBindingMAC(ipOutput)
+	if err != nil {
+		return "", fmt.Errorf("invalid mac of Port_Binding %s%s on node %s: %w", portPrefix, podInfo.NodeName, podInfo.NodeName, err)
 	}
-	return macIP[0], nil
+	return mac, nil
 }
 
 // getNodeExternalBridgeName gets the name of the external bridge of this node, e.g. breth0 or br-ex.
 func getNodeExternalBridgeName(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, ovnNamespace string, podInfo *PodInfo) (string, error) {
-	cmd := "ovn-sbctl " + podInfo.SbCommand + " --bare --no-heading --column=logical_port find Port_Binding options:network_name=" + types.PhysicalNetworkName
+	cmd := []string{"ovn-sbctl", podInfo.SbCommand, "--bare", "--no-heading", "--column=logical_port", "find", "Port_Binding", "options:network_name=" + types.PhysicalNetworkName}
 	stdout, stderr, err := execInPod(coreclient, restconfig, ovnNamespace, podInfo.OvnKubePodName, podInfo.OvnKubeContainerName, cmd, "")
 	if err != nil {
 		return "", fmt.Errorf("execInPod() failed with %s stderr %s stdout %s", err, stderr, stdout)
@@ -647,9 +717,9 @@ func getDatabaseURIs(coreclient *corev1client.CoreV1Client, ovnNamespace string,
 		podInfo.InterConnectZoneName)
 	podInfo.NbURI = nbdbServerSock
 	podInfo.SbURI = sbdbServerSock
-	podInfo.NbCommand = "--db " + podInfo.NbURI
+	podInfo.NbCommand = "--db=" + podInfo.NbURI
 	klog.V(5).Infof("The nbcmd of pod %s is %s", podInfo.OvnKubePodName, podInfo.NbCommand)
-	podInfo.SbCommand = "--db " + podInfo.SbURI
+	podInfo.SbCommand = "--db=" + podInfo.SbURI
 	klog.V(5).Infof("The sbcmd of pod %s is %s", podInfo.OvnKubePodName, podInfo.SbCommand)
 
 	return podInfo, nil
@@ -698,23 +768,21 @@ func runOvnTraceToService(coreclient *corev1client.CoreV1Client, restconfig *res
 		klog.Exitf("Pod src IP address family (address: %s) and service IP address family (address: %s) do not match",
 			srcPodInfo.IP, dstSvcInfo.ClusterIP)
 	}
-	cmd := fmt.Sprintf(`ovn-trace %[1]s %[2]s --ct=new `+
-		`'inport=="%[3]s" && eth.src==%[4]s && eth.dst==%[5]s && %[6]s.src==%[7]s && %[8]s.dst==%[9]s && ip.ttl==64 && %[10]s.dst==%[11]s && %[10]s.src==52888' --lb-dst %[12]s:%[13]s`,
-		srcPodInfo.SbCommand,  // 1
-		srcPodInfo.NodeName,   // 2
-		inport,                // 3
-		srcPodInfo.MAC,        // 4
-		srcPodInfo.RtosMAC,    // 5
-		srcPodInfo.IPVer,      // 6
-		srcPodInfo.IP,         // 7
-		svcL3Ver,              // 8
-		dstSvcInfo.ClusterIP,  // 9
-		protocol,              // 10
-		dstPort,               // 11
-		dstSvcInfo.PodInfo.IP, // 12
-		dstSvcInfo.PodPort,    // 13
-	)
-	klog.V(4).Infof("ovn-trace command from src to service clusterIP is %s", cmd)
+	cmd := []string{"ovn-trace", srcPodInfo.SbCommand, srcPodInfo.NodeName, "--ct=new",
+		fmt.Sprintf(`inport=="%[1]s" && eth.src==%[2]s && eth.dst==%[3]s && %[4]s.src==%[5]s && %[6]s.dst==%[7]s && ip.ttl==64 && %[8]s.dst==%[9]s && %[8]s.src==52888`,
+			inport,               // 1
+			srcPodInfo.MAC,       // 2
+			srcPodInfo.RtosMAC,   // 3
+			srcPodInfo.IPVer,     // 4
+			srcPodInfo.IP,        // 5
+			svcL3Ver,             // 6
+			dstSvcInfo.ClusterIP, // 7
+			protocol,             // 8
+			dstPort,              // 9
+		),
+		"--lb-dst", dstSvcInfo.PodInfo.IP + ":" + dstSvcInfo.PodPort,
+	}
+	klog.V(4).Infof("ovn-trace command from src to service clusterIP is %s", commandString(cmd))
 
 	ovnSrcDstOut, ovnSrcDstErr, err := execInPod(coreclient, restconfig, ovnNamespace, srcPodInfo.OvnKubePodName, srcPodInfo.OvnKubeContainerName, cmd, "")
 	var successString string
@@ -743,21 +811,20 @@ func runOvnTraceToIP(coreclient *corev1client.CoreV1Client, restconfig *rest.Con
 			srcPodInfo.IP, parsedDstIP)
 	}
 
-	cmd := fmt.Sprintf(`ovn-trace %[1]s %[2]s `+
-		`'inport=="%[3]s" && eth.src==%[4]s && eth.dst==%[5]s && %[6]s.src==%[7]s && %[8]s.dst==%[9]s && ip.ttl==64 && %[10]s.dst==%[11]s && %[10]s.src==52888'`,
-		srcPodInfo.SbCommand,               // 1
-		srcPodInfo.NodeName,                // 2
-		srcPodInfo.FullyQualifiedPodName(), // 3
-		srcPodInfo.MAC,                     // 4
-		srcPodInfo.RtosMAC,                 // 5
-		l3ver,                              // 6
-		srcPodInfo.IP,                      // 7
-		l3ver,                              // 8
-		parsedDstIP,                        // 9
-		protocol,                           // 10
-		dstPort,                            // 11
-	)
-	klog.V(4).Infof("ovn-trace command from pod to IP is %s", cmd)
+	cmd := []string{"ovn-trace", srcPodInfo.SbCommand, srcPodInfo.NodeName,
+		fmt.Sprintf(`inport=="%[1]s" && eth.src==%[2]s && eth.dst==%[3]s && %[4]s.src==%[5]s && %[6]s.dst==%[7]s && ip.ttl==64 && %[8]s.dst==%[9]s && %[8]s.src==52888`,
+			srcPodInfo.FullyQualifiedPodName(), // 1
+			srcPodInfo.MAC,                     // 2
+			srcPodInfo.RtosMAC,                 // 3
+			l3ver,                              // 4
+			srcPodInfo.IP,                      // 5
+			l3ver,                              // 6
+			parsedDstIP,                        // 7
+			protocol,                           // 8
+			dstPort,                            // 9
+		),
+	}
+	klog.V(4).Infof("ovn-trace command from pod to IP is %s", commandString(cmd))
 
 	// This is different depending on:
 	// a) if this is routingViaHost gateway mode, output to "k8s-<nodename>"
@@ -818,21 +885,20 @@ func runOvnTraceToPod(coreclient *corev1client.CoreV1Client, restconfig *rest.Co
 	if srcPodInfo.HostNetwork {
 		inport = srcPodInfo.K8sNodeNamePort
 	}
-	cmd := fmt.Sprintf(`ovn-trace %[1]s %[2]s `+
-		`'inport=="%[3]s" && eth.src==%[4]s && eth.dst==%[5]s && %[6]s.src==%[7]s && %[8]s.dst==%[9]s && ip.ttl==64 && %[10]s.dst==%[11]s && %[10]s.src==52888'`,
-		srcPodInfo.SbCommand, // 1
-		srcPodInfo.NodeName,  // 2
-		inport,               // 3
-		srcPodInfo.MAC,       // 4
-		srcPodInfo.RtosMAC,   // 5
-		srcPodInfo.IPVer,     // 6
-		srcPodInfo.IP,        // 7
-		dstPodInfo.IPVer,     // 8
-		dstPodInfo.IP,        // 9
-		protocol,             // 10
-		dstPort,              // 11
-	)
-	klog.V(4).Infof("ovn-trace command from %s is %s", direction, cmd)
+	cmd := []string{"ovn-trace", srcPodInfo.SbCommand, srcPodInfo.NodeName,
+		fmt.Sprintf(`inport=="%[1]s" && eth.src==%[2]s && eth.dst==%[3]s && %[4]s.src==%[5]s && %[6]s.dst==%[7]s && ip.ttl==64 && %[8]s.dst==%[9]s && %[8]s.src==52888`,
+			inport,             // 1
+			srcPodInfo.MAC,     // 2
+			srcPodInfo.RtosMAC, // 3
+			srcPodInfo.IPVer,   // 4
+			srcPodInfo.IP,      // 5
+			dstPodInfo.IPVer,   // 6
+			dstPodInfo.IP,      // 7
+			protocol,           // 8
+			dstPort,            // 9
+		),
+	}
+	klog.V(4).Infof("ovn-trace command from %s is %s", direction, commandString(cmd))
 
 	var successString string
 	if dstPodInfo.HostNetwork {
@@ -858,20 +924,20 @@ func runOvnTraceToRemotePod(coreclient *corev1client.CoreV1Client, restconfig *r
 	if dstPodInfo.HostNetwork || podsInSameInterconnectZone(srcPodInfo, dstPodInfo) {
 		return
 	}
-	cmd := fmt.Sprintf(`ovn-trace %[1]s `+
-		`'inport=="%[2]s" && eth.src==%[3]s && eth.dst==%[4]s && %[5]s.src==%[6]s && %[7]s.dst==%[8]s && ip.ttl==64 && %[9]s.dst==%[10]s && %[9]s.src==52888'`,
-		dstPodInfo.SbCommand, // 1
-		types.TransitSwitchToRouterPrefix+srcPodInfo.NodeName, // 2
-		srcPodInfo.MAC,      // 3
-		dstPodInfo.RtotsMAC, // 4
-		srcPodInfo.IPVer,    // 5
-		srcPodInfo.IP,       // 6
-		dstPodInfo.IPVer,    // 7
-		dstPodInfo.IP,       // 8
-		protocol,            // 9
-		dstPort,             // 10
-	)
-	klog.V(4).Infof("ovn-trace command on destination pod node is %s", cmd)
+	cmd := []string{"ovn-trace", dstPodInfo.SbCommand,
+		fmt.Sprintf(`inport=="%[1]s" && eth.src==%[2]s && eth.dst==%[3]s && %[4]s.src==%[5]s && %[6]s.dst==%[7]s && ip.ttl==64 && %[8]s.dst==%[9]s && %[8]s.src==52888`,
+			types.TransitSwitchToRouterPrefix+srcPodInfo.NodeName, // 1
+			srcPodInfo.MAC,      // 2
+			dstPodInfo.RtotsMAC, // 3
+			srcPodInfo.IPVer,    // 4
+			srcPodInfo.IP,       // 5
+			dstPodInfo.IPVer,    // 6
+			dstPodInfo.IP,       // 7
+			protocol,            // 8
+			dstPort,             // 9
+		),
+	}
+	klog.V(4).Infof("ovn-trace command on destination pod node is %s", commandString(cmd))
 	successString := fmt.Sprintf(`output to "%s"`, dstPodInfo.FullyQualifiedPodName())
 	ovnSrcDstOut, ovnSrcDstErr, err := execInPod(coreclient, restconfig, ovnNamespace, dstPodInfo.OvnKubePodName, srcPodInfo.OvnKubeContainerName, cmd, "")
 	printSuccessOrFailure("ovn-trace (remote) "+direction, srcPodInfo.PodName, dstPodInfo.PodName, ovnSrcDstOut, ovnSrcDstErr, err, successString)
@@ -884,21 +950,21 @@ func podsInSameInterconnectZone(srcPodInfo, dstPodInfo *PodInfo) bool {
 // runOfprotoTraceToPod runs an ofproto/trace command from the src to the destination pod.
 func runOfprotoTraceToPod(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, direction string, srcPodInfo, dstPodInfo *PodInfo, ovnNamespace, protocol, dstPort string) string {
 	protocolSelector, nwSrc, nwDst := getOfprotoIPFamilyArgs(protocol, net.ParseIP(dstPodInfo.IP))
-	cmd := fmt.Sprintf(`ovs-appctl ofproto/trace br-int `+
-		`"in_port=%[1]s, %[9]s, dl_src=%[3]s, dl_dst=%[4]s, %[10]s=%[5]s, %[11]s=%[6]s, nw_ttl=64, %[7]s_dst=%[8]s, %[7]s_src=12345"`,
-		srcPodInfo.VethName, // 1
-		protocol,            // 2
-		srcPodInfo.MAC,      // 3
-		srcPodInfo.RtosMAC,  // 4
-		srcPodInfo.IP,       // 5
-		dstPodInfo.IP,       // 6
-		protocol,            // 7
-		dstPort,             // 8
-		protocolSelector,    // 9
-		nwSrc,               // 10
-		nwDst,               // 11
-	)
-	klog.V(4).Infof("ovs-appctl ofproto/trace command from %s is %s", direction, cmd)
+	cmd := []string{"ovs-appctl", "ofproto/trace", "br-int",
+		fmt.Sprintf(`in_port=%[1]s, %[2]s, dl_src=%[3]s, dl_dst=%[4]s, %[5]s=%[6]s, %[7]s=%[8]s, nw_ttl=64, %[9]s_dst=%[10]s, %[9]s_src=12345`,
+			srcPodInfo.OfportNum, // 1
+			protocolSelector,     // 2
+			srcPodInfo.MAC,       // 3
+			srcPodInfo.RtosMAC,   // 4
+			nwSrc,                // 5
+			srcPodInfo.IP,        // 6
+			nwDst,                // 7
+			dstPodInfo.IP,        // 8
+			protocol,             // 9
+			dstPort,              // 10
+		),
+	}
+	klog.V(4).Infof("ovs-appctl ofproto/trace command from %s is %s", direction, commandString(cmd))
 
 	var successString string
 	if srcPodInfo.NodeName == dstPodInfo.NodeName {
@@ -932,21 +998,22 @@ func runOfprotoTraceToPod(coreclient *corev1client.CoreV1Client, restconfig *res
 // If egressBridgeName == "", then this is routingViaHost Gateway mode without an EgressIP / EgressGW.
 func runOfprotoTraceToIP(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, srcPodInfo *PodInfo, dstIP net.IP, ovnNamespace, protocol, dstPort, egressNodeName, egressBridgeName string) string {
 	protocolSelector, nwSrc, nwDst := getOfprotoIPFamilyArgs(protocol, dstIP)
-	cmd := fmt.Sprintf(`ovs-appctl ofproto/trace br-int `+
-		`"in_port=%[1]s, %[8]s, dl_src=%[3]s, dl_dst=%[4]s, %[9]s=%[5]s, %[10]s=%[6]s, nw_ttl=64, %[2]s_dst=%[7]s, %[2]s_src=12345"`,
-		srcPodInfo.VethName, // 1
-		protocol,            // 2
-		srcPodInfo.MAC,      // 3
-		srcPodInfo.RtosMAC,  // 4
-		srcPodInfo.IP,       // 5
-		dstIP.String(),      // 6
-		dstPort,             // 7
-		protocolSelector,    // 8
-		nwSrc,               // 9
-		nwDst,               // 10
-	)
+	cmd := []string{"ovs-appctl", "ofproto/trace", "br-int",
+		fmt.Sprintf(`in_port=%[1]s, %[2]s, dl_src=%[3]s, dl_dst=%[4]s, %[5]s=%[6]s, %[7]s=%[8]s, nw_ttl=64, %[9]s_dst=%[10]s, %[9]s_src=12345`,
+			srcPodInfo.OfportNum, // 1
+			protocolSelector,     // 2
+			srcPodInfo.MAC,       // 3
+			srcPodInfo.RtosMAC,   // 4
+			nwSrc,                // 5
+			srcPodInfo.IP,        // 6
+			nwDst,                // 7
+			dstIP.String(),       // 8
+			protocol,             // 9
+			dstPort,              // 10
+		),
+	}
 	direction := "pod to IP"
-	klog.V(4).Infof("ovs-appctl ofproto/trace command from %s is %s", direction, cmd)
+	klog.V(4).Infof("ovs-appctl ofproto/trace command from %s is %s", direction, commandString(cmd))
 
 	var successString string
 	if srcPodInfo.NodeName != egressNodeName {
@@ -1004,7 +1071,7 @@ func installOvnDetraceDependencies(coreclient *corev1client.CoreV1Client, restco
 				return fmt.Errorf("ovn-detrace error while verifying dependency pip3 in pod %s, container %s. stdOut: '%s'\n stdErr: %s", podInfo.OvnKubePodName,
 					podInfo.OvnKubeContainerName, verifyOut, verifyErr)
 			}
-			installCmd := "pip3 install " + dependency
+			installCmd := []string{"pip3", "install", dependency}
 			depInstallOut, depInstallErr, err := execInPod(coreclient, restconfig, ovnNamespace, podInfo.OvnKubePodName, podInfo.OvnKubeContainerName, installCmd, "")
 			if err != nil {
 				return fmt.Errorf("ovn-detrace error while installing dependency %s in pod %s, container %s. Error '%v', stdOut: '%s'\n stdErr: %s",
@@ -1018,7 +1085,7 @@ func installOvnDetraceDependencies(coreclient *corev1client.CoreV1Client, restco
 }
 
 func verifyDependency(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, podInfo *PodInfo, ovnNamespace, dependency, depCheckCommand string) (string, string, error) {
-	depVerifyOut, depVerifyErr, err := execInPod(coreclient, restconfig, ovnNamespace, podInfo.OvnKubePodName, podInfo.OvnKubeContainerName, depCheckCommand, "")
+	depVerifyOut, depVerifyErr, err := execInPod(coreclient, restconfig, ovnNamespace, podInfo.OvnKubePodName, podInfo.OvnKubeContainerName, []string{"bash", "-c", depCheckCommand}, "")
 	if err != nil {
 		return "", "", fmt.Errorf("ovn-detrace error while verifying dependency %s in pod %s, container %s. Error '%v', stdOut: '%s'\n stdErr: %s",
 			dependency, podInfo.OvnKubePodName, podInfo.OvnKubeContainerName, err, depVerifyOut, depVerifyErr)
@@ -1033,7 +1100,7 @@ func verifyDependency(coreclient *corev1client.CoreV1Client, restconfig *rest.Co
 func runOvnDetrace(coreclient *corev1client.CoreV1Client, restconfig *rest.Config, direction string, srcPodInfo *PodInfo,
 	dstName string, appSrcDstOut, ovnNamespace string) error {
 	// If NBDB connectivity is not available do not run ovn-detrace.
-	if _, stdErr, err := execInPod(coreclient, restconfig, ovnNamespace, srcPodInfo.OvnKubePodName, srcPodInfo.OvnKubeContainerName, fmt.Sprintf("ovn-nbctl %s get-connection", srcPodInfo.NbCommand), ""); err != nil {
+	if _, stdErr, err := execInPod(coreclient, restconfig, ovnNamespace, srcPodInfo.OvnKubePodName, srcPodInfo.OvnKubeContainerName, []string{"ovn-nbctl", srcPodInfo.NbCommand, "get-connection"}, ""); err != nil {
 		return fmt.Errorf("nbdb is not available %q", stdErr)
 	}
 	// If dependencies aren't satisfied do not run ovn-detrace.
@@ -1041,11 +1108,8 @@ func runOvnDetrace(coreclient *corev1client.CoreV1Client, restconfig *rest.Confi
 		return fmt.Errorf("dependencies check failed: %q", err)
 	}
 
-	cmd := fmt.Sprintf(`ovn-detrace --ovnnb=%[1]s --ovnsb=%[2]s --ovsdb=unix:/var/run/openvswitch/db.sock`,
-		srcPodInfo.NbURI, // 1
-		srcPodInfo.SbURI, // 2
-	)
-	klog.V(4).Infof("ovn-detrace command from %s is %s", direction, cmd)
+	cmd := []string{"ovn-detrace", "--ovnnb=" + srcPodInfo.NbURI, "--ovnsb=" + srcPodInfo.SbURI, "--ovsdb=unix:/var/run/openvswitch/db.sock"}
+	klog.V(4).Infof("ovn-detrace command from %s is %s", direction, commandString(cmd))
 
 	dtraceSrcDstOut, dtraceSrcDstErr, err := execInPod(coreclient, restconfig, ovnNamespace, srcPodInfo.OvnKubePodName, srcPodInfo.OvnKubeContainerName, cmd, appSrcDstOut)
 	printSuccessOrFailure("ovn-detrace "+direction, srcPodInfo.PodName, dstName, dtraceSrcDstOut, dtraceSrcDstErr, err, "")
@@ -1140,7 +1204,7 @@ func main() {
 	dstPodName := flag.String("dst", "", "dest: destination pod name")
 	dstSvcName := flag.String("service", "", "service: destination service name")
 	dstIP := flag.String("dst-ip", "", "destination IP address (meant for tests to external targets)")
-	dstPort := flag.String("dst-port", "80", "dst-port: destination port")
+	dstPort := flag.String("dst-port", "80", "dst-port: destination port, from 1 to 65535")
 	tcp := flag.Bool("tcp", false, "use tcp transport protocol")
 	udp := flag.Bool("udp", false, "use udp transport protocol")
 	addressFamily := flag.String("addr-family", ip4, "Address family (ip4 or ip6) to be used for tracing")
@@ -1234,6 +1298,9 @@ func main() {
 	}
 	if targetOptions != 1 {
 		klog.Exitf("Usage: exactly one of -dst, -service or -dst-ip must be set")
+	}
+	if *dstPort, err = parsePort(*dstPort); err != nil {
+		klog.Exitf("Usage: cannot parse port provided in -dst-port: %v", err)
 	}
 
 	// Show some information about the nodes in this cluster - only if log level 5 or higher.
