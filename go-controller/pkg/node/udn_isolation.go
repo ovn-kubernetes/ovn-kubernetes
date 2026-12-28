@@ -618,6 +618,10 @@ func (m *UDNHostIsolationManager) podInitialSync(ctx context.Context) error {
 	}
 
 	for _, pod := range pods {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			// Terminal pods do not need host-isolation entries.
+			continue
+		}
 		podKey, err := cache.MetaNamespaceKeyFunc(pod)
 		if err != nil {
 			klog.Warningf("UDNHostIsolationManager failed to get key for pod %s in namespace %s: %v", pod.Name, pod.Namespace, err)
@@ -688,6 +692,10 @@ func (m *UDNHostIsolationManager) reconcilePod(ctx context.Context, key string) 
 		}
 		return fmt.Errorf("failed to fetch pod %s in namespace %s", name, namespace)
 	}
+	// Terminal pods no longer need host isolation entries.
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return m.updateWithPodInfo(ctx, key, &podInfo{})
+	}
 	pi, parseErr, err := m.getPodInfo(key, pod)
 	if err != nil {
 		return err
@@ -751,29 +759,34 @@ func (m *UDNHostIsolationManager) getPodInfo(podKey string, pod *corev1.Pod) (*p
 // empty podInfo will delete the pod from all sets.
 func (m *UDNHostIsolationManager) updateWithPodInfo(ctx context.Context, podKey string, pi *podInfo) error {
 	tx := m.nft.NewTransaction()
-	m.udnPodIPsv4.updatePodElementsTX(podKey, pi.ipsv4, tx)
-	m.udnPodIPsv6.updatePodElementsTX(podKey, pi.ipsv6, tx)
+	removedIPsV4 := m.udnPodIPsv4.updatePodElementsTX(podKey, pi.ipsv4, tx)
+	removedIPsV6 := m.udnPodIPsv6.updatePodElementsTX(podKey, pi.ipsv6, tx)
 	m.udnOpenPortsICMPv4.updatePodElementsTX(podKey, pi.icmpv4, tx)
 	m.udnOpenPortsICMPv6.updatePodElementsTX(podKey, pi.icmpv6, tx)
 	m.udnOpenPortsv4.updatePodElementsTX(podKey, pi.openPortsv4, tx)
 	m.udnOpenPortsv6.updatePodElementsTX(podKey, pi.openPortsv6, tx)
 
-	if tx.NumOperations() == 0 {
-		return nil
+	if tx.NumOperations() != 0 {
+		err := m.nft.Run(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("could not update nftables set for UDN pods: %v", err)
+		}
 	}
 
-	err := m.nft.Run(ctx, tx)
-	if err != nil {
-		return fmt.Errorf("could not update nftables set for UDN pods: %v", err)
-	}
-
-	// update internal state only after successful transaction
+	// Update internal state even when the nftables set itself does not change,
+	// for example when another pod still references the same element.
 	m.udnPodIPsv4.updatePodElementsAfterTX(podKey, pi.ipsv4)
 	m.udnPodIPsv6.updatePodElementsAfterTX(podKey, pi.ipsv6)
 	m.udnOpenPortsICMPv4.updatePodElementsAfterTX(podKey, pi.icmpv4)
 	m.udnOpenPortsICMPv6.updatePodElementsAfterTX(podKey, pi.icmpv6)
 	m.udnOpenPortsv4.updatePodElementsAfterTX(podKey, pi.openPortsv4)
 	m.udnOpenPortsv6.updatePodElementsAfterTX(podKey, pi.openPortsv6)
+	for ip := range removedIPsV4 {
+		klog.Infof("Removed UDN host-isolation IP %s for pod %s", ip, podKey)
+	}
+	for ip := range removedIPsV6 {
+		klog.Infof("Removed UDN host-isolation IP %s for pod %s", ip, podKey)
+	}
 	return nil
 }
 
@@ -842,14 +855,16 @@ func (n *nftPodElementsSet) getKey(key string) []string {
 
 // updatePodElementsTX adds transaction operations to update pod elements in nftables set.
 // To update internal struct, updatePodElementsAfterTX must be called if transaction is successful.
-func (n *nftPodElementsSet) updatePodElementsTX(namespacedName string, podElements sets.Set[string], tx *knftables.Transaction) {
+func (n *nftPodElementsSet) updatePodElementsTX(namespacedName string, podElements sets.Set[string], tx *knftables.Transaction) sets.Set[string] {
+	removedElements := sets.New[string]()
 	if n.podElements[namespacedName].Equal(podElements) {
-		return
+		return removedElements
 	}
 	// always delete all old elements, then add new elements.
 	for existingElem := range n.podElements[namespacedName] {
 		if n.elementToPods[existingElem].Len() == 1 {
 			// only delete element is it referenced by one pod
+			removedElements.Insert(existingElem)
 			tx.Delete(&knftables.Element{
 				Set: n.setName,
 				Key: n.getKey(existingElem),
@@ -863,6 +878,7 @@ func (n *nftPodElementsSet) updatePodElementsTX(namespacedName string, podElemen
 			Key: n.getKey(newElem),
 		})
 	}
+	return removedElements
 }
 
 func (n *nftPodElementsSet) updatePodElementsAfterTX(namespacedName string, elements sets.Set[string]) {
