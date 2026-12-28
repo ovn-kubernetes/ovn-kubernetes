@@ -260,5 +260,6 @@ nav:
     - NetworkQoS for IPAM-less Localnet: okeps/okep-6815-network-qos-ipamless.md
     - Scalable ARP/NDP Broadcast for UDN: okeps/okep-6691-scalable-arp-ndp-broadcast-udn.md
     - Multiple Instances on a Node: okeps/okep-5861-two-ovnks.md
+    - Address Set CIDR Aggregation: okeps/okep-7620-address-set-cidr-aggregation.md
   - Blog:
     - OVN-Kubernetes Blog: blog/index.md
