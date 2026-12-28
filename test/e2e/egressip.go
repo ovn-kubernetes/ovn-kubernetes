@@ -1994,7 +1994,7 @@ spec:
 		   26. Check that egress IP is assigned to node 1 again
 		   27. Check connectivity from pod to an external "node" and verify that the IP is the egress IP
 		*/
-		ginkgo.It("Should re-assign egress IPs when node readiness / reachability goes down/up", func() {
+		ginkgo.It("Should re-assign egress IPs when node readiness / reachability goes down/up", ginkgo.Serial, func() {
 
 			ginkgo.By("0. Add the \"k8s.ovn.org/egress-assignable\" label to two nodes")
 			e2enode.AddOrUpdateLabelOnNode(f.ClientSet, egress1Node.name, "k8s.ovn.org/egress-assignable", "dummy")
