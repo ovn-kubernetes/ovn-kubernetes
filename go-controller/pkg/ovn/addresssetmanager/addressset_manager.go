@@ -92,6 +92,8 @@ type AddressSetManager struct {
 
 	// addressSets stores all currently used address sets.
 	addressSets *syncmap.SyncMap[*podSelectorAddressSet]
+	// index finds the address sets an event may affect without visiting all of addressSets.
+	index *addrSetIndex
 
 	podLister       listers.PodLister
 	namespaceLister listers.NamespaceLister
@@ -127,6 +129,7 @@ func NewAddressSetManager(podInformer coreinformers.PodInformer, namespaceInform
 		addressSetFactoryV6:            addressset.NewOvnAddressSetFactory(nbClient, false, true),
 		addressSetFactoryDualstack:     addressset.NewOvnAddressSetFactory(nbClient, true, true),
 		addressSets:                    syncmap.NewSyncMap[*podSelectorAddressSet](),
+		index:                          newAddrSetIndex(),
 		podLister:                      podInformer.Lister(),
 		namespaceLister:                namespaceInformer.Lister(),
 		nodeLister:                     nodeInformer.Lister(),
@@ -370,6 +373,7 @@ func (m *AddressSetManager) EnsureAddressSet(podSelector, namespaceSelector, nod
 				},
 			}
 			m.addressSets.LoadOrStore(key, psAddrSet)
+			m.index.add(key, psAddrSet)
 		}
 		// psAddrSet is successfully init-ed
 		psAddrSet.backRefs[backRef] = true
@@ -406,6 +410,7 @@ func (m *AddressSetManager) CleanupForController(controllerName string) error {
 				return fmt.Errorf("failed to destroy address set %s: %w", key, err)
 			}
 			m.addressSets.Delete(key)
+			m.index.remove(key)
 			return nil
 		}); err != nil {
 			errs = append(errs, err)
@@ -427,6 +432,7 @@ func (m *AddressSetManager) DeleteAddressSet(addrSetKey, backRef string) error {
 				return err
 			}
 			m.addressSets.Delete(key)
+			m.index.remove(key)
 			m.hostNetworkNamespaceLock.Lock()
 			m.hostNetworkSelectingAddrSets.Delete(key)
 			m.hostNetworkNamespaceLock.Unlock()
@@ -473,11 +479,10 @@ func (m *AddressSetManager) reconcilePod(_ context.Context, podKey string) error
 	}
 	var pod *corev1.Pod
 	// only reconcile if this pod is in a namespace that is selected by an address set
-	// Get all existing keys, then lock address sets per key and check if they are affected.
+	// Get the keys the index says may be affected, then lock address sets per key and check if they are.
 	// If the new keys are added, it will always call reconcile for that new key, so there is no race.
 	// If some keys are deleted, we just ignore it.
-	existingAddrSets := m.addressSets.GetKeys()
-	for _, addrSetKey := range existingAddrSets {
+	for addrSetKey := range m.index.podEventCandidates(namespace) {
 		// never returns error
 		if err = m.addressSets.DoWithLock(addrSetKey, func(addrSetKey string) error {
 			addrSet, found := m.addressSets.Load(addrSetKey)
@@ -566,24 +571,36 @@ func (m *AddressSetManager) reconcileNamespace(_ context.Context, nsKey string) 
 			return fmt.Errorf("failed to check if host network namespace %s exists: %v", config.Kubernetes.HostNetworkNamespace, err)
 		}
 	}
-	// find address sets that could be affected by this namespace event
-	// Get all existing keys, then lock address sets per key and check if they are affected.
+	// namespace stays nil if it was deleted
+	namespace, err := m.namespaceLister.Get(nsKey)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to get namespace %s: %v", nsKey, err)
+	}
+	// find address sets that could be affected by this namespace event:
+	// those that selected it during their last reconcile, those that select all namespaces,
+	// and those whose namespace selector matches its current labels.
+	// Then lock address sets per key and check if they are affected.
 	// If the new keys are added, it will always call reconcile for that new key, so there is no race.
 	// If some keys are deleted, we just ignore it.
-	existingAddrSets := m.addressSets.GetKeys()
-	for _, addrSetKey := range existingAddrSets {
+	candidates := m.index.namespaceEventCandidates(nsKey)
+	if namespace != nil {
+		for addrSetKey := range m.index.namespaceSelectorKeys() {
+			// namespace selectors never change, so they can be read without the key lock
+			if addrSet, found := m.addressSets.Load(addrSetKey); found &&
+				addrSet.namespaceSelector.Matches(labels.Set(namespace.Labels)) {
+				candidates.Insert(addrSetKey)
+			}
+		}
+	}
+	for addrSetKey := range candidates {
 		err := m.addressSets.DoWithLock(addrSetKey, func(addrSetKey string) error {
 			addrSet, found := m.addressSets.Load(addrSetKey)
 			if !found {
 				// nothing to do
 				return nil
 			}
-			// first find namespaces that currently match this address set
-			currentlyMatchedNamespaces, err := m.getSelectedNamespaces(addrSet)
-			if err != nil {
-				return err
-			}
-			if currentlyMatchedNamespaces.Has(nsKey) {
+			// first check whether this namespace currently matches this address set
+			if selectsNamespace(addrSet, nsKey, namespace) {
 				// this namespace is relevant for this address set, reconcile
 				m.addressSetReconciler.Reconcile(addrSetKey)
 				return nil
@@ -634,11 +651,10 @@ func (m *AddressSetManager) reconcileNode(_ context.Context, nodeKey string) err
 	clusterNodeIPsErr := m.syncClusterNodeIPsAddressSet()
 
 	// find address sets that could be affected by this node event
-	// Get all existing keys, then lock address sets per key and check if they are affected.
+	// Get the keys of address sets with a node selector, then lock address sets per key and check if they are affected.
 	// If the new keys are added, it will always call reconcile for that new key, so there is no race.
 	// If some keys are deleted, we just ignore it.
-	existingAddrSets := m.addressSets.GetKeys()
-	for _, addrSetKey := range existingAddrSets {
+	for addrSetKey := range m.index.nodeSelectorKeys() {
 		err := m.addressSets.DoWithLock(addrSetKey, func(addrSetKey string) error {
 			addrSet, _ := m.addressSets.Load(addrSetKey)
 			if addrSet == nil || addrSet.nodeSelector == nil || addrSet.nodeSelector.Empty() {
@@ -800,6 +816,11 @@ func (m *AddressSetManager) reconcileAddressSet(_ context.Context, key string) e
 		if !found {
 			return nil
 		}
+		// keep this key visible to concurrent events until the index holds what this reconcile selected,
+		// see addrSetIndex.
+		m.index.startReconcile(key)
+		var reconciled *selectedNamespaces
+		defer func() { m.index.finishReconcile(key, reconciled) }()
 		matchedNamespaces, err := m.getSelectedNamespaces(psAddrSet)
 		if err != nil {
 			return fmt.Errorf("failed to get selected namespaces for address set %s: %v", key, err)
@@ -885,6 +906,7 @@ func (m *AddressSetManager) reconcileAddressSet(_ context.Context, key string) e
 			return fmt.Errorf("failed to set addresses for address set %s: %v", key, err)
 		}
 		psAddrSet.selectedNamespaces = matchedNamespaces
+		reconciled = matchedNamespaces
 		return nil
 	})
 }
@@ -922,6 +944,19 @@ func (m *AddressSetManager) getSelectedNamespaces(s *podSelectorAddressSet) (*se
 		}
 	}
 	return matchedNamespaces, nil
+}
+
+// selectsNamespace reports whether s selects the namespace named nsName, which is nil if it doesn't exist.
+// It gives the same answer as getSelectedNamespaces(s).Has(nsName), without listing every namespace.
+func selectsNamespace(s *podSelectorAddressSet, nsName string, namespace *corev1.Namespace) bool {
+	switch {
+	case s.namespace != "":
+		return s.namespace == nsName
+	case s.namespaceSelector.Empty():
+		return true
+	default:
+		return namespace != nil && s.namespaceSelector.Matches(labels.Set(namespace.Labels))
+	}
 }
 
 // getSelectedNodes returns the set of node names that match the node selector.

@@ -6,6 +6,7 @@ package addresssetmanager
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,6 +55,34 @@ func eventuallyExpectEmptyAddressSetsExist(nbClient libovsdbclient.Client, peer 
 		expectedAS, _ := addressset.GetTestDbAddrSets(dbIDs, []string{})
 		gomega.Eventually(nbClient).Should(libovsdbtest.HaveData([]libovsdbtest.TestData{expectedAS}))
 	}
+}
+
+// blockingAddressSet pauses the first SetAddresses call whose addresses satisfy match (any call if match
+// is nil) until release is closed. reconcileAddressSet calls SetAddresses after it has read the listers and
+// before it stores what it selected in the index, so a test can hold a reconcile at exactly the point where
+// an event could miss it.
+type blockingAddressSet struct {
+	addressset.AddressSet
+	match       func(addresses []string) bool
+	once        sync.Once
+	releaseOnce sync.Once
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+// unpause lets the paused call, or a later one that would pause, go on. It may be called more than once.
+func (b *blockingAddressSet) unpause() {
+	b.releaseOnce.Do(func() { close(b.release) })
+}
+
+func (b *blockingAddressSet) SetAddresses(addresses []string) error {
+	if b.match == nil || b.match(addresses) {
+		b.once.Do(func() {
+			close(b.entered)
+			<-b.release
+		})
+	}
+	return b.AddressSet.SetAddresses(addresses)
 }
 
 // this is a test wrapper to count db transactions
@@ -702,6 +731,222 @@ var _ = ginkgo.Describe("OVN podSelectorAddressSet", func() {
 		gomega.Consistently(addressSetManager.nbClient, 200*time.Millisecond, 50*time.Millisecond).Should(libovsdbtest.HaveData([]libovsdbtest.TestData{expectedAS}))
 		// no new transactions should happen since IPs don't change
 		gomega.Expect(countingNBClient.transactCount.Load()).To(gomega.Equal(int64(2)))
+	})
+
+	// Each case pauses a reconcile after it has read the listers and before it stores its selection in the
+	// index, changes a pod or namespace, and runs that event's handler. The handler must wait for the
+	// reconcile, since one that missed the address set in the index would return at once and leave it stale.
+	// The final NB contents must be what the old loop over all address sets produced.
+	ginkgo.When("an event arrives while an address set reconcile is in flight", func() {
+		// how long an event handler must stay blocked on the paused reconcile to count as waiting for it
+		const eventWindow = 200 * time.Millisecond
+		webPods := &metav1.LabelSelector{MatchLabels: map[string]string{podLabelKey: "web"}}
+		teamA := &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}}
+		var (
+			addrSetKey       string
+			pod1, pod2, pod3 *corev1.Pod
+			paused           *blockingAddressSet
+		)
+
+		expectAddrSetIPs := func(ips ...string) {
+			as, _ := addressset.GetTestDbAddrSets(GetPodSelectorAddrSetDbIDs(webPods, teamA, nil, "", controllerName, false), ips)
+			gomega.Eventually(addressSetManager.nbClient).Should(libovsdbtest.HaveData([]libovsdbtest.TestData{as}))
+		}
+		setNamespaceTeam := func(name, team string) {
+			ns := testing.NewNamespace(name)
+			ns.Labels = map[string]string{"team": team}
+			_, err := clientSet.KubeClient.CoreV1().Namespaces().Update(context.TODO(), ns, metav1.UpdateOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		}
+		setPodLabels := func(pod *corev1.Pod, podLabels map[string]string) {
+			pod.Labels = podLabels
+			_, err := clientSet.KubeClient.CoreV1().Pods(pod.Namespace).Update(context.TODO(), pod, metav1.UpdateOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		}
+		// pauseReconcile pauses the first reconcile whose addresses satisfy match, or the next one if match
+		// is nil. match picks the reconcile that read the state a case set up, since reconciles queued at
+		// startup may run first.
+		pauseReconcile := func(match func([]string) bool) {
+			paused = &blockingAddressSet{match: match, entered: make(chan struct{}), release: make(chan struct{})}
+			gomega.Expect(addressSetManager.addressSets.DoWithLock(addrSetKey, func(key string) error {
+				as, _ := addressSetManager.addressSets.Load(key)
+				paused.AddressSet = as.addressSet
+				as.addressSet = paused
+				return nil
+			})).To(gomega.Succeed())
+		}
+		// eventWaits runs an event handler while the reconcile is paused and checks that it blocks on the
+		// address set's lock, which proves its index lookup found the address set. The handler's result
+		// arrives on the returned channel after the reconcile has written its addresses and finished.
+		eventWaits := func(event func() error) chan error {
+			eventErr := make(chan error, 1)
+			go func() { eventErr <- event() }()
+			gomega.Consistently(eventErr, eventWindow).ShouldNot(gomega.Receive())
+			return eventErr
+		}
+		podEvent := func(pod *corev1.Pod) func() error {
+			return func() error {
+				return addressSetManager.reconcilePod(context.Background(), pod.Namespace+"/"+pod.Name)
+			}
+		}
+		namespaceEvent := func(name string) func() error {
+			return func() error { return addressSetManager.reconcileNamespace(context.Background(), name) }
+		}
+		// waitForNamespaceTeam waits until the namespace lister has the new labels, so an event handler that
+		// runs next can't find the address set through a stale selector match
+		waitForNamespaceTeam := func(name, team string) {
+			gomega.Eventually(func() string {
+				ns, err := addressSetManager.namespaceLister.Get(name)
+				if err != nil {
+					return ""
+				}
+				return ns.Labels["team"]
+			}).Should(gomega.Equal(team))
+		}
+		expectIndexMirrorsAddressSets := func() {
+			gomega.Eventually(func() error { return checkIndexMirrorsAddressSets(addressSetManager) }).Should(gomega.Succeed())
+		}
+
+		selectsNamespace2 := func(addresses []string) bool { return sets.New(addresses...).Has(ip3) }
+		// namespace1 (team=a) with web pod1 is selected; namespace2 (team=b) with web pod2 and pod3 is not
+		ginkgo.BeforeEach(func() {
+			namespace1 := *testing.NewNamespace(namespaceName1)
+			namespace1.Labels = map[string]string{"team": "a"}
+			namespace2 := *testing.NewNamespace(namespaceName2)
+			namespace2.Labels = map[string]string{"team": "b"}
+			pod1 = testing.NewPod(namespace1.Name, "pod1", nodeName, ip1)
+			pod1.Labels = map[string]string{podLabelKey: "web"}
+			pod2 = testing.NewPod(namespace2.Name, "pod2", nodeName, ip2)
+			pod2.Labels = map[string]string{podLabelKey: "web"}
+			pod3 = testing.NewPod(namespace2.Name, "pod3", nodeName, ip3)
+			pod3.Labels = map[string]string{podLabelKey: "web"}
+			startAddrSetManager(initialDB, []corev1.Namespace{namespace1, namespace2}, []corev1.Pod{*pod1, *pod2, *pod3})
+			var err error
+			addrSetKey, _, _, err = addressSetManager.EnsureAddressSet(webPods, teamA, nil, "", "backRef", controllerName, &util.DefaultNetInfo{}, false)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			expectAddrSetIPs(ip1)
+			expectIndexMirrorsAddressSets()
+		})
+
+		// This runs before the outer AfterEach stops the manager. If a case fails while a reconcile is
+		// paused, Stop would otherwise wait forever for that reconcile.
+		ginkgo.AfterEach(func() {
+			if paused != nil {
+				paused.unpause()
+			}
+		})
+
+		ginkgo.It("adds a pod that starts matching after the reconcile listed the pods", func() {
+			setPodLabels(pod2, map[string]string{podLabelKey: "db"})
+			expectAddrSetIPs(ip1)
+			pauseReconcile(selectsNamespace2)
+			// the reconcile selects namespace2 and lists its pods, but pod2 doesn't match yet
+			setNamespaceTeam(namespaceName2, "a")
+			gomega.Eventually(paused.entered).Should(gomega.BeClosed())
+			// pod2 starts matching before the reconcile has stored namespace2 in the index
+			setPodLabels(pod2, map[string]string{podLabelKey: "web"})
+			eventErr := eventWaits(podEvent(pod2))
+			paused.unpause()
+			gomega.Eventually(eventErr).Should(gomega.Receive(gomega.BeNil()))
+			expectAddrSetIPs(ip1, ip2, ip3)
+			expectIndexMirrorsAddressSets()
+		})
+
+		ginkgo.It("drops a namespace that leaves the selector after the reconcile read its labels", func() {
+			pauseReconcile(selectsNamespace2)
+			// the reconcile reads team=a and selects namespace2
+			setNamespaceTeam(namespaceName2, "a")
+			gomega.Eventually(paused.entered).Should(gomega.BeClosed())
+			// namespace2 stops matching before the reconcile has stored it in the index
+			setNamespaceTeam(namespaceName2, "b")
+			waitForNamespaceTeam(namespaceName2, "b")
+			eventErr := eventWaits(namespaceEvent(namespaceName2))
+			paused.unpause()
+			gomega.Eventually(eventErr).Should(gomega.Receive(gomega.BeNil()))
+			expectAddrSetIPs(ip1)
+			expectIndexMirrorsAddressSets()
+		})
+
+		ginkgo.It("adds a namespace that enters the selector after the reconcile read its labels", func() {
+			pauseReconcile(nil)
+			// a pod label change starts a reconcile, which reads namespace2 as team=b and skips it
+			setPodLabels(pod1, map[string]string{podLabelKey: "web", "version": "2"})
+			gomega.Eventually(paused.entered).Should(gomega.BeClosed())
+			setNamespaceTeam(namespaceName2, "a")
+			waitForNamespaceTeam(namespaceName2, "a")
+			eventErr := eventWaits(namespaceEvent(namespaceName2))
+			paused.unpause()
+			gomega.Eventually(eventErr).Should(gomega.Receive(gomega.BeNil()))
+			expectAddrSetIPs(ip1, ip2, ip3)
+			expectIndexMirrorsAddressSets()
+		})
+
+		ginkgo.It("deletes the address set while an event for it waits", func() {
+			pauseReconcile(selectsNamespace2)
+			setNamespaceTeam(namespaceName2, "a")
+			gomega.Eventually(paused.entered).Should(gomega.BeClosed())
+			// a pod event waits on the key lock, and another reconcile of the key is queued
+			eventErr := eventWaits(podEvent(pod2))
+			addressSetManager.addressSetReconciler.Reconcile(addrSetKey)
+			deleteErr := make(chan error, 1)
+			go func() { deleteErr <- addressSetManager.DeleteAddressSet(addrSetKey, "backRef") }()
+			// the delete waits on the key lock too
+			gomega.Consistently(deleteErr, eventWindow).ShouldNot(gomega.Receive())
+			paused.unpause()
+			gomega.Eventually(deleteErr).Should(gomega.Receive(gomega.BeNil()))
+			gomega.Eventually(eventErr).Should(gomega.Receive(gomega.BeNil()))
+			// the waiting event and the queued reconcile must not bring the address set back
+			gomega.Consistently(addressSetManager.nbClient, 500*time.Millisecond).Should(libovsdbtest.HaveEmptyData())
+			expectIndexMirrorsAddressSets()
+		})
+	})
+
+	ginkgo.It("keeps the event index in step with address sets through label changes and deletes", func() {
+		namespace1 := *testing.NewNamespace(namespaceName1)
+		namespace1.Labels = map[string]string{"team": "a"}
+		namespace2 := *testing.NewNamespace(namespaceName2)
+		namespace2.Labels = map[string]string{"team": "b"}
+		ns1pod := testing.NewPod(namespace1.Name, "pod1", nodeName, ip1)
+		ns2pod := testing.NewPod(namespace2.Name, "pod2", nodeName, ip2)
+		startAddrSetManager(initialDB, []corev1.Namespace{namespace1, namespace2}, []corev1.Pod{*ns1pod, *ns2pod})
+
+		allPods := &metav1.LabelSelector{}
+		teamA := &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}}
+		_, _, _, err := addressSetManager.EnsureAddressSet(allPods, nil, nil, namespace1.Name, "static", controllerName, &util.DefaultNetInfo{}, false)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		teamAKey, _, _, err := addressSetManager.EnsureAddressSet(allPods, teamA, nil, "", "team-a", controllerName, &util.DefaultNetInfo{}, false)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		_, _, _, err = addressSetManager.EnsureAddressSet(allPods, &metav1.LabelSelector{}, nil, "", "all", controllerName, &util.DefaultNetInfo{}, false)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Eventually(func() error { return checkIndexMirrorsAddressSets(addressSetManager) }).Should(gomega.Succeed())
+
+		// swap the team labels: the team-a address set must follow namespace2, and namespace1 must
+		// not keep pointing at it
+		namespace1.Labels = map[string]string{"team": "b"}
+		namespace2.Labels = map[string]string{"team": "a"}
+		for _, ns := range []*corev1.Namespace{&namespace1, &namespace2} {
+			_, err = clientSet.KubeClient.CoreV1().Namespaces().Update(context.TODO(), ns, metav1.UpdateOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		}
+		teamAIDs := GetPodSelectorAddrSetDbIDs(allPods, teamA, nil, "", controllerName, false)
+		teamAAS, _ := addressset.GetTestDbAddrSets(teamAIDs, []string{ip2})
+		staticAS, _ := addressset.GetTestDbAddrSets(GetPodSelectorAddrSetDbIDs(allPods, nil, nil, namespace1.Name, controllerName, false), []string{ip1})
+		allNamespacesAS, _ := addressset.GetTestDbAddrSets(GetPodSelectorAddrSetDbIDs(allPods, &metav1.LabelSelector{}, nil, "", controllerName, false), []string{ip1, ip2})
+		gomega.Eventually(addressSetManager.nbClient).Should(libovsdbtest.HaveData([]libovsdbtest.TestData{teamAAS, staticAS, allNamespacesAS}))
+		gomega.Eventually(func() error { return checkIndexMirrorsAddressSets(addressSetManager) }).Should(gomega.Succeed())
+
+		// a pod delete found through the index still updates the address set
+		err = clientSet.KubeClient.CoreV1().Pods(namespace2.Name).Delete(context.TODO(), ns2pod.Name, metav1.DeleteOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		teamAAS, _ = addressset.GetTestDbAddrSets(teamAIDs, []string{})
+		allNamespacesAS, _ = addressset.GetTestDbAddrSets(GetPodSelectorAddrSetDbIDs(allPods, &metav1.LabelSelector{}, nil, "", controllerName, false), []string{ip1})
+		gomega.Eventually(addressSetManager.nbClient).Should(libovsdbtest.HaveData([]libovsdbtest.TestData{teamAAS, staticAS, allNamespacesAS}))
+
+		// deleting address sets leaves no stale index entries
+		gomega.Expect(addressSetManager.DeleteAddressSet(teamAKey, "team-a")).To(gomega.Succeed())
+		gomega.Expect(checkIndexMirrorsAddressSets(addressSetManager)).To(gomega.Succeed())
+		gomega.Expect(addressSetManager.CleanupForController(controllerName)).To(gomega.Succeed())
+		gomega.Expect(checkIndexMirrorsAddressSets(addressSetManager)).To(gomega.Succeed())
 	})
 
 	ginkgo.It("CleanupForController removes controller entries", func() {
