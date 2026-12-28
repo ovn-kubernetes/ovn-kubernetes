@@ -61,7 +61,6 @@ type Interface interface {
 	SetAnnotationsOnService(ctx context.Context, namespace, serviceName string, annotations map[string]interface{}) error
 	SetAnnotationsOnNode(ctx context.Context, nodeName string, annotations map[string]interface{}) error
 	SetAnnotationsOnNodeWithFieldManager(ctx context.Context, nodeName string, annotations map[string]interface{}, fieldManager string) error
-	SetAnnotationsOnNamespace(ctx context.Context, namespaceName string, annotations map[string]interface{}) error
 	SetLabelsOnNode(ctx context.Context, nodeName string, labels map[string]interface{}) error
 	PatchNode(ctx context.Context, old, new *corev1.Node) error
 	PatchNodeStatus(ctx context.Context, old, new *corev1.Node) error
@@ -305,32 +304,6 @@ func (k *Kube) setAnnotationsOnNode(ctx context.Context, nodeName string, annota
 	_, err = k.KClient.CoreV1().Nodes().Patch(ctx, nodeName, types.StrategicMergePatchType, patchData, patchOpts, "status")
 	if err != nil {
 		klog.Errorf("Error in setting annotation on node %s: %v", nodeName, err)
-	}
-	return err
-}
-
-// SetAnnotationsOnNamespace takes the namespace name and map of key/value string pairs to set as annotations
-func (k *Kube) SetAnnotationsOnNamespace(ctx context.Context, namespaceName string, annotations map[string]interface{}) error {
-	var err error
-	var patchData []byte
-	patch := struct {
-		Metadata map[string]interface{} `json:"metadata"`
-	}{
-		Metadata: map[string]interface{}{
-			"annotations": annotations,
-		},
-	}
-
-	klog.Infof("Setting annotations %v on namespace %s", annotations, namespaceName)
-	patchData, err = json.Marshal(&patch)
-	if err != nil {
-		klog.Errorf("Error in setting annotations on namespace %s: %v", namespaceName, err)
-		return err
-	}
-
-	_, err = k.KClient.CoreV1().Namespaces().Patch(ctx, namespaceName, types.MergePatchType, patchData, metav1.PatchOptions{}, "status")
-	if err != nil {
-		klog.Errorf("Error in setting annotation on namespace %s: %v", namespaceName, err)
 	}
 	return err
 }
