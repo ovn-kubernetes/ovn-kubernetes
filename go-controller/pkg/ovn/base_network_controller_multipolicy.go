@@ -21,10 +21,15 @@ import (
 const PolicyForAnnotation = "k8s.v1.cni.cncf.io/policy-for"
 
 // recordMultiPolicyProgrammed counts a multi-network policy that this controller has just
-// programmed. A retried or repeated add of the same policy is counted once.
+// programmed. A retried or repeated add of the same policy is counted once. After network
+// cleanup nothing is counted: stopping a controller does not wait for an event handler that is
+// already running, and its policy is gone with the network.
 func (bsnc *BaseUserDefinedNetworkController) recordMultiPolicyProgrammed(policyKey string) {
 	bsnc.programmedMultiPoliciesLock.Lock()
 	defer bsnc.programmedMultiPoliciesLock.Unlock()
+	if bsnc.programmedMultiPoliciesClosed {
+		return
+	}
 	if _, ok := bsnc.programmedMultiPolicies[policyKey]; ok {
 		return
 	}
@@ -50,10 +55,12 @@ func (bsnc *BaseUserDefinedNetworkController) recordMultiPolicyRemoved(policyKey
 
 // forgetProgrammedMultiPolicies uncounts every multi-network policy this controller still holds.
 // Network cleanup removes the policies' OVN entities in bulk, without a delete event per policy,
-// so without this a deleted network would stay in the count.
+// so without this a deleted network would stay in the count. The controller counts nothing after
+// this, since the network manager discards a controller once it is cleaned up.
 func (bsnc *BaseUserDefinedNetworkController) forgetProgrammedMultiPolicies() {
 	bsnc.programmedMultiPoliciesLock.Lock()
 	defer bsnc.programmedMultiPoliciesLock.Unlock()
+	bsnc.programmedMultiPoliciesClosed = true
 	if len(bsnc.programmedMultiPolicies) == 0 {
 		return
 	}

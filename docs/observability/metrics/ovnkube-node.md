@@ -69,6 +69,21 @@ This metric is registered when multi-network policies are enabled
 | --- | --- | --- | --- |
 | `multi_network_policies` | Gauge | None | Number of MultiNetworkPolicies programmed, counted once for each network a policy applies to. A policy that selects no network managed by OVN-Kubernetes is not counted. |
 
+Each ovnkube-controller reports the policies it programmed for the networks
+it serves, so the value is the load on that instance, not a cluster-wide
+total of MultiNetworkPolicy objects. Instances can report different values,
+for example when dynamic UDN allocation gives nodes different networks. Do
+not sum the metric across instances: a policy is counted once on every
+instance that programs it. To find the most loaded instance, use `max`:
+
+```promql
+max(ovnkube_controller_multi_network_policies)
+```
+
+To count the MultiNetworkPolicy objects in the cluster, query the
+Kubernetes API instead, for example with kube-state-metrics custom resource
+metrics.
+
 ### Configuration Duration Recorder
 
 These metrics are registered only when

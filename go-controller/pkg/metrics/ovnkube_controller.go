@@ -279,12 +279,15 @@ var metricBANPCount = prometheus.NewGauge(prometheus.GaugeOpts{
 })
 
 // metricMultiNetworkPolicyCount counts each multi-network policy once for every network it is
-// programmed on, so one policy that applies to 100 networks counts 100.
+// programmed on, so one policy that applies to 100 networks counts 100. Each ovnkube-controller
+// reports only what it programmed, so the instances are not summed: max across instances shows
+// the most loaded one.
 var metricMultiNetworkPolicyCount = prometheus.NewGauge(prometheus.GaugeOpts{
 	Namespace: types.MetricOvnkubeNamespace,
 	Subsystem: types.MetricOvnkubeSubsystemController,
 	Name:      "multi_network_policies",
-	Help:      "The number of multi-network policies programmed, counted once for each network a policy applies to",
+	Help: "The number of multi-network policies this ovnkube-controller programmed, " +
+		"counted once for each network a policy applies to",
 })
 
 var metricANPDBObjects = prometheus.NewGaugeVec(prometheus.GaugeOpts{

@@ -14,10 +14,17 @@ import (
 
 const multiNetworkPolicyCountMetric = "ovnkube_controller_multi_network_policies"
 
+// metricsTestingT is the part of testing.T that readMultiNetworkPolicyCount uses, so Ginkgo specs
+// can call it with ginkgo.GinkgoT().
+type metricsTestingT interface {
+	Helper()
+	Fatalf(format string, args ...any)
+}
+
 // readMultiNetworkPolicyCount reads the gauge as a scrape would. It registers the gauge on the
 // default registry the first time, as the controller manager does when multi-network policies
 // are enabled.
-func readMultiNetworkPolicyCount(t *testing.T) float64 {
+func readMultiNetworkPolicyCount(t metricsTestingT) float64 {
 	t.Helper()
 	func() {
 		defer func() {
@@ -45,10 +52,17 @@ func readMultiNetworkPolicyCount(t *testing.T) float64 {
 
 // TestMultiNetworkPolicyCountTracksProgrammedPolicies checks that the multi_network_policies
 // gauge counts each policy once per network controller that programmed it: repeated adds count
-// once, deletes on a controller that never programmed the policy change nothing, and network
-// cleanup uncounts whatever that controller still holds.
+// once, deletes on a controller that never programmed the policy change nothing, network
+// cleanup uncounts whatever that controller still holds, and a cleaned-up controller counts
+// nothing more.
 func TestMultiNetworkPolicyCountTracksProgrammedPolicies(t *testing.T) {
 	blue, red := &BaseUserDefinedNetworkController{}, &BaseUserDefinedNetworkController{}
+	// The gauge is shared by the whole test binary: if a check below fails, still take back
+	// what these controllers counted.
+	t.Cleanup(func() {
+		blue.forgetProgrammedMultiPolicies()
+		red.forgetProgrammedMultiPolicies()
+	})
 	start := readMultiNetworkPolicyCount(t)
 	expectCount := func(step string, want float64) {
 		t.Helper()
@@ -77,9 +91,8 @@ func TestMultiNetworkPolicyCountTracksProgrammedPolicies(t *testing.T) {
 	expectCount("a repeated cleanup of the first network", 1)
 
 	blue.recordMultiPolicyProgrammed("ns1/allow-dns")
-	expectCount("an add after cleanup", 2)
+	expectCount("an add that finishes after cleanup of its network", 1)
 
-	blue.forgetProgrammedMultiPolicies()
 	red.forgetProgrammedMultiPolicies()
 	expectCount("cleanup of both networks", 0)
 }
