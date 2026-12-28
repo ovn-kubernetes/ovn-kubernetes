@@ -352,7 +352,7 @@ func (a *PodAllocator) releasePodOnNAD(_ context.Context, pod *corev1.Pod, nadKe
 	}
 
 	if doReleaseIPs {
-		err := a.ipAllocator.ReleaseIPs(a.netInfo.GetNetworkName(), podIdAllocationName(nadKey, string(pod.UID)), podAnnotation.IPs)
+		err := a.ipAllocator.ReleaseIPs(a.podIPAMSubnetName(pod), podIdAllocationName(nadKey, string(pod.UID)), podAnnotation.IPs)
 		if err != nil {
 			return fmt.Errorf("failed to release ips %v for pod %s/%s and NAD key %s: %w",
 				util.StringSlice(podAnnotation.IPs),
@@ -379,6 +379,18 @@ func (a *PodAllocator) releasePodOnNAD(_ context.Context, pod *corev1.Pod, nadKe
 	}
 
 	return nil
+}
+
+// podIPAMSubnetName returns the IPAM allocator key for the given pod.
+// For L2 BGP networks (when L2BGPNodeBlockLengths returns non-zero), each node
+// has its own block so the key is the pod's node name. For all other networks
+// the key is the network name (the flat subnet pool).
+func (a *PodAllocator) podIPAMSubnetName(pod *corev1.Pod) string {
+	ipv4Len, ipv6Len := a.netInfo.L2BGPNodeBlockLengths()
+	if ipv4Len > 0 || ipv6Len > 0 {
+		return pod.Spec.NodeName
+	}
+	return a.netInfo.GetNetworkName()
 }
 
 func (a *PodAllocator) allocatePodOnNAD(ctx context.Context, pod *corev1.Pod, nadKey string, network *nettypes.NetworkSelectionElement) error {
@@ -408,7 +420,7 @@ func (a *PodAllocator) allocatePodOnNAD(ctx context.Context, pod *corev1.Pod, na
 	updatedPod, podAnnotation, err := a.podAnnotationAllocator.AllocatePodAnnotationWithTunnelID(
 		ctx,
 		ipAllocator,
-		a.netInfo.GetNetworkName(), podIdAllocationName(nadKey, string(pod.UID)),
+		a.podIPAMSubnetName(pod), podIdAllocationName(nadKey, string(pod.UID)),
 		idAllocator,
 		pod,
 		nadKey,
