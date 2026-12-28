@@ -193,8 +193,6 @@ var _ = ginkgo.Describe("EgressIP network registration", func() {
 						egressIPName: {egressStatuses: egressStatuses{make(statusMap)}, podIPs: podIPs, network: ni},
 					},
 					standbyEgressIPNames: sets.New(egressIP2Name),
-					podIPs:               podIPs,
-					network:              ni,
 				})
 				gomega.Expect(e.podAssignment.DoWithLock(podKey, func(string) error {
 					return e.deletePodEgressIPAssignments(ni, egressIPName, nil, pod, true)
@@ -203,11 +201,11 @@ var _ = ginkgo.Describe("EgressIP network registration", func() {
 				gomega.Expect(exists).To(gomega.BeTrue(), "retain the pod state for the standby owner")
 				gomega.Expect(state.activeEgressIPs).To(gomega.BeEmpty(), "leave no active owner after the unsuccessful promotion")
 				gomega.Expect(state.standbyEgressIPNames.UnsortedList()).To(gomega.ConsistOf(egressIP2Name), "retain the standby owner for cleanup")
-				gomega.Expect(e.deletePodEgressIPAssignmentsUsingCache(egressIP2Name, pod, false)).To(gomega.Succeed(), "remove the final owner using cached assignments")
 				gomega.Eventually(func() []string {
 					v4, v6 := as.GetAddresses()
 					return append(v4, v6...)
-				}, time.Second).Should(gomega.BeEmpty(), "remove served IPs after the final owner is deleted")
+				}, time.Second).Should(gomega.BeEmpty(), "remove served IPs before deleting the standby")
+				gomega.Expect(e.deletePodEgressIPAssignmentsUsingCache(egressIP2Name, pod, false)).To(gomega.Succeed(), "remove the final owner using cached assignments")
 				_, exists = e.podAssignment.Load(podKey)
 				gomega.Expect(exists).To(gomega.BeFalse(), "remove pod state after the last owner is deleted")
 				return nil
@@ -253,7 +251,7 @@ var _ = ginkgo.Describe("EgressIP network registration", func() {
 		})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-		err = controller.addPodEgressIPAssignmentsWithLock(ni, "eip1", nil, util.EgressIPMark{}, nil)
+		err = controller.addPodEgressIPAssignmentsWithLock(ni, &egressipv1.EgressIP{ObjectMeta: metav1.ObjectMeta{Name: "eip1"}}, nil, util.EgressIPMark{}, nil, nil)
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(
 			"network udn1 is not ready for EgressIP programming")))
 	})
@@ -440,7 +438,7 @@ var _ = ginkgo.Describe("EgressIP network registration", func() {
 			gomega.Expect(ni).NotTo(gomega.BeNil())
 			mark, err := util.ParseEgressIPMark(eIP.Annotations)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			err = fakeOvn.eIPController.addPodEgressIPAssignmentsWithLock(ni, eIP.Name, eIP.Status.Items, mark, &egressPod)
+			err = fakeOvn.eIPController.addPodEgressIPAssignmentsWithLock(ni, &eIP, eIP.Status.Items, mark, &egressPod, nil)
 			gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring(
 				"network " + types.DefaultNetworkName + " is not ready for EgressIP programming")))
 			podKey := getPodKey(&egressPod)
@@ -454,7 +452,7 @@ var _ = ginkgo.Describe("EgressIP network registration", func() {
 			gomega.Expect(fakeOvn.eIPController.IsNetworkRegistered(types.DefaultNetworkName)).To(gomega.BeTrue())
 
 			gomega.Expect(fakeOvn.eIPController.addPodEgressIPAssignmentsWithLock(
-				ni, eIP.Name, eIP.Status.Items, mark, &egressPod)).To(gomega.Succeed())
+				ni, &eIP, eIP.Status.Items, mark, &egressPod, nil)).To(gomega.Succeed())
 			fakeOvn.eIPController.podAssignment.LockKey(podKey)
 			pas, exists := fakeOvn.eIPController.podAssignment.Load(podKey)
 			fakeOvn.eIPController.podAssignment.UnlockKey(podKey)
@@ -7498,7 +7496,7 @@ var _ = ginkgo.Describe("OVN EgressIP Operations cluster default network", func(
 				// recreate pod with same name immediately; simulating handler race (pods v/s egressip) condition,
 				// so instead of proper pod create, we try out egressIP pod setup which will be a no-op since pod doesn't exist
 				ginkgo.By("should not add egress IP setup for a deleted pod whose entry exists in logicalPortCache")
-				err = fakeOvn.controller.eIPC.addPodEgressIPAssignments(fakeOvn.controller, egressIPName, eIP.Status.Items, util.EgressIPMark{}, &egressPod1)
+				err = fakeOvn.controller.eIPC.addPodEgressIPAssignments(fakeOvn.controller, &eIP, eIP.Status.Items, util.EgressIPMark{}, &egressPod1, false, nil)
 				gomega.Expect(err).To(gomega.HaveOccurred())
 				// pod is gone but logicalPortCache holds the entry for 60seconds
 				egressPodPortInfo, err = fakeOvn.controller.logicalPortCache.get(&egressPod1, types.DefaultNetworkName)
