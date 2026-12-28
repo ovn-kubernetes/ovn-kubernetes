@@ -18,6 +18,40 @@ There are two flavors of EgressIP based on the network the egress IP belongs to:
   Traffic is rerouted out of OVN via the management port (`ovn-k8s-mp0`), then SNAT
   and routing happen in the host networking stack using iptables and policy-based routing.
 
+### Resolving the node's primary network subnet
+
+Deciding which of the two flavors applies means testing whether the egress IP falls
+within the subnet of the node's primary machine network. Where that subnet is published
+depends on the platform, so it must be resolved through `util.GetNodeEIPConfig()` rather
+than by reading a node annotation directly:
+
+- **Cloud platforms** (AWS, Azure, GCP, OpenStack): the subnet comes from the
+  `cloud.network.openshift.io/egress-ipconfig` annotation.
+- **Everything else**: the subnet comes from the `k8s.ovn.org/node-primary-ifaddr`
+  annotation.
+
+The distinction matters because the two do not always agree. Some clouds assign the node
+a `/32` primary interface address and reach the rest of the subnet over an on-link route,
+for example:
+
+```text
+k8s.ovn.org/node-primary-ifaddr           : {"ipv4":"10.0.128.3/32"}
+cloud.network.openshift.io/egress-ipconfig: [{"ifaddr":{"ipv4":"10.0.128.0/17"}, ...}]
+```
+
+A `/32` contains only the node's own address, so testing an egress IP against it rejects
+every egress IP on that node. Both the cluster manager, when selecting a node to host an
+egress IP, and `ovnkube-node`, when configuring it on the gateway bridge, use
+`GetNodeEIPConfig()` so that they reach the same conclusion. If they disagree, the node
+silently discards an assignment the cluster manager made: no SNAT flow is programmed on
+the bridge and no address is added to it, so traffic leaves SNATed to the node IP instead
+of the egress IP.
+
+When troubleshooting an egress IP that is assigned in the `EgressIP` status but has no
+effect, compare the two annotations above on the assigned node, and check whether the
+egress IP is missing from the `k8s.ovn.org/bridge-egress-ips` annotation and from the
+gateway bridge.
+
 ## Multiple MAC Issue During EgressIP Failover (GARP Handling)
 
 When an egress IP migrates from Node A (old) to Node B (new) in case of graceful
