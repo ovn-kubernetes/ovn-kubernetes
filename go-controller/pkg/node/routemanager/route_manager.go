@@ -21,6 +21,7 @@ import (
 
 // key of a managed route, only one route allowed with the same key
 type key struct {
+	tos      int
 	dst      string
 	table    int
 	priority int
@@ -89,7 +90,16 @@ func (c *Controller) Run(stopCh <-chan struct{}, syncPeriod time.Duration) {
 func (c *Controller) Add(r netlink.Route) error {
 	c.Lock()
 	defer c.Unlock()
-	return c.addRoute(&r)
+	return c.addRoute(&r, false)
+}
+
+// Restore installs a route the caller found missing from the kernel, even if
+// the manager still tracks it for background repair.
+func (c *Controller) Restore(r netlink.Route) (netlink.Route, error) {
+	c.Lock()
+	defer c.Unlock()
+	err := c.addRoute(&r, true)
+	return r, err
 }
 
 // Del submits a request to delete and forget a route.
@@ -101,12 +111,12 @@ func (c *Controller) Del(r netlink.Route) error {
 
 // addRoute attempts to add the route and returns with error
 // if it fails to do so.
-func (c *Controller) addRoute(r *netlink.Route) error {
+func (c *Controller) addRoute(r *netlink.Route, restore bool) error {
 	r, err := validateAndNormalizeRoute(r)
 	if err != nil {
 		return err
 	}
-	if c.hasRouteInStore(r) {
+	if !restore && c.hasRouteInStore(r) {
 		// already managed - nothing to do
 		return nil
 	}
@@ -233,11 +243,12 @@ func keyFromNetlink(r *netlink.Route) key {
 		dst:      r.Dst.String(),
 		table:    r.Table,
 		priority: r.Priority,
+		tos:      r.Tos,
 	}
 }
 
 // SameKey reports whether the route manager tracks both routes under the same
-// key, so that adding one replaces the other: destination, table and metric,
+// key, so that adding one replaces the other: destination, table, metric and TOS,
 // after the normalization applied to added routes.
 func SameKey(a, b netlink.Route) bool {
 	na, errA := validateAndNormalizeRoute(&a)
@@ -246,6 +257,19 @@ func SameKey(a, b netlink.Route) bool {
 		return false
 	}
 	return keyFromNetlink(na) == keyFromNetlink(nb)
+}
+
+// Matches reports whether the installed route satisfies the requested route,
+// including the metric after the manager's kernel normalization.
+func Matches(wanted, installed netlink.Route) bool {
+	w, err := validateAndNormalizeRoute(&wanted)
+	if err != nil {
+		return false
+	}
+	// An on-link route must not match an obsolete gateway, cross-family hop, or ECMP route.
+	return w.Gw.Equal(installed.Gw) && (w.Via != nil || installed.Via == nil) &&
+		len(w.MultiPath) == len(installed.MultiPath) &&
+		routePartiallyEqualWantedToExisting(w, &installed)
 }
 
 // sync will iterate through all routes seen on a node and ensure any route
@@ -349,7 +373,7 @@ func routePartiallyEqualWantedToExisting(w, e *netlink.Route) bool {
 	if w == e {
 		return true
 	}
-	// this compares dst, table and priority which must be equal for us
+	// These route keys include destination, table, priority and TOS.
 	if keyFromNetlink(w) != keyFromNetlink(e) {
 		return false
 	}
@@ -368,7 +392,6 @@ func routePartiallyEqualWantedToExisting(w, e *netlink.Route) bool {
 		equalOrLeftZero(w.Protocol, e.Protocol, z.Protocol) &&
 		equalOrLeftZero(w.Family, e.Family, z.Family) &&
 		equalOrLeftZero(w.Type, e.Type, z.Type) &&
-		equalOrLeftZero(w.Tos, e.Tos, z.Tos) &&
 		equalOrLeftZero(w.Flags, e.Flags, z.Flags) &&
 		equalOrLeftZeroFunc(func(l, r *int) bool { return l == r || (l != nil && r != nil && *l == *r) }, w.MPLSDst, e.MPLSDst, z.MPLSDst) &&
 		equalOrLeftZeroFunc(func(l, r netlink.Destination) bool { return l == r || (l != nil && r != nil && l.Equal(r)) }, w.NewDst, e.NewDst, z.NewDst) &&
