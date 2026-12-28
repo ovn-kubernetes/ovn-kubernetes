@@ -4,11 +4,18 @@
 package iprulemanager
 
 import (
+	"errors"
+	"fmt"
 	"net/netip"
+	"runtime"
 	"testing"
 
+	"github.com/containernetworking/plugins/pkg/ns"
+	"github.com/containernetworking/plugins/pkg/testutils"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
+	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
 )
 
 func TestTrafficRuleRoundTripAndIdentity(t *testing.T) {
@@ -100,4 +107,91 @@ func TestPortRangeValueIdentity(t *testing.T) {
 	if a != b {
 		t.Fatal("rule shares port storage with its netlink output")
 	}
+}
+
+func newRuleTestNS(t *testing.T) ns.NetNS {
+	t.Helper()
+	testNS, err := testutils.NewNS()
+	if err != nil {
+		t.Fatalf("create rule-test network namespace: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := errors.Join(testNS.Close(), testutils.UnmountNS(testNS)); err != nil {
+			t.Errorf("clean up rule-test network namespace: %v", err)
+		}
+	})
+	return testNS
+}
+
+// Kernel readback and notifications catch rule churn that a Go-struct round trip cannot.
+func TestWildcardRuleKernelReconciliation(t *testing.T) {
+	if ovntest.NoRoot() {
+		t.Skip("requires root privileges")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	testNS := newRuleTestNS(t)
+	for _, tc := range []struct {
+		name, src, dst string
+		family         int
+	}{
+		{"IPv4", "10.128.0.2/32", "0.0.0.0/0", netlink.FAMILY_V4},
+		{"IPv6", "fd00::2/128", "::/0", netlink.FAMILY_V6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := IPRule{Priority: 6000, Table: 1007, Family: tc.family, Src: netip.MustParsePrefix(tc.src), Dst: netip.MustParsePrefix(tc.dst), IPProto: unix.IPPROTO_TCP, Protocol: unix.RTPROT_STATIC,
+				Dport: PortRange{RulePortRange: netlink.RulePortRange{Start: 443, End: 443}, Set: true}}
+			if err := testNS.Do(func(ns.NetNS) error { return checkWildcardKernelRule(rule) }); err != nil {
+				t.Fatalf("reconcile %s wildcard rule: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+// Runs inside the isolated namespace; errors are reported by the test goroutine.
+func checkWildcardKernelRule(rule IPRule) error {
+	c := NewController(rule.Family == netlink.FAMILY_V4, rule.Family == netlink.FAMILY_V6)
+	if err := c.Add(rule); err != nil {
+		return fmt.Errorf("install wildcard rule: %w", err)
+	}
+	installed, err := netlink.RuleListFiltered(rule.Family, &netlink.Rule{Priority: rule.Priority}, netlink.RT_FILTER_PRIORITY)
+	if err != nil {
+		return fmt.Errorf("read kernel rule: %w", err)
+	}
+	if len(installed) != 1 {
+		return fmt.Errorf("kernel retained %d rules, want one", len(installed))
+	}
+	if _, managed := c.rules[IPRuleFromNetlinkRule(&installed[0])]; !managed {
+		return fmt.Errorf("kernel readback has an unmanaged identity: %v", installed[0])
+	}
+	if err := ovntest.WithoutIPRuleChanges(func() error {
+		adopter := NewController(rule.Family == netlink.FAMILY_V4, rule.Family == netlink.FAMILY_V6)
+		if err := adopter.OwnPriority(rule.Priority, rule); err != nil {
+			return err
+		}
+		if err := c.OwnPriority(rule.Priority); err != nil {
+			return err
+		}
+		return c.reconcile()
+	}); err != nil {
+		return fmt.Errorf("reconcile installed rule: %w", err)
+	}
+	// Explicit /0 and kernel readback must address the same rule, including deletion.
+	if err := c.Add(IPRuleFromNetlinkRule(&installed[0])); err != nil {
+		return fmt.Errorf("add equivalent kernel identity: %w", err)
+	}
+	if len(c.rules) != 1 {
+		return fmt.Errorf("equivalent wildcard forms created %d managed rules", len(c.rules))
+	}
+	if err := c.Delete(rule); err != nil {
+		return fmt.Errorf("delete wildcard rule: %w", err)
+	}
+	remaining, err := netlink.RuleListFiltered(rule.Family, &netlink.Rule{Priority: rule.Priority}, netlink.RT_FILTER_PRIORITY)
+	if err != nil {
+		return fmt.Errorf("read rules after deletion: %w", err)
+	}
+	if len(remaining) != 0 {
+		return fmt.Errorf("wildcard deletion left %d installed rules", len(remaining))
+	}
+	return nil
 }
