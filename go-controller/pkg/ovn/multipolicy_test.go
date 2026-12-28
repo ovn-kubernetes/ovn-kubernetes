@@ -733,8 +733,30 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 				watchNodes := false
 				node := *newNode(nodeName, "192.168.126.202/24")
 
+				// The multi_network_policies gauge is shared by the whole test binary, so check the
+				// change this spec makes to it.
+				programmedMultiPoliciesBefore := readMultiNetworkPolicyCount(ginkgo.GinkgoT())
+				programmedMultiPolicies := func() float64 {
+					return readMultiNetworkPolicyCount(ginkgo.GinkgoT()) - programmedMultiPoliciesBefore
+				}
+				// An update that keeps the policy on the network removes it and adds it again, so
+				// the count can drop for a moment while an event is handled. It must never go
+				// above want, which would count the policy twice.
+				expectProgrammedMultiPolicies := func(step string, want float64) {
+					gomega.Eventually(programmedMultiPolicies).Should(gomega.Equal(want), step)
+					gomega.Consistently(programmedMultiPolicies, 500*time.Millisecond).
+						Should(gomega.BeNumerically("<=", want), step)
+					gomega.Eventually(programmedMultiPolicies).Should(gomega.Equal(want), step)
+				}
+
 				startOvn(initialDB, watchNodes, []corev1.Node{node}, []corev1.Namespace{namespace1, namespace2}, nil, nil,
 					[]nettypes.NetworkAttachmentDefinition{*nad, *nad2}, []testPod{nPodTest}, map[string]string{labelName: labelVal})
+				ginkgo.DeferCleanup(func() {
+					// Take back what this spec counted, also if a check fails.
+					for _, ocInfo := range fakeOvn.userDefinedNetworkControllers {
+						ocInfo.bnc.forgetProgrammedMultiPolicies()
+					}
+				})
 
 				ginkgo.By("Creating multi-networkPolicy applied to the pod")
 				mpolicy := convertNetPolicyToMultiNetPolicy(networkPolicy)
@@ -762,6 +784,7 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 				expectedData2 := append(initData, gressPolicyExpectedData2...)
 				expectedData2 = append(expectedData2, defaultDenyExpectedData2...)
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdb.HaveData(expectedData2))
+				expectProgrammedMultiPolicies("the policy is programmed on its network", 1)
 
 				ginkgo.By("Updating the multi network policy ingress and egress rules")
 				intstrPort := intstr.FromInt(int(portNum + 1))
@@ -866,6 +889,7 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdb.HaveData(expectedData5))
+				expectProgrammedMultiPolicies("updates keep the policy programmed once", 1)
 
 				// Delete the multi network policy
 				ginkgo.By("Deleting the multi network policy")
@@ -873,6 +897,19 @@ var _ = ginkgo.Describe("OVN MultiNetworkPolicy Operations", func() {
 					Delete(context.TODO(), mpolicy.Name, metav1.DeleteOptions{})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdb.HaveData(initData))
+				expectProgrammedMultiPolicies("the policy is deleted", 0)
+
+				ginkgo.By("Creating the multi network policy again and deleting its network")
+				mpolicy.ResourceVersion = ""
+				_, err = fakeOvn.fakeClient.MultiNetworkPolicyClient.K8sCniCncfIoV1beta1().MultiNetworkPolicies(mpolicy.Namespace).
+					Create(context.TODO(), mpolicy, metav1.CreateOptions{})
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				expectProgrammedMultiPolicies("the policy is programmed again", 1)
+
+				// Network cleanup removes the policy with the rest of the network, without a
+				// delete event for it.
+				gomega.Expect(fakeOvn.fullL2UDNControllers[userDefinedNetworkName].Cleanup(context.TODO())).To(gomega.Succeed())
+				expectProgrammedMultiPolicies("the network of the policy is cleaned up", 0)
 
 				return nil
 			}
