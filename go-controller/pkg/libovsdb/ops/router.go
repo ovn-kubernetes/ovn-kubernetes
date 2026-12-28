@@ -229,6 +229,17 @@ func CreateOrUpdateLogicalRouterPortOps(nbClient libovsdbclient.Client, ops []ov
 // DeleteLogicalRouterPorts deletes the provided logical router ports and
 // removes them from the provided logical router
 func DeleteLogicalRouterPorts(nbClient libovsdbclient.Client, router *nbdb.LogicalRouter, lrps ...*nbdb.LogicalRouterPort) error {
+	ops, err := DeleteLogicalRouterPortsOps(nbClient, nil, router, lrps...)
+	if err != nil {
+		return err
+	}
+	_, err = TransactAndCheck(nbClient, ops)
+	return err
+}
+
+// DeleteLogicalRouterPortsOps appends operations to remove the ports from
+// the router and delete them. Missing ports are ignored.
+func DeleteLogicalRouterPortsOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, router *nbdb.LogicalRouter, lrps ...*nbdb.LogicalRouterPort) ([]ovsdb.Operation, error) {
 	originalPorts := router.Ports
 	router.Ports = make([]string, 0, len(lrps))
 	opModels := make([]operationModel, 0, len(lrps)+1)
@@ -255,9 +266,9 @@ func DeleteLogicalRouterPorts(nbClient libovsdbclient.Client, router *nbdb.Logic
 	opModels = append(opModels, opModel)
 
 	m := newModelClient(nbClient)
-	err := m.Delete(opModels...)
+	ops, err := m.DeleteOps(ops, opModels...)
 	router.Ports = originalPorts
-	return err
+	return ops, err
 }
 
 func DeleteLogicalRouterPortWithPredicateOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, routerName string, p logicalRouterPortPredicate) ([]ovsdb.Operation, error) {
