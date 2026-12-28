@@ -60,6 +60,15 @@ enabled.
 | `admin_network_policies_db_objects` | Gauge | `table_name` | OVN northbound database objects owned by the AdminNetworkPolicy controller. |
 | `baseline_admin_network_policies_db_objects` | Gauge | `table_name` | OVN northbound database objects owned by the BaselineAdminNetworkPolicy controller. |
 
+### Multi-Network Policy
+
+This metric is registered when multi-network policies are enabled
+(`--enable-multi-network` and `--enable-multi-networkpolicy`).
+
+| Name | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `multi_network_policies` | Gauge | None | Number of MultiNetworkPolicies programmed, counted once for each network a policy applies to. A policy that selects no network managed by OVN-Kubernetes is not counted. |
+
 ### Configuration Duration Recorder
 
 These metrics are registered only when

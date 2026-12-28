@@ -278,6 +278,15 @@ var metricBANPCount = prometheus.NewGauge(prometheus.GaugeOpts{
 	Help:      "The total number of baseline admin network policies in the cluster",
 })
 
+// metricMultiNetworkPolicyCount counts each multi-network policy once for every network it is
+// programmed on, so one policy that applies to 100 networks counts 100.
+var metricMultiNetworkPolicyCount = prometheus.NewGauge(prometheus.GaugeOpts{
+	Namespace: types.MetricOvnkubeNamespace,
+	Subsystem: types.MetricOvnkubeSubsystemController,
+	Name:      "multi_network_policies",
+	Help:      "The number of multi-network policies programmed, counted once for each network a policy applies to",
+})
+
 var metricANPDBObjects = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Namespace: types.MetricOvnkubeNamespace,
 	Subsystem: types.MetricOvnkubeSubsystemController,
@@ -458,6 +467,18 @@ func updateOVNKubeFeatureNBDBObjectMetrics(ovnNBClient libovsdbclient.Client, co
 		addressSetCount = libovsdbutil.GetAddressSetCount(ovnNBClient, libovsdbops.AddressSetBaselineAdminNetworkPolicy, controllerName)
 		metricBANPDBObjects.WithLabelValues(nbdb.AddressSetTable).Set(float64(addressSetCount))
 	}
+}
+
+// RegisterMultiNetworkPolicyCount registers ovnkube_controller_multi_network_policies. Call once
+// after LE is won, and only when multi-network policies are enabled, since no controller updates
+// it otherwise.
+func RegisterMultiNetworkPolicyCount() {
+	prometheus.MustRegister(metricMultiNetworkPolicyCount)
+}
+
+// UpdateMultiNetworkPolicyCount adds delta to the number of programmed multi-network policies.
+func UpdateMultiNetworkPolicyCount(delta float64) {
+	metricMultiNetworkPolicyCount.Add(delta)
 }
 
 // RunTimestamp adds a goroutine that registers and updates timestamp metrics.

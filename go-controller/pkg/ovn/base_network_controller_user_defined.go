@@ -418,6 +418,7 @@ func (bsnc *BaseUserDefinedNetworkController) AddUserDefinedNetworkResourceCommo
 				mp.Namespace, mp.Name, err)
 			return err
 		}
+		bsnc.recordMultiPolicyProgrammed(getPolicyKey(np))
 
 	default:
 		return bsnc.AddResourceCommon(objType, obj)
@@ -464,6 +465,7 @@ func (bsnc *BaseUserDefinedNetworkController) UpdateUserDefinedNetworkResourceCo
 					oldMp.Namespace, oldMp.Name, err)
 				return err
 			}
+			bsnc.recordMultiPolicyRemoved(getPolicyKey(np))
 		}
 		if newShouldApply {
 			// now this multi-netpol applies to this network controller
@@ -476,6 +478,7 @@ func (bsnc *BaseUserDefinedNetworkController) UpdateUserDefinedNetworkResourceCo
 					newMp.Namespace, newMp.Name, err)
 				return err
 			}
+			bsnc.recordMultiPolicyProgrammed(getPolicyKey(np))
 		}
 
 	default:
@@ -513,6 +516,7 @@ func (bsnc *BaseUserDefinedNetworkController) DeleteUserDefinedNetworkResourceCo
 				mp.Namespace, mp.Name, err)
 			return err
 		}
+		bsnc.recordMultiPolicyRemoved(getPolicyKey(np))
 
 	default:
 		return bsnc.DeleteResourceCommon(objType, obj)
