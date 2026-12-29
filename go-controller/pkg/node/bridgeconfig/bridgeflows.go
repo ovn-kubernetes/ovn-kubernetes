@@ -36,6 +36,7 @@ func matchIPNetFamily(isIPv6 bool, ipnets []*net.IPNet) []*net.IPNet {
 func (b *BridgeConfiguration) DefaultBridgeFlows(hostSubnets []*net.IPNet, extraIPs []net.IP) ([]string, error) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
+	b.refreshAdvertisementState()
 	dftFlows, err := b.flowsForDefaultBridge(extraIPs)
 	if err != nil {
 		return nil, err
@@ -50,6 +51,7 @@ func (b *BridgeConfiguration) DefaultBridgeFlows(hostSubnets []*net.IPNet, extra
 func (b *BridgeConfiguration) ExternalBridgeFlows(hostSubnets []*net.IPNet) ([]string, error) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
+	b.refreshAdvertisementState()
 	return b.commonFlows(hostSubnets, types.DefaultNetworkName)
 }
 
@@ -57,6 +59,7 @@ func (b *BridgeConfiguration) ExternalBridgeFlows(hostSubnets []*net.IPNet) ([]s
 func (b *BridgeConfiguration) UplinkBridgeFlows(hostSubnets []*net.IPNet) ([]string, error) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
+	b.refreshAdvertisementState()
 	uplinkFlows := b.uplinkHostServiceFlows()
 	// An uplink bridge has no default network, so ARP/NDP steering targets the
 	// same source network the MAC binding controller mirrors bindings from.
