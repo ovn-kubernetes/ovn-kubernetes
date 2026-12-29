@@ -1440,6 +1440,13 @@ func (npw *nodePortWatcher) AddEndpointSlice(ctx context.Context, epSlice *disco
 		return err
 	}
 
+	// Read the Service under the lock. UpdateService programs its rules
+	// without it, so a copy read before the lock can already be superseded,
+	// and rules built from it re-add port-keyed nftables elements that no
+	// later reconcile deletes.
+	npw.serviceInfoLock.Lock()
+	defer npw.serviceInfoLock.Unlock()
+
 	svc, err = npw.watchFactory.GetService(svcNamespacedName.Namespace, svcNamespacedName.Name)
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -1469,8 +1476,6 @@ func (npw *nodePortWatcher) AddEndpointSlice(ctx context.Context, epSlice *disco
 
 	// Install rules when the Service event has not arrived yet. Once installed,
 	// endpoint reconciliation changes only endpoint-dependent forwarding.
-	npw.serviceInfoLock.Lock()
-	defer npw.serviceInfoLock.Unlock()
 	out, exists := npw.serviceInfo[*svcNamespacedName]
 	if !exists {
 		klog.V(5).Infof("Endpointslice %s ADD event in namespace %s is creating rules", epSlice.Name, epSlice.Namespace)
