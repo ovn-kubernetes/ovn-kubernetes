@@ -229,6 +229,70 @@ func (tn testNode) Node() *corev1.Node {
 	}
 }
 
+// TestUpdateFRRConfigurationsWriteFailure verifies that duplicates remain
+// until the desired update succeeds on retry.
+func TestUpdateFRRConfigurationsWriteFailure(t *testing.T) {
+	g := gomega.NewWithT(t)
+	existing := generatedFRRConfig("existing", "node", true)
+	duplicate := generatedFRRConfig("duplicate", "node", true)
+	tt := newFRRReconcileTest(t, g, "eth0", existing, duplicate)
+	client := tt.fakeClientset.FRRClient.(*frrfake.Clientset)
+	updateErr := errors.New("update failed")
+	reject := true
+	client.PrependReactor("update", "frrconfigurations", func(ctesting.Action) (bool, runtime.Object, error) {
+		if reject {
+			return true, nil, updateErr
+		}
+		return false, nil, nil
+	})
+
+	desired := generatedFRRConfig("desired", "node", true).FRRConfiguration()
+	desired.Spec.BGP.Routers[0].ASN = 2
+	result := frrGenerationResult{frrConfigs: []*frrapi.FRRConfiguration{desired}}
+	client.ClearActions()
+	changed, err := tt.c.updateFRRConfigurations(context.Background(), "ra", &result)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "update failures are recorded in the result rather than returned")
+	g.Expect(changed).To(gomega.BeFalse(), "a failed update must not count as a change")
+	g.Expect(result.failedFRRUpdate).To(gomega.BeTrue(), "hold NAD withdrawals that depend on the failed update")
+	g.Expect(errors.Is(result.failureError(), updateErr)).To(gomega.BeTrue(), "the recorded failure must wrap the update error")
+	g.Expect(result.failureError().Error()).To(gomega.ContainSubstring("frrNamespace/"+desired.Name), "the recorded failure must identify the failed FRRConfiguration")
+	for _, action := range client.Actions() {
+		g.Expect(action.GetVerb()).NotTo(gomega.Equal("delete"), "keep duplicates until the desired update succeeds")
+	}
+
+	reject = false
+	result = frrGenerationResult{frrConfigs: []*frrapi.FRRConfiguration{desired}}
+	changed, err = tt.c.updateFRRConfigurations(context.Background(), "ra", &result)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "a successful retry must not return an error")
+	g.Expect(changed).To(gomega.BeTrue(), "a successful update must count as a change")
+	g.Expect(result.failureError()).NotTo(gomega.HaveOccurred(), "a successful retry must clear the recorded failure")
+	g.Expect(tt.frrConfigNames()).To(gomega.ConsistOf("frrConfig", desired.Name), "delete the duplicate after the update succeeds")
+	g.Expect(tt.generatedConfigs("ra")["ra/frrConfig/node"].Spec).To(gomega.Equal(desired.Spec), "the retried update must write the desired configuration")
+}
+
+// TestUpdateFRRConfigurationsCreateFailure verifies that a failed create records a
+// node error for the affected configuration and leaves failedFRRUpdate false.
+func TestUpdateFRRConfigurationsCreateFailure(t *testing.T) {
+	g := gomega.NewWithT(t)
+	tt := newFRRReconcileTest(t, g, "eth0")
+	client := tt.fakeClientset.FRRClient.(*frrfake.Clientset)
+	createErr := errors.New("create failed")
+	client.PrependReactor("create", "frrconfigurations", func(ctesting.Action) (bool, runtime.Object, error) {
+		return true, nil, createErr
+	})
+
+	desired := generatedFRRConfig("desired", "node", true).FRRConfiguration()
+	result := frrGenerationResult{frrConfigs: []*frrapi.FRRConfiguration{desired}}
+	changed, err := tt.c.updateFRRConfigurations(context.Background(), "ra", &result)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "a per-node create failure should be reported in result.nodeErrors")
+	g.Expect(changed).To(gomega.BeFalse(), "a failed create must not count as a change")
+	g.Expect(result.nodeErrors).To(gomega.HaveLen(1), "the single failed create should record one node error")
+	g.Expect(errors.Is(result.nodeErrors[0], createErr)).To(gomega.BeTrue(), "the node error must wrap the API create error")
+	g.Expect(result.nodeErrors[0].Error()).To(gomega.ContainSubstring("create FRRConfiguration frrNamespace/desired"),
+		"the node error must identify the create operation and the affected namespace/name")
+	g.Expect(result.failedFRRUpdate).To(gomega.BeFalse(), "a create failure alone must leave failedFRRUpdate false")
+}
+
 // TestDeleteIncompleteVTEPConfigurations checks that partial deletion failures remain retryable
 // without preventing cleanup of other rejected nodes.
 func TestDeleteIncompleteVTEPConfigurations(t *testing.T) {
