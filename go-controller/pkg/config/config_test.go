@@ -766,8 +766,8 @@ routing-table-id-start=2002
 			}))
 			gomega.Expect(Metrics.BindAddress).To(gomega.Equal("2.2.2.2:8080"))
 			gomega.Expect(Metrics.OVNMetricsBindAddress).To(gomega.Equal("2.2.2.3:8081"))
-			gomega.Expect(Metrics.ExportOVSMetrics).To(gomega.BeTrue())
-			gomega.Expect(Metrics.EnablePprof).To(gomega.BeTrue())
+			gomega.Expect(Metrics.ExportOVSMetrics).To(gomega.BeFalse())
+			gomega.Expect(Metrics.EnablePprof).To(gomega.BeFalse())
 			gomega.Expect(Metrics.NodeServerPrivKey).To(gomega.Equal("/tls/nodeprivkey"))
 			gomega.Expect(Metrics.NodeServerCert).To(gomega.Equal("/tls/nodecert"))
 			gomega.Expect(Metrics.EnableConfigDuration).To(gomega.BeTrue())
@@ -971,6 +971,59 @@ cert-common-name=canonical.example.com
 			CertCommonName: "cli.example.com",
 		}),
 	)
+
+	It("overrides config file with CLI options set to their default value", func() {
+		err := os.WriteFile(cfgFile.Name(), []byte(`[default]
+mtu=1500
+encap-type=vxlan
+
+[gateway]
+mode=shared
+disable-forwarding=true
+`), 0o644)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		app.Action = func(ctx *cli.Context) error {
+			_, err := InitConfig(ctx, kexec.New(), nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(Default.MTU).To(gomega.Equal(savedDefault.MTU))
+			gomega.Expect(Default.EncapType).To(gomega.Equal(savedDefault.EncapType))
+			gomega.Expect(Gateway.Mode).To(gomega.Equal(GatewayModeDisabled))
+			gomega.Expect(Gateway.DisableForwarding).To(gomega.BeFalse())
+			return nil
+		}
+		err = app.Run([]string{
+			app.Name,
+			"-config-file=" + cfgFile.Name(),
+			fmt.Sprintf("-mtu=%d", savedDefault.MTU),
+			"-encap-type=" + savedDefault.EncapType,
+			"-gateway-mode=",
+			"-disable-forwarding=false",
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	})
+
+	It("keeps config file values when the CLI options are not given", func() {
+		err := os.WriteFile(cfgFile.Name(), []byte(`[default]
+mtu=1500
+
+[gateway]
+mode=shared
+disable-forwarding=true
+`), 0o644)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		app.Action = func(ctx *cli.Context) error {
+			_, err := InitConfig(ctx, kexec.New(), nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(Default.MTU).To(gomega.Equal(1500))
+			gomega.Expect(Gateway.Mode).To(gomega.Equal(GatewayModeShared))
+			gomega.Expect(Gateway.DisableForwarding).To(gomega.BeTrue())
+			return nil
+		}
+		err = app.Run([]string{app.Name, "-config-file=" + cfgFile.Name()})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	})
 
 	It("overrides config file and defaults with CLI legacy service-cluster-ip-range option", func() {
 		err := os.WriteFile(cfgFile.Name(), []byte(`[kubernetes]
