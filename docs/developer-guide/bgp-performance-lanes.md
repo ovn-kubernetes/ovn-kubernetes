@@ -192,3 +192,22 @@ contrib/perf/analyze-frr-k8s.py . -o frr-k8s.md
 
 On pull requests the `performance-report` workflow posts it as the
 `bgp-ra-lanes-frr-k8s` section of the performance results comment.
+
+### Running a frr-k8s that is not the pinned one
+
+The harness deploys the frr-k8s manifest of a pinned commit, with the
+published `quay.io/metallb/frr-k8s:main` image. Three variables of
+`contrib/kind-common.sh` change that, for instance to measure a frr-k8s
+change before it merges:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FRR_K8S_GIT_REPO` | `https://github.com/metallb/frr-k8s` | Repository to clone. |
+| `FRR_K8S_GIT_REF` | the pinned commit | Commit on `main`, branch or `refs/pull/<n>/head` to check out. |
+| `FRR_K8S_BUILD_IMAGE` | `false` | Build the image from that checkout and deploy it instead of the published one. Without it a ref only changes the manifest. |
+
+In the workflow, a matrix entry sets them with `frr-k8s-repo` and
+`frr-k8s-ref`, plus a `frr-k8s-name` that keeps its artifacts apart from the
+ones of the same lane on the pinned frr-k8s. Run the lane once per frr-k8s to
+compare, download each artifact into its own directory and give them to
+`analyze-frr-k8s.py`.

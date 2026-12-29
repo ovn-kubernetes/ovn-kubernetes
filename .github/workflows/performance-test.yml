@@ -66,6 +66,10 @@ jobs:
         # dns-name-resolver : ["", "enable-dns-name-resolver"]
         # network-segmentation : ["", "enable-network-segmentation"]
         # traffic-flow-tests : "<tests range. i.e. 1-24>"
+        # frr-k8s-ref : "<commit on main, branch or refs/pull/<n>/head>", to run a frr-k8s
+        #               built from source instead of the pinned one. Needs frr-k8s-name,
+        #               which is appended to the artifact names, and takes frr-k8s-repo
+        #               when the ref is not in metallb/frr-k8s.
         include:
           # Generic test
           - {"target": "control-plane", perf-test: "kubelet-density-cni","iterations": 800, "gateway-mode": "local", "ipfamily": "ipv4", "disable-snat-multiple-gws": "noSnatGW",   "second-bridge": "1br", "cni-mode": "privileged", "num-workers": "20", "network-segmentation": ""}
@@ -115,7 +119,7 @@ jobs:
       ITERATIONS: "${{ matrix.iterations }}"
       CNI_MODE: "${{ matrix.cni-mode }}"
       # unique name to store artifacts.
-      PERF_ARTIFACT_KEY: "${{ matrix.perf-test }}"
+      PERF_ARTIFACT_KEY: "${{ matrix.perf-test }}${{ matrix.frr-k8s-name && format('-{0}', matrix.frr-k8s-name) || '' }}"
       OVN_MULTICAST_ENABLE:  "${{ matrix.target == 'control-plane' || matrix.target == 'control-plane-helm' || matrix.target == 'network-segmentation' || matrix.target == 'bgp' || matrix.target == 'bgp-loose-isolation' }}"
       OVN_EMPTY_LB_EVENTS: "${{ matrix.target == 'control-plane' || matrix.target == 'control-plane-helm' || matrix.target == 'bgp' || matrix.target == 'bgp-loose-isolation' }}"
       OVN_DISABLE_SNAT_MULTIPLE_GWS: "${{ matrix.disable-snat-multiple-gws == 'noSnatGW' }}"
@@ -161,6 +165,11 @@ jobs:
       # nothing.
       METRICS_IP: "0.0.0.0"
       GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+      # Empty unless the matrix entry asks for its own frr-k8s, which leaves
+      # kind-common.sh on its pinned defaults.
+      FRR_K8S_GIT_REPO: "${{ matrix.frr-k8s-repo }}"
+      FRR_K8S_GIT_REF: "${{ matrix.frr-k8s-ref }}"
+      FRR_K8S_BUILD_IMAGE: "${{ matrix.frr-k8s-ref != '' }}"
     steps:
     - uses: actions/checkout@v6
 
