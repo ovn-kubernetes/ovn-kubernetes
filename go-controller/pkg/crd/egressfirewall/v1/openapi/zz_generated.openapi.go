@@ -186,7 +186,7 @@ func schema_pkg_crd_egressfirewall_v1_EgressFirewallDestination(ref common.Refer
 				Properties: map[string]spec.Schema{
 					"cidrSelector": {
 						SchemaProps: spec.SchemaProps{
-							Description: "cidrSelector is the CIDR range to allow/deny traffic to. If this is set, dnsName and nodeSelector must be unset.",
+							Description: "cidrSelector is the CIDR range to allow/deny traffic to. If this is set, dnsName and nodeSelector must be unset. An empty string is rejected; provide a non-empty CIDR or omit cidrSelector and set dnsName or nodeSelector instead.",
 							Type:        []string{"string"},
 							Format:      "",
 						},

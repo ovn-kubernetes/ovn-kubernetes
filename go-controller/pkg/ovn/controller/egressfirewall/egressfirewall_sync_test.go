@@ -329,3 +329,85 @@ func TestEFControllerSync_AddsCIDRExclusionWhenPrimaryNetworkAddsOverlappingSubn
 	require.Equal(t, pgName, entry.pgName)
 	require.True(t, util.IsIPNetsEqual(subnetsForNetInfo(netInfoAfter), entry.subnets))
 }
+
+func TestAddEgressFirewall_EmptyCIDRSelectorDoesNotRemoveACL(t *testing.T) {
+	require.NoError(t, config.PrepareTestConfig())
+	config.IPv4Mode = true
+
+	const namespace = "namespace1"
+	ownerController := types.DefaultNetworkControllerName
+	pgName := libovsdbutil.GetPortGroupName(getNamespacePortGroupDbIDs(namespace, ownerController))
+
+	initialDB := libovsdbtest.TestSetup{
+		NBData: []libovsdbtest.TestData{
+			&nbdb.PortGroup{
+				Name: pgName,
+				ExternalIDs: map[string]string{
+					libovsdbops.OwnerTypeKey.String():       libovsdbops.NamespaceOwnerType,
+					libovsdbops.OwnerControllerKey.String(): ownerController,
+					libovsdbops.ObjectNameKey.String():      namespace,
+				},
+			},
+		},
+	}
+	nbClient, _, cleanup, err := libovsdbtest.NewNBSBTestHarness(initialDB)
+	require.NoError(t, err)
+	t.Cleanup(cleanup.Cleanup)
+
+	nsIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, nsIndexer.Add(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
+
+	oc := &EFController{
+		name:            "test",
+		zone:            "node1",
+		cache:           syncmap.NewSyncMap[*cacheEntry](),
+		nbClient:        nbClient,
+		namespaceLister: corelisters.NewNamespaceLister(nsIndexer),
+		networkManager:  &fakenetworkmanager.FakeNetworkManager{},
+		dnsNameResolver: noopDNSNameResolver{},
+		ruleCounter:     sync.Map{},
+	}
+	entry := &cacheEntry{
+		pgName:  pgName,
+		subnets: subnetsForNetInfo(&util.DefaultNetInfo{}),
+	}
+
+	valid := &egressfirewallapi.EgressFirewall{
+		ObjectMeta: metav1.ObjectMeta{Name: egressFirewallName, Namespace: namespace},
+		Spec: egressfirewallapi.EgressFirewallSpec{
+			Egress: []egressfirewallapi.EgressFirewallRule{
+				{
+					Type: egressfirewallapi.EgressFirewallRuleDeny,
+					To:   egressfirewallapi.EgressFirewallDestination{CIDRSelector: "192.0.2.0/24"},
+				},
+				{
+					Type: egressfirewallapi.EgressFirewallRuleDeny,
+					To:   egressfirewallapi.EgressFirewallDestination{CIDRSelector: "198.51.100.0/24"},
+				},
+			},
+		},
+	}
+	require.NoError(t, oc.addEgressFirewall(valid, entry), "failed to apply initial valid EgressFirewall")
+
+	pg, err := libovsdbops.GetPortGroup(oc.nbClient, &nbdb.PortGroup{Name: pgName})
+	require.NoError(t, err, "failed to get namespace port group after initial EgressFirewall apply")
+	require.Len(t, pg.ACLs, 2, "expected 2 deny ACLs bound to namespace port group after initial apply")
+
+	invalid := valid.DeepCopy()
+	invalid.Spec.Egress[0].To.CIDRSelector = ""
+	err = oc.addEgressFirewall(invalid, entry)
+	require.ErrorContains(t, err, "nonempty cidrSelector", "expected empty cidrSelector update to be rejected")
+
+	pg, err = libovsdbops.GetPortGroup(oc.nbClient, &nbdb.PortGroup{Name: pgName})
+	require.NoError(t, err, "failed to get namespace port group after rejected EgressFirewall update")
+	require.Len(t, pg.ACLs, 2, "empty cidrSelector must not unbind the deny ACL from the namespace port group")
+
+	p0 := libovsdbops.GetPredicate[*nbdb.ACL](oc.GetEgressFirewallACLDbIDs(namespace, 0), nil)
+	p1 := libovsdbops.GetPredicate[*nbdb.ACL](oc.GetEgressFirewallACLDbIDs(namespace, 1), nil)
+	acls0, err := libovsdbops.FindACLsWithPredicate(oc.nbClient, p0)
+	require.NoError(t, err, "failed to look up retained rule 0 ACL")
+	acls1, err := libovsdbops.FindACLsWithPredicate(oc.nbClient, p1)
+	require.NoError(t, err, "failed to look up retained rule 1 ACL")
+	require.Len(t, acls0, 1, "expected rule 0 ACL to be retained after rejected update")
+	require.Len(t, acls1, 1, "expected rule 1 ACL to be retained after rejected update")
+}

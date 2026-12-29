@@ -92,9 +92,10 @@ spec:
                       minProperties: 1
                       properties:
                         cidrSelector:
-                          description: cidrSelector is the CIDR range to allow/deny
-                            traffic to. If this is set, dnsName and nodeSelector must
-                            be unset.
+                          description: |-
+                            cidrSelector is the CIDR range to allow/deny traffic to. If this is set, dnsName and nodeSelector must be unset.
+                            An empty string is rejected; provide a non-empty CIDR or omit cidrSelector and set dnsName or nodeSelector instead.
+                          minLength: 1
                           type: string
                         dnsName:
                           description: |-
