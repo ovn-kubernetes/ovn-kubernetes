@@ -333,9 +333,23 @@ func (ncc *networkClusterController) seedNodePodIPAM(node *corev1.Node) error {
 	if len(nodeSubnets) == 0 {
 		return nil
 	}
+	// Exclude global infrastructure IPs (gateway and management port) that
+	// happen to fall within this node's block. The allocator requires every
+	// exclusion to be contained in one of the subnets, so only pass IPs that
+	// are actually inside the block (typically only the first node's block).
+	var excludeSubnets []*net.IPNet
+	for _, excl := range infrastructureExcludeCIDRs(ncc.GetNetInfo()) {
+		for _, nodeSub := range nodeSubnets {
+			if nodeSub.Contains(excl.IP) {
+				excludeSubnets = append(excludeSubnets, excl)
+				break
+			}
+		}
+	}
 	return ncc.subnetAllocator.AddOrUpdateSubnet(subnet.SubnetConfig{
-		Name:    node.Name,
-		Subnets: nodeSubnets,
+		Name:           node.Name,
+		Subnets:        nodeSubnets,
+		ExcludeSubnets: excludeSubnets,
 	})
 }
 

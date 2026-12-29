@@ -1051,6 +1051,21 @@ func (nInfo *userDefinedNetInfo) GetNodeGatewayIP(hostSubnet *net.IPNet) *net.IP
 			Mask: hostSubnet.Mask,
 		}
 	}
+	// For L2 BGP per-node block networks the OVN router port lives at the
+	// first IP of the global network subnet (e.g. 10.210.0.1/16), not at
+	// the first IP of each node's block. All pods share this single gateway
+	// regardless of which per-node block their IP was allocated from.
+	if nInfo.TopologyType() == types.Layer2Topology {
+		ipv4Len, ipv6Len := nInfo.L2BGPNodeBlockLengths()
+		if ipv4Len > 0 || ipv6Len > 0 {
+			isIPv6 := knet.IsIPv6CIDR(hostSubnet)
+			for _, subnet := range nInfo.Subnets() {
+				if knet.IsIPv6CIDR(subnet.CIDR) == isIPv6 {
+					return GetNodeGatewayIfAddr(subnet.CIDR)
+				}
+			}
+		}
+	}
 	return GetNodeGatewayIfAddr(hostSubnet)
 }
 

@@ -645,6 +645,27 @@ func AddRoutesGatewayIP(
 			if !util.IsNetworkSegmentationSupportEnabled() || !netinfo.IsPrimaryNetwork() {
 				return nil
 			}
+			// For L2 BGP per-node block networks the IPAM allocates IPs from a
+			// per-node block (e.g. 10.210.1.0/24) but the OVN router port lives
+			// at the first IP of the global network subnet (e.g. 10.210.0.1/16).
+			// Replace the per-node block mask with the global subnet mask so that
+			// the kernel can resolve the gateway via ARP on the pod's interface.
+			ipv4BlockLen, ipv6BlockLen := netinfo.L2BGPNodeBlockLengths()
+			if ipv4BlockLen > 0 || ipv6BlockLen > 0 {
+				for i, podIfAddr := range podAnnotation.IPs {
+					isIPv6 := utilnet.IsIPv6CIDR(podIfAddr)
+					for _, globalSubnet := range netinfo.Subnets() {
+						if utilnet.IsIPv6CIDR(globalSubnet.CIDR) == isIPv6 && globalSubnet.CIDR.Contains(podIfAddr.IP) {
+							podAnnotation.IPs[i] = &net.IPNet{
+								IP:   podIfAddr.IP,
+								Mask: globalSubnet.CIDR.Mask,
+							}
+							break
+						}
+					}
+				}
+				nodeSubnets = util.IPsToNetworkIPs(podAnnotation.IPs...)
+			}
 			for _, podIfAddr := range podAnnotation.IPs {
 				isIPv6 := utilnet.IsIPv6CIDR(podIfAddr)
 				nodeSubnet, err := util.MatchFirstIPNetFamily(isIPv6, nodeSubnets)
