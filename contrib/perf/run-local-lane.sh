@@ -131,7 +131,7 @@ stage_check() {
     else
       printf '  %5s  %s\n' "$n" "$name"
     fi
-  done < <(grep -oP '(?<=metricName: ).*' metrics-ovnk.yml)
+  done < <(grep -ohP '(?<=metricName: ).*' metrics-ovnk.yml metrics-frr-k8s.yml)
   echo
   echo "  ${empty} empty. Each one is either a wrong metric name, a family that"
   echo "  needs --metrics-enable-scale, or a genuinely idle subsystem."

@@ -1,0 +1,76 @@
+# frr-k8s metrics for the BGP lanes.
+#
+# frr-k8s is what turns the FRRConfigurations these lanes generate into BGP
+# sessions, on every node. Its cost grows with the number of generated objects
+# and nothing else in the lane observes it.
+#
+# Requires the frr-k8s jobs of contrib/prometheus-ovnk-scrape.yaml. On a lane
+# without frr-k8s every query here returns nothing.
+#
+# Cumulative values rather than rate(), for the reason metrics-ovnk.yml gives:
+# the cluster is new, so the totals are the workload's.
+
+# ---------------------------------------------------------------------------
+# The daemon: one reconcile rebuilds the whole node configuration
+# ---------------------------------------------------------------------------
+
+# Per node, because every node reconciles on its own. Compared against the
+# generated objects of the node it says how many reconciles each one cost.
+- query: sum(frrk8s_k8s_client_updates_total) by (node)
+  metricName: frrK8sReconciles
+
+- query: sum(frrk8s_k8s_client_update_errors_total) by (node) > 0
+  metricName: frrK8sReconcileErrors
+
+- query: sum(controller_runtime_reconcile_time_seconds_sum{job="frr-k8s"}) by (controller)
+  metricName: frrK8sReconcileSeconds
+
+- query: sum(controller_runtime_reconcile_time_seconds_sum{job="frr-k8s"}) by (controller) / sum(controller_runtime_reconcile_time_seconds_count{job="frr-k8s"}) by (controller) > 0
+  metricName: frrK8sReconcileDurationMean
+
+- query: sum(workqueue_adds_total{job="frr-k8s"}) by (name) > 0
+  metricName: frrK8sWorkqueueAdds
+
+- query: sum(process_cpu_seconds_total{job="frr-k8s"}) by (node)
+  metricName: frrK8sDaemonCPUSeconds
+
+- query: max(process_resident_memory_bytes{job="frr-k8s"}) by (node)
+  metricName: frrK8sDaemonRSS
+
+# ---------------------------------------------------------------------------
+# The metrics exporter: it runs vtysh against FRR on every scrape
+# ---------------------------------------------------------------------------
+
+# Prometheus' own measurement of the scrape, so it needs nothing from frr-k8s.
+- query: max(scrape_duration_seconds{job="frr-k8s-frr-metrics"}) by (node)
+  metricName: frrK8sMetricsScrapeDuration
+
+- query: sum(process_cpu_seconds_total{job="frr-k8s-frr-metrics"}) by (node)
+  metricName: frrK8sMetricsCPUSeconds
+
+# ---------------------------------------------------------------------------
+# BGP, as FRR on the nodes sees it
+# ---------------------------------------------------------------------------
+
+- query: count(frrk8s_bgp_session_up == 1)
+  metricName: frrK8sSessionsUp
+
+- query: count(frrk8s_bgp_session_up == 0)
+  metricName: frrK8sSessionsDown
+
+- query: sum(frrk8s_bgp_announced_prefixes_total)
+  metricName: frrK8sAnnouncedPrefixes
+
+- query: sum(frrk8s_bgp_updates_total)
+  metricName: frrK8sBGPUpdatesSent
+
+# ---------------------------------------------------------------------------
+# Admission: every generated FRRConfiguration goes through frr-k8s's webhook
+# ---------------------------------------------------------------------------
+
+# Measured by the API server, which is what a client waits for.
+- query: sum(apiserver_admission_webhook_admission_duration_seconds_sum{name=~".*frr.*"}) by (name, operation) / sum(apiserver_admission_webhook_admission_duration_seconds_count{name=~".*frr.*"}) by (name, operation) > 0
+  metricName: frrK8sWebhookDurationMean
+
+- query: sum(apiserver_admission_webhook_admission_duration_seconds_count{name=~".*frr.*"}) by (name, operation, rejected)
+  metricName: frrK8sWebhookCalls

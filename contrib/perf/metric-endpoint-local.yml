@@ -2,6 +2,7 @@
   metrics:
   - metrics.yml
   - metrics-ovnk.yml
+  - metrics-frr-k8s.yml
   indexer:
     type: local
     metricsDirectory: metrics

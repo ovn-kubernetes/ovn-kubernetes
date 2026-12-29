@@ -268,6 +268,13 @@ jobs:
           -o enhanced-reports/bgp-ra-lanes-analysis/performance_report.md \
           || echo "::warning::BGP lane analysis failed"
 
+        # The same lanes from the side of frr-k8s, which consumes what the
+        # RouteAdvertisements controller writes
+        mkdir -p enhanced-reports/bgp-ra-lanes-frr-k8s
+        contrib/perf/analyze-frr-k8s.py bgp-lanes \
+          -o enhanced-reports/bgp-ra-lanes-frr-k8s/performance_report.md \
+          || echo "::warning::frr-k8s lane analysis failed"
+
     - name: Post performance report to PRs
       if: steps.get_prs.outputs.pr_numbers != '[]'
       run: |

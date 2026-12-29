@@ -2,6 +2,7 @@
   metrics:
   - metrics.yml
   - metrics-ovnk.yml
+  - metrics-frr-k8s.yml
   indexer:
     type: local
     metricsDirectory: metrics
@@ -10,6 +11,7 @@
   metrics:
   - metrics.yml
   - metrics-ovnk.yml
+  - metrics-frr-k8s.yml
   indexer:
       esServers: ["{{.ES_SERVER}}"]
       insecureSkipVerify: true

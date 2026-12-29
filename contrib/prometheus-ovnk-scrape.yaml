@@ -106,3 +106,73 @@
     target_label: pod
   - target_label: namespace
     replacement: ovn-kubernetes
+
+# frr-k8s serves both endpoints over HTTPS with a certificate it signs itself,
+# and asks the API server whether the caller may read /metrics. Prometheus
+# presents its own service account, which kube-prometheus-stack already allows
+# to get the /metrics non-resource URL.
+- job_name: frr-k8s
+  # frrk8s_k8s_client_*, the controller-runtime reconcile and workqueue families
+  scheme: https
+  tls_config:
+    insecure_skip_verify: true
+  authorization:
+    credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+  kubernetes_sd_configs:
+  - role: pod
+    namespaces:
+      names: [frr-k8s-system]
+  relabel_configs:
+  - source_labels: [__meta_kubernetes_pod_label_app]
+    regex: frr-k8s
+    action: keep
+  - source_labels: [__meta_kubernetes_pod_container_name]
+    regex: controller
+    action: keep
+  - source_labels: [__meta_kubernetes_pod_ip]
+    regex: '([^:]+)'
+    target_label: __address__
+    replacement: '$1:9140'
+  - source_labels: [__meta_kubernetes_pod_ip]
+    regex: '(.*:.*)'
+    target_label: __address__
+    replacement: '[$1]:9140'
+  - source_labels: [__meta_kubernetes_pod_node_name]
+    target_label: node
+  - source_labels: [__meta_kubernetes_pod_name]
+    target_label: pod
+  - target_label: namespace
+    replacement: frr-k8s-system
+
+- job_name: frr-k8s-frr-metrics
+  # frrk8s_bgp_* and frrk8s_bfd_*, read from FRR with vtysh on every scrape
+  scheme: https
+  tls_config:
+    insecure_skip_verify: true
+  authorization:
+    credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+  kubernetes_sd_configs:
+  - role: pod
+    namespaces:
+      names: [frr-k8s-system]
+  relabel_configs:
+  - source_labels: [__meta_kubernetes_pod_label_app]
+    regex: frr-k8s
+    action: keep
+  - source_labels: [__meta_kubernetes_pod_container_name]
+    regex: frr-metrics
+    action: keep
+  - source_labels: [__meta_kubernetes_pod_ip]
+    regex: '([^:]+)'
+    target_label: __address__
+    replacement: '$1:9141'
+  - source_labels: [__meta_kubernetes_pod_ip]
+    regex: '(.*:.*)'
+    target_label: __address__
+    replacement: '[$1]:9141'
+  - source_labels: [__meta_kubernetes_pod_node_name]
+    target_label: node
+  - source_labels: [__meta_kubernetes_pod_name]
+    target_label: pod
+  - target_label: namespace
+    replacement: frr-k8s-system

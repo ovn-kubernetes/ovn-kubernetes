@@ -33,6 +33,7 @@ SETTLE_SPREAD="${BGP_STATE_SETTLE_SPREAD:-20}"
 # apiserver holds the hook until the workflow timeout. The settle loop checks
 # its deadline between polls, so it can overrun by the requests of one poll.
 REQUEST_TIMEOUT="${BGP_STATE_REQUEST_TIMEOUT:-30s}"
+FRR_K8S_NAMESPACE="${FRR_K8S_NAMESPACE:-frr-k8s-system}"
 
 mkdir -p "${OUT_DIR}"
 
@@ -112,6 +113,40 @@ routeadvertisements() {
     | jq -c '{count: (.items | length),
               accepted: ([.items[] | select(.status.conditions[]? | select(.type=="Accepted" and .status=="True"))] | length)}' 2>/dev/null \
     | nz
+}
+
+# What frr-k8s did on each node to get here, read from its logs because it has
+# no metric for it. One reload is one run of frr-reload.py over the whole node
+# configuration, and the reloader logs how many seconds each took. The FRR log
+# says what the reloads cost the sessions: a neighbour going down, and "CPU
+# HOG" when a single command held a daemon for too long.
+#
+# logLines tells a quiet log from one that could not be read: both count zero
+# events, only the second has zero lines.
+frr_k8s_activity() {
+  for pod in $(kget pods -n "${FRR_K8S_NAMESPACE}" -l app=frr-k8s \
+                 -o jsonpath='{range .items[*]}{.metadata.name}{"/"}{.spec.nodeName}{"\n"}{end}'); do
+    name="${pod%%/*}"
+    node="${pod##*/}"
+    reloads="$(kubectl logs --request-timeout="${REQUEST_TIMEOUT}" \
+                 -n "${FRR_K8S_NAMESPACE}" "${name}" -c reloader 2>/dev/null \
+      | awk '/FRR reloaded successfully!/ { n++; s += $(NF-1); if ($(NF-1) > m) m = $(NF-1) }
+             /Syntax error spotted|Failed to fully apply/ { f++ }
+             END { printf "{\"reloads\": %d, \"failedReloads\": %d, \"reloadSeconds\": %d, \"maxReloadSeconds\": %d, \"logLines\": %d}", n, f, s, m, NR }')"
+    frr="$(kubectl logs --request-timeout="${REQUEST_TIMEOUT}" \
+             -n "${FRR_K8S_NAMESPACE}" "${name}" -c frr 2>/dev/null \
+      | awk '/%ADJCHANGE/ && / Down / { d++ }
+             /CPU HOG/ { h++ }
+             END { printf "{\"neighborsDown\": %d, \"cpuHogs\": %d, \"logLines\": %d}", d, h, NR }')"
+    restarts="$(kget pod -n "${FRR_K8S_NAMESPACE}" "${name}" -o json \
+      | jq -c '[.status.containerStatuses[]? | select(.restartCount > 0)
+                | {key: .name, value: .restartCount}] | from_entries' 2>/dev/null)"
+    jq -cn --arg node "${node}" \
+      --argjson reloader "${reloads:-null}" \
+      --argjson frr "${frr:-null}" \
+      --argjson restarts "${restarts:-null}" \
+      '{node: $node, reloader: $reloader, frr: $frr, restarts: $restarts}' 2>/dev/null
+  done | jq -sc '.' 2>/dev/null | nz
 }
 
 # Nothing inside the cluster observes the peer's table. Reduced to the counts
@@ -230,6 +265,7 @@ jq -n \
   --argjson ras "$(routeadvertisements)" \
   --argjson peer "$(peer_bgp_summary)" \
   --argjson srcneigh "$(source_neighbors)" \
+  --argjson frrk8s "$(frr_k8s_activity)" \
   --argjson settle "{\"converged\": ${SETTLE_CONVERGED}, \"waitedSeconds\": ${SETTLE_WAITED}, \"nodeSpreadPermille\": ${SETTLE_OBSERVED_SPREAD}, \"thresholdPermille\": ${SETTLE_SPREAD}}" \
   '{label: $label, timestamp: $ts,
     settle: $settle,
@@ -238,6 +274,7 @@ jq -n \
     frrNodeStates: $frrnodestates,
     bgpSessionStates: $sessions,
     sourceFRRConfigurations: $srcneigh,
+    frrK8sActivity: $frrk8s,
     peerBGPSummary: $peer}' \
   > "${OUT}" 2>/dev/null || echo '{}' > "${OUT}"
 
