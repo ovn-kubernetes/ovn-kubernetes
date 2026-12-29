@@ -1025,6 +1025,27 @@ disable-forwarding=true
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	})
 
+	DescribeTable("selects the CNI log file",
+		func(configData, expected string, cliArgs ...string) {
+			err := os.WriteFile(cfgFile.Name(), []byte(configData), 0o644)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			app.Action = func(ctx *cli.Context) error {
+				_, err := InitConfig(ctx, kexec.New(), nil)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(Logging.CNIFile).To(gomega.Equal(expected))
+				return nil
+			}
+			err = app.Run(append([]string{app.Name, "-config-file=" + cfgFile.Name()}, cliArgs...))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		},
+		Entry("uses the default", "", CNILogDir+"/ovn-k8s-cni-overlay.log"),
+		Entry("uses the config file when the flag is not given",
+			"[logging]\ncnilogfile="+CNILogDir+"/file.log\n", CNILogDir+"/file.log"),
+		Entry("disables the log file with an empty flag",
+			"[logging]\ncnilogfile="+CNILogDir+"/file.log\n", "", "-cnilogfile="),
+	)
+
 	It("overrides config file and defaults with CLI legacy service-cluster-ip-range option", func() {
 		err := os.WriteFile(cfgFile.Name(), []byte(`[kubernetes]
 service-cidrs=172.18.0.0/24

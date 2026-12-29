@@ -123,7 +123,7 @@ var (
 	// Logging holds logging-related parsed config file parameters and command-line overrides
 	Logging = LoggingConfig{
 		File:                "", // do not log to a file by default
-		CNIFile:             "",
+		CNIFile:             CNILogDir + "/ovn-k8s-cni-overlay.log",
 		LibovsdbFile:        "",
 		Level:               4,
 		LogFileMaxSize:      100, // Size in Megabytes
@@ -1224,7 +1224,7 @@ var CommonFlags = []cli.Flag{
 		Name:        "cnilogfile",
 		Usage:       "path of a file to direct log from cni shim to output to, must be inside " + CNILogDir,
 		Destination: &cliConfig.Logging.CNIFile,
-		Value:       CNILogDir + "/ovn-k8s-cni-overlay.log",
+		Value:       Logging.CNIFile,
 	},
 	&cli.StringFlag{
 		Name:        "libovsdblogfile",
