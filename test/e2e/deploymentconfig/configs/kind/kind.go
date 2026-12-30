@@ -111,6 +111,12 @@ func (k *kind) IsConfigurationEnabled(config api.Config) bool {
 		return os.Getenv("OVN_OBSERV_ENABLE") == "true"
 	case api.NetworkSegmentationConfig:
 		return os.Getenv("ENABLE_NETWORK_SEGMENTATION") == "true"
+	case api.NoOverlay:
+		val, present := os.LookupEnv("ENABLE_NO_OVERLAY")
+		return present && val == "true"
+	case api.LinkLocalForwardingDisabled:
+		val, present := os.LookupEnv("OVN_DISABLE_LINK_LOCAL_FORWARDING")
+		return present && val == "true"
 	default:
 		return false
 	}
