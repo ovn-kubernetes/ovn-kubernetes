@@ -4,6 +4,7 @@ Jinja2
 jsmin
 livereload
 Markdown
+markdown-callouts==0.4.0
 MarkupSafe
 mkdocs
 mkdocs-awesome-pages-plugin
