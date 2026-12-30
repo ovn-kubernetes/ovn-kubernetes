@@ -133,7 +133,7 @@ graph LR
 
     P["Pod · 10.244.0.5"]:::pod -->|"1 · dst: ClusterIP"| LS["Logical Switch · LB: DNAT"]:::sw
     LS -->|"2"| CR["ovn_cluster_router"]:::rtr
-    CR --> DECISION{{"Endpoint local?"}}:::decision
+    CR --> DECISION{"Endpoint local?"}:::decision
     DECISION -->|"Same node"| LSL["Logical Switch → Local Pod"]:::pod
     DECISION -->|"Different node"| TS["Transit Switch → ovn_cluster_router → Logical Switch → Remote Pod"]:::ts
 ```
@@ -159,7 +159,7 @@ graph LR
 
     P["Pod · 10.244.0.5"]:::pod -->|"1 · dst: LB/ExternalIP"| LS["Logical Switch · LB: DNAT"]:::sw
     LS -->|"2"| CR["ovn_cluster_router"]:::rtr
-    CR --> DECISION{{"Endpoint local?"}}:::decision
+    CR --> DECISION{"Endpoint local?"}:::decision
     DECISION -->|"Same node"| LSL["Logical Switch → Local Pod"]:::pod
     DECISION -->|"Different node"| TS["Transit Switch → ovn_cluster_router → Logical Switch → Remote Pod"]:::ts
 ```
