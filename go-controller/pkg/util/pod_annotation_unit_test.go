@@ -4,6 +4,7 @@
 package util
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -337,6 +338,39 @@ func TestMarshalPodAnnotationDHCPOverwrite(t *testing.T) {
 		updated, err := MarshalPodAnnotation(annotations, dhcpPodInfo(mac.String(), "10.1.192.102/24"), nadKey)
 		require.NoError(t, err)
 		assert.Contains(t, updated["k8s.ovn.org/pod-networks"], "10.1.192.102/24")
+	})
+
+	t.Run("preserves other network entries throughout the DHCP lifecycle", func(t *testing.T) {
+		const defaultEntry = `{"ip_addresses":["192.0.2.5/24"],"mac_address":"02:00:00:00:00:03","future":9007199254740993}`
+		const otherEntry = `{"ip_addresses":["198.51.100.5/24"],"mac_address":"02:00:00:00:00:04","future":{"enabled":true}}`
+		annotations := map[string]string{
+			types.OvnPodAnnotationName: `{"default":` + defaultEntry + `,"foo-ns/other":` + otherEntry + `}`,
+		}
+		for _, phase := range []struct {
+			name string
+			ip   string
+		}{
+			{name: "stage the MAC before DHCP"},
+			{name: "publish the DHCP lease", ip: "10.1.192.102/24"},
+			{name: "replace the DHCP lease", ip: "10.1.192.150/24"},
+		} {
+			updated, err := MarshalPodAnnotation(annotations, dhcpPodInfo(mac.String(), phase.ip), nadKey)
+			require.NoError(t, err, phase.name)
+			var entries map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal([]byte(updated[types.OvnPodAnnotationName]), &entries), phase.name)
+			assert.JSONEq(t, defaultEntry, string(entries[types.DefaultNetworkName]), phase.name)
+			assert.JSONEq(t, otherEntry, string(entries["foo-ns/other"]), phase.name)
+			// JSONEq decodes numbers as float64, so check this integer separately.
+			var preservedFields struct {
+				Future int64 `json:"future"`
+			}
+			require.NoError(t, json.Unmarshal(entries[types.DefaultNetworkName], &preservedFields), phase.name)
+			assert.Equal(t, int64(9007199254740993), preservedFields.Future, phase.name)
+			entry, err := UnmarshalPodAnnotation(updated, nadKey)
+			require.NoError(t, err, phase.name)
+			assert.Equal(t, dhcpPodInfo(mac.String(), phase.ip), entry, phase.name)
+			annotations = updated
+		}
 	})
 
 	t.Run("still refuses to change the IPs of a non-DHCP entry", func(t *testing.T) {
