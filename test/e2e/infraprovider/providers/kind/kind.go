@@ -56,6 +56,22 @@ func (k *kind) ExecK8NodeCommand(nodeName string, cmd []string) (string, error) 
 	return k.engine.ExecContainerCommand(nodeName, cmd)
 }
 
+func (k *kind) CreateK8NodeVRF(nodeName, vrfName, routingTable, interfaceName string) error {
+	if _, err := k.ExecK8NodeCommand(nodeName, []string{"ip", "link", "add", vrfName, "type", "vrf", "table", routingTable}); err != nil {
+		return err
+	}
+	_, err := k.ExecK8NodeCommand(nodeName, []string{"ip", "link", "set", "dev", interfaceName, "master", vrfName})
+	return err
+}
+
+func (k *kind) DeleteK8NodeVRF(nodeName, vrfName, interfaceName string) error {
+	_, err := k.ExecK8NodeCommand(nodeName, []string{"ip", "link", "del", vrfName})
+	if err != nil && strings.Contains(err.Error(), "Cannot find device") {
+		return nil
+	}
+	return err
+}
+
 func (k *kind) PreloadImages(imgs []deploymentconfigapi.ImageConfig) {
 	clusterName := kindClusterName()
 	if clusterName == "" {

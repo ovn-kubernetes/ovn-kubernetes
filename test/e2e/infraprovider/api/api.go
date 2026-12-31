@@ -29,6 +29,10 @@ type ClusterProvider interface {
 	GetK8NodeNetworkInterface(instance string, network Network) (NetworkInterface, error)
 	// ExecK8NodeCommand executes a command on a K8 Node host network namespace and filesystem
 	ExecK8NodeCommand(nodeName string, cmd []string) (string, error)
+	// CreateK8NodeVRF creates a VRF device on a K8 Node and enslaves an interface to it
+	CreateK8NodeVRF(nodeName, vrfName, routingTable, interfaceName string) error
+	// DeleteK8NodeVRF deletes a VRF device from a K8 Node
+	DeleteK8NodeVRF(nodeName, vrfName, interfaceName string) error
 	// GetK8HostPort returns a ConfigMap-reserved host port; providers choose the allowed range.
 	// Deallocation is registered on cleanup.
 	GetK8HostPort(f *framework.Framework, cleanup ContextCleanUp) uint16
