@@ -41,6 +41,7 @@ var _ = Describe("Network Segmentation: API validations", func() {
 		Entry("ClusterUserDefinedNetwork, layer2", testscenariocudn.Layer2CUDNInvalid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, evpn", testscenariocudn.EVPNCUDNInvalid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("UserDefinedNetwork, layer2", testscenariocudn.Layer2UDNInvalid, SpecTimeout(networkSegmentationSpecTimeout)),
+		Entry("UserDefinedNetwork, layer3", testscenariocudn.Layer3UDNInvalid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, no-overlay, invalid", testscenariocudn.NoOverlayInvalid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, layer3, multi-subnets", testscenariocudn.Layer3InvalidSubnets, SpecTimeout(networkSegmentationSpecTimeout)),
 	)
@@ -83,6 +84,7 @@ var _ = Describe("Network Segmentation: API validations", func() {
 		Entry("ClusterUserDefinedNetwork, layer2", testscenariocudn.Layer2CUDNValid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, evpn", testscenariocudn.EVPNCUDNValid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("UserDefinedNetwork, layer2", testscenariocudn.Layer2UDNValid, SpecTimeout(networkSegmentationSpecTimeout)),
+		Entry("UserDefinedNetwork, layer3", testscenariocudn.Layer3UDNValid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, no-overlay, valid", testscenariocudn.NoOverlayValid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, layer3, multi-subnets", testscenariocudn.Layer3ValidSubnets, SpecTimeout(networkSegmentationSpecTimeout)),
 	)

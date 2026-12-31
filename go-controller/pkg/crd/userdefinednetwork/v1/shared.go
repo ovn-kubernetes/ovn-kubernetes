@@ -85,6 +85,7 @@ type Layer3Config struct {
 
 // +kubebuilder:validation:XValidation:rule="!has(self.hostSubnet) || !isCIDR(self.cidr) || self.hostSubnet > cidr(self.cidr).prefixLength()", message="HostSubnet must be smaller than CIDR subnet"
 // +kubebuilder:validation:XValidation:rule="!has(self.hostSubnet) || !isCIDR(self.cidr) || (cidr(self.cidr).ip().family() != 4 || self.hostSubnet < 32)", message="HostSubnet must < 32 for ipv4 CIDR"
+// +kubebuilder:validation:XValidation:rule="!has(self.hostSubnet) || !isCIDR(self.cidr) || cidr(self.cidr).ip().family() != 6 || self.hostSubnet == 64", message="IPv6 only supports /64 host subnets",fieldPath=".hostSubnet"
 type Layer3Subnet struct {
 	// CIDR specifies L3Subnet, which is split into smaller subnets for every node.
 	//
@@ -92,6 +93,7 @@ type Layer3Subnet struct {
 	CIDR CIDR `json:"cidr,omitempty"`
 
 	// HostSubnet specifies the subnet size for every node.
+	// For IPv6, the only supported value is 64.
 	//
 	// When not set, it will be assigned automatically.
 	//

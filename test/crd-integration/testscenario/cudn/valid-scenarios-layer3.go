@@ -92,7 +92,46 @@ spec:
 	},
 }
 
+var Layer3UDNValid = []testscenario.ValidateCRScenario{
+	{
+		Description: "Secondary network with IPv6 hostSubnet 64",
+		Manifest: `
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  namespace: default
+  name: secondary-ipv6-host-subnet
+spec:
+  topology: Layer3
+  layer3:
+    role: Secondary
+    subnets:
+    - cidr: 2001:db8:1::/56
+      hostSubnet: 64
+`,
+	},
+}
+
 var Layer3ValidSubnets = []testscenario.ValidateCRScenario{
+	{
+		Description: "Secondary network with an omitted IPv6 hostSubnet",
+		Manifest: `
+apiVersion: k8s.ovn.org/v1
+kind: ClusterUserDefinedNetwork
+metadata:
+  name: secondary-dual-stack-host-subnet
+spec:
+  namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: red}}
+  network:
+    topology: Layer3
+    layer3:
+      role: Secondary
+      subnets:
+      - cidr: 10.1.0.0/16
+        hostSubnet: 24
+      - cidr: 2001:db8:1::/56
+`,
+	},
 	{
 		Description: "IPv4: valid Primary network with multiple subnets",
 		Manifest: `

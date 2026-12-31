@@ -378,6 +378,7 @@ spec:
                         hostSubnet:
                           description: |-
                             HostSubnet specifies the subnet size for every node.
+                            For IPv6, the only supported value is 64.
 
                             When not set, it will be assigned automatically.
                           format: int32
@@ -394,6 +395,10 @@ spec:
                       - message: HostSubnet must < 32 for ipv4 CIDR
                         rule: '!has(self.hostSubnet) || !isCIDR(self.cidr) || (cidr(self.cidr).ip().family()
                           != 4 || self.hostSubnet < 32)'
+                      - fieldPath: .hostSubnet
+                        message: IPv6 only supports /64 host subnets
+                        rule: '!has(self.hostSubnet) || !isCIDR(self.cidr) || cidr(self.cidr).ip().family()
+                          != 6 || self.hostSubnet == 64'
                     maxItems: 400
                     minItems: 1
                     type: array

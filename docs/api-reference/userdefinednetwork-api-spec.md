@@ -283,7 +283,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `cidr` _[CIDR](#cidr)_ | CIDR specifies L3Subnet, which is split into smaller subnets for every node. |  | MaxLength: 43 <br />Required: \{\} <br /> |
-| `hostSubnet` _integer_ | HostSubnet specifies the subnet size for every node.<br />When not set, it will be assigned automatically. |  | Maximum: 127 <br />Minimum: 1 <br />Optional: \{\} <br /> |
+| `hostSubnet` _integer_ | HostSubnet specifies the subnet size for every node.<br />For IPv6, the only supported value is 64.<br />When not set, it will be assigned automatically. |  | Maximum: 127 <br />Minimum: 1 <br />Optional: \{\} <br /> |
 
 
 #### LocalnetConfig

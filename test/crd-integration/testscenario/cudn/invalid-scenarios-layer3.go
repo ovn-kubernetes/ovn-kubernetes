@@ -193,7 +193,49 @@ spec:
 	},
 }
 
+var Layer3UDNInvalid = []testscenario.ValidateCRScenario{
+	{
+		Description: "Secondary network with IPv6 hostSubnet 65",
+		ExpectedErr: "spec.layer3.subnets[0].hostSubnet",
+		Manifest: `
+apiVersion: k8s.ovn.org/v1
+kind: UserDefinedNetwork
+metadata:
+  namespace: default
+  name: secondary-ipv6-host-subnet
+spec:
+  topology: Layer3
+  layer3:
+    role: Secondary
+    subnets:
+    - cidr: 2001:db8:1::/56
+      hostSubnet: 65
+`,
+	},
+}
+
 var Layer3InvalidSubnets = []testscenario.ValidateCRScenario{
+	{
+		Description: "Secondary network with IPv6 hostSubnet 63",
+		ExpectedErr: "spec.network.layer3.subnets[1].hostSubnet",
+		Manifest: `
+apiVersion: k8s.ovn.org/v1
+kind: ClusterUserDefinedNetwork
+metadata:
+  name: secondary-dual-stack-host-subnet
+spec:
+  namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: red}}
+  network:
+    topology: Layer3
+    layer3:
+      role: Secondary
+      subnets:
+      - cidr: 10.1.0.0/16
+        hostSubnet: 24
+      - cidr: 2001:db8:1::/56
+        hostSubnet: 63
+`,
+	},
 	{
 		Description: "Secondary network with more than 2 subnets is not allowed",
 		ExpectedErr: `Secondary networks may define at most 2 subnets`,
