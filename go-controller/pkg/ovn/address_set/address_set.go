@@ -5,6 +5,7 @@ package addressset
 
 import (
 	"fmt"
+	"sync"
 
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -553,25 +554,61 @@ func (as *ovnAddressSets) Destroy() error {
 	return nil
 }
 
-// setAddresses updates the given address set in OVN to be only the
-// given addresses, disregarding existing state.
-func (as *ovnAddressSet) setAddresses(addresses []string) error {
-	uniqAddresses := getUniqueAddresses(addresses)
+// failedSetAddresses holds the UUIDs of address sets whose last setAddresses
+// transaction failed. A timed-out transaction may still commit after the next
+// call has diffed against a cache without it: if it added the IP of a pod that
+// was deleted meanwhile, a diff would never remove that IP. So the next call
+// replaces the whole column instead.
+var failedSetAddresses sync.Map
 
-	if as.hasOnlyAddresses(uniqAddresses...) {
+// setAddresses updates the given address set in OVN to be only the
+// given addresses.
+//
+// Only the difference from the cached row is sent, as mutations, unless it is
+// at least as large as the new list (as when filling or emptying the set), or
+// the previous call failed.
+// libovsdb applies monitor updates before it reads a transaction's reply, so
+// the cache holds every write that succeeded before this call; concurrent
+// writers to the set must be serialized by the caller.
+func (as *ovnAddressSet) setAddresses(addresses []string) error {
+	existingAddresses, err := as.getAddresses()
+	if err != nil {
+		return fmt.Errorf("failed to get address set %s: %w", asDetail(as), err)
+	}
+	desired := sets.New(addresses...)
+	existing := sets.New(existingAddresses...)
+	toAdd := desired.Difference(existing).UnsortedList()
+	toDelete := existing.Difference(desired).UnsortedList()
+	changes := len(toAdd) + len(toDelete)
+	_, lastFailed := failedSetAddresses.Load(as.uuid)
+	if changes == 0 && !lastFailed {
 		return nil
 	}
 
-	addrset := nbdb.AddressSet{
-		UUID:      as.uuid,
-		Name:      as.hashName,
-		Addresses: uniqAddresses,
-	}
-	err := libovsdbops.UpdateAddressSetsAddresses(as.nbClient, &addrset)
-	if err != nil {
-		return fmt.Errorf("failed to update address set addresses %+v: %v", addrset, err)
+	addrset := nbdb.AddressSet{UUID: as.uuid, Name: as.hashName}
+	if lastFailed || changes >= desired.Len() {
+		addrset.Addresses = desired.UnsortedList()
+		if err := libovsdbops.UpdateAddressSetsAddresses(as.nbClient, &addrset); err != nil {
+			failedSetAddresses.Store(as.uuid, true)
+			return fmt.Errorf("failed to update addresses of address set %s: %w", asDetail(as), err)
+		}
+		failedSetAddresses.Delete(as.uuid)
+		return nil
 	}
 
+	klog.V(5).Infof("(%s) setting addresses: adding %v, deleting %v", asDetail(as), toAdd, toDelete)
+	ops, err := libovsdbops.AddAddressesToAddressSetOps(as.nbClient, nil, &addrset, toAdd...)
+	if err != nil {
+		return fmt.Errorf("failed to add addresses %v to address set %s: %w", toAdd, asDetail(as), err)
+	}
+	ops, err = libovsdbops.DeleteAddressesFromAddressSetOps(as.nbClient, ops, &addrset, toDelete...)
+	if err != nil {
+		return fmt.Errorf("failed to delete addresses %v from address set %s: %w", toDelete, asDetail(as), err)
+	}
+	if _, err = libovsdbops.TransactAndCheck(as.nbClient, ops); err != nil {
+		failedSetAddresses.Store(as.uuid, true)
+		return fmt.Errorf("failed to set addresses of address set %s: %w", asDetail(as), err)
+	}
 	return nil
 }
 
@@ -640,20 +677,6 @@ func (as *ovnAddressSet) hasAddresses(addresses ...string) bool {
 	}
 
 	return true
-}
-
-// hasOnlyAddresses returns true if an address set contains only the given Addresses and no more
-func (as *ovnAddressSet) hasOnlyAddresses(addresses ...string) bool {
-	existingAddresses, err := as.getAddresses()
-	if err != nil {
-		return false
-	}
-
-	if len(existingAddresses) != len(addresses) {
-		return false
-	}
-
-	return sets.New(existingAddresses...).HasAll(addresses...)
 }
 
 // deleteAddresses removes selected addresses from the existing address_set
