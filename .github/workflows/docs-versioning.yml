@@ -49,8 +49,13 @@ jobs:
           # Pin below PyO3's max (minify-html). '3.x' can resolve to unsupported majors.
           python-version: '3.14'
 
+      # Every version is built in this one environment, master included, so a
+      # push to an older release-* branch must still install what master's
+      # mkdocs.yml needs.
       - name: Install Dependencies
-        run: pip install -r requirements.txt
+        run: |
+          git show origin/master:requirements.txt > "${RUNNER_TEMP}/requirements.txt"
+          pip install -r "${RUNNER_TEMP}/requirements.txt"
 
       - name: Configure Git
         run: |
