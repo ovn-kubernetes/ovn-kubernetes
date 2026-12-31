@@ -122,7 +122,7 @@ var _ = Describe("OVN MAC security mode LSP configuration", func() {
 				udnNetController, ok := fakeOvn.userDefinedNetworkControllers[netName]
 				Expect(ok).To(BeTrueBecause("should have UDN controller for UDN NAD"))
 				Expect(udnNetController.bnc.WatchNamespaces()).To(Succeed())
-				Expect(udnNetController.bnc.WatchPods()).To(Succeed())
+				Expect(udnNetController.bnc.WatchPods(context.Background())).To(Succeed())
 
 				lspName := udnNetController.bnc.GetLogicalPortName(pod, nadKey)
 				Eventually(func(g Gomega) {

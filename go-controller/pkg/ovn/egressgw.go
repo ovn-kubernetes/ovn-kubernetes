@@ -4,6 +4,7 @@
 package ovn
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -73,25 +74,23 @@ func (oc *DefaultNetworkController) isPodInLocalZone(pod *corev1.Pod) (bool, err
 	return oc.isLocalNode(node), nil
 }
 
-func (oc *DefaultNetworkController) deleteLogicalRouterStaticRoute(podIP, mask, gw, gr string) error {
+func (oc *DefaultNetworkController) deleteLogicalRouterStaticRoute(ctx context.Context, podIP, mask, gw, gr string) error {
 	p := func(item *nbdb.LogicalRouterStaticRoute) bool {
 		return item.Policy != nil &&
 			*item.Policy == nbdb.LogicalRouterStaticRoutePolicySrcIP &&
 			item.IPPrefix == podIP+mask &&
 			item.Nexthop == gw
 	}
-	err := libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicate(oc.nbClient, gr, p)
-	if err != nil {
-		return fmt.Errorf("error deleting static route from router %s: %v", gr, err)
-	}
-
-	return nil
+	return libovsdbops.DeleteLogicalRouterStaticRoutesWithPredicateAndContext(ctx, oc.nbClient, gr, p)
 }
 
 // deletePodGWRoute deletes all associated gateway routing resources for one
 // pod gateway route
 // this MUST be called with a lock on routeInfo
-func (oc *DefaultNetworkController) deletePodGWRoute(routeInfo *apbroutecontroller.RouteInfo, podIP, gw, gr string) error {
+func (oc *DefaultNetworkController) deletePodGWRoute(ctx context.Context, routeInfo *apbroutecontroller.RouteInfo, podIP, gw, gr string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if utilnet.IsIPv6String(gw) != utilnet.IsIPv6String(podIP) {
 		return nil
 	}
@@ -107,7 +106,7 @@ func (oc *DefaultNetworkController) deletePodGWRoute(routeInfo *apbroutecontroll
 		}
 	}
 	mask := util.GetIPFullMaskString(podIP)
-	if err := oc.deleteLogicalRouterStaticRoute(podIP, mask, gw, gr); err != nil {
+	if err := oc.deleteLogicalRouterStaticRoute(ctx, podIP, mask, gw, gr); err != nil {
 		return fmt.Errorf("unable to delete pod %s ECMP route to GR %s, GW: %s: %w",
 			routeInfo.PodName, gr, gw, err)
 	}
@@ -115,21 +114,27 @@ func (oc *DefaultNetworkController) deletePodGWRoute(routeInfo *apbroutecontroll
 	klog.V(5).Infof("ECMP route deleted for pod: %s, on gr: %s, to gw: %s",
 		routeInfo.PodName, gr, gw)
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	node := util.GetWorkerFromGatewayRouter(gr)
 
 	// The gw is deleted from the routes cache after this func is called, length 1
 	// means it is the last gw for the pod and the hybrid route policy should be deleted.
 	if entry := routeInfo.PodExternalRoutes[podIP]; len(entry) <= 1 {
-		if err := oc.delHybridRoutePolicyForPod(net.ParseIP(podIP), node); err != nil {
-			return fmt.Errorf("unable to delete hybrid route policy for pod %s: err: %v", routeInfo.PodName, err)
+		if err := oc.delHybridRoutePolicyForPod(ctx, net.ParseIP(podIP), node); err != nil {
+			return fmt.Errorf("unable to delete hybrid route policy for pod %s: %w", routeInfo.PodName, err)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	portPrefix, err := oc.extSwitchPrefix(node)
 	if err != nil {
 		return err
 	}
-	return oc.cleanUpBFDEntry(gw, gr, portPrefix)
+	return oc.cleanUpBFDEntry(ctx, gw, gr, portPrefix)
 }
 
 // deleteGwRoutesForNamespace handles deleting routes to gateways for a pod on a specific GR.
@@ -151,7 +156,7 @@ func (oc *DefaultNetworkController) deleteGWRoutesForNamespace(namespace string,
 		for podIP, routes := range routeInfo.PodExternalRoutes {
 			for gw, gr := range routes {
 				if (deleteAll || matchGWs.Has(gw)) && !policyGWIPs.Has(gw) {
-					if err := oc.deletePodGWRoute(routeInfo, podIP, gw, gr); err != nil {
+					if err := oc.deletePodGWRoute(context.Background(), routeInfo, podIP, gw, gr); err != nil {
 						// if we encounter error while deleting routes for one pod; we return and don't try subsequent pods
 						return fmt.Errorf("delete pod GW route failed: %w", err)
 					}
@@ -164,8 +169,8 @@ func (oc *DefaultNetworkController) deleteGWRoutesForNamespace(namespace string,
 }
 
 // deleteGwRoutesForPod handles deleting all routes to gateways for a pod IP on a specific GR
-func (oc *DefaultNetworkController) deleteGWRoutesForPod(name ktypes.NamespacedName, podIPNets []*net.IPNet) (err error) {
-	return oc.externalGatewayRouteInfo.Cleanup(name, func(routeInfo *apbroutecontroller.RouteInfo) error {
+func (oc *DefaultNetworkController) deleteGWRoutesForPod(ctx context.Context, name ktypes.NamespacedName, podIPNets []*net.IPNet) (err error) {
+	return oc.externalGatewayRouteInfo.Cleanup(ctx, name, func(routeInfo *apbroutecontroller.RouteInfo) error {
 		policyGWIPs, err := oc.apbExternalRouteController.GetDynamicGatewayIPsForTargetNamespace(name.Namespace)
 		if err != nil {
 			return err
@@ -188,7 +193,7 @@ func (oc *DefaultNetworkController) deleteGWRoutesForPod(name ktypes.NamespacedN
 			}
 			for gw, gr := range routes {
 				if !policyGWIPs.Has(gw) {
-					if err := oc.deletePodGWRoute(routeInfo, podIP, gw, gr); err != nil {
+					if err := oc.deletePodGWRoute(ctx, routeInfo, podIP, gw, gr); err != nil {
 						// if we encounter error while deleting routes for one pod; we return and don't try subsequent pods
 						return fmt.Errorf("delete pod GW route failed: %w", err)
 					}
@@ -202,7 +207,7 @@ func (oc *DefaultNetworkController) deleteGWRoutesForPod(name ktypes.NamespacedN
 
 // deletePodSNAT removes per pod SNAT rules towards the nodeIP that are applied to the GR where the pod resides
 // used when disableSNATMultipleGWs=true
-func (oc *DefaultNetworkController) deletePodSNAT(nodeName string, extIPs, podIPNets []*net.IPNet) error {
+func (oc *DefaultNetworkController) deletePodSNAT(ctx context.Context, nodeName string, extIPs, podIPNets []*net.IPNet) error {
 
 	node, err := oc.watchFactory.NodeCoreInformer().Lister().Get(nodeName)
 	if err != nil {
@@ -217,12 +222,12 @@ func (oc *DefaultNetworkController) deletePodSNAT(nodeName string, extIPs, podIP
 		return nil
 	}
 	// Default network does not set any matches in Pod SNAT
-	ops, err := deletePodSNATOps(oc.nbClient, nil, oc.GetNetworkScopedGWRouterName(nodeName), extIPs, podIPNets)
+	ops, err := deletePodSNATOps(ctx, oc.nbClient, nil, oc.GetNetworkScopedGWRouterName(nodeName), extIPs, podIPNets)
 	if err != nil {
 		return err
 	}
 
-	_, err = libovsdbops.TransactAndCheck(oc.nbClient, ops)
+	_, err = libovsdbops.TransactAndCheckWithContext(ctx, oc.nbClient, ops)
 	if err != nil {
 		return fmt.Errorf("failed to delete SNAT rule for pod on gateway router %s: %w", oc.GetNetworkScopedGWRouterName(nodeName), err)
 	}
@@ -269,7 +274,7 @@ func getExternalIPsGR(watchFactory *factory.WatchFactory, nodeName string) ([]*n
 
 // deletePodSNATOps creates ovsdb operation that removes per pod SNAT rules towards the nodeIP that are applied to the GR where the pod resides
 // used when disableSNATMultipleGWs=true
-func deletePodSNATOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, gwRouterName string, extIPs, podIPNets []*net.IPNet) ([]ovsdb.Operation, error) {
+func deletePodSNATOps(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation, gwRouterName string, extIPs, podIPNets []*net.IPNet) ([]ovsdb.Operation, error) {
 	nats, err := buildPodSNAT(extIPs, podIPNets, "", "") // for delete, match and exemptedExtIPs are not needed - we try to cleanup all the SNATs that match the isEquivalentNAT predicate
 	if err != nil {
 		return nil, err
@@ -277,9 +282,9 @@ func deletePodSNATOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, gwR
 	logicalRouter := nbdb.LogicalRouter{
 		Name: gwRouterName,
 	}
-	ops, err = libovsdbops.DeleteNATsOps(nbClient, ops, &logicalRouter, nats...)
+	ops, err = libovsdbops.DeleteNATsOpsWithContext(ctx, nbClient, ops, &logicalRouter, nats...)
 	if err != nil && !errors.Is(err, libovsdbclient.ErrNotFound) {
-		return nil, fmt.Errorf("failed create operation for deleting SNAT rule for pod on gateway router %s: %v", logicalRouter.Name, err)
+		return nil, fmt.Errorf("failed to prepare SNAT deletion for pod on gateway router %s: %w", logicalRouter.Name, err)
 	}
 	return ops, nil
 }
@@ -318,22 +323,27 @@ func addOrUpdatePodSNATOps(nbClient libovsdbclient.Client, gwRouterName string, 
 // forces pod egress traffic to be rerouted to a gateway router for local gateway mode.
 // WARNING: updates same db entries as apbroutecontroller. Make sure to call only when route is not managed by
 // apbroute controller.
-func (oc *DefaultNetworkController) delHybridRoutePolicyForPod(podIP net.IP, node string) error {
+func (oc *DefaultNetworkController) delHybridRoutePolicyForPod(ctx context.Context, podIP net.IP, node string) error {
 	if config.Gateway.Mode == config.GatewayModeLocal {
 		// Delete podIP from the node's address_set.
 		asIndex := apbroutecontroller.GetHybridRouteAddrSetDbIDs(node, oc.controllerName)
-		as, err := oc.addressSetFactory.EnsureAddressSet(asIndex)
+		as, ops, err := oc.addressSetFactory.EnsureAddressSetOps(ctx, asIndex)
 		if err != nil {
-			return fmt.Errorf("cannot Ensure that addressSet for node %s exists %v", node, err)
+			return fmt.Errorf("cannot prepare address set for node %s: %w", node, err)
 		}
-		err = as.DeleteAddresses([]string{podIP.String()})
-		if err != nil {
-			return fmt.Errorf("unable to remove PodIP %s: to the address set %s, err: %v", podIP, node, err)
+		if _, err = libovsdbops.TransactAndCheckWithContext(ctx, oc.nbClient, ops); err != nil {
+			return fmt.Errorf("cannot ensure address set for node %s: %w", node, err)
+		}
+		if err := as.DeleteAddressesWithContext(ctx, []string{podIP.String()}); err != nil {
+			return fmt.Errorf("unable to remove pod IP %s from the address set for %s: %w", podIP, node, err)
 		}
 
 		// delete hybrid policy to bypass lr-policy in GR, only if there are zero pods on this node.
 		ipv4HashedAS, ipv6HashedAS := as.GetASHashNames()
-		ipv4PodIPs, ipv6PodIPs := as.GetAddresses()
+		ipv4PodIPs, ipv6PodIPs, err := as.GetAddressesWithContext(ctx)
+		if err != nil {
+			return fmt.Errorf("cannot check remaining addresses for node %s: %w", node, err)
+		}
 		deletePolicy := false
 		var l3Prefix string
 		var matchSrcAS string
@@ -370,17 +380,13 @@ func (oc *DefaultNetworkController) delHybridRoutePolicyForPod(podIP net.IP, nod
 			p := func(item *nbdb.LogicalRouterPolicy) bool {
 				return item.Priority == types.HybridOverlayReroutePriority && item.Match == matchStr
 			}
-			err := libovsdbops.DeleteLogicalRouterPoliciesWithPredicate(oc.nbClient, oc.GetNetworkScopedClusterRouterName(), p)
-			if err != nil {
-				return fmt.Errorf("error deleting policy %s on router %s: %v", matchStr, oc.GetNetworkScopedClusterRouterName(), err)
+			if err := libovsdbops.DeleteLogicalRouterPoliciesWithContext(ctx, oc.nbClient, oc.GetNetworkScopedClusterRouterName(), p); err != nil {
+				return fmt.Errorf("error deleting policy %s on router %s: %w", matchStr, oc.GetNetworkScopedClusterRouterName(), err)
 			}
 		}
 		if len(ipv4PodIPs) == 0 && len(ipv6PodIPs) == 0 {
-			// delete address set.
-			err := as.Destroy()
-			if err != nil {
-				return fmt.Errorf("failed to remove address set: %s, on: %s, err: %v",
-					as.GetName(), node, err)
+			if err := as.DestroyWithContext(ctx); err != nil {
+				return fmt.Errorf("failed to remove address set %s on %s: %w", as.GetName(), node, err)
 			}
 		}
 	}
@@ -437,12 +443,12 @@ func (oc *DefaultNetworkController) delAllLegacyHybridRoutePolicies() error {
 // cleanUpBFDEntry checks if the BFD table entry related to the associated
 // gw router / port / gateway ip is referenced by other routing rules, and if
 // not removes the entry to avoid having dangling BFD entries.
-func (oc *DefaultNetworkController) cleanUpBFDEntry(gatewayIP, gatewayRouter, prefix string) error {
+func (oc *DefaultNetworkController) cleanUpBFDEntry(ctx context.Context, gatewayIP, gatewayRouter, prefix string) error {
 	portName := prefix + types.GWRouterToExtSwitchPrefix + gatewayRouter
 	p := func(item *nbdb.LogicalRouterStaticRoute) bool {
 		return item.OutputPort != nil && *item.OutputPort == portName && item.Nexthop == gatewayIP && item.BFD != nil && *item.BFD != ""
 	}
-	logicalRouterStaticRoutes, err := libovsdbops.FindLogicalRouterStaticRoutesWithPredicate(oc.nbClient, p)
+	logicalRouterStaticRoutes, err := libovsdbops.FindLogicalRouterStaticRoutesWithContext(ctx, oc.nbClient, p)
 	if err != nil {
 		return fmt.Errorf("cleanUpBFDEntry failed to list routes for %s: %w", portName, err)
 	}
@@ -456,9 +462,9 @@ func (oc *DefaultNetworkController) cleanUpBFDEntry(gatewayIP, gatewayRouter, pr
 		DstIP:       gatewayIP,
 	}
 
-	err = libovsdbops.DeleteBFDs(oc.nbClient, &bfd)
+	err = libovsdbops.DeleteBFDs(ctx, oc.nbClient, &bfd)
 	if err != nil {
-		return fmt.Errorf("error deleting BFD %+v: %v", bfd, err)
+		return fmt.Errorf("error deleting BFD %+v: %w", bfd, err)
 	}
 
 	return nil

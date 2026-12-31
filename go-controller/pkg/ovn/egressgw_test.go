@@ -6,6 +6,8 @@ package ovn
 import (
 	"context"
 	"net"
+	"sync"
+	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -14,6 +16,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ktypes "k8s.io/apimachinery/pkg/types"
+
+	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kube"
@@ -54,6 +58,91 @@ var _ = ginkgo.Describe("OVN Egress Gateway Operations", func() {
 	})
 
 	ginkgo.Context("hybrid route policy operations in lgw mode", func() {
+		cancelAndRetry := func(op string, ip net.IP) {
+			ginkgo.GinkgoHelper()
+			paused := &pausePodTransactionClient{
+				Client: fakeOvn.nbClient, table: nbdb.AddressSetTable, op: op,
+				started: make(chan struct{}), release: make(chan struct{}),
+			}
+			release := sync.OnceFunc(func() { close(paused.release) })
+			oc := fakeOvn.controller
+			oc.nbClient = paused
+			oc.addressSetFactory = addressset.NewOvnAddressSetFactory(paused, config.IPv4Mode, config.IPv6Mode)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				defer close(done)
+				done <- oc.delHybridRoutePolicyForPod(ctx, ip, "node1")
+			}()
+			defer func() {
+				cancel()
+				release()
+				gomega.Eventually(done, 5*time.Second).Should(gomega.BeClosed(), "join cleanup before stopping the controller")
+			}()
+			gomega.Eventually(paused.started, 2*time.Second).Should(gomega.BeClosed(), "reach the address set transaction")
+			cancel()
+			gomega.Eventually(done, 2*time.Second).Should(gomega.Receive(gomega.MatchError(context.Canceled)), "interrupt the address set transaction")
+			release()
+			gomega.Expect(oc.delHybridRoutePolicyForPod(context.Background(), ip, "node1")).To(gomega.Succeed(), "retry hybrid route cleanup for %s", ip)
+		}
+
+		ginkgo.DescribeTable("cancels hybrid route address set cleanup", func(op string) {
+			config.Gateway.Mode = config.GatewayModeLocal
+			config.IPv4Mode, config.IPv6Mode = true, false
+			router := &nbdb.LogicalRouter{UUID: "router-UUID", Name: ovntypes.OVNClusterRouter}
+			fakeOvn.startWithDBSetup(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{router}})
+
+			cancelAndRetry(op, net.ParseIP("10.128.1.3"))
+			gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData([]libovsdbtest.TestData{router}), "remove the empty address set on retry")
+		},
+			ginkgo.Entry("while creating the missing set", ovsdb.OperationInsert),
+			ginkgo.Entry("while removing the pod IP", ovsdb.OperationMutate),
+			ginkgo.Entry("while deleting the empty set", ovsdb.OperationDelete),
+		)
+
+		ginkgo.DescribeTable("keeps the other family's hybrid route after cancellation", func(removeIP string) {
+			config.Gateway.Mode = config.GatewayModeLocal
+			config.IPv4Mode, config.IPv6Mode = true, true
+			config.Default.ClusterSubnets = []config.CIDRNetworkEntry{
+				{CIDR: ovntest.MustParseIPNet("10.128.0.0/14"), HostSubnetLength: 24},
+				{CIDR: ovntest.MustParseIPNet("fd00::/48"), HostSubnetLength: 64},
+			}
+			ids := apbroute.GetHybridRouteAddrSetDbIDs("node1", ovntypes.DefaultNetworkControllerName)
+			v4, v6 := addressset.GetTestDbAddrSets(ids, []string{"10.128.1.3", "fd00::3"})
+			v4Policy := &nbdb.LogicalRouterPolicy{
+				UUID: "v4-policy", Priority: ovntypes.HybridOverlayReroutePriority,
+				Action: nbdb.LogicalRouterPolicyActionReroute, Nexthops: []string{"100.64.0.4"},
+				Match: `inport == "rtos-node1" && ip4.src == $` + v4.Name + " && ip4.dst != 10.128.0.0/14",
+			}
+			v6Policy := &nbdb.LogicalRouterPolicy{
+				UUID: "v6-policy", Priority: ovntypes.HybridOverlayReroutePriority,
+				Action: nbdb.LogicalRouterPolicyActionReroute, Nexthops: []string{"fd98::4"},
+				Match: `inport == "rtos-node1" && ip6.src == $` + v6.Name + " && ip6.dst != fd00::/48",
+			}
+			router := &nbdb.LogicalRouter{
+				UUID: "router-UUID", Name: ovntypes.OVNClusterRouter, Policies: []string{v4Policy.UUID, v6Policy.UUID},
+			}
+			fakeOvn.startWithDBSetup(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{router, v4Policy, v6Policy, v4, v6}})
+
+			ip := net.ParseIP(removeIP)
+			cancelAndRetry(ovsdb.OperationMutate, ip)
+
+			remaining := v6Policy
+			if ip.To4() != nil {
+				v4.Addresses = nil
+			} else {
+				v6.Addresses = nil
+				remaining = v4Policy
+			}
+			router.Policies = []string{remaining.UUID}
+			gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData([]libovsdbtest.TestData{router, remaining, v4, v6}),
+				"remove only the policy for the empty family and retain both address sets")
+		},
+			ginkgo.Entry("after removing the last IPv4 address", "10.128.1.3"),
+			ginkgo.Entry("after removing the last IPv6 address", "fd00::3"),
+		)
+
 		ginkgo.It("delete hybrid route policy for pods", func() {
 			app.Action = func(*cli.Context) error {
 				config.Gateway.Mode = config.GatewayModeLocal
@@ -106,7 +195,7 @@ var _ = ginkgo.Describe("OVN Egress Gateway Operations", func() {
 				}
 
 				injectNode(fakeOvn)
-				err := fakeOvn.controller.delHybridRoutePolicyForPod(net.ParseIP("10.128.1.3"), "node1")
+				err := fakeOvn.controller.delHybridRoutePolicyForPod(context.Background(), net.ParseIP("10.128.1.3"), "node1")
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(finalNB))
 				dbIDs := apbroute.GetHybridRouteAddrSetDbIDs("node1", ovntypes.DefaultNetworkControllerName)
@@ -428,7 +517,7 @@ var _ = ginkgo.Describe("OVN Egress Gateway Operations", func() {
 			app.Action = func(*cli.Context) error {
 				config.Gateway.Mode = config.GatewayModeShared
 				podNsName := seedRoute()
-				err := fakeOvn.controller.deleteGWRoutesForPod(podNsName, []*net.IPNet{{IP: net.ParseIP("10.128.1.3")}})
+				err := fakeOvn.controller.deleteGWRoutesForPod(context.Background(), podNsName, []*net.IPNet{{IP: net.ParseIP("10.128.1.3")}})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(routeDeletedNB))
 				return nil
@@ -490,7 +579,7 @@ var _ = ginkgo.Describe("OVN Egress Gateway Operations", func() {
 						StaticRoutes: []string{},
 					},
 				}
-				err = fakeOvn.controller.deleteGWRoutesForPod(podNsName, []*net.IPNet{{IP: net.ParseIP("10.128.1.3")}})
+				err = fakeOvn.controller.deleteGWRoutesForPod(context.Background(), podNsName, []*net.IPNet{{IP: net.ParseIP("10.128.1.3")}})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(finalNB))
 				return nil
@@ -583,8 +672,6 @@ var _ = ginkgo.Describe("OVN Egress Gateway Operations", func() {
 				injectNode(fakeOvn)
 				err := fakeOvn.controller.WatchNamespaces()
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
-				err = fakeOvn.controller.WatchPods()
-				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 				extIPs, err := getExternalIPsGR(fakeOvn.controller.watchFactory, pod[0].Spec.NodeName)
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -611,7 +698,7 @@ var _ = ginkgo.Describe("OVN Egress Gateway Operations", func() {
 						Name: "node1",
 					},
 				}
-				err = fakeOvn.controller.deletePodSNAT(nodeName, extIPs, []*net.IPNet{fullMaskPodNet})
+				err = fakeOvn.controller.deletePodSNAT(context.Background(), nodeName, extIPs, []*net.IPNet{fullMaskPodNet})
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Eventually(fakeOvn.nbClient).Should(libovsdbtest.HaveData(finalNB))
 				return nil

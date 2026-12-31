@@ -16,6 +16,7 @@ import (
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
 )
 
@@ -209,7 +210,7 @@ e) if none of the above are true, ErrNotFound is returned.
 If BulkOp is set, update or mutate can happen accross multiple models found.
 */
 func (m *modelClient) CreateOrUpdate(opModels ...operationModel) ([]ovsdb.OperationResult, error) {
-	created, ops, err := m.createOrUpdateOps(nil, opModels...)
+	created, ops, err := m.createOrUpdateOps(context.Background(), nil, opModels...)
 	if err != nil {
 		return nil, err
 	}
@@ -217,11 +218,11 @@ func (m *modelClient) CreateOrUpdate(opModels ...operationModel) ([]ovsdb.Operat
 }
 
 func (m *modelClient) CreateOrUpdateOps(ops []ovsdb.Operation, opModels ...operationModel) ([]ovsdb.Operation, error) {
-	_, ops, err := m.createOrUpdateOps(ops, opModels...)
+	_, ops, err := m.createOrUpdateOps(context.Background(), ops, opModels...)
 	return ops, err
 }
 
-func (m *modelClient) createOrUpdateOps(ops []ovsdb.Operation, opModels ...operationModel) ([]interface{}, []ovsdb.Operation, error) {
+func (m *modelClient) createOrUpdateOps(ctx context.Context, ops []ovsdb.Operation, opModels ...operationModel) ([]interface{}, []ovsdb.Operation, error) {
 	hasGuardOp := len(ops) > 0 && isGuardOp(&ops[0])
 	guardOp := []ovsdb.Operation{}
 	doWhenFound := func(model interface{}, opModel *operationModel) (o []ovsdb.Operation, err error) {
@@ -252,7 +253,7 @@ func (m *modelClient) createOrUpdateOps(ops []ovsdb.Operation, opModels ...opera
 		}
 		return m.create(opModel)
 	}
-	created, ops, err := m.buildOps(ops, doWhenFound, doWhenNotFound, opModels...)
+	created, ops, err := m.buildOps(ctx, ops, doWhenFound, doWhenNotFound, opModels...)
 	if len(guardOp) > 0 {
 		// set the guard op as the first of the list
 		ops = append(guardOp, ops...)
@@ -276,15 +277,23 @@ c) if b) is not true; it performs a direct delete of the Model if it exists.
 If BulkOp is set, delete or mutate can happen accross multiple models found.
 */
 func (m *modelClient) Delete(opModels ...operationModel) error {
-	ops, err := m.DeleteOps(nil, opModels...)
+	return m.DeleteWithContext(context.Background(), opModels...)
+}
+
+func (m *modelClient) DeleteWithContext(ctx context.Context, opModels ...operationModel) error {
+	ops, err := m.deleteOps(ctx, nil, opModels...)
 	if err != nil {
 		return err
 	}
-	_, err = TransactAndCheck(m.client, ops)
+	_, err = TransactAndCheckWithContext(ctx, m.client, ops)
 	return err
 }
 
 func (m *modelClient) DeleteOps(ops []ovsdb.Operation, opModels ...operationModel) ([]ovsdb.Operation, error) {
+	return m.deleteOps(context.Background(), ops, opModels...)
+}
+
+func (m *modelClient) deleteOps(ctx context.Context, ops []ovsdb.Operation, opModels ...operationModel) ([]ovsdb.Operation, error) {
 	doWhenFound := func(model interface{}, opModel *operationModel) (o []ovsdb.Operation, err error) {
 		if opModel.OnModelMutations != nil {
 			return m.mutate(model, opModel, ovsdb.MutateOperationDelete)
@@ -292,20 +301,23 @@ func (m *modelClient) DeleteOps(ops []ovsdb.Operation, opModels ...operationMode
 			return m.delete(model)
 		}
 	}
-	_, ops, err := m.buildOps(ops, doWhenFound, nil, opModels...)
+	_, ops, err := m.buildOps(ctx, ops, doWhenFound, nil, opModels...)
 	return ops, err
 }
 
 type opModelToOpMapper func(model interface{}, opModel *operationModel) (o []ovsdb.Operation, err error)
 
-func (m *modelClient) buildOps(ops []ovsdb.Operation, doWhenFound opModelToOpMapper, doWhenNotFound opModelToOpMapper, opModels ...operationModel) ([]interface{}, []ovsdb.Operation, error) {
+func (m *modelClient) buildOps(ctx context.Context, ops []ovsdb.Operation, doWhenFound opModelToOpMapper, doWhenNotFound opModelToOpMapper, opModels ...operationModel) ([]interface{}, []ovsdb.Operation, error) {
 	if ops == nil {
 		ops = []ovsdb.Operation{}
 	}
 	notfound := []interface{}{}
 	for _, opModel := range opModels {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		// do lookup
-		err := m.lookup(&opModel)
+		err := m.lookup(ctx, &opModel)
 		if err != nil && !errors.Is(err, client.ErrNotFound) {
 			return nil, nil, fmt.Errorf("unable to lookup model %+v: %w", opModel, err)
 		}
@@ -379,7 +391,7 @@ func (m *modelClient) create(opModel *operationModel) ([]ovsdb.Operation, error)
 }
 
 func (m *modelClient) update(lookUpModel interface{}, opModel *operationModel) (o []ovsdb.Operation, err error) {
-	o, err = m.client.Where(lookUpModel).Update(opModel.Model, opModel.OnModelUpdates...)
+	o, err = m.whereRow(lookUpModel).Update(opModel.Model, opModel.OnModelUpdates...)
 	if err != nil {
 		return nil, fmt.Errorf("unable to update model, err: %w", err)
 	}
@@ -395,7 +407,7 @@ func (m *modelClient) mutate(lookUpModel interface{}, opModel *operationModel, m
 	if len(modelMutations) == 0 || err != nil {
 		return nil, err
 	}
-	o, err = m.client.Where(lookUpModel).Mutate(opModel.Model, modelMutations...)
+	o, err = m.whereRow(lookUpModel).Mutate(opModel.Model, modelMutations...)
 	if err != nil {
 		return nil, fmt.Errorf("unable to mutate model, err: %w", err)
 	}
@@ -404,7 +416,7 @@ func (m *modelClient) mutate(lookUpModel interface{}, opModel *operationModel, m
 }
 
 func (m *modelClient) delete(lookUpModel interface{}) (o []ovsdb.Operation, err error) {
-	o, err = m.client.Where(lookUpModel).Delete()
+	o, err = m.whereRow(lookUpModel).Delete()
 	if err != nil {
 		return nil, fmt.Errorf("unable to delete model, err: %w", err)
 	}
@@ -412,8 +424,21 @@ func (m *modelClient) delete(lookUpModel interface{}) (o []ovsdb.Operation, err 
 	return o, nil
 }
 
+func (m *modelClient) whereRow(row interface{}) client.ConditionalAPI {
+	if port, ok := row.(*nbdb.LogicalSwitchPort); ok {
+		// A resolved port must not fall back to its non-unique namespace/network
+		// index if it disappears from the cache before operations are built.
+		return m.client.WhereAll(port, model.Condition{Field: &port.UUID, Function: ovsdb.ConditionEqual, Value: port.UUID})
+	}
+	return m.client.Where(row)
+}
+
 func (m *modelClient) Lookup(opModels ...operationModel) error {
-	_, _, err := m.buildOps(nil, nil, nil, opModels...)
+	return m.lookupWithContext(context.Background(), opModels...)
+}
+
+func (m *modelClient) lookupWithContext(ctx context.Context, opModels ...operationModel) error {
+	_, _, err := m.buildOps(ctx, nil, nil, nil, opModels...)
 	return err
 }
 
@@ -437,14 +462,14 @@ func lookupRequired(opModel *operationModel) bool {
 // predicate
 // If lookup was successful, opModel.Model will have UUID set,
 // so that further user operations with the same model are indexed by UUID
-func (m *modelClient) lookup(opModel *operationModel) error {
+func (m *modelClient) lookup(ctx context.Context, opModel *operationModel) error {
 	if opModel.ExistingResult == nil && opModel.Model != nil {
 		opModel.ExistingResult = getListFromModel(opModel.Model)
 	}
 
 	var err error
 	if opModel.Model != nil {
-		err = m.where(opModel)
+		err = m.where(ctx, opModel)
 		if err != errNoIndexes {
 			// if index wasn't provided by the Model, try predicate search
 			// otherwise return where result
@@ -453,7 +478,7 @@ func (m *modelClient) lookup(opModel *operationModel) error {
 	}
 	// if index wasn't provided by the Model (errNoIndexes) or Model == nil, try predicate search
 	if opModel.ModelPredicate != nil {
-		return m.whereCache(opModel)
+		return m.whereCache(ctx, opModel)
 	}
 	// the only operation that can be performed without a lookup (it can have no db indexes and no ModelPredicate set)
 	// is Create.
@@ -463,16 +488,38 @@ func (m *modelClient) lookup(opModel *operationModel) error {
 	return nil
 }
 
-func (m *modelClient) where(opModel *operationModel) error {
+func (m *modelClient) where(ctx context.Context, opModel *operationModel) error {
 	copyModel := copyIndexes(opModel.Model)
 	if reflect.ValueOf(copyModel).Elem().IsZero() {
 		// no indexes available
 		return errNoIndexes
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
-	defer cancel()
-	var err error
-	if err = m.client.Where(copyModel).List(ctx, opModel.ExistingResult); err != nil {
+	if port, ok := copyModel.(*nbdb.LogicalSwitchPort); ok {
+		ctx, cancel := context.WithTimeout(ctx, config.Default.OVSDBTxnTimeout)
+		defer cancel()
+		// Get considers only UUID/schema indexes. Where would also fall back to
+		// the non-unique namespace/network index when the requested port is absent.
+		err := m.client.Get(ctx, port)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil {
+			return err
+		}
+		// Reuse Get's cache copy, preserving List's result types and capacity limit.
+		switch result := opModel.ExistingResult.(type) {
+		case *[]*nbdb.LogicalSwitchPort:
+			if cap(*result) == 0 || len(*result) < cap(*result) {
+				*result = append(*result, port)
+			}
+		case *[]nbdb.LogicalSwitchPort:
+			if cap(*result) == 0 || len(*result) < cap(*result) {
+				*result = append(*result, *port)
+			}
+		default:
+			return fmt.Errorf("expected logical switch port result slice, got %T", opModel.ExistingResult)
+		}
+	} else if err := listWithTimeout(ctx, m.whereRow(copyModel), opModel.ExistingResult); err != nil {
 		return err
 	}
 	if opModel.Model == nil || opModel.BulkOp {
@@ -480,33 +527,35 @@ func (m *modelClient) where(opModel *operationModel) error {
 	}
 	// for non-bulk op cases, copy (the one) uuid found to model provided.
 	// so that further user operations with the same model are indexed by UUID
-	err = onModels(opModel.ExistingResult, func(model interface{}) error {
+	return onModels(opModel.ExistingResult, func(model interface{}) error {
 		uuid := getUUID(model)
 		setUUID(opModel.Model, uuid)
 		return nil
 	})
-	return err
 }
 
-func (m *modelClient) whereCache(opModel *operationModel) error {
-	ctx, cancel := context.WithTimeout(context.Background(), config.Default.OVSDBTxnTimeout)
-	defer cancel()
-	var err error
-	if err = m.client.WhereCache(opModel.ModelPredicate).List(ctx, opModel.ExistingResult); err != nil {
+func (m *modelClient) whereCache(ctx context.Context, opModel *operationModel) error {
+	if err := listWithTimeout(ctx, m.client.WhereCache(opModel.ModelPredicate), opModel.ExistingResult); err != nil {
 		return err
 	}
-
 	if opModel.Model == nil || opModel.BulkOp {
 		return nil
 	}
-
-	// for non-bulk op cases, copy (the one) uuid found to model provided.
-	// so that further user operations with the same model are indexed by UUID
-	err = onModels(opModel.ExistingResult, func(model interface{}) error {
-		uuid := getUUID(model)
-		setUUID(opModel.Model, uuid)
+	return onModels(opModel.ExistingResult, func(model interface{}) error {
+		setUUID(opModel.Model, getUUID(model))
 		return nil
 	})
+}
+
+// libovsdb can return cached rows after the wait for a consistent cache
+// expires. Do not build operations from those rows.
+func listWithTimeout(ctx context.Context, query client.ConditionalAPI, result any) error {
+	ctx, cancel := context.WithTimeout(ctx, config.Default.OVSDBTxnTimeout)
+	defer cancel()
+	err := query.List(ctx, result)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	return err
 }
 

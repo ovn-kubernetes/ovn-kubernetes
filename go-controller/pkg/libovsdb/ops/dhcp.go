@@ -4,6 +4,8 @@
 package ops
 
 import (
+	"context"
+
 	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 	"github.com/ovn-kubernetes/libovsdb/ovsdb"
 
@@ -15,7 +17,7 @@ type DHCPOptionsPredicate func(*nbdb.DHCPOptions) bool
 // CreateOrUpdateDhcpOptionsOps will configure logical switch port DHCPv4Options and DHCPv6Options fields with
 // options at dhcpv4Options and dhcpv6Options arguments and create/update DHCPOptions objects that matches the
 // pv4 and pv6 predicates. The missing DHCP options will default to nil in the LSP attributes.
-func CreateOrUpdateDhcpOptionsOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, lsp *nbdb.LogicalSwitchPort, dhcpIPv4Options, dhcpIPv6Options *nbdb.DHCPOptions) ([]ovsdb.Operation, error) {
+func CreateOrUpdateDhcpOptionsOps(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation, lsp *nbdb.LogicalSwitchPort, dhcpIPv4Options, dhcpIPv6Options *nbdb.DHCPOptions) ([]ovsdb.Operation, error) {
 	opModels := []operationModel{}
 	if dhcpIPv4Options != nil {
 		opModel := operationModel{
@@ -48,15 +50,17 @@ func CreateOrUpdateDhcpOptionsOps(nbClient libovsdbclient.Client, ops []ovsdb.Op
 	})
 
 	m := newModelClient(nbClient)
-	return m.CreateOrUpdateOps(ops, opModels...)
+	_, ops, err := m.createOrUpdateOps(ctx, ops, opModels...)
+	return ops, err
 }
 
-func CreateOrUpdateDhcpOptions(nbClient libovsdbclient.Client, lsp *nbdb.LogicalSwitchPort, dhcpIPv4Options, dhcpIPv6Options *nbdb.DHCPOptions) error {
-	ops, err := CreateOrUpdateDhcpOptionsOps(nbClient, nil, lsp, dhcpIPv4Options, dhcpIPv6Options)
+// CreateOrUpdateDhcpOptions applies DHCP options to the logical switch port.
+func CreateOrUpdateDhcpOptions(ctx context.Context, nbClient libovsdbclient.Client, lsp *nbdb.LogicalSwitchPort, dhcpIPv4Options, dhcpIPv6Options *nbdb.DHCPOptions) error {
+	ops, err := CreateOrUpdateDhcpOptionsOps(ctx, nbClient, nil, lsp, dhcpIPv4Options, dhcpIPv6Options)
 	if err != nil {
 		return err
 	}
-	_, err = TransactAndCheck(nbClient, ops)
+	_, err = TransactAndCheckWithContext(ctx, nbClient, ops)
 	return err
 }
 
@@ -73,16 +77,12 @@ func DeleteDHCPOptions(nbClient libovsdbclient.Client, dhcpOptions *nbdb.DHCPOpt
 
 }
 
-func DeleteDHCPOptionsWithPredicate(nbClient libovsdbclient.Client, p DHCPOptionsPredicate) error {
-	opModels := []operationModel{}
-	opModel := operationModel{
+func DeleteDHCPOptionsWithPredicate(ctx context.Context, nbClient libovsdbclient.Client, p DHCPOptionsPredicate) error {
+	m := newModelClient(nbClient)
+	return m.DeleteWithContext(ctx, operationModel{
 		Model:          &nbdb.DHCPOptions{},
 		ModelPredicate: p,
 		ErrNotFound:    false,
 		BulkOp:         true,
-	}
-	opModels = append(opModels, opModel)
-	m := newModelClient(nbClient)
-	return m.Delete(opModels...)
-
+	})
 }

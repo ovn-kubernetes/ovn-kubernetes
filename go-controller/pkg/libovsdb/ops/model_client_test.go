@@ -4,6 +4,8 @@
 package ops
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -1462,6 +1464,149 @@ func TestLookup(t *testing.T) {
 	for _, tCase := range tt {
 		if err := runTestCase(t, tCase); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+// libovsdb can finish a cache read successfully after the caller cancels.
+type cancelCacheReadClient struct {
+	client.Client
+	t      *testing.T
+	cancel context.CancelFunc
+}
+
+func (c *cancelCacheReadClient) read(ctx context.Context) error {
+	c.t.Helper()
+	if _, ok := ctx.Deadline(); !ok {
+		c.t.Error("cache read has no timeout")
+	}
+	c.cancel()
+	if ctx.Err() == nil {
+		c.t.Error("cache read did not inherit cancellation")
+	}
+	return nil
+}
+
+func (c *cancelCacheReadClient) Get(ctx context.Context, _ model.Model) error {
+	return c.read(ctx)
+}
+
+type cancelCacheQuery struct {
+	client.ConditionalAPI
+	reader *cancelCacheReadClient
+}
+
+func (q cancelCacheQuery) List(ctx context.Context, _ any) error {
+	return q.reader.read(ctx)
+}
+
+func (c *cancelCacheReadClient) Where(...model.Model) client.ConditionalAPI {
+	return cancelCacheQuery{reader: c}
+}
+
+func (c *cancelCacheReadClient) WhereCache(any) client.ConditionalAPI {
+	return cancelCacheQuery{reader: c}
+}
+
+func TestCanceledCacheRead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   operationModel
+	}{
+		{"indexed lookup", operationModel{Model: &nbdb.LogicalRouter{Name: "router"}}},
+		{"predicate lookup", operationModel{Model: &nbdb.DHCPOptions{}, ModelPredicate: func(*nbdb.DHCPOptions) bool { return true }}},
+		{"port lookup", operationModel{Model: &nbdb.LogicalSwitchPort{Name: "port"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := newModelClient(&cancelCacheReadClient{t: t, cancel: cancel})
+			if err := m.DeleteWithContext(ctx, tc.op); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected cancellation during delete, got %v", err)
+			}
+			ctx, cancel = context.WithCancel(context.Background())
+			defer cancel()
+			m = newModelClient(&cancelCacheReadClient{t: t, cancel: cancel})
+			if err := m.lookupWithContext(ctx, tc.op); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected cancellation before using the cache result, got %v", err)
+			}
+		})
+	}
+}
+
+func TestLookupLogicalSwitchPort(t *testing.T) {
+	port := &nbdb.LogicalSwitchPort{
+		UUID:      "00000000-0000-0000-0000-000000000001",
+		Name:      "port",
+		Addresses: []string{"dynamic"},
+	}
+	nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: []libovsdbtest.TestData{
+		&nbdb.LogicalSwitch{UUID: "switch", Name: "switch", Ports: []string{port.UUID}}, port,
+	}}, nil)
+	if err != nil {
+		t.Fatalf("create indexed lookup database harness: %v", err)
+	}
+	t.Cleanup(cleanup.Cleanup)
+	m := newModelClient(nbClient)
+
+	for _, tc := range []struct {
+		name   string
+		result interface{}
+	}{
+		{name: "default result"},
+		{name: "pointers", result: new([]*nbdb.LogicalSwitchPort)},
+		{name: "values", result: new([]nbdb.LogicalSwitchPort)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := &nbdb.LogicalSwitchPort{Name: port.Name, Addresses: []string{"desired"}}
+			op := operationModel{Model: query, ExistingResult: tc.result, ErrNotFound: true}
+			if err := m.lookup(context.Background(), &op); err != nil {
+				t.Fatalf("look up logical switch port: %v", err)
+			}
+			if query.UUID != port.UUID || !reflect.DeepEqual(query.Addresses, []string{"desired"}) {
+				t.Fatalf("lookup must set the UUID without replacing desired fields: %+v", query)
+			}
+			if reflect.ValueOf(op.ExistingResult).Elem().Len() != 1 {
+				t.Fatalf("expected one port: %+v", op.ExistingResult)
+			}
+			if err := onModels(op.ExistingResult, func(found interface{}) error {
+				if !reflect.DeepEqual(found, port) {
+					return fmt.Errorf("expected cached port %+v, got %+v", port, found)
+				}
+				found.(*nbdb.LogicalSwitchPort).Addresses[0] = "changed"
+				return nil
+			}); err != nil {
+				t.Fatalf("validate and mutate copied lookup results: %v", err)
+			}
+			cached := &nbdb.LogicalSwitchPort{Name: port.Name}
+			if err := nbClient.Get(t.Context(), cached); err != nil {
+				t.Fatalf("read cached port after mutating a lookup result: %v", err)
+			}
+			if !reflect.DeepEqual(cached, port) {
+				t.Fatalf("modifying a lookup result changed the cache: %+v", cached)
+			}
+		})
+	}
+
+	// Like List, indexed lookup must not grow an already full result slice.
+	for _, result := range []interface{}{
+		&[]*nbdb.LogicalSwitchPort{{Name: "previous"}},
+		&[]nbdb.LogicalSwitchPort{{Name: "previous"}},
+	} {
+		query := &nbdb.LogicalSwitchPort{UUID: port.UUID}
+		if err := m.Lookup(operationModel{Model: query, ExistingResult: result, BulkOp: true}); err != nil {
+			t.Fatalf("look up with a full result slice: %v", err)
+		}
+		if reflect.ValueOf(result).Elem().Len() != 1 {
+			t.Fatalf("lookup exceeded the result capacity: %+v", result)
+		}
+		if err := onModels(result, func(found interface{}) error {
+			if found.(*nbdb.LogicalSwitchPort).Name != "previous" {
+				return fmt.Errorf("lookup replaced an existing result: %+v", found)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("verify existing results were preserved: %v", err)
 		}
 	}
 }

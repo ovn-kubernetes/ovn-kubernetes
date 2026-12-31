@@ -699,7 +699,7 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 				}
 
 				Expect(bnc.WatchNamespaces()).To(Succeed())
-				Expect(bnc.WatchPods()).To(Succeed())
+				Expect(bnc.WatchPods(context.Background())).To(Succeed())
 				ns, err := fakeOvn.fakeClient.KubeClient.CoreV1().Namespaces().Get(context.TODO(), namespace1.Name, metav1.GetOptions{})
 				Expect(err).To(Succeed())
 				Expect(ns).NotTo(BeNil())
@@ -769,7 +769,7 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 				}
 
 				Expect(bnc.WatchNamespaces()).To(Succeed())
-				Expect(bnc.WatchPods()).To(Succeed())
+				Expect(bnc.WatchPods(context.Background())).To(Succeed())
 				ns1, err := fakeOvn.fakeClient.KubeClient.CoreV1().Namespaces().Get(context.TODO(), namespace1.Name, metav1.GetOptions{})
 				Expect(err).To(Succeed())
 				Expect(ns1).NotTo(BeNil())
@@ -863,7 +863,7 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 				}
 
 				Expect(bnc.WatchNamespaces()).To(Succeed())
-				Expect(bnc.WatchPods()).To(Succeed())
+				Expect(bnc.WatchPods(context.Background())).To(Succeed())
 				ns, err := fakeOvn.fakeClient.KubeClient.CoreV1().Namespaces().Get(context.TODO(), namespace1.Name, metav1.GetOptions{})
 				Expect(err).To(Succeed())
 				Expect(ns).NotTo(BeNil())

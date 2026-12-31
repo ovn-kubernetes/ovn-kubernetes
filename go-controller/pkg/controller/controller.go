@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -26,6 +27,10 @@ const (
 	DefaultMaxAttempts = 15
 	InfiniteAttempts   = math.MaxInt
 )
+
+// ErrReconcileDeferred means no attempt was made and the caller will requeue
+// the key when its dependency is ready. Preserve its existing retry backoff.
+var ErrReconcileDeferred = errors.New("reconciliation deferred")
 
 // DefaultRateLimiter returns the default rate limiter for controller work
 // queues. It uses per-item exponential backoff starting at 5ms and capped at 1
@@ -322,6 +327,9 @@ func (c *controller[T]) processNextQueueItem() bool {
 
 	ctx := context.Background()
 	err := c.config.Reconcile(ctx, key)
+	if errors.Is(err, ErrReconcileDeferred) {
+		return true
+	}
 	if err != nil {
 		retry := c.config.MaxAttempts == InfiniteAttempts || c.queue.NumRequeues(key) < c.config.MaxAttempts
 		if retry {

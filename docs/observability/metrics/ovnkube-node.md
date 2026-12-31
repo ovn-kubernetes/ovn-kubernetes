@@ -26,7 +26,7 @@ All metrics in this section are rooted at `ovnkube_controller_`.
 | Name | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `pod_creation_latency_seconds` | Histogram | None | Time from pod scheduling until logical switch port configuration completes. User-defined network pods are not currently recorded. |
-| `pod_first_seen_lsp_created_duration_seconds` | Histogram | None | Time from first observing a pod until its logical switch port is created. |
+| `pod_first_seen_lsp_created_duration_seconds` | Histogram | None | Time from the first informer observation of a pod UID until the first successful programming of its default-network logical switch port, including an existing port. Retries preserve the original start time. Deletion clears it. |
 | `pod_lsp_created_port_binding_duration_seconds` | Histogram | None | Time from logical switch port creation until the port binding is observed. |
 | `pod_port_binding_port_binding_chassis_duration_seconds` | Histogram | None | Time from observing the port binding until its chassis assignment is observed. |
 | `pod_port_binding_chassis_port_binding_up_duration_seconds` | Histogram | None | Time from chassis assignment until the port binding is observed as up. |
@@ -68,7 +68,7 @@ unrelated work and the slowest node may increase a measurement.
 
 | Name | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `network_programming_duration_seconds` | Histogram | `kind` | End-to-end time to apply an add, update, or delete for a Kubernetes resource kind. The value includes OVN time when it is measured. |
+| `network_programming_duration_seconds` | Histogram | `kind` | End-to-end time to apply an add, update, or delete for a Kubernetes resource kind. For pods, timing starts at informer delivery and ends after successful default-network reconciliation, including queue wait and retries. An unscheduled pod can finish reconciliation without OVN changes. A delete before the default handler registers can end the sample without teardown. Coalesced events do not restart a pending sample. The value includes OVN time when it is measured. |
 | `network_programming_ovn_duration_seconds` | Histogram | None | Time for OVN to apply measured configuration to all relevant nodes. |
 
 ### Scale Metrics
@@ -84,7 +84,7 @@ These metrics are registered only when `--metrics-enable-scale` is enabled.
 | `network_policy_peer_namespace_event_latency_seconds` | Histogram | `event` | Time to handle a peer namespace add or delete for network policy. |
 | `pod_selector_address_set_pod_event_latency_seconds` | Histogram | `event` | Time to handle a peer pod add or delete for a pod-selector address set. |
 | `pod_selector_address_set_namespace_event_latency_seconds` | Histogram | `event` | Time to handle a peer namespace add or delete for a pod-selector address set. |
-| `pod_event_latency_seconds` | Histogram | `event` | Time to handle a pod add, update, or delete. |
+| `pod_event_latency_seconds` | Histogram | `event` | Time spent in each local default-network pod setup, update, or teardown attempt, including failed attempts. Excludes queue wait, retry backoff, separate policy reconciliation and failed migration target cleanup. |
 | `udn_nbdb_programmed_duration_seconds` | Histogram | `topology` | Time to program the northbound database while initializing a UDN, grouped by topology. |
 | `workqueue_depth` | Gauge | `name` | Current workqueue depth. |
 | `workqueue_adds_total` | Counter | `name` | Items added to a workqueue. |

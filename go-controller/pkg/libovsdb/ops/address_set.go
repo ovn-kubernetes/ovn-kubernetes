@@ -45,6 +45,11 @@ func FindAddressSetsWithPredicate(nbClient libovsdbclient.Client, p addressSetPr
 
 // GetAddressSet looks up an address sets from the cache
 func GetAddressSet(nbClient libovsdbclient.Client, as *nbdb.AddressSet) (*nbdb.AddressSet, error) {
+	return GetAddressSetWithContext(context.Background(), nbClient, as)
+}
+
+// GetAddressSetWithContext honors cancellation while reading the address set cache.
+func GetAddressSetWithContext(ctx context.Context, nbClient libovsdbclient.Client, as *nbdb.AddressSet) (*nbdb.AddressSet, error) {
 	found := []*nbdb.AddressSet{}
 	opModel := operationModel{
 		Model:          as,
@@ -54,7 +59,7 @@ func GetAddressSet(nbClient libovsdbclient.Client, as *nbdb.AddressSet) (*nbdb.A
 	}
 
 	m := newModelClient(nbClient)
-	err := m.Lookup(opModel)
+	err := m.lookupWithContext(ctx, opModel)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +68,7 @@ func GetAddressSet(nbClient libovsdbclient.Client, as *nbdb.AddressSet) (*nbdb.A
 }
 
 // CreateAddressSetsOps creates the create-ops for the provided address sets
-func CreateAddressSetsOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, addrSets ...*nbdb.AddressSet) ([]ovsdb.Operation, error) {
+func CreateAddressSetsOps(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation, addrSets ...*nbdb.AddressSet) ([]ovsdb.Operation, error) {
 	opModels := make([]operationModel, 0, len(addrSets))
 	for i := range addrSets {
 		as := addrSets[i]
@@ -77,12 +82,13 @@ func CreateAddressSetsOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation,
 	}
 
 	m := newModelClient(nbClient)
-	return m.CreateOrUpdateOps(ops, opModels...)
+	_, ops, err := m.createOrUpdateOps(ctx, ops, opModels...)
+	return ops, err
 }
 
 // CreateAddressSets creates the provided address sets
 func CreateAddressSets(nbClient libovsdbclient.Client, addrSets ...*nbdb.AddressSet) error {
-	ops, err := CreateAddressSetsOps(nbClient, nil, addrSets...)
+	ops, err := CreateAddressSetsOps(context.Background(), nbClient, nil, addrSets...)
 	if err != nil {
 		return err
 	}
@@ -159,7 +165,7 @@ func AddAddressesToAddressSetOps(nbClient libovsdbclient.Client, ops []ovsdb.Ope
 
 // DeleteAddressesFromAddressSetOps removes the provided addresses from the provided address
 // set and returns the corresponding ops
-func DeleteAddressesFromAddressSetOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation, as *nbdb.AddressSet, addresses ...string) ([]ovsdb.Operation, error) {
+func DeleteAddressesFromAddressSetOps(ctx context.Context, nbClient libovsdbclient.Client, ops []ovsdb.Operation, as *nbdb.AddressSet, addresses ...string) ([]ovsdb.Operation, error) {
 	originalAddresses := as.Addresses
 	as.Addresses = addresses
 	opModel := operationModel{
@@ -170,7 +176,7 @@ func DeleteAddressesFromAddressSetOps(nbClient libovsdbclient.Client, ops []ovsd
 	}
 
 	m := newModelClient(nbClient)
-	ops, err := m.DeleteOps(ops, opModel)
+	ops, err := m.deleteOps(ctx, ops, opModel)
 	as.Addresses = originalAddresses
 	return ops, err
 }
@@ -193,6 +199,11 @@ func DeleteAddressSetsOps(nbClient libovsdbclient.Client, ops []ovsdb.Operation,
 
 // DeleteAddressSets deletes the provided address sets
 func DeleteAddressSets(nbClient libovsdbclient.Client, addrSets ...*nbdb.AddressSet) error {
+	return DeleteAddressSetsWithContext(context.Background(), nbClient, addrSets...)
+}
+
+// DeleteAddressSetsWithContext honors cancellation during cache reads and the transaction.
+func DeleteAddressSetsWithContext(ctx context.Context, nbClient libovsdbclient.Client, addrSets ...*nbdb.AddressSet) error {
 	opModels := make([]operationModel, 0, len(addrSets))
 	for i := range addrSets {
 		as := addrSets[i]
@@ -205,7 +216,7 @@ func DeleteAddressSets(nbClient libovsdbclient.Client, addrSets ...*nbdb.Address
 	}
 
 	m := newModelClient(nbClient)
-	return m.Delete(opModels...)
+	return m.DeleteWithContext(ctx, opModels...)
 }
 
 // DeleteAddressSetsWithPredicateOps returns the ops to delete address sets based on a given predicate

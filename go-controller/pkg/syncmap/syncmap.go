@@ -4,6 +4,7 @@
 package syncmap
 
 import (
+	"context"
 	"sync"
 
 	"k8s.io/klog/v2"
@@ -12,6 +13,7 @@ import (
 type keyLock struct {
 	mutex      sync.Mutex
 	refCounter int
+	unlocked   chan struct{}
 }
 
 func (m *keyLock) addRef() {
@@ -20,14 +22,6 @@ func (m *keyLock) addRef() {
 
 func (m *keyLock) delRef() {
 	m.refCounter--
-}
-
-func newKeyLock() *keyLock {
-	c := keyLock{
-		sync.Mutex{},
-		0,
-	}
-	return &c
 }
 
 // SyncMapComparableKey is a map with lockable keys. It allows to lock the key regardless of whether the entry for
@@ -79,6 +73,10 @@ func (c *SyncMapComparableKey[T1, T2]) UnlockKey(lockedKey T1) {
 		delete(c.keyLocks, lockedKey)
 	}
 	kLock.mutex.Unlock()
+	if kLock.unlocked != nil {
+		close(kLock.unlocked)
+		kLock.unlocked = nil
+	}
 }
 
 // loadOrStoreKeyLock returns the existing value for keyLock if present.
@@ -105,7 +103,7 @@ func (c *SyncMapComparableKey[T1, T2]) loadOrStoreKeyLock(lockedKey T1, value *k
 func (c *SyncMapComparableKey[T1, T2]) LockKey(key T1) {
 	// if the kLock is not present, we create a new one
 	// lock it before adding, to prevent other threads from getting the key lock after we add it
-	newKLock := newKeyLock()
+	newKLock := &keyLock{}
 	newKLock.mutex.Lock()
 	kLock, loaded := c.loadOrStoreKeyLock(key, newKLock)
 	// loadOrStoreKeyLock will increase refCounter for the returned kLock,
@@ -119,6 +117,61 @@ func (c *SyncMapComparableKey[T1, T2]) LockKey(key T1) {
 	newKLock.mutex.Unlock()
 	// lock the key
 	kLock.mutex.Lock()
+}
+
+// TryLockKey acquires the key only if it is immediately available. A successful
+// call must be paired with UnlockKey, just like LockKey.
+func (c *SyncMapComparableKey[T1, T2]) TryLockKey(key T1) bool {
+	c.keyLocksMutex.Lock()
+	defer c.keyLocksMutex.Unlock()
+	_, acquired := c.tryLockKey(key)
+	return acquired
+}
+
+// LockKeyWithContext waits for the key or cancellation. Only a successful
+// call must be paired with UnlockKey.
+func (c *SyncMapComparableKey[T1, T2]) LockKeyWithContext(ctx context.Context, key T1) error {
+	if ctx.Done() == nil {
+		c.LockKey(key)
+		return nil
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c.keyLocksMutex.Lock()
+		lock, acquired := c.tryLockKey(key)
+		if acquired {
+			c.keyLocksMutex.Unlock()
+			return nil
+		}
+		// Subscribe before dropping the map lock so we cannot miss an unlock.
+		if lock.unlocked == nil {
+			lock.unlocked = make(chan struct{})
+		}
+		unlocked := lock.unlocked
+		c.keyLocksMutex.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-unlocked:
+		}
+	}
+}
+
+// The caller holds keyLocksMutex.
+func (c *SyncMapComparableKey[T1, T2]) tryLockKey(key T1) (*keyLock, bool) {
+	kLock, ok := c.keyLocks[key]
+	if !ok {
+		kLock = &keyLock{}
+		c.keyLocks[key] = kLock
+	}
+	// TryLock never waits while holding the map lock.
+	if !kLock.mutex.TryLock() {
+		return kLock, false
+	}
+	kLock.addRef()
+	return kLock, true
 }
 
 // Load returns the value stored in the map for a key, or nil if no value is present.
@@ -174,8 +227,18 @@ func (c *SyncMapComparableKey[T1, T2]) GetKeys() []T1 {
 
 // DoWithLock takes care of locking and unlocking key.
 func (c *SyncMapComparableKey[T1, T2]) DoWithLock(key T1, f func(key T1) error) error {
-	c.LockKey(key)
+	return c.DoWithLockContext(context.Background(), key, f)
+}
+
+// DoWithLockContext skips f if the context is canceled while waiting for the key.
+func (c *SyncMapComparableKey[T1, T2]) DoWithLockContext(ctx context.Context, key T1, f func(key T1) error) error {
+	if err := c.LockKeyWithContext(ctx, key); err != nil {
+		return err
+	}
 	defer c.UnlockKey(key)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return f(key)
 }
 

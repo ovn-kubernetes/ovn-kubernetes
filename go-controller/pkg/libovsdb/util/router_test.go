@@ -8,6 +8,8 @@ import (
 	"net"
 	"testing"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
@@ -234,8 +236,19 @@ func TestCreateDefaultRouteToExternal(t *testing.T) {
 				tc.preTestAction()
 			}
 
-			if err = CreateDefaultRouteToExternal(nbClient, ovnClusterRouterName, gwRouterName, config.Default.ClusterSubnets, gatewayIPs); err != nil {
-				t.Fatal(fmt.Errorf("failed to run CreateDefaultRouteToExternal: %v", err))
+			// EgressIP and several VM launchers can discover the same missing or
+			// expanded route concurrently. They must leave one route per family.
+			var writers errgroup.Group
+			start := make(chan struct{})
+			for range 4 {
+				writers.Go(func() error {
+					<-start
+					return CreateDefaultRouteToExternal(nbClient, ovnClusterRouterName, gwRouterName, config.Default.ClusterSubnets, gatewayIPs)
+				})
+			}
+			close(start)
+			if err = writers.Wait(); err != nil {
+				t.Fatalf("concurrent default route updates: %v", err)
 			}
 
 			matcher := libovsdbtest.HaveDataIgnoringUUIDs(tc.expectedNbdb.NBData)

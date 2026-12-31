@@ -15,12 +15,14 @@ import (
 	nadapi "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/allocators"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
@@ -197,8 +199,42 @@ var _ = Describe("Network Segmentation: integration", feature.NetworkSegmentatio
 		_, err = makeDenyAllPolicy(f, primaryNamespace, "deny-all")
 		Expect(err).NotTo(HaveOccurred())
 
+		By("removing the secondary selection from a running client")
+		// Use pods outside the secondary deny policy so traffic tests the port.
+		attachments := []nadapi.NetworkSelectionElement{{Name: secondaryUDNName}}
+		server := runUDNPod(cs, primaryNamespace, podConfiguration{
+			name: "secondary-server", namespace: primaryNamespace, attachments: attachments,
+			containerCmd: httpServerContainerCmd(serviceTargetPort),
+		}, nil)
+		defer func() { Expect(deletePodWithWait(ctx, cs, server)).To(Succeed(), "delete the secondary server") }()
+		client := podConfiguration{name: "secondary-client", namespace: primaryNamespace, attachments: attachments}
+		clientPod := runUDNPod(cs, primaryNamespace, client, nil)
+		defer func() { Expect(deletePodWithWait(ctx, cs, clientPod)).To(Succeed(), "delete the secondary client") }()
+		serverIP, err := podIPForAttachment(cs, primaryNamespace, server.Name, secondaryUDNName, 0)
+		Expect(err).NotTo(HaveOccurred(), "read the secondary address")
+		probe := func() error { return connectToServer(client, serverIP, serviceTargetPort) }
+		Eventually(ctx, probe, time.Minute, time.Second).Should(Succeed(), "establish secondary connectivity")
+		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{nadapi.NetworkAttachmentAnnot: nil}}})
+		Expect(err).NotTo(HaveOccurred(), "build the network selection patch")
+		_, err = cs.CoreV1().Pods(primaryNamespace).Patch(ctx, clientPod.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		Expect(err).NotTo(HaveOccurred(), "remove only the client's network selection")
+
 		By("restarting each ovnkube pod and ensuring all pods recover without crash loops")
 		Expect(restartAllOVNKubePodsAndAssertHealthy(f)).To(Succeed())
+		Eventually(ctx, probe, time.Minute, time.Second).Should(Succeed(), "the running client must keep its secondary attachment")
+
+		By("checking that pod deletion removes the retained port")
+		dbPod, err := findOVNKubeNodePod(ctx, cs, deploymentconfig.Get().OVNKubernetesNamespace(), clientPod.Spec.NodeName)
+		Expect(err).NotTo(HaveOccurred(), "find the restarted ovnkube-node pod")
+		portName := util.GetUserDefinedNetworkLogicalPortName(primaryNamespace, clientPod.Name, namespacedName(primaryNamespace, secondaryUDNName))
+		findPort := func() (string, error) {
+			return runOVNNBCTLOnPod(ctx, f, dbPod, "--timeout=10", "--data=bare", "--no-heading", "--columns=_uuid",
+				"find", "Logical_Switch_Port", "name="+portName)
+		}
+		Eventually(ctx, findPort, time.Minute, time.Second).ShouldNot(BeEmpty(), "find the retained port before deletion")
+		Expect(deletePodWithWait(ctx, cs, clientPod)).To(Succeed(), "delete the client after restart")
+		clientPod = nil
+		Eventually(ctx, findPort, time.Minute, time.Second).Should(BeEmpty(), "retire the secondary port")
 	})
 })
 
