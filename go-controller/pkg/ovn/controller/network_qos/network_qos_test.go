@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -115,12 +114,7 @@ var (
 )
 
 func init() {
-	// Disable WatchListClient feature gate for tests, matching
-	// cni_suite_test.go: third-party fake clientsets (the NAD informer this
-	// suite starts) don't support WatchList semantics introduced in K8s 1.35
-	// and hang waiting for bookmark events.
-	// See: https://github.com/kubernetes/kubernetes/issues/135895
-	os.Setenv("KUBE_FEATURE_WatchListClient", "false")
+	ovnk8stesting.DisableWatchListClient()
 }
 
 func TestNetworkQoS(t *testing.T) {

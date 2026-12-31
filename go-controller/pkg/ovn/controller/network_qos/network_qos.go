@@ -279,7 +279,7 @@ func (c *Controller) resyncPods(nqosState *networkQoSState) error {
 	nsCache := make(map[string]*corev1.Namespace)
 	addressSetMap := map[string]sets.Set[string]{}
 	for _, pod := range pods {
-		if pod.Spec.HostNetwork || pod.DeletionTimestamp != nil {
+		if pod.Spec.HostNetwork || util.PodIsNetworkIsolated(pod) || pod.DeletionTimestamp != nil {
 			continue
 		}
 		ns := nsCache[pod.Namespace]

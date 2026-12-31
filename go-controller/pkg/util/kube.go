@@ -692,13 +692,19 @@ func GetNodePrimaryIP(node *corev1.Node) (string, error) {
 // PodNeedsSNAT returns true if the given pod is eligible to setup snat entry
 // in ovn for its egress traffic outside cluster, otherwise returns false.
 func PodNeedsSNAT(pod *corev1.Pod) bool {
-	return PodScheduled(pod) && !PodWantsHostNetwork(pod) && !PodCompleted(pod)
+	return PodScheduled(pod) && !PodWantsHostNetwork(pod) && !PodIsNetworkIsolated(pod) && !PodCompleted(pod)
 }
 
 // PodWantsHostNetwork returns if the given pod is hostNetworked or not to determine if networking
 // needs to be setup
 func PodWantsHostNetwork(pod *corev1.Pod) bool {
 	return pod.Spec.HostNetwork
+}
+
+// PodIsNetworkIsolated returns true if the pod opts out of the pod network via
+// spec.podNetwork=Isolated (KEP-6313).
+func PodIsNetworkIsolated(pod *corev1.Pod) bool {
+	return pod.Spec.PodNetwork != nil && *pod.Spec.PodNetwork == corev1.PodNetworkIsolated
 }
 
 // PodCompleted checks if the pod is marked as completed (in a terminal state)

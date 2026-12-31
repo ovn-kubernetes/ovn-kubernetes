@@ -102,7 +102,7 @@ func NewRouteAdvertisementsInformerWithOptions(client versioned.Interface, optio
 // Always prefer using an informer factory to get a shared informer instead of getting an independent
 // one. This reduces memory footprint and number of connections to the server.
 func NewTypedRouteAdvertisementsInformerWithOptions(client versioned.Interface, options internalinterfaces.InformerOptions) RouteAdvertisementsIndexInformer {
-	gvr := schema.GroupVersionResource{Group: "k8s.ovn.org", Version: "v1", Resource: "routeadvertisementss"}
+	gvr := schema.GroupVersionResource{Group: "k8s.ovn.org", Version: "v1", Resource: "routeadvertisements"}
 	identifier := options.InformerName.WithResource(gvr)
 	tweakListOptions := options.TweakListOptions
 	return cache.NewTypedSharedIndexInformer[*crdrouteadvertisementsv1.RouteAdvertisements](cache.NewSharedIndexInformerWithOptions(

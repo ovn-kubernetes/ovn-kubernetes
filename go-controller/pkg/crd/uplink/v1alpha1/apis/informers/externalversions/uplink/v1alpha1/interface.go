@@ -11,9 +11,9 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
-	// Uplinks returns a UplinkInformer.
+	// Uplinks returns a TypedUplinkInformer.
 	Uplinks() TypedUplinkInformer
-	// UplinkStates returns a UplinkStateInformer.
+	// UplinkStates returns a TypedUplinkStateInformer.
 	UplinkStates() TypedUplinkStateInformer
 }
 

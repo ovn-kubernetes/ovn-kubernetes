@@ -12,8 +12,8 @@ import (
 	frrtypes "github.com/metallb/frr-k8s/api/v1beta1"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	ktypes "k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/validation"
 
 	ratypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
@@ -107,7 +107,7 @@ func RouteAdvertisementsConfigurationExportsPrefix(cfg *frrtypes.FRRConfiguratio
 // RouteAdvertisementsNodeLabel returns a label value identifying a node.
 // The underscore keeps hashed names distinct from all valid DNS node names.
 func RouteAdvertisementsNodeLabel(nodeName string) string {
-	if len(nodeName) <= validation.LabelValueMaxLength {
+	if len(nodeName) <= content.LabelValueMaxLength {
 		return nodeName
 	}
 	digest := sha256.Sum256([]byte(nodeName))

@@ -681,7 +681,7 @@ var _ = Describe("Node Operations", func() {
 							Name:       svcPortName,
 							Protocol:   corev1.ProtocolTCP,
 							Port:       int32(80),
-							TargetPort: intstr.FromInt(int(int32(8080))),
+							TargetPort: intstr.FromInt32(8080),
 						},
 					},
 					corev1.ServiceTypeLoadBalancer,
@@ -1395,7 +1395,7 @@ var _ = Describe("Node Operations", func() {
 							NodePort:   nodePort,
 							Protocol:   corev1.ProtocolUDP,
 							Port:       int32(53),
-							TargetPort: intstr.FromInt(5353),
+							TargetPort: intstr.FromInt32(5353),
 						},
 					},
 					corev1.ServiceTypeNodePort,
@@ -1419,7 +1419,7 @@ var _ = Describe("Node Operations", func() {
 
 				// Update service with new targetPort
 				updatedService := service.DeepCopy()
-				updatedService.Spec.Ports[0].TargetPort = intstr.FromInt(5454)
+				updatedService.Spec.Ports[0].TargetPort = intstr.FromInt32(5454)
 
 				// Atomic variable to track the number of conntrack delete filters calls
 				var conntrackDeleteFiltersCount atomic.Int32
@@ -1471,7 +1471,7 @@ var _ = Describe("Node Operations", func() {
 							NodePort:   nodePort,
 							Protocol:   corev1.ProtocolUDP,
 							Port:       int32(53),
-							TargetPort: intstr.FromInt(5353),
+							TargetPort: intstr.FromInt32(5353),
 						},
 					},
 					corev1.ServiceTypeNodePort,
@@ -1545,7 +1545,7 @@ var _ = Describe("Node Operations", func() {
 						{
 							Protocol:   corev1.ProtocolTCP,
 							Port:       int32(80),
-							TargetPort: intstr.FromInt(8080),
+							TargetPort: intstr.FromInt32(8080),
 						},
 					},
 					corev1.ServiceTypeClusterIP,
@@ -1569,7 +1569,7 @@ var _ = Describe("Node Operations", func() {
 
 				// Update TCP service with new targetPort
 				updatedService := service.DeepCopy()
-				updatedService.Spec.Ports[0].TargetPort = intstr.FromInt(9090)
+				updatedService.Spec.Ports[0].TargetPort = intstr.FromInt32(9090)
 
 				// Update the service
 				_, err = fakeClient.KubeClient.CoreV1().Services(service.Namespace).Update(
@@ -1596,7 +1596,7 @@ var _ = Describe("Node Operations", func() {
 						{
 							Protocol:   corev1.ProtocolUDP,
 							Port:       int32(53),
-							TargetPort: intstr.FromInt(5353),
+							TargetPort: intstr.FromInt32(5353),
 						},
 					},
 					corev1.ServiceTypeClusterIP,
@@ -1661,7 +1661,7 @@ var _ = Describe("Node Operations", func() {
 						{
 							Protocol:   corev1.ProtocolUDP,
 							Port:       int32(53),
-							TargetPort: intstr.FromInt(5353),
+							TargetPort: intstr.FromInt32(5353),
 						},
 					},
 					corev1.ServiceTypeLoadBalancer,
@@ -1731,12 +1731,12 @@ var _ = Describe("Node Operations", func() {
 						{
 							Protocol:   corev1.ProtocolUDP,
 							Port:       int32(53),
-							TargetPort: intstr.FromInt(5353),
+							TargetPort: intstr.FromInt32(5353),
 						},
 						{
 							Protocol:   corev1.ProtocolUDP,
 							Port:       int32(80),
-							TargetPort: intstr.FromInt(8080),
+							TargetPort: intstr.FromInt32(8080),
 						},
 					},
 					corev1.ServiceTypeClusterIP,
@@ -1760,7 +1760,7 @@ var _ = Describe("Node Operations", func() {
 
 				// Update service - change only port 80's targetPort
 				updatedService := service.DeepCopy()
-				updatedService.Spec.Ports[1].TargetPort = intstr.FromInt(9090)
+				updatedService.Spec.Ports[1].TargetPort = intstr.FromInt32(9090)
 
 				// Atomic variable to track the number of conntrack delete filters calls
 				var conntrackDeleteFiltersCount atomic.Int32
@@ -2287,7 +2287,7 @@ var _ = Describe("Node Operations", func() {
 							NodePort:   int32(31111),
 							Protocol:   corev1.ProtocolTCP,
 							Port:       int32(8080),
-							TargetPort: intstr.FromInt(int(outport)),
+							TargetPort: intstr.FromInt32(outport),
 						},
 					},
 					corev1.ServiceTypeNodePort,
@@ -2458,7 +2458,7 @@ var _ = Describe("Node Operations", func() {
 							NodePort:   int32(31111),
 							Protocol:   corev1.ProtocolTCP,
 							Port:       int32(8080),
-							TargetPort: intstr.FromInt(int(outport)),
+							TargetPort: intstr.FromInt32(outport),
 						},
 					},
 					corev1.ServiceTypeNodePort,

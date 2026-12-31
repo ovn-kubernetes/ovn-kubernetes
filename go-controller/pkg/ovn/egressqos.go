@@ -163,7 +163,7 @@ func (oc *DefaultNetworkController) createASForEgressQoSRule(podSelector metav1.
 	podsIps := []net.IP{}
 	for _, pod := range pods {
 		// we don't handle HostNetworked or completed pods or not-scheduled pods or remote-zone pods
-		if !util.PodWantsHostNetwork(pod) && !util.PodCompleted(pod) && util.PodScheduled(pod) && oc.isPodScheduledOnLocalNode(pod) {
+		if !util.PodWantsHostNetwork(pod) && !util.PodIsNetworkIsolated(pod) && !util.PodCompleted(pod) && util.PodScheduled(pod) && oc.isPodScheduledOnLocalNode(pod) {
 			podIPs, err := util.GetPodIPsOfNetwork(pod, oc.GetNetInfo(), nil)
 			if err != nil && !errors.Is(err, util.ErrNoPodIPFound) {
 				return nil, nil, err
@@ -746,7 +746,7 @@ func (oc *DefaultNetworkController) syncEgressQoSPod(key string) error {
 
 	klog.V(5).Infof("Pod %s retrieved from lister: %v", pod.Name, pod)
 
-	if util.PodWantsHostNetwork(pod) || !oc.isPodScheduledOnLocalNode(pod) { // we don't handle HostNetworked or remote zone pods
+	if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) || !oc.isPodScheduledOnLocalNode(pod) { // we don't handle HostNetworked, network-isolated, or remote zone pods
 		return nil
 	}
 

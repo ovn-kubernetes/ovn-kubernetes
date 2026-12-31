@@ -33,7 +33,7 @@ func (r *ClusterDefaultNetworkGatewayAnnouncer) AnnounceIPv4AfterLiveMigration(s
 		return nil
 	}
 	targetPod := status.TargetPod
-	if !IsPodLiveMigratable(targetPod) || util.PodWantsHostNetwork(targetPod) {
+	if !IsPodLiveMigratable(targetPod) || util.PodWantsHostNetwork(targetPod) || util.PodIsNetworkIsolated(targetPod) {
 		return nil
 	}
 	podAnnotation, err := util.UnmarshalPodAnnotation(targetPod.Annotations, types.DefaultNetworkName)

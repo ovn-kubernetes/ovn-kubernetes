@@ -67,7 +67,9 @@ func TestCreateManagementPortOVSRepresentorPreservesOptions(t *testing.T) {
 		if !acknowledged {
 			stop := libovsdbtest.EmulateVSwitchdConfig(c)
 			defer stop()
-			<-done
+			if err := <-done; err != nil {
+				t.Logf("cleanup representor creation returned: %v", err)
+			}
 		}
 	})
 	require.Eventually(t, func() bool {

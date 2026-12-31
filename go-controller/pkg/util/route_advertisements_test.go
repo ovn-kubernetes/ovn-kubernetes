@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -18,13 +19,13 @@ func TestRouteAdvertisementsNodeLabel(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			value := RouteAdvertisementsNodeLabel(name)
-			if errs := validation.IsValidLabelValue(value); len(errs) != 0 {
+			if errs := content.IsLabelValue(value); len(errs) != 0 {
 				t.Fatalf("invalid node label %q: %v", value, errs)
 			}
 			if value != RouteAdvertisementsNodeLabel(name) {
 				t.Fatal("node label is not deterministic")
 			}
-			if len(name) <= validation.LabelValueMaxLength {
+			if len(name) <= content.LabelValueMaxLength {
 				if value != name {
 					t.Fatalf("short name changed: %q", value)
 				}

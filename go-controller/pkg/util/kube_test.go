@@ -938,3 +938,49 @@ func TestIsLastUpdatedByManager(t *testing.T) {
 		})
 	}
 }
+
+func TestPodIsNetworkIsolated(t *testing.T) {
+	tests := []struct {
+		name            string
+		pod             *corev1.Pod
+		wantIsolated    bool
+		wantHostNetwork bool
+		wantNeedsSNAT   bool
+	}{
+		{
+			name:          "unset podNetwork",
+			pod:           &corev1.Pod{Spec: corev1.PodSpec{NodeName: "node1"}},
+			wantNeedsSNAT: true,
+		},
+		{
+			name:          "default podNetwork",
+			pod:           &corev1.Pod{Spec: corev1.PodSpec{NodeName: "node1", PodNetwork: ptr.To(corev1.PodNetworkDefault)}},
+			wantNeedsSNAT: true,
+		},
+		{
+			name:          "isolated podNetwork",
+			pod:           &corev1.Pod{Spec: corev1.PodSpec{NodeName: "node1", PodNetwork: ptr.To(corev1.PodNetworkIsolated)}},
+			wantIsolated:  true,
+			wantNeedsSNAT: false,
+		},
+		{
+			name:            "hostNetwork pod",
+			pod:             &corev1.Pod{Spec: corev1.PodSpec{NodeName: "node1", HostNetwork: true}},
+			wantHostNetwork: true,
+			wantNeedsSNAT:   false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := PodIsNetworkIsolated(tt.pod); got != tt.wantIsolated {
+				t.Errorf("PodIsNetworkIsolated() = %v, want %v", got, tt.wantIsolated)
+			}
+			if got := PodWantsHostNetwork(tt.pod); got != tt.wantHostNetwork {
+				t.Errorf("PodWantsHostNetwork() = %v, want %v", got, tt.wantHostNetwork)
+			}
+			if got := PodNeedsSNAT(tt.pod); got != tt.wantNeedsSNAT {
+				t.Errorf("PodNeedsSNAT() = %v, want %v", got, tt.wantNeedsSNAT)
+			}
+		})
+	}
+}

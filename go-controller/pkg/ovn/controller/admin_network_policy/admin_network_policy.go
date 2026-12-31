@@ -356,7 +356,7 @@ func (c *Controller) expandRulePeers(rule *gressRule) error {
 			}
 			for _, pod := range pods {
 				// we don't handle HostNetworked or completed pods; unscheduled pods shall be handled via pod update path
-				if util.PodWantsHostNetwork(pod) || util.PodCompleted(pod) || !util.PodScheduled(pod) {
+				if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) || util.PodCompleted(pod) || !util.PodScheduled(pod) {
 					continue
 				}
 				podIPs, err := util.GetPodIPsOfNetwork(pod, &util.DefaultNetInfo{}, nil)
@@ -449,7 +449,7 @@ func (c *Controller) convertANPSubjectToLSPs(anp *adminNetworkPolicyState) ([]*n
 			return nil, err
 		}
 		for _, pod := range pods {
-			if util.PodWantsHostNetwork(pod) || util.PodCompleted(pod) || !c.isPodScheduledOnLocalNode(pod) {
+			if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) || util.PodCompleted(pod) || !c.isPodScheduledOnLocalNode(pod) {
 				continue
 			}
 			logicalPortName := util.GetLogicalPortName(pod.Namespace, pod.Name)

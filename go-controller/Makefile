@@ -14,7 +14,7 @@ PKGS ?=
 GOPATH ?= $(shell go env GOPATH)
 TEST_REPORT_DIR?=$(CURDIR)/_artifacts
 export TEST_REPORT_DIR
-GO_VERSION ?= 1.26
+GO_VERSION ?= 1.27
 GO_DOCKER_IMG = quay.io/projectquay/golang:${GO_VERSION}
 # CONTAINER_RUNNABLE determines if the tests can be run inside a container. It checks to see if
 # podman/docker is installed on the system.
@@ -38,7 +38,7 @@ TOOLS_OUTPUT_DIR = ${CURDIR}/${OUT_DIR}
 MOCKERY = ${TOOLS_OUTPUT_DIR}/mockery-${MOCKERY_VERSION}
 
 ## Tool Versions
-MOCKERY_VERSION ?= v2.53.4
+MOCKERY_VERSION ?= v2.53.8
 
 export NOROOT
 

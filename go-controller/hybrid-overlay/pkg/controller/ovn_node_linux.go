@@ -165,8 +165,8 @@ func (n *NodeController) ensureHybridOverlayOVSTopology(portName string) error {
 
 // AddPod handles the pod add event
 func (n *NodeController) AddPod(ctx context.Context, pod *corev1.Pod) error {
-	// nothing to do for hostnetworked pod
-	if util.PodWantsHostNetwork(pod) {
+	// nothing to do for host-networked or network-isolated pods
+	if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) {
 		return nil
 	}
 	if util.PodCompleted(pod) {
@@ -210,8 +210,8 @@ func (n *NodeController) AddPod(ctx context.Context, pod *corev1.Pod) error {
 
 // DeletePod handles the pod delete event
 func (n *NodeController) DeletePod(_ context.Context, pod *corev1.Pod) error {
-	// nothing to do for hostnetworked pods
-	if util.PodWantsHostNetwork(pod) {
+	// nothing to do for host-networked or network-isolated pods
+	if util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod) {
 		return nil
 	}
 	podIPs, _, err := getPodDetails(pod)

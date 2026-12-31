@@ -151,10 +151,10 @@ func (c *Controller) reconcileDPUPod(ctx context.Context, key string) error {
 		pod = nil
 	}
 
-	// The pod informer is cluster-wide in DPU mode. Neither a pod of another
-	// node nor a host-network pod has a representor here, so both are treated
-	// as a deletion.
-	if pod != nil && (pod.Spec.NodeName != c.nodeName || util.PodWantsHostNetwork(pod)) {
+	// The pod informer is cluster-wide in DPU mode. Pods on another node,
+	// host-network pods, and network-isolated pods have no representor here,
+	// so they are treated as a deletion.
+	if pod != nil && (pod.Spec.NodeName != c.nodeName || util.PodWantsHostNetwork(pod) || util.PodIsNetworkIsolated(pod)) {
 		pod = nil
 	}
 

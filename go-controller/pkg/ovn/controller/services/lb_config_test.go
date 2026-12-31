@@ -78,7 +78,7 @@ func getSampleService(publishNotReadyAddresses bool) *corev1.Service {
 func getServicePort(name string, port int32, protocol corev1.Protocol) corev1.ServicePort {
 	return corev1.ServicePort{
 		Name:       name,
-		TargetPort: intstr.FromInt(int(port)),
+		TargetPort: intstr.FromInt32(port),
 		Protocol:   protocol,
 	}
 }
@@ -137,7 +137,7 @@ func Test_buildServiceLBConfigs(t *testing.T) {
 	outport := int32(8080)
 	inport1 := int32(81)
 	outport1 := int32(8081)
-	outportstr := intstr.FromInt(int(outport))
+	outportstr := intstr.FromInt32(outport)
 
 	// make slices
 	// nil slice = don't use this family
@@ -367,7 +367,7 @@ func Test_buildServiceLBConfigs(t *testing.T) {
 								Name:       portName1,
 								Port:       inport1,
 								Protocol:   corev1.ProtocolTCP,
-								TargetPort: intstr.FromInt(int(outport1)),
+								TargetPort: intstr.FromInt32(outport1),
 							},
 						},
 					},
@@ -433,7 +433,7 @@ func Test_buildServiceLBConfigs(t *testing.T) {
 								Name:       portName1,
 								Port:       inport,
 								Protocol:   corev1.ProtocolUDP,
-								TargetPort: intstr.FromInt(int(outport)),
+								TargetPort: intstr.FromInt32(outport),
 							},
 						},
 					},

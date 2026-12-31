@@ -444,7 +444,7 @@ func setupServiceAndEndpointSliceWithRules(npw *nodePortWatcher, nft knftables.I
 			Name:       "http",
 			Protocol:   corev1.ProtocolTCP,
 			Port:       servicePort,
-			TargetPort: intstr.FromInt(int(servicePort) + 8000), // e.g., 80 -> 8080
+			TargetPort: intstr.FromInt32(servicePort + 8000), // e.g., 80 -> 8080
 			NodePort:   nodePort,
 		}},
 		corev1.ServiceTypeNodePort, nil, corev1.ServiceStatus{}, false, false)
@@ -735,7 +735,7 @@ var _ = Describe("DeleteEndpointSlice", func() {
 		npw.nodeIPManager.cidrs.Insert("192.168.18.15/32", "fd00::15/128")
 		npw.ofm.flowChan = make(chan struct{}, 20)
 		svc := newService(testService, testNamespace, "10.96.0.2",
-			[]corev1.ServicePort{{Name: "http", Protocol: corev1.ProtocolTCP, Port: 80, TargetPort: intstr.FromInt(8080), NodePort: 32001}},
+			[]corev1.ServicePort{{Name: "http", Protocol: corev1.ProtocolTCP, Port: 80, TargetPort: intstr.FromInt32(8080), NodePort: 32001}},
 			corev1.ServiceTypeLoadBalancer, []string{"192.0.2.10", "2001:db8::10"},
 			corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{Ingress: []corev1.LoadBalancerIngress{{IP: "192.0.2.20"}, {IP: "2001:db8::20"}}}}, true, true)
 		svc.Spec.ClusterIPs = []string{"10.96.0.2", "fd00:10:96::2"}
@@ -852,7 +852,7 @@ var _ = Describe("DeleteEndpointSlice", func() {
 		Expect(fakeNFT.ParseDump(nftablesRulesBase + nftablesRulesGatewayServices)).To(Succeed())
 		npw.nodeIPManager.cidrs.Insert("192.168.18.15/32", "fd00::15/128")
 		svc := newService(testService, testNamespace, "10.96.0.2",
-			[]corev1.ServicePort{{Name: "http", Protocol: corev1.ProtocolTCP, Port: 80, TargetPort: intstr.FromInt(8080), NodePort: 32001}},
+			[]corev1.ServicePort{{Name: "http", Protocol: corev1.ProtocolTCP, Port: 80, TargetPort: intstr.FromInt32(8080), NodePort: 32001}},
 			corev1.ServiceTypeNodePort, nil, corev1.ServiceStatus{}, true, true)
 		svc.Spec.ClusterIPs = []string{"10.96.0.2", "fd00:10:96::2"}
 		Expect(addServiceRules(context.Background(), svc, &util.DefaultNetInfo{}, nil, false, npw)).To(Succeed())
@@ -1129,7 +1129,7 @@ var _ = Describe("SyncServices", func() {
 					Name:       "http",
 					Protocol:   corev1.ProtocolTCP,
 					Port:       80,
-					TargetPort: intstr.FromInt(8080),
+					TargetPort: intstr.FromInt32(8080),
 					NodePort:   30091,
 				}},
 				corev1.ServiceTypeNodePort, nil, corev1.ServiceStatus{}, false, false)
@@ -1198,7 +1198,7 @@ var _ = Describe("SyncServices", func() {
 					Name:       "http",
 					Protocol:   corev1.ProtocolTCP,
 					Port:       80,
-					TargetPort: intstr.FromInt(8080),
+					TargetPort: intstr.FromInt32(8080),
 					NodePort:   30090,
 				}},
 				corev1.ServiceTypeNodePort, nil, corev1.ServiceStatus{}, false, false)
@@ -1219,7 +1219,7 @@ var _ = Describe("SyncServices", func() {
 					Name:       "http",
 					Protocol:   corev1.ProtocolTCP,
 					Port:       80,
-					TargetPort: intstr.FromInt(8080),
+					TargetPort: intstr.FromInt32(8080),
 					NodePort:   30091,
 				}},
 				corev1.ServiceTypeNodePort, nil, corev1.ServiceStatus{}, false, false)
@@ -1241,7 +1241,7 @@ var _ = Describe("SyncServices", func() {
 					Name:       "http",
 					Protocol:   corev1.ProtocolTCP,
 					Port:       80,
-					TargetPort: intstr.FromInt(8080),
+					TargetPort: intstr.FromInt32(8080),
 					NodePort:   30094,
 				}},
 				corev1.ServiceTypeNodePort, nil, corev1.ServiceStatus{}, false, false)
@@ -1263,7 +1263,7 @@ var _ = Describe("SyncServices", func() {
 					Name:       "http",
 					Protocol:   corev1.ProtocolTCP,
 					Port:       80,
-					TargetPort: intstr.FromInt(8080),
+					TargetPort: intstr.FromInt32(8080),
 					NodePort:   30092,
 				}},
 				corev1.ServiceTypeNodePort, nil, corev1.ServiceStatus{}, false, false)
@@ -1289,7 +1289,7 @@ var _ = Describe("SyncServices", func() {
 					Name:       "http",
 					Protocol:   corev1.ProtocolTCP,
 					Port:       80,
-					TargetPort: intstr.FromInt(8080),
+					TargetPort: intstr.FromInt32(8080),
 					NodePort:   30093,
 				}},
 				corev1.ServiceTypeNodePort, nil, corev1.ServiceStatus{}, false, false)

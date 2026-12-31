@@ -563,8 +563,8 @@ func TestUplinkStateGatewayStatusControllerDeleteDoesNotBlockOnConditionPublishe
 		}
 	case <-time.After(100 * time.Millisecond):
 		close(releasePatch)
-		<-deleteDone
-		t.Fatal("UplinkState delete blocked on the in-flight status request")
+		err := <-deleteDone
+		t.Fatalf("UplinkState delete blocked on the in-flight status request (err=%v)", err)
 	}
 	close(releasePatch)
 
