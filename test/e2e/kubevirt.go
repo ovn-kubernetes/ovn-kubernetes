@@ -2272,35 +2272,11 @@ ethernets:
 			namespace = fr.Namespace.Name
 		})
 		var (
-			ipv4CIDR             = "172.31.0.0/24"
-			ipv6CIDR             = "2010:100:200::0/60"
-			vmiIPv4              = "172.31.0.100/24"
-			vmiIPv6              = "2010:100:200::100/60"
-			vmiMAC               = "0A:58:0A:80:00:64"
-			staticIPsNetworkData = func(ips []string) (string, error) {
-				type Ethernet struct {
-					DHCP4     *bool    `json:"dhcp4,omitempty"`
-					DHCP6     *bool    `json:"dhcp6,omitempty"`
-					Addresses []string `json:"addresses,omitempty"`
-				}
-				networkData, err := yaml.Marshal(&struct {
-					Version   int                 `json:"version,omitempty"`
-					Ethernets map[string]Ethernet `json:"ethernets,omitempty"`
-				}{
-					Version: 2,
-					Ethernets: map[string]Ethernet{
-						"eth0": {
-							DHCP4:     ptr.To(false),
-							DHCP6:     ptr.To(false),
-							Addresses: ips,
-						},
-					},
-				})
-				if err != nil {
-					return "", err
-				}
-				return string(networkData), nil
-			}
+			ipv4CIDR = "172.31.0.0/24"
+			ipv6CIDR = "2010:100:200::0/60"
+			vmiIPv4  = "172.31.0.100/24"
+			vmiIPv6  = "2010:100:200::100/60"
+			vmiMAC   = "0A:58:0A:80:00:64"
 
 			userData = `#cloud-config
 password: fedora
@@ -2314,7 +2290,7 @@ chpasswd: { expire: False }
 			Expect(providerCtx.SetupUnderlay(fr, infraapi.Underlay{LogicalNetworkName: networkName})).To(Succeed())
 
 			cidrs := filterCIDRs(fr.ClientSet, vmiIPv4, vmiIPv6)
-			networkData, err := staticIPsNetworkData(cidrs)
+			networkData, err := kubevirt.StaticIPsNetworkData(cidrs)
 			Expect(err).NotTo(HaveOccurred())
 			holdOnDstLauncherPodCreationAnnotation := kubevirtv1.FuncTestBlockLauncherPrepareMigrationTargetAnnotation
 			vm := fedoraWithTestToolingVM(nil, map[string]string{holdOnDstLauncherPodCreationAnnotation: ""}, nil, kubevirtv1.NetworkSource{
@@ -2438,7 +2414,7 @@ chpasswd: { expire: False }
 			vmis := make([]*kubevirtv1.VirtualMachineInstance, len(configs))
 			for i, cfg := range configs {
 				filteredCIDRs := filterCIDRs(fr.ClientSet, cfg.ipv4, cfg.ipv6)
-				networkData, err := staticIPsNetworkData(filteredCIDRs)
+				networkData, err := kubevirt.StaticIPsNetworkData(filteredCIDRs)
 				Expect(err).NotTo(HaveOccurred())
 
 				vm := fedoraWithTestToolingVM(nil, nil, nil, kubevirtv1.NetworkSource{
@@ -2479,7 +2455,7 @@ chpasswd: { expire: False }
 			Expect(err).NotTo(HaveOccurred())
 
 			filteredCIDRs := filterCIDRs(fr.ClientSet, vmiIPv4, vmiIPv6)
-			networkData, err := staticIPsNetworkData(filteredCIDRs)
+			networkData, err := kubevirt.StaticIPsNetworkData(filteredCIDRs)
 			Expect(err).NotTo(HaveOccurred())
 
 			vm := fedoraWithTestToolingVM(nil /*labels*/, nil /*annotations*/, nil /*nodeSelector*/, kubevirtv1.NetworkSource{
@@ -2598,7 +2574,7 @@ chpasswd: { expire: False }
 			By("Creating server (VM)")
 			const guestIface = "eth0"
 			netSrc := kubevirtv1.NetworkSource{Multus: &kubevirtv1.MultusNetwork{NetworkName: cudn.Name}}
-			netData, err := staticIPsNetworkData(serverCIDRs)
+			netData, err := kubevirt.StaticIPsNetworkData(serverCIDRs)
 			Expect(err).NotTo(HaveOccurred(), "failed to build server VM network data")
 			vm := fedoraWithTestToolingVM(nil, nil, nil, netSrc, "#cloud-config", netData)
 			vm.Spec.Template.Spec.Domain.Devices.Interfaces[0].MacAddress = vmiMAC

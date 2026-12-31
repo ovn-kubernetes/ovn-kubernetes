@@ -3,6 +3,12 @@
 
 package kubevirt
 
+import (
+	"fmt"
+
+	"sigs.k8s.io/yaml"
+)
+
 type CloudInitNetworkData struct {
 	Version   int                          `json:"version,omitempty"`
 	Ethernets map[string]CloudInitEthernet `json:"ethernets,omitempty"`
@@ -22,6 +28,24 @@ type CloudInitBridge struct {
 	DHCP4      *bool          `json:"dhcp4,omitempty"`
 	DHCP6      *bool          `json:"dhcp6,omitempty"`
 	Parameters map[string]any `json:"parameters,omitempty"`
+}
+
+func StaticIPsNetworkData(ips []string) (string, error) {
+	nd := CloudInitNetworkData{
+		Version: 2,
+		Ethernets: map[string]CloudInitEthernet{
+			"eth0": {
+				DHCP4:     new(false),
+				DHCP6:     new(false),
+				Addresses: ips,
+			},
+		},
+	}
+	networkData, err := yaml.Marshal(nd)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal cloud-init network data: %v", err)
+	}
+	return string(networkData), nil
 }
 
 // UplinkLinuxBridgeNetworkData returns cloud-init network-data for creating linux-bridge
