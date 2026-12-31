@@ -123,7 +123,7 @@ var (
 	// Logging holds logging-related parsed config file parameters and command-line overrides
 	Logging = LoggingConfig{
 		File:                "", // do not log to a file by default
-		CNIFile:             "",
+		CNIFile:             CNILogDir + "/ovn-k8s-cni-overlay.log",
 		LibovsdbFile:        "",
 		Level:               4,
 		LogFileMaxSize:      100, // Size in Megabytes
@@ -943,9 +943,46 @@ func PrepareTestConfig() error {
 	return nil
 }
 
+// explicitCLIFields holds pointers to the cliConfig fields whose flag was given
+// on the command line, even if it was given with the default value.
+var explicitCLIFields sets.Set[any]
+
+// findExplicitCLIFields returns the destination pointers of all flags that were
+// given on the command line.
+func findExplicitCLIFields(ctx *cli.Context) sets.Set[any] {
+	fields := sets.New[any]()
+	for _, c := range ctx.Lineage() {
+		var flags []cli.Flag
+		if c.App != nil {
+			flags = append(flags, c.App.Flags...)
+		}
+		if c.Command != nil {
+			flags = append(flags, c.Command.Flags...)
+		}
+		for _, f := range flags {
+			if !ctx.IsSet(f.Names()[0]) {
+				continue
+			}
+			v := reflect.Indirect(reflect.ValueOf(f))
+			if v.Kind() != reflect.Struct {
+				continue
+			}
+			dest := v.FieldByName("Destination")
+			if dest.IsValid() && dest.Kind() == reflect.Pointer && !dest.IsNil() {
+				fields.Insert(dest.Interface())
+			}
+		}
+	}
+	// gateway-mode has no destination, buildGatewayConfig reads it from ctx
+	if ctx.IsSet("gateway-mode") {
+		fields.Insert(&cliConfig.Gateway.Mode)
+	}
+	return fields
+}
+
 // copy members of struct 'src' into the corresponding field in struct 'dst'
-// if the field in 'src' is a non-zero int or a non-zero-length string and
-// does not contain a default value. This function should be called with pointers to structs.
+// if the field in 'src' does not contain a default value, or if it was set
+// explicitly on the command line. This function should be called with pointers to structs.
 func overrideFields(dst, src, defaults interface{}) error {
 	dstStruct := reflect.ValueOf(dst).Elem()
 	srcStruct := reflect.ValueOf(src).Elem()
@@ -986,7 +1023,8 @@ func overrideFields(dst, src, defaults interface{}) error {
 		if dstField.Kind() != srcField.Kind() {
 			return fmt.Errorf("mismatched struct %q fields %q", dstType.Name(), structField.Name)
 		}
-		if dv.IsValid() && reflect.DeepEqual(dv.Interface(), srcField.Interface()) {
+		if dv.IsValid() && reflect.DeepEqual(dv.Interface(), srcField.Interface()) &&
+			!explicitCLIFields.Has(srcField.Addr().Interface()) {
 			continue
 		}
 		dstField.Set(srcField)
@@ -1186,7 +1224,7 @@ var CommonFlags = []cli.Flag{
 		Name:        "cnilogfile",
 		Usage:       "path of a file to direct log from cni shim to output to, must be inside " + CNILogDir,
 		Destination: &cliConfig.Logging.CNIFile,
-		Value:       CNILogDir + "/ovn-k8s-cni-overlay.log",
+		Value:       Logging.CNIFile,
 	},
 	&cli.StringFlag{
 		Name:        "libovsdblogfile",
@@ -2928,6 +2966,8 @@ func initConfigWithPath(ctx *cli.Context, exec kexec.Interface, saPath string, d
 		NoOverlay:              savedNoOverlay,
 		ManagedBGP:             savedManagedBGP,
 	}
+
+	explicitCLIFields = findExplicitCLIFields(ctx)
 
 	configFile, configFileIsDefault = getConfigFilePath(ctx)
 
