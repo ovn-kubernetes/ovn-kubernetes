@@ -245,3 +245,34 @@ Removing a NAD from that annotation does not prove that its interface or port
 has been removed. If the pod remains eligible and still matches the policy,
 removing the NAD selection alone does not remove protection from its recorded
 LSP. This does not provide hot-unplug or change CNI/IPAM ownership.
+
+### Node controller selective dispatch
+
+`go-controller/pkg/controllers/node` is a shared, UDN-aware controller that
+fans node add/update/delete events out to every registered per-network
+`NodeHandler`. To avoid reconciling every network on every node event,
+`networkNeedsReconcile` compares the incoming node against two baselines for a
+given network: the live node value this filter last examined (`lastSeenLiveNode`)
+and the node value last applied for it (`nodeCache`). It dispatches to the
+network's handler if the node differs from *either* baseline. Checking only
+the applied baseline would miss a node reverting to it while a reconcile for a
+newer value is still in flight; checking only the last-seen baseline would miss
+a scoped reconcile applying a value newer than what this filter observed. A
+revert can therefore still dispatch even when it matches the applied baseline,
+as long as it differs from the last-seen one (or vice versa).
+
+This filter only runs for the unscoped fan-out path, and only when the lister
+lookup for the node succeeds. A node delete (lister lookup finds no node)
+skips the filter and always fans out to every registered handler, since
+there's no new object to diff against. Add/update events for this process's
+own (local) node bypass the filter entirely: they're intercepted earlier and
+queue scoped keys directly for every registered network, the same as a node
+delete.
+
+This selective dispatch is a contract: if a `NodeHandler`'s `ReconcileNode`
+reads a node field (an annotation, label, status condition, or spec field)
+that `networkNeedsReconcile` doesn't already account for, that field's
+changes won't reliably trigger reconciliation. When adding a handler that
+consumes additional node state, extend `networkNeedsReconcile` (or its
+helpers) to cover it, rather than relying on the handler being invoked on
+unrelated events.
