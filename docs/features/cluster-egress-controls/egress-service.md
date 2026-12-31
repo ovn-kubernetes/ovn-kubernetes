@@ -1,5 +1,5 @@
 ---
-description: Route egress traffic from pods through a Service's load balancer IP.
+description: Control the source IP and host routing table (VRF) used by egress traffic from pods backing a LoadBalancer Service.
 ---
 
 # Egress Service
