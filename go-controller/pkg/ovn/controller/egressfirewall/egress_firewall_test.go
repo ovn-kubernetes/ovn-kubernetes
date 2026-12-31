@@ -318,6 +318,16 @@ var _ = ginkgo.Describe("OVN test basic functions", func() {
 				output:    egressFirewallRule{},
 			},
 			{
+				egressFirewallRule: egressfirewallapi.EgressFirewallRule{
+					Type: egressfirewallapi.EgressFirewallRuleDeny,
+					To:   egressfirewallapi.EgressFirewallDestination{CIDRSelector: ""},
+				},
+				id:        1,
+				err:       true,
+				errOutput: "rule destination must specify a nonempty cidrSelector, dnsName, or nodeSelector",
+				output:    egressFirewallRule{},
+			},
+			{
 				clusterSubnets: []string{"2002:0:0:1234::/64"},
 				egressFirewallRule: egressfirewallapi.EgressFirewallRule{
 					Type: egressfirewallapi.EgressFirewallRuleAllow,
@@ -620,6 +630,13 @@ func TestValidateAndGetEgressFirewallDestination(t *testing.T) {
 			name: "should throw an error for invalid cidr selector",
 			egressFirewallDestination: egressfirewallapi.EgressFirewallDestination{
 				CIDRSelector: "1.2.3.5",
+			},
+			expectedErr: true,
+		},
+		{
+			name: "should throw an error for empty cidr selector",
+			egressFirewallDestination: egressfirewallapi.EgressFirewallDestination{
+				CIDRSelector: "",
 			},
 			expectedErr: true,
 		},

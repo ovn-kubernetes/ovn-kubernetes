@@ -27,7 +27,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `cidrSelector` _string_ | cidrSelector is the CIDR range to allow/deny traffic to. If this is set, dnsName and nodeSelector must be unset. |  |  |
+| `cidrSelector` _string_ | cidrSelector is the CIDR range to allow/deny traffic to. If this is set, dnsName and nodeSelector must be unset.<br />An empty string is rejected; provide a non-empty CIDR or omit cidrSelector and set dnsName or nodeSelector instead. |  | MinLength: 1 <br /> |
 | `dnsName` _string_ | dnsName is the domain name to allow/deny traffic to. If this is set, cidrSelector and nodeSelector must be unset.<br />For a wildcard DNS name, the '*' will match only one label. Additionally, only a single '*' can be<br />used at the beginning of the wildcard DNS name. For example, '*.example.com' will match 'sub1.example.com'<br />but won't match 'sub2.sub1.example.com'. |  | Pattern: `^(\*\.)?([A-Za-z0-9-]+\.)*[A-Za-z0-9-]+\.?$` <br /> |
 | `nodeSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#labelselector-v1-meta)_ | nodeSelector will allow/deny traffic to the Kubernetes node IP of selected nodes. If this is set,<br />cidrSelector and DNSName must be unset. |  | Optional: \{\} <br /> |
 

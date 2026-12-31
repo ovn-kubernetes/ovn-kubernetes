@@ -80,6 +80,8 @@ type EgressFirewallPort struct {
 // EgressFirewallDestination is the target that traffic is either allowed or denied to
 type EgressFirewallDestination struct {
 	// cidrSelector is the CIDR range to allow/deny traffic to. If this is set, dnsName and nodeSelector must be unset.
+	// An empty string is rejected; provide a non-empty CIDR or omit cidrSelector and set dnsName or nodeSelector instead.
+	// +kubebuilder:validation:MinLength=1
 	CIDRSelector string `json:"cidrSelector,omitempty"`
 	// dnsName is the domain name to allow/deny traffic to. If this is set, cidrSelector and nodeSelector must be unset.
 	// For a wildcard DNS name, the '*' will match only one label. Additionally, only a single '*' can be

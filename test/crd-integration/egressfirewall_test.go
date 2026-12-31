@@ -12,6 +12,7 @@ import (
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	unstructured "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	egressfirewallv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/egressfirewall/v1"
@@ -43,6 +44,34 @@ var _ = Describe("EgressFirewall CRD", func() {
 		DeferCleanup(func() {
 			Expect(k8sClient.Delete(testCtx, firewall)).To(Succeed(), "failed to delete EgressFirewall with supported rule and protocol values")
 		})
+	})
+
+	It("rejects an empty cidrSelector", func() {
+		testCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		DeferCleanup(cancel)
+
+		// The typed Go object omits empty strings. Send the field explicitly so
+		// admission sees cidrSelector: "" rather than an empty destination.
+		obj := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "k8s.ovn.org/v1",
+			"kind":       "EgressFirewall",
+			"metadata": map[string]any{
+				"name":      "default",
+				"namespace": "default",
+			},
+			"spec": map[string]any{
+				"egress": []any{
+					map[string]any{
+						"type": "Deny",
+						"to": map[string]any{
+							"cidrSelector": "",
+						},
+					},
+				},
+			},
+		}}
+		err := k8sClient.Create(testCtx, obj)
+		Expect(err).To(MatchError(ContainSubstring("cidrSelector")), "expected admission to reject an empty cidrSelector")
 	})
 
 	It("rejects unsupported rule types and protocols", func() {

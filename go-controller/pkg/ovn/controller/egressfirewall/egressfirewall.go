@@ -639,13 +639,16 @@ func (oc *EFController) validateAndGetEgressFirewallDestination(namespace string
 				clusterSubnetIntersection = append(clusterSubnetIntersection, clusterSubnet)
 			}
 		}
-	} else {
-		// Validate node selector.
+	} else if egressFirewallDestination.NodeSelector != nil {
+		// Validate node selector. A selector that matches no nodes is valid and
+		// yields no ACL until a matching node appears.
 		_, err := metav1.LabelSelectorAsSelector(egressFirewallDestination.NodeSelector)
 		if err != nil {
 			return "", "", nil, nil, fmt.Errorf("rule destination has invalid node selector, err: %v", err)
 		}
 		nodeSelector = egressFirewallDestination.NodeSelector
+	} else {
+		return "", "", nil, nil, fmt.Errorf("rule destination must specify a nonempty cidrSelector, dnsName, or nodeSelector")
 	}
 
 	return
