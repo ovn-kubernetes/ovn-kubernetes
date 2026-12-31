@@ -26,6 +26,20 @@ host full control over outbound path selection.
 Note: For some no-overlay CUDN paths, OVN network-scoped router SNAT-exemption/NAT
 objects also participate, so the exact SNAT mechanism is network-type dependent.
 
+## UDN Management Addresses After Subnet Reallocation
+
+A UDN management interface belongs to one network and can survive an
+ovnkube-node restart. If the node receives a different subnet allocation, an
+old address on that interface leaves a connected route behind. That route can
+override a BGP route to the subnet's new owner, breaking connectivity even
+though pods are Ready.
+
+Gateway setup removes addresses outside the current management-address set,
+preserving IPv6 link-local addresses. It then restores any missing desired
+addresses. Deletion must happen first: removing an IPv4 primary address can
+also remove a desired secondary address in the same subnet. Restoration still
+runs after a deletion error, and the error is returned so setup can retry.
+
 ## Pod Egress Routing on the Cluster Router
 
 In **shared** gateway mode, for Layer 3 networks whose east-west traffic goes
