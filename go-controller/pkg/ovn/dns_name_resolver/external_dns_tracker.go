@@ -16,6 +16,7 @@ import (
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 	addressset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/address_set"
 )
 
@@ -226,12 +227,56 @@ func (dnsTracker *dnsTracker) deleteResolvedName(dnsName string, resolvedName *d
 	return nil
 }
 
-// deleteStaleAddressSets deletes all the address sets related to EgressFirewall DNS rules which are not
-// referenced by any acl.
+// deleteStaleAddressSets deletes all the address sets related to EgressFirewall DNS
+// rules which are not referenced by any acl. It then reconciles the in-memory tracker
+// state with OVN NBDB: any tracker entry whose address set was removed from NBDB (and
+// which is no longer in use by a namespace) is dropped from the tracker as well.
+//
+// Reconciling the map is what fixes OCPBUGS-78788: previously the NBDB address set
+// could be deleted here while the tracker kept a stale entry pointing at it, so a later
+// DNS refresh failed with "object not found" until ovnkube-controller was restarted.
 func (dnsTracker *dnsTracker) deleteStaleAddressSets(nbClient libovsdbclient.Client) error {
 	dnsTracker.dnsLock.Lock()
 	defer dnsTracker.dnsLock.Unlock()
 
 	predicateIDs := libovsdbops.NewDbObjectIDs(libovsdbops.AddressSetEgressFirewallDNS, dnsTracker.controllerName, nil)
-	return libovsdbutil.DeleteAddrSetsWithoutACLRef(predicateIDs, nbClient)
+	// Delete from NBDB every EgressFirewall DNS address set that no ACL references.
+	// This also collects orphaned address sets that have no tracker entry (e.g. left
+	// over from before an ovnkube-controller restart).
+	if err := libovsdbutil.DeleteAddrSetsWithoutACLRef(predicateIDs, nbClient); err != nil {
+		return err
+	}
+
+	// Collect the hash names of the address sets that still exist in NBDB after cleanup.
+	predicate := libovsdbops.GetPredicate[*nbdb.AddressSet](predicateIDs, nil)
+	remaining, err := libovsdbops.FindAddressSetsWithPredicate(nbClient, predicate)
+	if err != nil {
+		return fmt.Errorf("cannot list remaining DNS address sets: %w", err)
+	}
+	remainingNames := sets.New[string]()
+	for _, as := range remaining {
+		remainingNames.Insert(as.Name)
+	}
+
+	// Drop any tracker entry whose address set no longer exists in NBDB and which is no
+	// longer referenced by a namespace. deleteResolvedName destroys the NBDB address set
+	// (a no-op here, it is already gone) and removes the in-memory map entry, keeping the
+	// two consistent.
+	for dnsName, resolvedName := range dnsTracker.dnsNames {
+		if resolvedName.namespaces.Len() != 0 && !resolvedName.deleted {
+			// Still legitimately referenced by a namespace; keep it.
+			continue
+		}
+		v4Name, v6Name := resolvedName.dnsAddressSet.GetASHashNames()
+		stillInNBDB := (v4Name != "" && remainingNames.Has(v4Name)) ||
+			(v6Name != "" && remainingNames.Has(v6Name))
+		if stillInNBDB {
+			continue
+		}
+		if err := dnsTracker.deleteResolvedName(dnsName, resolvedName); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
