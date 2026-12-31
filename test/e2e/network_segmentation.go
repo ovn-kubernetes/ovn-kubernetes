@@ -53,6 +53,7 @@ import (
 	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/pointer"
+	"sigs.k8s.io/yaml"
 )
 
 const openDefaultPortsAnnotation = "k8s.ovn.org/open-default-ports"
@@ -1839,6 +1840,143 @@ spec:
 			g.Expect(kerrors.IsNotFound(err)).To(BeTrue(), "NetworkAttachmentDefinition %q should not exist in namespace %q", secondPrimaryUdnName, f.Namespace.Name)
 		}, 5*time.Second, time.Second).Should(Succeed())
 	})
+
+	DescribeTable("should reject invalid CUDN namespace-selector updates without disrupting managed NADs",
+		func(ctx SpecContext, operator string, values []interface{}) {
+			requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			otherNamespace, err := f.CreateNamespace(requestCtx, f.BaseName, nil)
+			cancel()
+			Expect(err).NotTo(HaveOccurred(), "failed to create the second tenant namespace")
+			tenantNamespaces := []string{f.Namespace.Name, otherNamespace.Name}
+			cudnName := randomNetworkMetaName()
+			client := f.DynamicClient.Resource(clusterUDNGVR)
+			cudn := &unstructured.Unstructured{}
+			Expect(yaml.Unmarshal([]byte(newClusterUDNManifest(cudnName, tenantNamespaces...)), &cudn.Object)).To(Succeed(), "failed to decode CUDN %q manifest", cudnName)
+			originalSelector, found, err := unstructured.NestedMap(cudn.Object, "spec", "namespaceSelector")
+			Expect(err).NotTo(HaveOccurred(), "failed to read the original namespace selector from CUDN %q manifest", cudnName)
+			Expect(found).To(BeTrue(), "failed to find the original namespace selector in CUDN %q manifest", cudnName)
+
+			DeferCleanup(func(ctx SpecContext) {
+				requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				err := client.Delete(requestCtx, cudnName, metav1.DeleteOptions{})
+				cancel()
+				if kerrors.IsNotFound(err) {
+					return
+				}
+				Expect(err).NotTo(HaveOccurred(), "failed to delete test CUDN %q", cudnName)
+				Eventually(ctx, func() bool {
+					requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					defer cancel()
+					_, err := client.Get(requestCtx, cudnName, metav1.GetOptions{})
+					return kerrors.IsNotFound(err)
+				}, time.Minute, time.Second).Should(BeTrue(), "wait for test CUDN deletion")
+			}, NodeTimeout(90*time.Second))
+
+			patchSelector := func(selector map[string]interface{}) error {
+				patch, err := json.Marshal([]map[string]interface{}{{
+					"op": "replace", "path": "/spec/namespaceSelector", "value": selector,
+				}})
+				if err != nil {
+					return err
+				}
+				requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				_, err = client.Patch(requestCtx, cudnName, types.JSONPatchType, patch, metav1.PatchOptions{})
+				return err
+			}
+			getNAD := func(namespace string) (*nadapi.NetworkAttachmentDefinition, error) {
+				requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+				return nadClient.NetworkAttachmentDefinitions(namespace).Get(requestCtx, cudnName, metav1.GetOptions{})
+			}
+			waitForNADs := func(namespaces ...string) {
+				GinkgoHelper()
+				expectedNamespaces := sets.New(namespaces...)
+				Eventually(ctx, func(g Gomega) {
+					for _, namespace := range tenantNamespaces {
+						_, err := getNAD(namespace)
+						if expectedNamespaces.Has(namespace) {
+							g.Expect(err).NotTo(HaveOccurred(), "create or retain the selected tenant's NAD")
+						} else {
+							g.Expect(kerrors.IsNotFound(err)).To(BeTrue(), "remove the deselected tenant's NAD: %v", err)
+						}
+					}
+				}, time.Minute, time.Second).Should(Succeed(), "failed to reconcile CUDN %q NADs in tenant namespaces %v", cudnName, namespaces)
+			}
+
+			invalidExpression := map[string]interface{}{"key": "kubernetes.io/metadata.name", "operator": operator}
+			if values != nil {
+				invalidExpression["values"] = values
+			}
+			invalidSelector := map[string]interface{}{
+				"matchLabels":      map[string]interface{}{"kubernetes.io/metadata.name": f.Namespace.Name},
+				"matchExpressions": []interface{}{invalidExpression},
+			}
+
+			By("rejecting a CUDN with empty or unset selector values")
+			Expect(unstructured.SetNestedMap(cudn.Object, invalidSelector, "spec", "namespaceSelector")).To(Succeed(), "failed to set CUDN %q namespace selector to %s with empty or unset values", cudnName, operator)
+			requestCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+			_, err = client.Create(requestCtx, cudn, metav1.CreateOptions{})
+			cancel()
+			Expect(kerrors.IsInvalid(err)).To(BeTrue(), "reject the invalid selector: %v", err)
+			Expect(err).To(MatchError(ContainSubstring("namespaceSelector match expressions with In or NotIn operators must have non-empty values")), "failed to reject CUDN %q creation with the expected selector validation error", cudnName)
+			Expect(unstructured.SetNestedMap(cudn.Object, originalSelector, "spec", "namespaceSelector")).To(Succeed(), "failed to restore the original namespace selector in CUDN %q manifest", cudnName)
+
+			By("creating a CUDN and reconciling NADs in both tenant namespaces")
+			requestCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+			_, err = client.Create(requestCtx, cudn, metav1.CreateOptions{})
+			cancel()
+			Expect(err).NotTo(HaveOccurred(), "failed to create CUDN %q with a valid namespace selector", cudnName)
+			waitForNADs(tenantNamespaces...)
+
+			By("narrowing the selector to one tenant namespace with a valid expression")
+			selectedNamespace := f.Namespace.Name
+			validValue := selectedNamespace
+			if operator == "NotIn" {
+				validValue = otherNamespace.Name
+			}
+			validSelector := map[string]interface{}{
+				// Bound NotIn to this tenant so it cannot select unrelated namespaces.
+				"matchLabels": map[string]interface{}{"kubernetes.io/metadata.name": selectedNamespace},
+				"matchExpressions": []interface{}{map[string]interface{}{
+					"key": "kubernetes.io/metadata.name", "operator": operator, "values": []interface{}{validValue},
+				}},
+			}
+			Expect(patchSelector(validSelector)).To(Succeed(), "failed to narrow CUDN %q namespace selector using %s", cudnName, operator)
+			waitForNADs(selectedNamespace)
+			selectedNAD, err := getNAD(selectedNamespace)
+			Expect(err).NotTo(HaveOccurred(), "failed to get tenant NAD %q in namespace %q after narrowing the selector", cudnName, selectedNamespace)
+
+			By("rejecting a selector update with empty or unset values")
+			err = patchSelector(invalidSelector)
+			Expect(kerrors.IsInvalid(err)).To(BeTrue(), "reject the invalid selector: %v", err)
+			Expect(err).To(MatchError(ContainSubstring("namespaceSelector match expressions with In or NotIn operators must have non-empty values")), "failed to reject CUDN %q update with the expected selector validation error", cudnName)
+
+			By("preserving the accepted selector and its managed NAD")
+			requestCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+			cudn, err = client.Get(requestCtx, cudnName, metav1.GetOptions{})
+			cancel()
+			Expect(err).NotTo(HaveOccurred(), "failed to get CUDN %q after rejecting its selector update", cudnName)
+			actualSelector, found, err := unstructured.NestedMap(cudn.Object, "spec", "namespaceSelector")
+			Expect(err).NotTo(HaveOccurred(), "failed to read CUDN %q namespace selector after rejecting its update", cudnName)
+			Expect(found).To(BeTrue(), "failed to find CUDN %q namespace selector after rejecting its update", cudnName)
+			Expect(actualSelector).To(Equal(validSelector), "failed to preserve CUDN %q namespace selector after rejecting its update", cudnName)
+			actualNAD, err := getNAD(selectedNamespace)
+			Expect(err).NotTo(HaveOccurred(), "failed to get tenant NAD %q in namespace %q after rejecting the selector update", cudnName, selectedNamespace)
+			Expect(actualNAD.UID).To(Equal(selectedNAD.UID), "failed to preserve tenant NAD %q UID in namespace %q after rejecting the selector update", cudnName, selectedNamespace)
+
+			By("restoring the original selector and reconciling both tenant NADs")
+			Expect(patchSelector(originalSelector)).To(Succeed(), "failed to restore CUDN %q original namespace selector", cudnName)
+			waitForNADs(tenantNamespaces...)
+			actualNAD, err = getNAD(selectedNamespace)
+			Expect(err).NotTo(HaveOccurred(), "failed to get tenant NAD %q in namespace %q after restoring the selector", cudnName, selectedNamespace)
+			Expect(actualNAD.UID).To(Equal(selectedNAD.UID), "preserve the continuously selected tenant's NAD")
+		},
+		Entry("In operator with empty values", "In", []interface{}{}, SpecTimeout(4*time.Minute)),
+		Entry("In operator with unset values", "In", nil, SpecTimeout(4*time.Minute)),
+		Entry("NotIn operator with empty values", "NotIn", []interface{}{}, SpecTimeout(4*time.Minute)),
+		Entry("NotIn operator with unset values", "NotIn", nil, SpecTimeout(4*time.Minute)),
+	)
 
 	Context("ClusterUserDefinedNetwork CRD Controller", func() {
 		const clusterUserDefinedNetworkResource = "clusteruserdefinednetwork"

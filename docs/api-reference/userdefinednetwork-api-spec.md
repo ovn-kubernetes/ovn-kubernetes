@@ -100,7 +100,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `namespaceSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#labelselector-v1-meta)_ | NamespaceSelector Label selector for which namespace network should be available for. |  | Required: \{\} <br />Required: \{\} <br /> |
+| `namespaceSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#labelselector-v1-meta)_ | NamespaceSelector Label selector for which namespace network should be available for.<br />Match expressions using In or NotIn must specify at least one value. |  | Required: \{\} <br />Required: \{\} <br /> |
 | `uplinks` _string array_ | Uplinks references Uplink resources used for this network's external<br />traffic. Currently, one Uplink is supported. When omitted, existing gateway<br />behavior is preserved. |  | MaxItems: 1 <br />MinItems: 1 <br />items:MaxLength: 253 <br />items:MinLength: 1 <br />items:Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br />Optional: \{\} <br /> |
 | `network` _[NetworkSpec](#networkspec)_ | Network is the user-defined-network spec |  | Required: \{\} <br />Required: \{\} <br /> |
 

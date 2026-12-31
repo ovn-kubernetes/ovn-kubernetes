@@ -31,6 +31,7 @@ var _ = Describe("Network Segmentation: API validations", func() {
 				Expect(err.Error()).To(ContainSubstring(s.ExpectedErr))
 			}
 		},
+		Entry("ClusterUserDefinedNetwork, namespaceSelector", testscenariocudn.NamespaceSelectorInvalid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, mismatch topology and config", testscenariocudn.MismatchTopologyConfig, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, localnet, invalid role", testscenariocudn.LocalnetInvalidRole, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, localnet, invalid physicalNetworkName", testscenariocudn.LocalnetInvalidPhyNetName, SpecTimeout(networkSegmentationSpecTimeout)),
@@ -79,6 +80,7 @@ var _ = Describe("Network Segmentation: API validations", func() {
 				Expect(err).NotTo(HaveOccurred(), "should create valid CR successfully")
 			}
 		},
+		Entry("ClusterUserDefinedNetwork, namespaceSelector", testscenariocudn.NamespaceSelectorValid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, localnet", testscenariocudn.LocalnetValid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, layer2", testscenariocudn.Layer2CUDNValid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, evpn", testscenariocudn.EVPNCUDNValid, SpecTimeout(networkSegmentationSpecTimeout)),
