@@ -15,6 +15,7 @@ type Layer3SubnetApplyConfiguration struct {
 	// CIDR specifies L3Subnet, which is split into smaller subnets for every node.
 	CIDR *userdefinednetworkv1.CIDR `json:"cidr,omitempty"`
 	// HostSubnet specifies the subnet size for every node.
+	// For IPv6, the only supported value is 64.
 	//
 	// When not set, it will be assigned automatically.
 	HostSubnet *int32 `json:"hostSubnet,omitempty"`

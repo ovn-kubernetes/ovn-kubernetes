@@ -765,7 +765,7 @@ func schema_pkg_crd_userdefinednetwork_v1_Layer3Subnet(ref common.ReferenceCallb
 					},
 					"hostSubnet": {
 						SchemaProps: spec.SchemaProps{
-							Description: "HostSubnet specifies the subnet size for every node.\n\nWhen not set, it will be assigned automatically.",
+							Description: "HostSubnet specifies the subnet size for every node. For IPv6, the only supported value is 64.\n\nWhen not set, it will be assigned automatically.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
