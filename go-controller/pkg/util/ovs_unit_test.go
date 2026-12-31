@@ -5,6 +5,7 @@ package util
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -787,6 +788,36 @@ func TestRunOVSOfctl(t *testing.T) {
 	}
 }
 
+func TestParseNoFloodPorts(t *testing.T) {
+	ports := ParseNoFloodPorts(" 9(red): addr:00:00:00:00:00:09\n config: NO_FLOOD\n 10(blue): addr:00:00:00:00:00:10\n config: 0\n LOCAL(br): addr:00:00:00:00:00:01\n config: NO_FLOOD\n")
+	assert.Equal(t, map[string]bool{"9": true}, ports, "report only the numbered port whose own configuration disables flooding")
+}
+
+func hasOVSCommandDeadline(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	remaining := time.Until(deadline)
+	return ok && ctx.Err() == nil && remaining > 0 && remaining <= ovsCommandTimeout*time.Second
+}
+
+func TestNoFloodCommandDeadlines(t *testing.T) {
+	oldRunner, oldExec := runner, RunCmdExecRunner
+	t.Cleanup(func() { runner, RunCmdExecRunner = oldRunner, oldExec })
+	client := new(mock_k8s_io_utils_exec.Interface)
+	commands := new(mocks.ExecRunner)
+	cmd := new(mock_k8s_io_utils_exec.Cmd)
+	runner = &execHelper{exec: client}
+	RunCmdExecRunner = commands
+	client.On("CommandContext", mock.MatchedBy(hasOVSCommandDeadline), "", "dump-ports-desc", "breth0").Return(cmd).Once()
+	commands.On("RunCmd", cmd, "", mock.Anything, "dump-ports-desc", "breth0").Return(&bytes.Buffer{}, &bytes.Buffer{}, context.DeadlineExceeded).Once()
+	_, err := GetNoFloodPorts("breth0")
+	require.ErrorIs(t, err, context.DeadlineExceeded, "surface a timeout reading the port flags")
+	client.On("CommandContext", mock.MatchedBy(hasOVSCommandDeadline), "", "mod-port", "breth0", "9", "no-flood").Return(cmd).Once()
+	commands.On("RunCmd", cmd, "", mock.Anything, "mod-port", "breth0", "9", "no-flood").Return(&bytes.Buffer{}, &bytes.Buffer{}, context.DeadlineExceeded).Once()
+	require.ErrorIs(t, SetPortNoFlood("breth0", "9"), context.DeadlineExceeded, "surface a timeout setting the port flag")
+	client.AssertExpectations(t)
+	commands.AssertExpectations(t)
+}
+
 func TestGetOpenFlowPorts(t *testing.T) {
 	// ovs-ofctl show breth0 mock output
 	ofctlOutput := `
@@ -822,7 +853,6 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0
 		expectedOut             []string
 		portNumbers             bool
 		onRetArgsExecUtilsIface *ovntest.TestifyMockHelper
-		onRetArgsKexecIface     *ovntest.TestifyMockHelper
 	}{
 		{
 			desc:        "Get port numbers",
@@ -835,12 +865,6 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0
 				OnCallMethodArgType: []string{"*mocks.Cmd", "string", "[]string", "string", "string"},
 				// ovs-ofctl show breth0 will return stdout=ofctlOutput, stderr="", err=nil
 				RetArgList: []interface{}{bytes.NewBuffer([]byte(ofctlOutput)), bytes.NewBuffer([]byte("")), nil},
-			},
-			// match arguments [ "", "show", "breth0" ] -> "string", "string", "string"
-			onRetArgsKexecIface: &ovntest.TestifyMockHelper{
-				OnCallMethodName:    "Command",
-				OnCallMethodArgType: []string{"string", "string", "string"},
-				RetArgList:          []interface{}{mockCmd},
 			},
 		},
 		{
@@ -855,12 +879,6 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0
 				// ovs-ofctl show breth0 will return stdout=ofctlOutput, stderr="", err=nil
 				RetArgList: []interface{}{bytes.NewBuffer([]byte(ofctlOutput)), bytes.NewBuffer([]byte("")), nil},
 			},
-			// match arguments [ "", "show", "breth0" ] -> "string", "string", "string"
-			onRetArgsKexecIface: &ovntest.TestifyMockHelper{
-				OnCallMethodName:    "Command",
-				OnCallMethodArgType: []string{"string", "string", "string"},
-				RetArgList:          []interface{}{mockCmd},
-			},
 		},
 	}
 
@@ -868,7 +886,7 @@ OFPT_GET_CONFIG_REPLY (xid=0x4): frags=normal miss_send_len=0
 	for i, tc := range tests {
 		t.Run(fmt.Sprintf("%d:%s", i, tc.desc), func(t *testing.T) {
 			ovntest.ProcessMockFn(&mockExecRunner.Mock, *tc.onRetArgsExecUtilsIface)
-			ovntest.ProcessMockFn(&mockKexecIface.Mock, *tc.onRetArgsKexecIface)
+			mockKexecIface.On("CommandContext", mock.MatchedBy(hasOVSCommandDeadline), "", "show", "breth0").Return(mockCmd).Once()
 
 			ports, err := GetOpenFlowPorts("breth0", tc.portNumbers)
 
