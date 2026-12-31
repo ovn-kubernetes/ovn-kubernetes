@@ -71,12 +71,20 @@ The flag has no effect in full (non-DPU) node mode. Use it together with the cor
 - ovn-controller
 - ovs-metrics
 
+## Host gateway address changes
+
+The host publishes its gateway interface address in `k8s.ovn.org/primary-dpu-host-addr`.
+The DPU reconciles `k8s.ovn.org/node-primary-ifaddr` and `k8s.ovn.org/l3-gateway-config`
+from that address on the initial node event and when the host address changes.
+This includes address changes during DPU startup, before the node watch starts.
+The DPU retries failed annotation updates, including after unrelated node updates.
+
 ## Host Node deletion
 
 In DPU mode `ovnkube-controller-with-node` runs on the DPU but acts on behalf of
 the host `Node` object (`K8S_NODE`), and the node-level annotations it owns
 (`k8s.ovn.org/node-chassis-id`, `k8s.ovn.org/l3-gateway-config`,
-`k8s.ovn.org/node-mgmt-port-mac-addresses`, ...) are written once at startup.
+`k8s.ovn.org/node-mgmt-port-mac-addresses`, ...) are initialized at startup.
 Deleting the host `Node` from the cluster does not stop the pod on the DPU the way
 it would for a pod running on the deleted node itself.
 
