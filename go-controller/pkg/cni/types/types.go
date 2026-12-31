@@ -112,6 +112,12 @@ type NetConf struct {
 	// external connectivity.
 	Uplink string `json:"uplink,omitempty"`
 
+	// BGPNodeBlocks, when set on a Layer2 network, defines per-node contiguous
+	// address block prefix lengths for BGP advertisement. Each node is assigned
+	// a block of the given size from the L2 subnet; the block is advertised via
+	// BGP instead of per-pod /32 routes. This is not a dataplane construct.
+	BGPNodeBlocks *BGPNodeBlocksConf `json:"bgpNodeBlocks,omitempty"`
+
 	// PciAddrs in case of using sriov or Auxiliry device name in case of SF
 	DeviceID string `json:"deviceID,omitempty"`
 	// LogFile to log all the messages from cni shim binary to
@@ -202,6 +208,15 @@ func (n NetConf) MarshalJSON() ([]byte, error) {
 		LogFileMaxAge:         n.LogFileMaxAge,
 		RuntimeConfig:         n.RuntimeConfig,
 	})
+}
+
+// BGPNodeBlocksConf defines per-node BGP advertisement block prefix lengths
+// for each IP family in a Layer2 network.
+type BGPNodeBlocksConf struct {
+	// IPv4 is the prefix length for per-node blocks from the IPv4 L2 subnet.
+	IPv4 int `json:"ipv4,omitempty"`
+	// IPv6 is the prefix length for per-node blocks from the IPv6 L2 subnet.
+	IPv6 int `json:"ipv6,omitempty"`
 }
 
 // EVPNConfig contains EVPN-specific configuration for the network.

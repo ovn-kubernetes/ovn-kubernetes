@@ -44,6 +44,11 @@ func (in IPAMConfig) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in Layer2BGPNodeBlocks) OpenAPIModelName() string {
+	return "com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.Layer2BGPNodeBlocks"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in Layer2Config) OpenAPIModelName() string {
 	return "com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.Layer2Config"
 }

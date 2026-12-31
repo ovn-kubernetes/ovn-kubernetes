@@ -293,10 +293,64 @@ func (ncc *networkClusterController) cleanupNode(ctx context.Context, nodeName s
 	err := ncc.nodeAllocator.CleanupNode(ctx, nodeName, node)
 	if err == nil {
 		ncc.nodeSyncFailed.Delete(nodeName)
+		// Remove the per-node pod IPAM pool for L2 BGP networks so the
+		// entry does not persist after the node is gone.
+		if ncc.hasPodAllocation() && ncc.subnetAllocator != nil {
+			ipv4Len, ipv6Len := ncc.GetNetInfo().L2BGPNodeBlockLengths()
+			if ipv4Len > 0 || ipv6Len > 0 {
+				ncc.subnetAllocator.DeleteSubnet(nodeName)
+			}
+		}
 	} else {
 		ncc.nodeSyncFailed.Store(nodeName, true)
 	}
 	return err
+}
+
+// seedNodePodIPAM registers the per-node block from the node's node-subnets
+// annotation into the pod IP allocator. This is only relevant for L2 BGP
+// networks (when L2BGPNodeBlockLengths returns non-zero). It is a no-op for
+// all other networks or when the annotation has not been set yet.
+func (ncc *networkClusterController) seedNodePodIPAM(node *corev1.Node) error {
+	if !ncc.hasPodAllocation() || ncc.subnetAllocator == nil {
+		return nil
+	}
+	ipv4Len, ipv6Len := ncc.GetNetInfo().L2BGPNodeBlockLengths()
+	if ipv4Len == 0 && ipv6Len == 0 {
+		return nil
+	}
+	nodeSubnets, err := util.ParseNodeHostSubnetAnnotation(node, ncc.GetNetworkName())
+	if err != nil {
+		if util.IsAnnotationNotSetError(err) {
+			// Node has not yet been assigned a per-node block; the pool will
+			// be seeded once the node allocator sets the annotation and the
+			// subsequent node update event fires.
+			return nil
+		}
+		return fmt.Errorf("failed to parse node-subnets annotation for node %s network %s: %w",
+			node.Name, ncc.GetNetworkName(), err)
+	}
+	if len(nodeSubnets) == 0 {
+		return nil
+	}
+	// Exclude global infrastructure IPs (gateway and management port) that
+	// happen to fall within this node's block. The allocator requires every
+	// exclusion to be contained in one of the subnets, so only pass IPs that
+	// are actually inside the block (typically only the first node's block).
+	var excludeSubnets []*net.IPNet
+	for _, excl := range infrastructureExcludeCIDRs(ncc.GetNetInfo()) {
+		for _, nodeSub := range nodeSubnets {
+			if nodeSub.Contains(excl.IP) {
+				excludeSubnets = append(excludeSubnets, excl)
+				break
+			}
+		}
+	}
+	return ncc.subnetAllocator.AddOrUpdateSubnet(subnet.SubnetConfig{
+		Name:           node.Name,
+		Subnets:        nodeSubnets,
+		ExcludeSubnets: excludeSubnets,
+	})
 }
 
 // cleanupDynamicUDNNodeIfEligible performs cleanup when eligible and otherwise ensures
@@ -583,7 +637,18 @@ func (ncc *networkClusterController) SyncNodes(nodes []*corev1.Node) error {
 	for _, node := range nodes {
 		objs = append(objs, node)
 	}
-	return ncc.nodeAllocator.Sync(objs)
+	if err := ncc.nodeAllocator.Sync(objs); err != nil {
+		return err
+	}
+	// For L2 BGP networks, seed per-node pod IPAM pools from the node-subnets
+	// annotations so that pod IP allocation uses per-node blocks after restart.
+	for _, node := range nodes {
+		if err := ncc.seedNodePodIPAM(node); err != nil {
+			klog.Errorf("Failed to seed per-node pod IPAM for node %s network %s: %v",
+				node.Name, ncc.GetNetworkName(), err)
+		}
+	}
+	return nil
 }
 
 func (ncc *networkClusterController) ReconcileNode(ctx context.Context, oldNode, newNode *corev1.Node, oldState, newState *sharednode.NodeAnnotationState) error {
@@ -629,6 +694,14 @@ func (ncc *networkClusterController) ReconcileNode(ctx context.Context, oldNode,
 		}
 		err = ncc.nodeAllocator.HandleAddUpdateNodeEvent(ctx, newNode)
 		ncc.handleAddUpdateNodeResult(ctx, newNode, err)
+		// For L2 BGP networks, the node allocator just wrote the node-subnets
+		// annotation. The updated node will arrive via a subsequent update event;
+		// attempt seeding here too in case the annotation was already present
+		// (e.g. rapid restart with no annotation change).
+		if seedErr := ncc.seedNodePodIPAM(newNode); seedErr != nil {
+			klog.Warningf("Failed to seed per-node pod IPAM for node %s network %s: %v",
+				nodeName, ncc.GetNetworkName(), seedErr)
+		}
 	default:
 		// update case
 		nodeName = newNode.Name
@@ -643,6 +716,13 @@ func (ncc *networkClusterController) ReconcileNode(ctx context.Context, oldNode,
 		}
 		err = ncc.nodeAllocator.HandleAddUpdateNodeEvent(ctx, newNode)
 		ncc.handleAddUpdateNodeResult(ctx, newNode, err)
+		// For L2 BGP networks, seed or refresh the per-node pod IPAM pool from
+		// the node's current node-subnets annotation. This is a no-op until the
+		// annotation is set, and idempotent once it is.
+		if seedErr := ncc.seedNodePodIPAM(newNode); seedErr != nil {
+			klog.Warningf("Failed to seed per-node pod IPAM for node %s network %s: %v",
+				nodeName, ncc.GetNetworkName(), seedErr)
+		}
 	}
 
 	statusErr := ncc.updateNetworkStatus(ctx, nodeName, err)
@@ -1053,6 +1133,14 @@ func (ncc *networkClusterController) clearInitialNodeNetworkUnavailableCondition
 // subnets / excluded subnets provided in `netInfo`
 func newIPAllocatorForNetwork(netInfo util.NetInfo) (subnet.Allocator, error) {
 	ipAllocator := subnet.NewAllocator()
+
+	// For L2 BGP block networks, pod IPAM uses per-node pools seeded from the
+	// node-subnets annotation as each node is synced. Skip the flat full-subnet
+	// entry; per-node entries are added via seedNodePodIPAM.
+	ipv4BlockLen, ipv6BlockLen := netInfo.L2BGPNodeBlockLengths()
+	if ipv4BlockLen > 0 || ipv6BlockLen > 0 {
+		return ipAllocator, nil
+	}
 
 	subnets := netInfo.Subnets()
 	ipNets := make([]*net.IPNet, 0, len(subnets))

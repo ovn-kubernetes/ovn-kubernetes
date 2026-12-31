@@ -31,6 +31,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &userdefinednetworkv1.EVPNConfigApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("IPAMConfig"):
 		return &userdefinednetworkv1.IPAMConfigApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("Layer2BGPNodeBlocks"):
+		return &userdefinednetworkv1.Layer2BGPNodeBlocksApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("Layer2Config"):
 		return &userdefinednetworkv1.Layer2ConfigApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("Layer3Config"):
