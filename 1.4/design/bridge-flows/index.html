@@ -5170,8 +5170,7 @@ are handled by priority-50 (<code>dl_dst=bridgeMAC, ip6 → ct → table 1</code
 then delivered to CUDN patches via priority-14's explicit output actions.
 This is distinct from the GR's <em>outgoing</em> NA reply to an NS for the
 node IP: that exits OVN via the patch port and is handled by the
-priority-10 egress validation flow (<code>in_port=&lt;patch&gt;, dl_src=bridgeMAC
-→ NORMAL</code>), which sends it out the physical port.</p>
+priority-10 egress validation flow (<code>in_port=&lt;patch&gt;, dl_src=bridgeMAC → NORMAL</code>), which sends it out the physical port.</p>
 <p>The <code>in_port=&lt;phys&gt;</code> match ensures only externally-originated broadcast
 is forwarded; OVN-originated traffic from patch ports is unaffected.
 Node-IP ARPs never fall here (caught at priority-12 first).</p>

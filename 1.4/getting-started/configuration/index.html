@@ -5233,8 +5233,7 @@ option to do this:</p>
 <p>Note that setting <code>disable-forwarding</code> has no effect on IPv4 traffic, and has no effect on
 nodes with newer kernels.</p>
 <p>Note that this is always done via iptables, not nftables, to better preserve compatibility
-with other components. If ovn-kubernetes were to create its own <code>hook forward; policy
-drop</code> table in nftables, there would be no way for other components to add <code>accept</code> rules
+with other components. If ovn-kubernetes were to create its own <code>hook forward; policy drop</code> table in nftables, there would be no way for other components to add <code>accept</code> rules
 that would override it. But if all components use the iptables <code>FORWARD</code> chain, then they
 can all coordinate on accept/drop there.</p>
 <h3 id="vlan-config">VLAN Config<a class="headerlink" href="#vlan-config" title="Permanent link">¶</a></h3>
