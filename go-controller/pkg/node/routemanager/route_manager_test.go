@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"runtime"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ns"
@@ -25,6 +26,18 @@ import (
 
 // mainTableID is the default routing table. IPRoute2 names the default routing table as 'main'
 const mainTableID = 254
+
+func TestMatchesCrossFamilyGateway(t *testing.T) {
+	_, prefix, _ := net.ParseCIDR("0.0.0.0/0")
+	onLink := netlink.Route{Dst: prefix, Table: 1026, LinkIndex: 2}
+	crossFamily := onLink
+	crossFamily.Via = &netlink.Via{AddrFamily: netlink.FAMILY_V6, Addr: net.ParseIP("2001:db8::1")}
+	g := gomega.NewWithT(t)
+	g.Expect(Matches(onLink, crossFamily)).To(gomega.BeFalse(), "replace a stale cross-family next hop with the on-link default")
+	readback := crossFamily
+	readback.Via = &netlink.Via{AddrFamily: netlink.FAMILY_V6, Addr: net.ParseIP("2001:db8::1")}
+	g.Expect(Matches(crossFamily, readback)).To(gomega.BeTrue(), "retain the expected cross-family next hop from kernel readback")
+}
 
 var _ = ginkgo.Describe("Route Manager", func() {
 	defer ginkgo.GinkgoRecover()
@@ -478,6 +491,7 @@ var _ = ginkgo.Describe("Route Manager", func() {
 			"Dst":      true,
 			"Priority": true,
 			"Table":    true,
+			"Tos":      true,
 		}
 
 		var getName func(reflect.Type, string) string
