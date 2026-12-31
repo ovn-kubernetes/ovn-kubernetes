@@ -29,6 +29,8 @@ type ClusterUserDefinedNetwork struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.uplinks) || !has(self.network.transport) || self.network.transport != 'EVPN'", message="spec.uplinks is not supported with EVPN transport"
 type ClusterUserDefinedNetworkSpec struct {
 	// NamespaceSelector Label selector for which namespace network should be available for.
+	// Match expressions using In or NotIn must specify at least one value.
+	// +kubebuilder:validation:XValidation:rule="!has(self.matchExpressions) || self.matchExpressions.all(e, !(e.operator in ['In', 'NotIn']) || (has(e.values) && size(e.values) > 0))", message="namespaceSelector match expressions with In or NotIn operators must have non-empty values"
 	// +kubebuilder:validation:Required
 	// +required
 	NamespaceSelector metav1.LabelSelector `json:"namespaceSelector"`

@@ -44,8 +44,9 @@ spec:
               ClusterUserDefinedNetwork.
             properties:
               namespaceSelector:
-                description: NamespaceSelector Label selector for which namespace
-                  network should be available for.
+                description: |-
+                  NamespaceSelector Label selector for which namespace network should be available for.
+                  Match expressions using In or NotIn must specify at least one value.
                 properties:
                   matchExpressions:
                     description: matchExpressions is a list of label selector requirements.
@@ -90,6 +91,12 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+                x-kubernetes-validations:
+                - message: namespaceSelector match expressions with In or NotIn operators
+                    must have non-empty values
+                  rule: '!has(self.matchExpressions) || self.matchExpressions.all(e,
+                    !(e.operator in [''In'', ''NotIn'']) || (has(e.values) && size(e.values)
+                    > 0))'
               network:
                 description: Network is the user-defined-network spec
                 properties:

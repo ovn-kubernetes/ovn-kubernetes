@@ -15,6 +15,7 @@ import (
 // ClusterUserDefinedNetworkSpec defines the desired state of ClusterUserDefinedNetwork.
 type ClusterUserDefinedNetworkSpecApplyConfiguration struct {
 	// NamespaceSelector Label selector for which namespace network should be available for.
+	// Match expressions using In or NotIn must specify at least one value.
 	NamespaceSelector *metav1.LabelSelectorApplyConfiguration `json:"namespaceSelector,omitempty"`
 	// Uplinks references Uplink resources used for this network's external
 	// traffic. Currently, one Uplink is supported. When omitted, existing gateway

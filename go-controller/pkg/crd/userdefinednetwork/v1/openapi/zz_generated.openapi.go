@@ -421,7 +421,7 @@ func schema_pkg_crd_userdefinednetwork_v1_ClusterUserDefinedNetworkSpec(ref comm
 				Properties: map[string]spec.Schema{
 					"namespaceSelector": {
 						SchemaProps: spec.SchemaProps{
-							Description: "NamespaceSelector Label selector for which namespace network should be available for.",
+							Description: "NamespaceSelector Label selector for which namespace network should be available for. Match expressions using In or NotIn must specify at least one value.",
 							Default:     map[string]interface{}{},
 							Ref:         ref(metav1.LabelSelector{}.OpenAPIModelName()),
 						},
