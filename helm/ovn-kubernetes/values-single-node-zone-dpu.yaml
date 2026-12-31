@@ -165,7 +165,7 @@ global:
     # -- Image repository for ovn-kubernetes components
     repository: ghcr.io/ovn-kubernetes/ovn-kubernetes/ovn-kube-ubuntu
     # -- Specify image tag to run
-    tag: master
+    tag: release-1.5
     # -- Image pull policy
     pullPolicy: IfNotPresent
   # -- The name of secret used for pulling image. Use only if needed

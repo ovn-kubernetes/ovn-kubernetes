@@ -85,7 +85,7 @@ spec:
             memory: 300Mi
         env:
         - name: OVN_DAEMONSET_VERSION
-          value: "1.4.0"
+          value: "1.5.0"
         lifecycle:
           preStop:
             exec:

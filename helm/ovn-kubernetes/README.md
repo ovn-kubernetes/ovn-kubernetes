@@ -2,7 +2,7 @@
 
 -----------------------
 
-![Version: 1.4.0](https://img.shields.io/badge/Version-1.4.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 1.4.0](https://img.shields.io/badge/AppVersion-1.4.0-informational?style=flat-square)
+![Version: 1.5.0](https://img.shields.io/badge/Version-1.5.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 1.5.0](https://img.shields.io/badge/AppVersion-1.5.0-informational?style=flat-square)
 
 **Homepage:** <https://ovn-kubernetes.io/>
 
@@ -15,7 +15,7 @@ This Helm chart deploys OVN-Kubernetes, an OVN-based CNI plugin for Kubernetes t
 
 For installation instructions, see:
 
-- [Launching OVN-Kubernetes with Helm](../../docs/installation/launching-ovn-kubernetes-with-helm.md) — KinD quickstart and step-by-step install.
+- [Launching OVN-Kubernetes with Helm](../../docs/installation/launching-ovn-kubernetes-with-helm.md) — Kind quickstart and step-by-step install.
 - [Launching OVN-Kubernetes with kubeadm](../../docs/installation/INSTALL.KUBEADM.md) — multi-VM walkthrough on a `kubeadm`-bootstrapped cluster.
 
 The rest of this README documents the chart values.
@@ -38,6 +38,33 @@ The rest of this README documents the chart values.
 </pre>
 </td>
 			<td>The largest number of messages per second that gets logged before drop @default 20</td>
+		</tr>
+		<tr>
+			<td>global.advertiseDefaultNetwork</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Advertise default network on all nodes with a default RouteAdvertisements configuration</td>
+		</tr>
+		<tr>
+			<td>global.advertisedUDNIsolationMode</td>
+			<td>string</td>
+			<td><pre lang="json">
+"strict"
+</pre>
+</td>
+			<td>Pod network isolation between advertised UDN networks. (strict or loose)</td>
+		</tr>
+		<tr>
+			<td>global.allowICMPNetworkPolicy</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Configure to allow ICMP and ICMPv6 traffic to bypass NetworkPolicy deny rules</td>
 		</tr>
 		<tr>
 			<td>global.disableForwarding</td>
@@ -76,17 +103,22 @@ false
 			<td>Whether to disable SNAT of egress traffic in namespaces with external gateways configured via AdminPolicyBasedExternalRoute CRs</td>
 		</tr>
 		<tr>
-			<td>global.dockerConfigSecret</td>
-			<td>object</td>
+			<td>global.disableUDNARPNDPFlood</td>
+			<td>bool</td>
 			<td><pre lang="json">
-{
-  "auth": "blah_blah_blah",
-  "create": false,
-  "registry": "ghcr.io"
-}
+false
 </pre>
 </td>
-			<td>The secret used for pulling image. Use only if needed. Set create to have the secret created by helm</td>
+			<td>Configure to disable use user defined networks (UDN) ARP/NDP flood in ovn-kubernetes</td>
+		</tr>
+		<tr>
+			<td>global.dpuHostGatewayRepresentorInterface</td>
+			<td>string</td>
+			<td><pre lang="json">
+""
+</pre>
+</td>
+			<td>The DPU-side representor interface for the host's uplink (PF). Required for simulated environments where switchdev metadata is unavailable.</td>
 		</tr>
 		<tr>
 			<td>global.dummyGatewayBridge</td>
@@ -141,6 +173,15 @@ false
 </pre>
 </td>
 			<td>Configure to use DNSNameResolver feature with ovn-kubernetes</td>
+		</tr>
+		<tr>
+			<td>global.enableEVPN</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Configure to use EVPN feature with ovn-kubernetes</td>
 		</tr>
 		<tr>
 			<td>global.enableEgressFirewall</td>
@@ -233,6 +274,33 @@ false
 			<td>Configure to use multiple NetworkAttachmentDefinition CRD feature with ovn-kubernetes</td>
 		</tr>
 		<tr>
+			<td>global.enableMulticast</td>
+			<td>string</td>
+			<td><pre lang="json">
+""
+</pre>
+</td>
+			<td>Enables multicast support between the pods within the same namespace</td>
+		</tr>
+		<tr>
+			<td>global.enableNetworkConnect</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Configure to enable cluster network connect feature with ovn-kubernetes</td>
+		</tr>
+		<tr>
+			<td>global.enableNetworkQos</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Enables network QoS support from/to pods</td>
+		</tr>
+		<tr>
 			<td>global.enableNetworkSegmentation</td>
 			<td>bool</td>
 			<td><pre lang="json">
@@ -242,22 +310,31 @@ false
 			<td>Configure to use user defined networks (UDN) feature with ovn-kubernetes</td>
 		</tr>
 		<tr>
-			<td>global.enableNetworkQos</td>
-			<td>string</td>
+			<td>global.enableNoOverlay</td>
+			<td>bool</td>
 			<td><pre lang="json">
-""
+false
 </pre>
 </td>
-			<td>Enables network QoS support from/to pods</td>
+			<td>Configure to enable no-overlay mode for the default network</td>
 		</tr>
 		<tr>
-			<td>global.enableMulticast</td>
-			<td>string</td>
+			<td>global.enableNoOverlayManagedRouting</td>
+			<td>bool</td>
 			<td><pre lang="json">
-""
+false
 </pre>
 </td>
-			<td>Enables multicast support between the pods within the same namespace</td>
+			<td>Configure to enable managed routing mode for no-overlay (automatically configures internal BGP fabric)</td>
+		</tr>
+		<tr>
+			<td>global.enableNoOverlaySnat</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Configure to enable SNAT for outbound traffic in no-overlay mode</td>
 		</tr>
 		<tr>
 			<td>global.enableOvnKubeIdentity</td>
@@ -271,11 +348,29 @@ true
 		<tr>
 			<td>global.enablePersistentIPs</td>
 			<td>bool</td>
+			<td><pre lang="">
+true
+</pre>
+</td>
+			<td>Configure to use the IPAMClaims CRD feature with ovn-kubernetes, thus granting persistent IPs across restarts / migration for KubeVirt VMs</td>
+		</tr>
+		<tr>
+			<td>global.enablePreconfiguredUDNAddresses</td>
+			<td>bool</td>
 			<td><pre lang="json">
 false
 </pre>
 </td>
-			<td>Configure to use the IPAMClaims CRD feature with ovn-kubernetes, thus granting persistent IPs across restarts / migration for KubeVirt VMs</td>
+			<td>Configure to enable workloads with preconfigured network connect to user defined networks (UDN) with ovn-kubernetes</td>
+		</tr>
+		<tr>
+			<td>global.enableRouteAdvertisements</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Configure to use route advertisements feature with ovn-kubernetes</td>
 		</tr>
 		<tr>
 			<td>global.enableSsl</td>
@@ -284,7 +379,7 @@ false
 false
 </pre>
 </td>
-			<td>Use SSL transport for the Egress IP gRPC health-check (NB cert paths are reused for this; OVN NB/SB DB connections are always unix sockets)</td>
+			<td>Use SSL transport for the Egress IP gRPC health-check (NB cert paths are reused for this; OVN NB/SB DB connections are always unix sockets).</td>
 		</tr>
 		<tr>
 			<td>global.enableStatelessNetworkPolicy</td>
@@ -303,6 +398,15 @@ true
 </pre>
 </td>
 			<td>Configure to use service template feature with ovn-kubernetes</td>
+		</tr>
+		<tr>
+			<td>global.enableUplink</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Configure to enable the uplink feature with ovn-kubernetes</td>
 		</tr>
 		<tr>
 			<td>global.encapPort</td>
@@ -380,19 +484,10 @@ true
 			<td>global.image.tag</td>
 			<td>string</td>
 			<td><pre lang="json">
-"master"
+"release-1.5"
 </pre>
 </td>
 			<td>Specify image tag to run</td>
-		</tr>
-		<tr>
-			<td>global.imagePullSecretName</td>
-			<td>string</td>
-			<td><pre lang="json">
-""
-</pre>
-</td>
-			<td>The name of secret used for pulling image. Use only if needed</td>
 		</tr>
 		<tr>
 			<td>global.ipfixCacheActiveTimeout</td>
@@ -455,7 +550,34 @@ unlimited
 ""
 </pre>
 </td>
-			<td>Separate log file for libovsdb client </td>
+			<td>Separate log file for libovsdb client</td>
+		</tr>
+		<tr>
+			<td>global.managedBGPASNumber</td>
+			<td>int</td>
+			<td><pre lang="json">
+64512
+</pre>
+</td>
+			<td>BGP AS number for managed routing mode</td>
+		</tr>
+		<tr>
+			<td>global.managedBGPFRRNamespace</td>
+			<td>string</td>
+			<td><pre lang="json">
+"frr-k8s-system"
+</pre>
+</td>
+			<td>FRR namespace for managed routing mode</td>
+		</tr>
+		<tr>
+			<td>global.managedBGPTopology</td>
+			<td>string</td>
+			<td><pre lang="json">
+"full-mesh"
+</pre>
+</td>
+			<td>BGP topology for managed routing mode (currently only full-mesh)</td>
 		</tr>
 		<tr>
 			<td>global.monitorAll</td>
@@ -491,7 +613,7 @@ unlimited
 100000
 </pre>
 </td>
-			<td>OVN remote probe interval in ms  @default 100000</td>
+			<td>OVN remote probe interval in ms @default 100000</td>
 		</tr>
 		<tr>
 			<td>global.secureNADNames</td>
@@ -512,6 +634,15 @@ true
 			<td>A comma separated set of SFlow collectors to export flow data</td>
 		</tr>
 		<tr>
+			<td>global.simulateDpu</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>Use simulated DPU operations instead of SR-IOV/switchdev hardware (for Kind/VM-based DPU simulation)</td>
+		</tr>
+		<tr>
 			<td>global.unprivilegedMode</td>
 			<td>bool</td>
 			<td><pre lang="json">
@@ -524,7 +655,7 @@ false
 			<td>global.v4JoinSubnet</td>
 			<td>string</td>
 			<td><pre lang="json">
-""
+"100.64.0.0/16"
 </pre>
 </td>
 			<td>The v4 join subnet used for assigning join switch IPv4 addresses</td>
@@ -539,10 +670,19 @@ false
 			<td>The v4 masquerade subnet used for assigning masquerade IPv4 addresses</td>
 		</tr>
 		<tr>
+			<td>global.v4TransitSubnet</td>
+			<td>string</td>
+			<td><pre lang="json">
+"100.88.0.0/16"
+</pre>
+</td>
+			<td>The v4 subnet for transit switches and routers</td>
+		</tr>
+		<tr>
 			<td>global.v6JoinSubnet</td>
 			<td>string</td>
 			<td><pre lang="json">
-""
+"fd98::/64"
 </pre>
 </td>
 			<td>The v6 join subnet used for assigning join switch IPv6 addresses</td>
@@ -555,6 +695,15 @@ false
 </pre>
 </td>
 			<td>The v6 masquerade subnet used for assigning masquerade IPv6 addresses</td>
+		</tr>
+		<tr>
+			<td>global.v6TransitSubnet</td>
+			<td>string</td>
+			<td><pre lang="json">
+"fd97::/64"
+</pre>
+</td>
+			<td>The v6 subnet for transit switches and routers</td>
 		</tr>
 		<tr>
 			<td>k8sAPIServer</td>
@@ -572,7 +721,9 @@ false
 {
   "commonServiceMonitorSelectorLabels": {
     "release": "kube-prometheus-stack"
-  }
+  },
+  "enablePrometheusRule": false,
+  "enableServiceMonitor": false
 }
 </pre>
 </td>
@@ -590,6 +741,24 @@ false
 			<td>specify the labels for serviceMonitors to be selected for target discovery. Prometheus operator defines what namespaces and what servicemonitors within these namespaces must be selected for target discovery. The fields defined below helps in defining that.</td>
 		</tr>
 		<tr>
+			<td>monitoring.enablePrometheusRule</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>deploy PrometheusRules for specific metric collection using the Prometheus Operator</td>
+		</tr>
+		<tr>
+			<td>monitoring.enableServiceMonitor</td>
+			<td>bool</td>
+			<td><pre lang="json">
+false
+</pre>
+</td>
+			<td>deploy ServiceMonitors for service discovery using the Prometheus Operator</td>
+		</tr>
+		<tr>
 			<td>mtu</td>
 			<td>int</td>
 			<td><pre lang="json">
@@ -599,22 +768,13 @@ false
 			<td>MTU of network interface in a Kubernetes pod</td>
 		</tr>
 		<tr>
-			<td>ovnkube-control-plane.replicas</td>
-			<td>int</td>
-			<td><pre lang="json">
-1
-</pre>
-</td>
-			<td>number of ovnkube-control-plane pods</td>
-		</tr>
-		<tr>
 			<td>podNetwork</td>
 			<td>string</td>
 			<td><pre lang="json">
 "10.244.0.0/16/24"
 </pre>
 </td>
-			<td>IP range for Kubernetes pods, /14 is the top level range, under which each /23 range will be assigned to a node</td>
+			<td>IP range for Kubernetes pods, /16 is the top level range, under which each /24 range will be assigned to a node</td>
 		</tr>
 		<tr>
 			<td>serviceNetwork</td>
@@ -649,3 +809,4 @@ false
 		</tr>
 	</tbody>
 </table>
+
