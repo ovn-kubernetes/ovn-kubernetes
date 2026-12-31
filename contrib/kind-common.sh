@@ -1664,7 +1664,17 @@ get_kubevirt_release_url() {
 }
 
 readonly FRR_K8S_VERSION=v0.0.0-20260603082256-b43efcb206be
-readonly FRR_K8S_GIT_REF=b43efcb206be
+# Override to run a frr-k8s that is not the pinned one, for example to measure
+# a change before it merges. FRR_K8S_GIT_REF takes anything the repository can
+# be asked for by name: a commit on main, a branch or refs/pull/<n>/head.
+FRR_K8S_GIT_REPO=${FRR_K8S_GIT_REPO:-https://github.com/metallb/frr-k8s}
+FRR_K8S_GIT_REF=${FRR_K8S_GIT_REF:-b43efcb206be}
+# The manifest deploys the published quay.io/metallb/frr-k8s:main whatever
+# FRR_K8S_GIT_REF is, so a ref only changes the manifest and the demo. Set to
+# true to build the image from the checkout and deploy that instead.
+FRR_K8S_BUILD_IMAGE=${FRR_K8S_BUILD_IMAGE:-false}
+readonly FRR_K8S_UPSTREAM_IMAGE=quay.io/metallb/frr-k8s:main
+readonly FRR_K8S_BUILT_IMAGE=localhost/frr-k8s:dev
 readonly FRR_K8S_OVNK_BGP_PATCH="${DIR}/frr-k8s/patches/0001-Improvements-to-the-demo.patch"
 readonly FRR_K8S_UPSTREAM_FRR_IMAGE=quay.io/frrouting/frr:10.4.3
 readonly FRR_DEPLOYED_IMAGE=quay.io/frrouting/frr:10.6.2
@@ -1677,9 +1687,16 @@ clone_frr() {
   [ -d "$FRR_TMP_DIR" ] || {
     mkdir -p "$FRR_TMP_DIR" && trap 'rm -rf $FRR_TMP_DIR' EXIT
     pushd "$FRR_TMP_DIR" || exit 1
-    git clone --no-tags --single-branch --branch main https://github.com/metallb/frr-k8s
+    git clone --no-tags --single-branch --branch main "$FRR_K8S_GIT_REPO" frr-k8s
     pushd frr-k8s
-    git checkout --detach "$FRR_K8S_GIT_REF"
+    # Only main is cloned. A commit on it is already here, anything else has
+    # to be fetched by name.
+    if git cat-file -e "${FRR_K8S_GIT_REF}^{commit}" 2>/dev/null; then
+      git checkout --detach "$FRR_K8S_GIT_REF"
+    else
+      git fetch --no-tags origin "$FRR_K8S_GIT_REF"
+      git checkout --detach FETCH_HEAD
+    fi
     popd
 
     pushd frr-k8s
@@ -1894,6 +1911,28 @@ install_frr_k8s_crds() {
   kubectl apply -f "${FRR_TMP_DIR}"/frr-k8s/config/crd/bases/
 }
 
+# build_frr_k8s_image builds the frr-k8s image from the checkout clone_frr made
+# and loads it into the cluster. The manifest pulls with IfNotPresent, so the
+# loaded image is the one that runs.
+build_frr_k8s_image() {
+  # install_image expects an image somebody already pushed to the local
+  # registry, and nothing pushes this one.
+  if [ "${KIND_LOCAL_REGISTRY:-false}" == true ]; then
+    echo "FRR_K8S_BUILD_IMAGE is not supported together with KIND_LOCAL_REGISTRY" >&2
+    exit 1
+  fi
+  echo "Building frr-k8s from ${FRR_K8S_GIT_REPO} at ${FRR_K8S_GIT_REF} ..."
+  pushd "${FRR_TMP_DIR}"/frr-k8s || exit 1
+  # The same build arguments as frr-k8s's own docker-build target, which is
+  # not used because it only knows docker.
+  "$OCI_BIN" build -t "${FRR_K8S_BUILT_IMAGE}" \
+    --build-arg GIT_COMMIT="$(git rev-parse HEAD)" \
+    --build-arg GIT_BRANCH="${FRR_K8S_GIT_REF}" \
+    . || exit 1
+  popd || exit 1
+  install_image "${FRR_K8S_BUILT_IMAGE}"
+}
+
 install_frr_k8s() {
   echo "Installing frr-k8s ..."
   clone_frr
@@ -1926,10 +1965,23 @@ install_frr_k8s() {
   # Match the manifest's current upstream image exactly. If the pinned frr-k8s
   # manifest changes its FRR image, replace_in_file_or_exit fails and this
   # override must be reviewed before it changes what CI deploys.
-  replace_in_file_or_exit \
-    "${FRR_TMP_DIR}"/frr-k8s/config/all-in-one/frr-k8s.yaml \
-    "${FRR_K8S_UPSTREAM_FRR_IMAGE}" \
-    "${FRR_K8S_FRR_IMAGE}"
+  #
+  # A frr-k8s newer than the pinned one may already deploy FRR_K8S_FRR_IMAGE,
+  # which leaves nothing to replace.
+  if ! grep -Fq -- "${FRR_K8S_FRR_IMAGE}" "${FRR_TMP_DIR}"/frr-k8s/config/all-in-one/frr-k8s.yaml; then
+    replace_in_file_or_exit \
+      "${FRR_TMP_DIR}"/frr-k8s/config/all-in-one/frr-k8s.yaml \
+      "${FRR_K8S_UPSTREAM_FRR_IMAGE}" \
+      "${FRR_K8S_FRR_IMAGE}"
+  fi
+
+  if [ "${FRR_K8S_BUILD_IMAGE}" == true ]; then
+    build_frr_k8s_image
+    replace_in_file_or_exit \
+      "${FRR_TMP_DIR}"/frr-k8s/config/all-in-one/frr-k8s.yaml \
+      "${FRR_K8S_UPSTREAM_IMAGE}" \
+      "${FRR_K8S_BUILT_IMAGE}"
+  fi
 
   # The manifest starts bgpd with '-p 0', which disables its listening socket.
   # Enable the standard BGP port instead: no-overlay networks with managed

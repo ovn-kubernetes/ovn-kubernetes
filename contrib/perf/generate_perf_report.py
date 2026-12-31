@@ -81,8 +81,9 @@ class MetricsProcessor:
             pod_name = labels.get('pod', '')
             container_name = labels.get('container', '')
             
-            # Filter for OVN containers
-            if not any(keyword in pod_name for keyword in ['ovnkube-', 'ovs-']):
+            # Filter for OVN containers, and for frr-k8s, which the BGP lanes
+            # load as much as they load ovn-kubernetes
+            if not any(keyword in pod_name for keyword in ['ovnkube-', 'ovs-', 'frr-k8s-']):
                 continue
                 
             # Categorize container type based on container name
@@ -136,6 +137,8 @@ class MetricsProcessor:
                 return f'OVNKube Control Plane ({container_name})'
             elif 'ovs-node' in pod_name:
                 return f'OVS Node ({container_name})'
+            elif 'frr-k8s-' in pod_name:
+                return f'FRR-K8s ({container_name})'
             else:
                 return f'Other OVN ({container_name})'
 
