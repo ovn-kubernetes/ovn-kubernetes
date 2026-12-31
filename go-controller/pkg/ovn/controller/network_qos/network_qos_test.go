@@ -1309,13 +1309,17 @@ func initNetworkQoSController(netInfo util.NetInfo, nadKeys []string, addrsetFac
 	err = watchFactory.Start()
 	Expect(err).NotTo(HaveOccurred())
 	wg.Add(1)
-	go func() {
+	go func(stopCh chan struct{}) {
 		defer wg.Done()
-		nqosController.Run(1, stopChan)
-	}()
+		nqosController.Run(1, stopCh)
+	}(stopChan)
 	return nqosController
 }
 
+// shutdownController stops the informers and every controller that
+// initNetworkQoSController started, and waits for them to exit. A worker of a
+// controller that is still running could otherwise read global state, such as
+// the IP mode in config, while the next spec changes it.
 func shutdownController() {
 	if watchFactory != nil {
 		watchFactory.Shutdown()
@@ -1325,6 +1329,7 @@ func shutdownController() {
 		close(stopChan)
 		stopChan = nil
 	}
+	wg.Wait()
 }
 
 // newDHCPLocalnetNAD builds a subnet-less localnet NAD whose IPAM is handed
