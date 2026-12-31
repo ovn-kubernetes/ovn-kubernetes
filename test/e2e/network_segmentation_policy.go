@@ -91,6 +91,7 @@ var _ = ginkgo.Describe("Network Segmentation: Network Policies", feature.Networ
 				clientPodConfig podConfiguration,
 				serverPodConfig podConfiguration,
 			) {
+				netConfigParams.resolveCIDR()
 				ginkgo.By("Creating the attachment configuration")
 				netConfig := newNetworkAttachmentConfig(netConfigParams)
 				netConfig.namespace = f.Namespace.Name
@@ -189,7 +190,7 @@ var _ = ginkgo.Describe("Network Segmentation: Network Policies", feature.Networ
 				networkAttachmentConfigParams{
 					name:     nadName,
 					topology: "layer3",
-					cidr:     primaryLayer3MultiCIDRs(),
+					cidrFn:   primaryLayer3MultiCIDRs,
 					role:     "primary",
 				},
 				*podConfig(
@@ -214,6 +215,7 @@ var _ = ginkgo.Describe("Network Segmentation: Network Policies", feature.Networ
 				if !isICMPNetworkPolicyBypassEnabled() {
 					ginkgo.Skip("ICMP Network Policy bypass is not enabled, skipping ICMP bypass network policy tests")
 				}
+				netConfigParams.resolveCIDR()
 
 				ginkgo.By("Creating the attachment configuration")
 				netConfig := newNetworkAttachmentConfig(netConfigParams)
@@ -295,7 +297,7 @@ var _ = ginkgo.Describe("Network Segmentation: Network Policies", feature.Networ
 				networkAttachmentConfigParams{
 					name:     nadName,
 					topology: "layer3",
-					cidr:     primaryLayer3MultiCIDRs(),
+					cidrFn:   primaryLayer3MultiCIDRs,
 					role:     "primary",
 				},
 				*podConfig(

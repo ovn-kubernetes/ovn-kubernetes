@@ -27,7 +27,8 @@ const (
 )
 
 var (
-	bgpOnce              sync.Once
+	bgpMu                sync.Mutex
+	bgpReady             bool
 	bgpPeer4, bgpPeer6   subnetSpec
 	bgpIPVRF4, bgpIPVRF6 subnetSpec
 	bgpVTEP4, bgpVTEP6   subnetSpec
@@ -66,20 +67,29 @@ func AllocateBGP(f *framework.Framework, cleanup infraapi.ContextCleanUp) (BGPAl
 	return allocation, err
 }
 
+// Not sync.Once: it would record a panicking call as done and leave the specs empty.
+func initBGPSubnetSpecs() {
+	bgpMu.Lock()
+	defer bgpMu.Unlock()
+	if bgpReady {
+		return
+	}
+	v4Exclusions, v6Exclusions := infrastructureNetworkExclusions()
+	bgpPeer4 = newSubnetSpec(bgpPeerSubnets, v4Exclusions)
+	bgpPeer6 = newSubnetSpec(bgpPeerSubnets6, v6Exclusions)
+	bgpIPVRF4 = newSubnetSpec(ipvrfSubnets, v4Exclusions)
+	bgpIPVRF6 = newSubnetSpec(ipvrfSubnets6, v6Exclusions)
+	bgpVTEP4 = newSubnetSpec(vtepSubnets, v4Exclusions)
+	bgpVTEP6 = newSubnetSpec(vtepSubnets6, v6Exclusions)
+	bgpUDN4 = newSubnetSpec(udnSubnets, v4Exclusions)
+	bgpUDN6 = newSubnetSpec(udnSubnets6, v6Exclusions)
+	bgpReady = true
+}
+
 // ReserveBGP lets a test release its allocation after resources using the
 // subnets have disappeared. Other parallel specs can reuse it immediately.
 func ReserveBGP(ctx context.Context, f *framework.Framework) (BGPAllocation, func(context.Context) error, error) {
-	bgpOnce.Do(func() {
-		v4Exclusions, v6Exclusions := infrastructureNetworkExclusions()
-		bgpPeer4 = newSubnetSpec(bgpPeerSubnets, v4Exclusions)
-		bgpPeer6 = newSubnetSpec(bgpPeerSubnets6, v6Exclusions)
-		bgpIPVRF4 = newSubnetSpec(ipvrfSubnets, v4Exclusions)
-		bgpIPVRF6 = newSubnetSpec(ipvrfSubnets6, v6Exclusions)
-		bgpVTEP4 = newSubnetSpec(vtepSubnets, v4Exclusions)
-		bgpVTEP6 = newSubnetSpec(vtepSubnets6, v6Exclusions)
-		bgpUDN4 = newSubnetSpec(udnSubnets, v4Exclusions)
-		bgpUDN6 = newSubnetSpec(udnSubnets6, v6Exclusions)
-	})
+	initBGPSubnetSpecs()
 
 	maxUsable := min(
 		bgpPeer4.usable(), bgpPeer6.usable(),

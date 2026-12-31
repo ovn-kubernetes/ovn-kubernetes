@@ -189,6 +189,7 @@ ips=$(ip -o addr show dev $iface | grep global | awk '{print $4}' | cut -d/ -f1 
 			func(
 				netConfigParams networkAttachmentConfigParams,
 			) {
+				netConfigParams.resolveCIDR()
 				namespace := f.Namespace.Name
 				jig := e2eservice.NewTestJig(cs, namespace, "udn-service")
 
@@ -371,7 +372,7 @@ ips=$(ip -o addr show dev $iface| grep global |awk '{print $4}' | cut -d/ -f1 | 
 				networkAttachmentConfigParams{
 					name:     nadName,
 					topology: "layer3",
-					cidr:     primaryLayer3MultiCIDRs(),
+					cidrFn:   primaryLayer3MultiCIDRs,
 					role:     "primary",
 				},
 			),
