@@ -187,7 +187,6 @@ require (
 	go.universe.tf/metallb v0.14.9
 	golang.org/x/crypto v0.57.0
 	google.golang.org/grpc v1.84.0
-	gopkg.in/yaml.v2 v2.4.0
 	k8s.io/klog/v2 v2.140.0
 	k8s.io/kubectl v0.37.1
 	kubevirt.io/api v1.4.0

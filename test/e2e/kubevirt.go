@@ -18,7 +18,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	gomegatypes "github.com/onsi/gomega/types"
-	"gopkg.in/yaml.v2"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	rav1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1"
@@ -2671,7 +2670,7 @@ chpasswd: { expire: False }
 			By("create client VM")
 			netSrc := kubevirtv1.NetworkSource{Multus: &kubevirtv1.MultusNetwork{NetworkName: cudn.Name}}
 			// Use cloud-init for configure the guest to have linux-bridge on top the default NIC, with custom MAC address and static IP addresses.
-			networkData, err := yaml.Marshal(kubevirt.UplinkLinuxBridgeNetworkData(clientIface, clientBrIface, spoofedMAC, clientCIDRs))
+			networkData, err := kubevirt.UplinkLinuxBridgeNetworkData(clientIface, clientBrIface, spoofedMAC, clientCIDRs)
 			Expect(err).NotTo(HaveOccurred())
 			// The bridge MAC address is configured explicitly due to bug in cloud-init
 			// TODO: remove the addition 'runcmd' once newer guest image is used, containing newer cloud-init
