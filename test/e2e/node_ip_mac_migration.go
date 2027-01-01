@@ -649,17 +649,45 @@ func checkFlowsForMAC(ovnkPod v1.Pod, mac net.HardwareAddr) error {
 }
 
 func setMACAddress(ovnkubePod v1.Pod, mac string) error {
-	cmd := fmt.Sprintf("ovs-vsctl set bridge %s other-config:hwaddr=%s", deploymentconfig.Get().ExternalBridgeName(), mac)
-	_, err := e2epodoutput.RunHostCmd(ovnkubePod.Namespace, ovnkubePod.Name, cmd)
-	if err != nil {
-		return fmt.Errorf("failed to set MAC address on ovs bridge: %v", err)
+	return setMACAddressWithContext(context.Background(), ovnkubePod, mac)
+}
+
+func setMACAddressWithContext(ctx context.Context, ovnkubePod v1.Pod, mac string) error {
+	timeout := hostCommandTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return fmt.Errorf("cannot set MAC address: %w", context.DeadlineExceeded)
+		}
+		if remaining < timeout {
+			timeout = remaining
+		}
+	}
+
+	// Reserve part of the outer command budget for kubectl exec startup. The
+	// in-pod timeout bounds the OVSDB client, but exec startup means an outer
+	// timeout can still expire first.
+	const gatewayMACExecStartupBudget = 2 * time.Second
+	writeTimeout := timeout - gatewayMACExecStartupBudget
+	if writeTimeout < time.Second {
+		return fmt.Errorf("insufficient timeout %v to set MAC address", timeout)
+	}
+	ovsTimeout := int(writeTimeout.Seconds())
+	cmd := fmt.Sprintf(
+		"ovs-vsctl --timeout=%d set bridge %s other-config:hwaddr=%s",
+		ovsTimeout,
+		deploymentconfig.Get().ExternalBridgeName(),
+		mac,
+	)
+	if _, err := runHostCmdWithTimeout(ovnkubePod.Namespace, ovnkubePod.Name, cmd, timeout); err != nil {
+		return fmt.Errorf("failed to set MAC address on ovs bridge: %w", err)
 	}
 	return nil
 }
 
 func getMACAddress(ovnkubePod v1.Pod) (net.HardwareAddr, error) {
 	cmd := fmt.Sprintf("ip link show %s", deploymentconfig.Get().ExternalBridgeName())
-	output, err := e2epodoutput.RunHostCmd(ovnkubePod.Namespace, ovnkubePod.Name, cmd)
+	output, err := runHostCmdWithTimeout(ovnkubePod.Namespace, ovnkubePod.Name, cmd, hostCommandTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ip link output: %w", err)
 	}

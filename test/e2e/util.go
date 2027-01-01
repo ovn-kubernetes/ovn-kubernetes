@@ -1588,6 +1588,39 @@ func getFirstIPStringOfFamily(family utilnet.IPFamily, ips []string) string {
 	return ""
 }
 
+const hostCommandTimeout = 10 * time.Second
+
+func runHostCmdWithTimeout(namespace, podName, cmd string, timeout time.Duration) (string, error) {
+	return e2ekubectl.NewKubectlCommand(
+		namespace,
+		"exec",
+		podName,
+		"--",
+		"/bin/sh",
+		"-x",
+		"-c",
+		cmd,
+	).WithTimeout(time.After(timeout)).Exec()
+}
+
+// findOVNKubeNodePod finds a running ovnkube-node pod on the same node as the given pod.
+func findOVNKubeNodePod(ctx context.Context, cs clientset.Interface, ovnNamespace, nodeName string) (*v1.Pod, error) {
+	pods, err := cs.CoreV1().Pods(ovnNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "app=ovnkube-node",
+		FieldSelector: "spec.nodeName=" + nodeName,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list ovnkube-node pods: %w", err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Status.Phase == v1.PodRunning {
+			return pod, nil
+		}
+	}
+	return nil, fmt.Errorf("no running ovnkube-node pod found on node %s", nodeName)
+}
+
 // This is a replacement for e2epod.DeletePodWithWait(), which does not handle pods that
 // may be automatically restarted (https://issues.k8s.io/126785)
 func deletePodWithWait(ctx context.Context, c kubernetes.Interface, pod *v1.Pod) error {
