@@ -3,6 +3,12 @@
 
 package kubevirt
 
+import (
+	"fmt"
+
+	"sigs.k8s.io/yaml"
+)
+
 type CloudInitNetworkData struct {
 	Version   int                          `json:"version,omitempty"`
 	Ethernets map[string]CloudInitEthernet `json:"ethernets,omitempty"`
@@ -24,12 +30,30 @@ type CloudInitBridge struct {
 	Parameters map[string]any `json:"parameters,omitempty"`
 }
 
+func StaticIPsNetworkData(ips []string) (string, error) {
+	nd := CloudInitNetworkData{
+		Version: 2,
+		Ethernets: map[string]CloudInitEthernet{
+			"eth0": {
+				DHCP4:     new(false),
+				DHCP6:     new(false),
+				Addresses: ips,
+			},
+		},
+	}
+	networkData, err := yaml.Marshal(nd)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal cloud-init network data: %v", err)
+	}
+	return string(networkData), nil
+}
+
 // UplinkLinuxBridgeNetworkData returns cloud-init network-data for creating linux-bridge
 // on top the given interface, with given MAC address and IP addresses.
 // This configuration is handy for testing OVN port security; MAC spoofed traffic,
 // simulating nested virtualization or NFV.
-func UplinkLinuxBridgeNetworkData(targetIface, bridgeIface, mac string, ips []string) CloudInitNetworkData {
-	return CloudInitNetworkData{
+func UplinkLinuxBridgeNetworkData(targetIface, bridgeIface, mac string, ips []string) (string, error) {
+	nd := CloudInitNetworkData{
 		Version: 2,
 		Ethernets: map[string]CloudInitEthernet{
 			targetIface: {
@@ -51,4 +75,9 @@ func UplinkLinuxBridgeNetworkData(targetIface, bridgeIface, mac string, ips []st
 			},
 		},
 	}
+	networkData, err := yaml.Marshal(nd)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal cloud-init network data: %v", err)
+	}
+	return string(networkData), nil
 }

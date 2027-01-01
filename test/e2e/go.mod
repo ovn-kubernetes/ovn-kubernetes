@@ -175,7 +175,6 @@ require (
 	sigs.k8s.io/network-policy-api v0.1.5 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
-	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
 require (
@@ -188,11 +187,11 @@ require (
 	go.universe.tf/metallb v0.14.9
 	golang.org/x/crypto v0.57.0
 	google.golang.org/grpc v1.84.0
-	gopkg.in/yaml.v2 v2.4.0
 	k8s.io/klog/v2 v2.140.0
 	k8s.io/kubectl v0.37.1
 	kubevirt.io/api v1.4.0
 	sigs.k8s.io/controller-runtime v0.25.2
+	sigs.k8s.io/yaml v1.6.0
 )
 
 replace (
