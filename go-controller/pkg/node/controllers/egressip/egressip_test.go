@@ -1087,6 +1087,107 @@ var _ = ginkgo.DescribeTable("EgressIP selectors",
 	),
 )
 
+var _ = ginkgo.DescribeTable("EgressIP completed pods",
+	func(eIPIP, podIP, linkName, linkCIDR string, completedPhase corev1.PodPhase) {
+		defer ginkgo.GinkgoRecover()
+		if ovntest.NoRoot() {
+			ginkgo.Skip("Test requires root privileges")
+		}
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		isV6 := utilnet.IsIPv6String(eIPIP)
+		nftMap := ovntypes.EgressIPNFTablesMapV4
+		if isV6 {
+			nftMap = ovntypes.EgressIPNFTablesMapV6
+		}
+		eIP := newEgressIP(egressIP1Name, eIPIP, node1Name, namespace1Label, egressPodLabel)
+		pod := newPodWithLabels(namespace1, pod1Name, node1Name, podIP, egressPodLabel)
+		nodeConfig := nodeConfig{linkConfigs: []linkConfig{{linkName, []address{{linkCIDR, false}}}}}
+
+		ginkgo.By("setting up test environment")
+		testNS, cleanupNodeFn, err := setupFakeTestNode(nodeConfig)
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		defer func() {
+			gomega.Expect(cleanupNodeFn()).ShouldNot(gomega.HaveOccurred())
+		}()
+		c, _, err := initController([]corev1.Namespace{newNamespaceWithLabels(namespace1, namespace1Label)},
+			[]corev1.Pod{pod}, []egressipv1.EgressIP{*eIP}, nodeConfig, !isV6, isV6, true)
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		cleanupControllerFn, err := runController(testNS, c)
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		defer func() {
+			gomega.Expect(cleanupControllerFn()).ShouldNot(gomega.HaveOccurred())
+		}()
+		kubeClient := c.kube.(*ovnkube.Kube).KClient
+		expectedRule := generateIPRule(net.ParseIP(podIP), isV6, getLinkIndex(linkName))
+
+		// hasConfig returns whether the nftables SNAT map element and the IP rule for podIP are present
+		hasConfig := func() (bool, bool, error) {
+			nft, err := nodenft.GetNFTablesHelper()
+			if err != nil {
+				return false, false, err
+			}
+			elems, err := nft.ListElements(context.TODO(), "map", nftMap)
+			if err != nil && !knftables.IsNotFound(err) {
+				return false, false, err
+			}
+			var hasElem bool
+			for _, elem := range elems {
+				if len(elem.Key) == 2 && len(elem.Value) == 1 &&
+					elem.Key[0] == podIP && elem.Key[1] == linkName && elem.Value[0] == eIPIP {
+					hasElem = true
+				}
+			}
+			var hasRule bool
+			err = testNS.Do(func(ns.NetNS) error {
+				filter, mask := filterRuleByPriority(rulePriority)
+				rules, err := netlink.RuleListFiltered(netlink.FAMILY_ALL, filter, mask)
+				if err != nil {
+					return err
+				}
+				for _, rule := range rules {
+					if iprulemanager.IPRuleFromNetlinkRule(&rule) == expectedRule {
+						hasRule = true
+					}
+				}
+				return nil
+			})
+			return hasElem, hasRule, err
+		}
+		expectConfig := func(present bool, reason string) {
+			ginkgo.GinkgoHelper()
+			gomega.Eventually(func(g gomega.Gomega) {
+				hasElem, hasRule, err := hasConfig()
+				g.Expect(err).ShouldNot(gomega.HaveOccurred())
+				g.Expect(hasElem).Should(gomega.Equal(present), "want nftables SNAT element %s . %s : %s present=%t (%s)",
+					podIP, linkName, eIPIP, present, reason)
+				g.Expect(hasRule).Should(gomega.Equal(present), "want IP rule %s present=%t (%s)", expectedRule.String(), present, reason)
+			}).WithTimeout(time.Second).Should(gomega.Succeed())
+		}
+
+		ginkgo.By("verify config is applied for the running pod")
+		expectConfig(true, "pod is running")
+
+		ginkgo.By("complete the pod without deleting it")
+		pod.Status.Phase = completedPhase
+		_, err = kubeClient.CoreV1().Pods(namespace1).UpdateStatus(context.TODO(), &pod, metav1.UpdateOptions{})
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		expectConfig(false, "pod completed but still holds its IP")
+
+		ginkgo.By("create a new pod reusing the IP of the completed pod")
+		newPod := newPodWithLabels(namespace1, pod2Name, node1Name, podIP, egressPodLabel)
+		_, err = kubeClient.CoreV1().Pods(namespace1).Create(context.TODO(), &newPod, metav1.CreateOptions{})
+		gomega.Expect(err).ShouldNot(gomega.HaveOccurred())
+		expectConfig(true, "new pod reuses the IP")
+	},
+	ginkgo.Entry("removes config of a succeeded IPv4 pod and applies it to a new pod reusing its IP",
+		egressIP1IPV4, pod1IPv4, dummyLink1Name, dummy1IPv4CIDR, corev1.PodSucceeded),
+	ginkgo.Entry("removes config of a failed IPv4 pod and applies it to a new pod reusing its IP",
+		egressIP1IPV4, pod1IPv4, dummyLink1Name, dummy1IPv4CIDR, corev1.PodFailed),
+	ginkgo.Entry("removes config of a succeeded IPv6 pod and applies it to a new pod reusing its IP",
+		egressIP1IPV6Compressed, pod1IPv6Compressed, dummyLink1Name, dummy1IPv6CIDRCompressed, corev1.PodSucceeded),
+)
+
 var _ = ginkgo.Describe("label to annotations migration", func() {
 	// Test using root and a test netns because we want to test between netlink lib
 	// and the egress IP components (link manager, route manager)

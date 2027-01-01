@@ -18,6 +18,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/node/iprulemanager"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
 // podIPConfig holds pod specific info to implement egress IP for secondary host networks for a single pod IP. A pod may
@@ -168,9 +169,11 @@ func (c *Controller) onPodUpdate(oldObj, newObj interface{}) {
 		utilruntime.HandleError(errors.New("invalid Pod provided to onPodUpdate()"))
 		return
 	}
-	// if labels AND assigned Pod IPs AND the multus network status annotations are the same, skip processing changes to the pod.
+	// if labels AND assigned Pod IPs AND completed state are the same, skip processing changes to the pod.
+	// Completed pods keep their IPs, which may be reused by new pods, so their config must be removed.
 	if reflect.DeepEqual(o.Labels, n.Labels) &&
-		reflect.DeepEqual(o.Status.PodIPs, n.Status.PodIPs) {
+		reflect.DeepEqual(o.Status.PodIPs, n.Status.PodIPs) &&
+		util.PodCompleted(o) == util.PodCompleted(n) {
 		return
 	}
 	c.podQueue.Add(n)
