@@ -368,6 +368,10 @@ spec:
           value: {{ default "" .Values.global.enableConfigDuration | quote }}
         - name: OVNKUBE_METRICS_SCALE_ENABLE
           value: {{ default "" .Values.global.enableMetricsScale | quote }}
+        {{- if .Values.global.metricsCollectionInterval }}
+        - name: OVN_METRICS_COLLECTION_INTERVAL
+          value: {{ .Values.global.metricsCollectionInterval | quote }}
+        {{- end }}
         - name: OVN_NET_CIDR
           valueFrom:
             configMapKeyRef:
@@ -621,6 +625,10 @@ spec:
         {{- if .Values.global.metricsIp }}
         - name: METRICS_IP
           value: {{ .Values.global.metricsIp | quote }}
+        {{- end }}
+        {{- if .Values.global.metricsCollectionInterval }}
+        - name: OVN_METRICS_COLLECTION_INTERVAL
+          value: {{ .Values.global.metricsCollectionInterval | quote }}
         {{- end }}
         # end of container
       nodeSelector:

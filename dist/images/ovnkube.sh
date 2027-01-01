@@ -85,6 +85,7 @@ fi
 # OVN_METRICS_WORKER_PORT - metrics port which will be exposed by ovnkube-node (default 9410)
 # OVN_METRICS_BIND_PORT - port for the OVN metrics server to serve on (default 9476)
 # OVN_METRICS_EXPORTER_PORT - ovs-metrics exporter port (default 9310)
+# OVN_METRICS_COLLECTION_INTERVAL - OVN/OVS metrics collection interval in seconds (default 30)
 # OVN_KUBERNETES_CONNTRACK_ZONE - Conntrack zone number used for openflow rules (default 64000)
 # OVN_NORTHD_BACKOFF_INTERVAL - ovn northd backoff interval in ms (default 300)
 # OVN_ENABLE_SVC_TEMPLATE_SUPPORT - enable svc template support
@@ -185,6 +186,8 @@ metrics_bind_port=${OVN_METRICS_BIND_PORT:-9476}
 
 # set metrics exporter port
 metrics_exporter_port=${OVN_METRICS_EXPORTER_PORT:-9310}
+
+metrics_collection_interval=${OVN_METRICS_COLLECTION_INTERVAL:-}
 
 ovn_kubernetes_namespace=${OVN_KUBERNETES_NAMESPACE:-ovn-kubernetes}
 # namespace used for classifying host network traffic
@@ -1675,6 +1678,12 @@ ovnkube-controller-with-node() {
   fi
   echo "ovnkube_config_duration_enable_flag: ${ovnkube_config_duration_enable_flag}"
 
+  metrics_collection_interval_flag=
+  if [[ -n "${metrics_collection_interval}" ]]; then
+    metrics_collection_interval_flag="--metrics-collection-interval=${metrics_collection_interval}"
+  fi
+  echo "metrics_collection_interval_flag=${metrics_collection_interval_flag}"
+
   ovnkube_enable_multi_external_gateway_flag=
   if [[ ${ovn_enable_multi_external_gateway} == "true" ]]; then
 	  ovnkube_enable_multi_external_gateway_flag="--enable-multi-external-gateway"
@@ -1880,6 +1889,7 @@ ovnkube-controller-with-node() {
     --loglevel=${ovnkube_loglevel} \
     --metrics-bind-address ${metrics_bind_address} \
     --metrics-enable-pprof \
+    ${metrics_collection_interval_flag} \
     --mtu=${mtu} \
     --nodeport \
     --ovn-config-namespace ${ovn_kubernetes_namespace} \
@@ -2650,11 +2660,18 @@ ovs-metrics() {
   echo "=============== ovs-metrics - (wait for ovs_ready)"
   wait_for_event ovs_ready
 
+  metrics_collection_interval_flag=
+  if [[ -n "${metrics_collection_interval}" ]]; then
+    metrics_collection_interval_flag="--metrics-collection-interval=${metrics_collection_interval}"
+  fi
+  echo "metrics_collection_interval_flag=${metrics_collection_interval_flag}"
+
   ovs_exporter_bind_address="${metrics_endpoint_ip}:${metrics_exporter_port}"
   /usr/bin/ovn-kube-util \
     --loglevel=${ovnkube_loglevel} \
     ovs-exporter \
-    --metrics-bind-address ${ovs_exporter_bind_address}
+    --metrics-bind-address ${ovs_exporter_bind_address} \
+    ${metrics_collection_interval_flag}
 
   echo "=============== ovs-metrics with pid ${?} terminated ========== "
   exit 1

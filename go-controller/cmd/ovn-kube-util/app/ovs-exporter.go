@@ -5,6 +5,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -13,9 +14,17 @@ import (
 	"k8s.io/klog/v2"
 	kexec "k8s.io/utils/exec"
 
+	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
+
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/metrics"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
+)
+
+const (
+	metricsBindAddressFlag        = "metrics-bind-address"
+	metricsCollectionIntervalFlag = "metrics-collection-interval"
 )
 
 var OvsExporterCommand = cli.Command{
@@ -23,18 +32,19 @@ var OvsExporterCommand = cli.Command{
 	Usage: "",
 	Flags: []cli.Flag{
 		&cli.StringFlag{
-			Name:  "metrics-bind-address",
+			Name:  metricsBindAddressFlag,
 			Usage: `The IP address and port for the metrics server to serve on (default ":9310")`,
+		},
+		&cli.IntFlag{
+			Name: metricsCollectionIntervalFlag,
+			Usage: fmt.Sprintf("Interval in seconds at which OVS metric values are extracted. "+
+				"Non-positive uses the default (%fs).", config.DefaultMetricsCollectionInterval.Seconds()),
+			Value: int(config.DefaultMetricsCollectionInterval / time.Second),
 		},
 	},
 	Action: func(ctx *cli.Context) error {
 		innerCtx, cancel := context.WithCancel(ctx.Context)
 		defer cancel()
-
-		bindAddress := ctx.String("metrics-bind-address")
-		if bindAddress == "" {
-			bindAddress = "0.0.0.0:9310"
-		}
 
 		if err := util.SetExec(kexec.New()); err != nil {
 			return err
@@ -49,15 +59,7 @@ var OvsExporterCommand = cli.Command{
 
 		wg := &sync.WaitGroup{}
 
-		opts := metrics.MetricServerOptions{
-			BindAddress:      bindAddress,
-			EnableOVSMetrics: true,
-			OnFatalError:     cancel,
-			OVSDBClient:      ovsClient,
-			// CollectionInterval left unset: the standalone exporter uses the
-			// default (defaultCollectionInterval) since it does not parse the
-			// full metrics config.
-		}
+		opts := ovsExporterMetricServerOptions(ctx.String(metricsBindAddressFlag), ctx.Int(metricsCollectionIntervalFlag), cancel, ovsClient)
 
 		_ = metrics.StartMetricsServer(opts, innerCtx.Done(), wg)
 
@@ -81,4 +83,21 @@ var OvsExporterCommand = cli.Command{
 
 		return nil
 	},
+}
+
+func ovsExporterMetricServerOptions(bindAddress string, collectionIntervalSeconds int, onFatalError func(), ovsClient libovsdbclient.Client) metrics.MetricServerOptions {
+	if bindAddress == "" {
+		bindAddress = "0.0.0.0:9310"
+	}
+	collectionInterval := config.DefaultMetricsCollectionInterval
+	if collectionIntervalSeconds > 0 {
+		collectionInterval = time.Duration(collectionIntervalSeconds) * time.Second
+	}
+	return metrics.MetricServerOptions{
+		BindAddress:        bindAddress,
+		CollectionInterval: collectionInterval,
+		EnableOVSMetrics:   true,
+		OnFatalError:       onFatalError,
+		OVSDBClient:        ovsClient,
+	}
 }
