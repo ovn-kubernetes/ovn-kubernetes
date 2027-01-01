@@ -579,6 +579,40 @@ var _ = Describe("NAD informer", func() {
 	}
 })
 
+var _ = Describe("WithUpdateHandlingForObjReplace", func() {
+	It("preserves add flags and delivers a delete before the replacement's live add", func() {
+		type podEvent struct {
+			action  string
+			uid     types.UID
+			initial bool
+		}
+		var events []podEvent
+		handler := WithUpdateHandlingForObjReplace(cache.ResourceEventHandlerDetailedFuncs{
+			AddFunc: func(obj interface{}, initial bool) {
+				events = append(events, podEvent{"add", obj.(*corev1.Pod).UID, initial})
+			},
+			DeleteFunc: func(obj interface{}) {
+				events = append(events, podEvent{"delete", obj.(*corev1.Pod).UID, false})
+			},
+		})
+
+		existing := newPod("existing", "default")
+		live := newPod("live", "default")
+		replacement := live.DeepCopy()
+		replacement.UID = "replacement-uid"
+		handler.OnAdd(existing, true)
+		handler.OnAdd(live, false)
+		handler.OnUpdate(live, replacement)
+
+		Expect(events).To(Equal([]podEvent{
+			{"add", existing.UID, true},
+			{"add", live.UID, false},
+			{"delete", live.UID, false},
+			{"add", replacement.UID, false},
+		}), "replacement must be delivered as a delete followed by a live add while preserving initial flags")
+	})
+})
+
 var _ = Describe("Watch Factory Operations", func() {
 	var (
 		ovnClientset                        *util.OVNKubeControllerClientset
@@ -1239,6 +1273,38 @@ var _ = Describe("Watch Factory Operations", func() {
 	addPriorityHandler := func(wf *WatchFactory, objType reflect.Type, realObjType reflect.Type, funcs cache.ResourceEventHandlerFuncs) (*Handler, *handlerCalls) {
 		return addFilteredHandler(wf, objType, realObjType, "", nil, funcs)
 	}
+
+	It("distinguishes initial pod lists and cache replay from live adds", func() {
+		pods = append(pods, newPod("existing", "default"))
+		wf, err = NewOVNKubeControllerWatchFactory(ovnClientset, "test-node")
+		Expect(err).NotTo(HaveOccurred(), "failed to create watch factory")
+
+		type podAdd struct {
+			name    string
+			initial bool
+		}
+		watchAdds := func() <-chan podAdd {
+			adds := make(chan podAdd, 2)
+			_, err := wf.AddPodHandler(cache.ResourceEventHandlerDetailedFuncs{
+				AddFunc: func(obj interface{}, initial bool) {
+					adds <- podAdd{obj.(*corev1.Pod).Name, initial}
+				},
+			}, nil)
+			Expect(err).NotTo(HaveOccurred(), "failed to register pod handler")
+			return adds
+		}
+
+		beforeSync := watchAdds()
+		Expect(wf.Start()).To(Succeed(), "failed to start watch factory and synchronize informer caches")
+		Eventually(beforeSync).Should(Receive(Equal(podAdd{"existing", true})), "before-sync handler did not receive the initial pod")
+
+		afterSync := watchAdds()
+		Expect(afterSync).To(Receive(Equal(podAdd{"existing", true})), "after-sync handler did not receive the cached pod replay")
+
+		podWatch.Add(newPod("live", "default"))
+		Eventually(beforeSync).Should(Receive(Equal(podAdd{"live", false})), "before-sync handler did not receive the live pod add")
+		Eventually(afterSync).Should(Receive(Equal(podAdd{"live", false})), "after-sync handler did not receive the live pod add")
+	})
 
 	It("responds to pod add/update/delete events", func() {
 		wf, err = NewOVNKubeControllerWatchFactory(ovnClientset, "test-node")

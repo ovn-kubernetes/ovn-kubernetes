@@ -2093,11 +2093,10 @@ func noAlternateProxySelector() func(options *metav1.ListOptions) {
 // WithUpdateHandlingForObjReplace decorates given cache.ResourceEventHandler with checking object
 // replace case in the update event. when old and new object have different UIDs, then consider it
 // as a replace and invoke delete handler for old object followed by add handler for new object.
-func WithUpdateHandlingForObjReplace(funcs cache.ResourceEventHandler) cache.ResourceEventHandlerFuncs {
-	return cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			funcs.OnAdd(obj, false)
-		},
+// Informer adds preserve isInInitialList. Replacement adds always pass false.
+func WithUpdateHandlingForObjReplace(funcs cache.ResourceEventHandler) cache.ResourceEventHandlerDetailedFuncs {
+	return cache.ResourceEventHandlerDetailedFuncs{
+		AddFunc: funcs.OnAdd,
 		UpdateFunc: func(old, new interface{}) {
 			oldObj := old.(metav1.Object)
 			newObj := new.(metav1.Object)
@@ -2110,9 +2109,7 @@ func WithUpdateHandlingForObjReplace(funcs cache.ResourceEventHandler) cache.Res
 			funcs.OnDelete(old)
 			funcs.OnAdd(new, false)
 		},
-		DeleteFunc: func(obj interface{}) {
-			funcs.OnDelete(obj)
-		},
+		DeleteFunc: funcs.OnDelete,
 	}
 }
 
