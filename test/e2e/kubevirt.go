@@ -23,6 +23,7 @@ import (
 	rav1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/routeadvertisements/v1"
 	crdtypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/types"
 	udnv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1"
+	ovnkubevirt "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/kubevirt"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/allocators"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
@@ -76,6 +77,19 @@ func ovnkubeNodePodsByNode(ctx context.Context, f *e2eframework.Framework) (map[
 		byNode[pod.Spec.NodeName] = pod
 	}
 	return byNode, nil
+}
+
+// Use the node's tools because the HTTP container may not ship iproute2.
+func execInMigrationPeerNetNS(pod *corev1.Pod, args ...string) (string, error) {
+	command := []string{"bash", "-c", `set -eu
+sandbox=$(crictl pods --namespace "$1" --name "^$2$" -s Ready -q)
+test -n "$sandbox"
+pid=$(crictl inspectp -o go-template --template '{{.info.pid}}' "$sandbox")
+test "$pid" -gt 1
+shift 2
+exec nsenter -t "$pid" -n "$@"
+`, "migration-peer-neighbors", pod.Namespace, pod.Name}
+	return infraprovider.Get().ExecK8NodeCommand(pod.Spec.NodeName, append(command, args...))
 }
 
 func newControllerRuntimeClient() (crclient.Client, error) {
@@ -1066,7 +1080,8 @@ config:
 			}
 			return vms
 		}
-		liveMigrateAndCheck = func(vmName string, migrationMode kubevirtv1.MigrationMode, externalContainer infraapi.ExternalContainer, serverAddresses []string, serverPort int32, step string) {
+		liveMigrateAndWait = func(vmName string, migrationMode kubevirtv1.MigrationMode) {
+			GinkgoHelper()
 			vmi := &kubevirtv1.VirtualMachineInstance{
 				ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: vmName},
 			}
@@ -1074,7 +1089,63 @@ config:
 			sourceNode := vmi.Status.NodeName
 			liveMigrateVirtualMachine(vmName)
 			checkLiveMigrationSucceeded(vmName, sourceNode, migrationMode)
-			checkConnectivityAndNetworkPolicies(vmName, externalContainer, serverAddresses, serverPort, step)
+		}
+
+		warmMigrationPeerNeighbors = func(vmi *kubevirtv1.VirtualMachineInstance) func(bool) {
+			GinkgoHelper()
+			by(vmi.Name, "Warm both IPv4 ARP entries with the directly reachable MACs")
+			var peer *corev1.Pod
+			for _, pod := range httpServerTestPods {
+				if pod.Spec.NodeName == vmi.Status.NodeName {
+					peer = pod
+					break
+				}
+			}
+			Expect(peer).NotTo(BeNil(), "HTTP peer on the migration source node")
+			annotation, err := util.UnmarshalPodAnnotation(peer.Annotations, "default")
+			Expect(err).NotTo(HaveOccurred(), "read the HTTP peer default-network annotation")
+			peerAddr, err := util.MatchFirstIPNetFamily(false, annotation.IPs)
+			Expect(err).NotTo(HaveOccurred(), "find the HTTP peer IPv4 address")
+			peerIP, peerMAC := peerAddr.IP.String(), annotation.MAC.String()
+
+			vmIPs, err := globalAddressesByFamily(utilnet.IsIPv4String, vmi)()
+			Expect(err).NotTo(HaveOccurred(), "read the VM IPv4 address")
+			Expect(vmIPs).To(HaveLen(1), "the VM should have one IPv4 address")
+			vmIP := vmIPs[0]
+			Expect(peerAddr.Contains(net.ParseIP(vmIP))).To(BeTrue(), "VM and peer must be on the same subnet")
+			output, err := virtClient.RunCommand(vmi, "cat /sys/class/net/eth0/address", 5*time.Second)
+			Expect(err).NotTo(HaveOccurred(), "read the VM eth0 MAC")
+			vmMAC, err := net.ParseMAC(strings.TrimSpace(output))
+			Expect(err).NotTo(HaveOccurred(), output)
+
+			checkNeighbors := func(routed bool) {
+				GinkgoHelper()
+				wantVMMAC, wantPeerMAC := vmMAC.String(), peerMAC
+				if routed {
+					wantVMMAC, wantPeerMAC = ovnkubevirt.ARPProxyMAC, ovnkubevirt.ARPProxyMAC
+				}
+				Eventually(func(g Gomega) {
+					output, err := virtClient.RunCommand(vmi, fmt.Sprintf("ip -4 neigh show to %s dev eth0", peerIP), 5*time.Second)
+					g.Expect(err).NotTo(HaveOccurred(), "read the VM IPv4 neighbor entry")
+					g.Expect(output).To(ContainSubstring("lladdr "+wantPeerMAC), "VM's neighbor entry for the peer")
+					output, err = execInMigrationPeerNetNS(peer, "ip", "-4", "neigh", "show", "to", vmIP, "dev", "eth0")
+					g.Expect(err).NotTo(HaveOccurred(), output)
+					g.Expect(output).To(ContainSubstring("lladdr "+wantVMMAC), "peer's neighbor entry for the VM")
+				}).WithPolling(time.Second).WithTimeout(15 * time.Second).Should(Succeed())
+			}
+
+			checkNeighbors(false)
+			// Keep the learned entries reachable through migration so normal
+			// ARP retry cannot hide a missing announcement on either side.
+			const reachableTime = "net.ipv4.neigh.eth0.base_reachable_time_ms=600000"
+			output, err = virtClient.RunCommand(vmi, fmt.Sprintf("sudo -n sysctl -w %s && sudo -n ip -4 neigh replace %s lladdr %s nud reachable dev eth0", reachableTime, peerIP, peerMAC), 5*time.Second)
+			Expect(err).NotTo(HaveOccurred(), output)
+			output, err = execInMigrationPeerNetNS(peer, "sysctl", "-w", reachableTime)
+			Expect(err).NotTo(HaveOccurred(), output)
+			output, err = execInMigrationPeerNetNS(peer, "ip", "-4", "neigh", "replace", vmIP, "lladdr", vmMAC.String(), "nud", "reachable", "dev", "eth0")
+			Expect(err).NotTo(HaveOccurred(), output)
+
+			return checkNeighbors
 		}
 
 		runLiveMigrationTest = func(td liveMigrationTestData, vm *kubevirtv1.VirtualMachine, externalContainer infraapi.ExternalContainer) {
@@ -1139,14 +1210,24 @@ config:
 				checkConnectivityAndNetworkPolicies(vm.Name, externalContainer, serverAddresses, serverPort, "after live migrate to check failed migration")
 			} else {
 				originalNode := vmi.Status.NodeName
+				var checkPeerNeighbors func(bool)
+				if isIPv4Supported(fr.ClientSet) {
+					checkPeerNeighbors = warmMigrationPeerNeighbors(vmi)
+				}
 				by(vm.Name, "Live migrate for the first time")
-				liveMigrateAndCheck(vm.Name, td.mode, externalContainer, serverAddresses, serverPort, "after live migrate for the first time")
+				liveMigrateAndWait(vm.Name, td.mode)
+				if checkPeerNeighbors != nil {
+					by(vm.Name, "Check that the guest and source peer both learned the ARP proxy MAC")
+					checkPeerNeighbors(true)
+				}
+				checkConnectivityAndNetworkPolicies(vm.Name, externalContainer, serverAddresses, serverPort, "after live migrate for the first time")
 
 				by(vm.Name, "Live migrate for the second time to a node not owning the subnet")
 				// Remove the node selector label from original node to force
 				// live migration to a different one.
 				e2enode.RemoveLabelOffNode(fr.ClientSet, originalNode, namespace)
-				liveMigrateAndCheck(vm.Name, td.mode, externalContainer, serverAddresses, serverPort, "after live migration for the second time to node not owning subnet")
+				liveMigrateAndWait(vm.Name, td.mode)
+				checkConnectivityAndNetworkPolicies(vm.Name, externalContainer, serverAddresses, serverPort, "after live migration for the second time to node not owning subnet")
 
 				by(vm.Name, "Live migrate for the third time to the node owning the subnet")
 				// Patch back the original node with the label and remove it
@@ -1157,7 +1238,12 @@ config:
 						e2enode.RemoveLabelOffNode(fr.ClientSet, selectedNode.Name, namespace)
 					}
 				}
-				liveMigrateAndCheck(vm.Name, td.mode, externalContainer, serverAddresses, serverPort, "after live migration to node owning the subnet")
+				liveMigrateAndWait(vm.Name, td.mode)
+				if checkPeerNeighbors != nil {
+					by(vm.Name, "Check that the guest and peer relearned their direct MACs")
+					checkPeerNeighbors(false)
+				}
+				checkConnectivityAndNetworkPolicies(vm.Name, externalContainer, serverAddresses, serverPort, "after live migration to node owning the subnet")
 
 				if isIPv4Supported(fr.ClientSet) {
 					by(vm.Name, "Re-resolve the IPv4 gateway on its subnet owner before leaving again")
@@ -1183,7 +1269,8 @@ config:
 						e2enode.AddOrUpdateLabelOnNode(fr.ClientSet, selectedNode.Name, namespace, "true")
 					}
 				}
-				liveMigrateAndCheck(vm.Name, td.mode, externalContainer, serverAddresses, serverPort, "after leaving the subnet owner again")
+				liveMigrateAndWait(vm.Name, td.mode)
+				checkConnectivityAndNetworkPolicies(vm.Name, externalContainer, serverAddresses, serverPort, "after leaving the subnet owner again")
 			}
 		}
 
