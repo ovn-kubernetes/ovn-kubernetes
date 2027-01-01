@@ -49,4 +49,23 @@ var (
 	// EVPN VTEP subnets, 1024 available
 	vtepSubnets  = "100.66.0.0/14/24"
 	vtepSubnets6 = "fd66:4200::/102/112"
+
+	// Secondary host network used by EgressIP tests. Unlike the ranges above
+	// these are not partitioned for allocation: a single network is requested
+	// per test. Some environments pre-create that network and the provider
+	// returns it as is, so tests must read the subnets back from the network
+	// rather than assume these values. They are registered here so the
+	// allocators above exclude them; the IPv4 subnet in particular falls
+	// inside the UDN range and a UDN test could otherwise be handed a subnet
+	// that covers it.
+	secondaryHostSubnet  = "10.10.10.0/24"
+	secondaryHostSubnet6 = "2001:db8:abcd:1234::/64"
 )
+
+// SecondaryHostNetworkSubnets returns the IPv4 and IPv6 subnets to request for
+// the secondary host network. The provider may return a pre-existing network
+// with different subnets, so callers must read the subnets back from the
+// network they get rather than reuse these.
+func SecondaryHostNetworkSubnets() (ipv4, ipv6 string) {
+	return secondaryHostSubnet, secondaryHostSubnet6
+}

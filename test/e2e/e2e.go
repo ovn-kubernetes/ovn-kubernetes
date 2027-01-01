@@ -21,6 +21,7 @@ import (
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
+	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/allocators"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/infraprovider"
@@ -716,7 +717,8 @@ var _ = ginkgo.Describe("e2e control plane", func() {
 	ginkgo.BeforeEach(func() {
 		var err error
 		providerCtx = infraprovider.Get().NewTestContext()
-		secondaryProviderNetwork, err = providerCtx.CreateNetwork(secondaryNetworkName, secondaryIPV4Subnet)
+		secondaryIPv4Subnet, _ := allocators.SecondaryHostNetworkSubnets()
+		secondaryProviderNetwork, err = providerCtx.CreateNetwork(secondaryNetworkName, secondaryIPv4Subnet)
 		framework.ExpectNoError(err, "must get secondary network")
 		ginkgo.DeferCleanup(func() error {
 			return providerCtx.DeleteNetwork(secondaryProviderNetwork)

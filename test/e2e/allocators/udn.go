@@ -34,6 +34,11 @@ func infrastructureNetworkExclusions() (ipv4, ipv6 []string) {
 	infraV4, infraV6 := infraprovider.Get().InfrastructureNetworkExclusions()
 	v4 = v4.Union(infraV4)
 	v6 = v6.Union(infraV6)
+	// The secondary host network is a fixed range, not an allocated one, so it
+	// has to be excluded explicitly or an allocator could hand out a subnet
+	// that overlaps it.
+	v4.Insert(secondaryHostSubnet)
+	v6.Insert(secondaryHostSubnet6)
 	return v4.UnsortedList(), v6.UnsortedList()
 }
 
