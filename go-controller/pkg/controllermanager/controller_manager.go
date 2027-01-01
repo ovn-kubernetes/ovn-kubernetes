@@ -402,7 +402,9 @@ func (cm *ControllerManager) Start(ctx context.Context) error {
 		//  for a cluster with 100 nodes, measurement of 1 in every 1000 requests
 		recorders.GetConfigDurationRecorder().Run(cm.nbClient, cm.watchFactory, 10, time.Second*5, cm.stopChan)
 	}
-	cm.podRecorder.Run(cm.sbClient, cm.stopChan)
+	if config.Metrics.EnableScaleMetrics {
+		cm.podRecorder.Run(cm.sbClient, cm.stopChan)
+	}
 
 	if err := cm.addressSetManager.Start(); err != nil {
 		return fmt.Errorf("failed to start address set manager: %w", err)
