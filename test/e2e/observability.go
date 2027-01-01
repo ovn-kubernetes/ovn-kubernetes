@@ -535,24 +535,6 @@ func isKernel611OrNewer(ctx context.Context, f *framework.Framework, cs clientse
 	return major > 6 || (major == 6 && minor >= 11), nil
 }
 
-// findOVNKubeNodePod finds a running ovnkube-node pod on the same node as the given pod.
-func findOVNKubeNodePod(ctx context.Context, cs clientset.Interface, ovnNamespace, nodeName string) (*v1.Pod, error) {
-	pods, err := cs.CoreV1().Pods(ovnNamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "app=ovnkube-node",
-		FieldSelector: "spec.nodeName=" + nodeName,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to list ovnkube-node pods: %w", err)
-	}
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if pod.Status.Phase == v1.PodRunning {
-			return pod, nil
-		}
-	}
-	return nil, fmt.Errorf("no running ovnkube-node pod found on node %s", nodeName)
-}
-
 // collectObservSamplesOnNodes runs ovnkube-observ on multiple nodes, starting all
 // instances simultaneously, then polls all output files until combined output contains
 // "OVN-K message" and all mustContain strings. Pass dst= strings to wait for all

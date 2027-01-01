@@ -713,7 +713,7 @@ func (oc *Layer3UserDefinedNetworkController) ReconcileNode(ctx context.Context,
 			syncZoneIC = syncZoneIC || zoneClusterChanged
 			_, failed = oc.gatewaysFailed.Load(newNode.Name)
 			syncGw := failed ||
-				gatewayChanged(oldNode, newNode, oldState, newState, oc.GetNetworkName()) ||
+				oc.gatewayChanged(oldState, newState) ||
 				nodeChassisChanged(oldNode, newNode) ||
 				nodeSubnetChange ||
 				hostCIDRsChanged(oldNode, newNode) ||
