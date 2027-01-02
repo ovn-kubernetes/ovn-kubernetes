@@ -5,6 +5,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	udnv1 "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1"
 	udnclientset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/crd/userdefinednetwork/v1/apis/clientset/versioned"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/deploymentconfig"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/feature"
 	"github.com/ovn-kubernetes/ovn-kubernetes/test/e2e/images"
@@ -48,7 +50,7 @@ var _ = ginkgo.Describe("No-Overlay: Default network is enabled with no-overlay"
 	var serverService *corev1.Service
 	var nodes *corev1.NodeList
 
-	ginkgo.BeforeEach(func() {
+	ginkgo.JustBeforeEach(func() {
 		var err error
 		ginkgo.By("Selecting nodes")
 		nodes, err = e2enode.GetReadySchedulableNodes(context.TODO(), f.ClientSet)
@@ -202,6 +204,42 @@ var _ = ginkgo.Describe("No-Overlay: Default network is enabled with no-overlay"
 			checkConnectivityWithoutOverlay(serverPod.Status.PodIPs, serverService.Spec.ClusterIPs, tcpdumpPod, tcpdumpPod)
 
 			framework.Logf("Pod2pod and pod2service connectivity maintained after ovnkube-node pod restart - test passed!")
+		})
+	})
+
+	ginkgo.When("unmanaged routing is enabled without RouteAdvertisements", func() {
+		ginkgo.BeforeEach(func() {
+			enabled, err := isDefaultNetworkNoOverlayUnmanagedWithoutRouteAdvertisements(f)
+			framework.ExpectNoError(err, "Failed to check default network no-overlay unmanaged state")
+			if !enabled {
+				ginkgo.Skip("Test requires unmanaged no-overlay default network without RouteAdvertisements")
+			}
+		})
+
+		ginkgo.It("should maintain pod2pod connectivity without RouteAdvertisements", func() {
+			// the connectivity check alone would not distinguish this spec from
+			// the generic no-overlay one: first prove no BGP-learned routes are
+			// involved, so connectivity relies on the underlay routing alone.
+			// The node may still hold BGP routes for unrelated prefixes (the
+			// RouteAdvertisements feature can be enabled cluster-wide), so only
+			// routes covering the pod IPs count.
+			ginkgo.By("Verifying no BGP-learned route on the client node covers the server pod")
+			for _, podIP := range serverPod.Status.PodIPs {
+				ipCmd := "ip"
+				if utilnet.IsIPv6String(podIP.IP) {
+					ipCmd = "ip -6"
+				}
+				out, err := e2epodoutput.RunHostCmd(tcpdumpPod.Namespace, tcpdumpPod.Name,
+					ipCmd+" --json route show proto bgp")
+				framework.ExpectNoError(err, "Failed to list BGP routes on the client node")
+				var routes []kernelRoute
+				framework.ExpectNoError(json.Unmarshal([]byte(out), &routes),
+					"Failed to parse BGP routes %q", out)
+				expectNoRouteCoversPodIP(routes, podIP.IP)
+			}
+
+			ginkgo.By("Testing pod2pod connectivity without default-network RouteAdvertisements")
+			checkConnectivityWithoutOverlay(serverPod.Status.PodIPs, nil, clientPod, tcpdumpPod)
 		})
 	})
 
@@ -646,6 +684,28 @@ func waitForManagedMeshDefaultNetworkRoutes(f *framework.Framework) {
 	expectMeshPodRoutes(f, nodes.Items, nodes.Items, types.DefaultNetworkName)
 }
 
+// expectNoRouteCoversPodIP fails the test if any of the routes, which must be
+// of the pod IP's family, covers the pod IP. A default route always covers it.
+func expectNoRouteCoversPodIP(routes []kernelRoute, podIP string) {
+	ginkgo.GinkgoHelper()
+	for _, route := range routes {
+		if route.Dst == "default" {
+			framework.Failf("found a default route: %+v", route)
+		}
+		_, cidr, err := net.ParseCIDR(route.Dst)
+		if err != nil {
+			// plain host route without a mask
+			ip := net.ParseIP(route.Dst)
+			if ip == nil {
+				continue
+			}
+			cidr = util.GetIPNetFullMaskFromIP(ip)
+		}
+		gomega.Expect(cidr.Contains(net.ParseIP(podIP))).To(gomega.BeFalse(),
+			"route to %s covers pod IP %s", route.Dst, podIP)
+	}
+}
+
 func isManagedRoutingEnabled() bool {
 	ovnKubeNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
 	args := []string{"get", "configmap", "ovnkube-config", "-o=jsonpath={.data.ovnkube\\.conf}"}
@@ -656,4 +716,32 @@ func isManagedRoutingEnabled() bool {
 		return true
 	}
 	return false
+}
+
+// isDefaultNetworkNoOverlayUnmanagedWithoutRouteAdvertisements reports whether
+// routing is unmanaged and no RouteAdvertisements advertises the default
+// network pod subnets.
+func isDefaultNetworkNoOverlayUnmanagedWithoutRouteAdvertisements(f *framework.Framework) (bool, error) {
+	if isManagedRoutingEnabled() {
+		return false, nil
+	}
+	raClient, err := raclientset.NewForConfig(f.ClientConfig())
+	if err != nil {
+		return false, err
+	}
+	raList, err := raClient.K8sV1().RouteAdvertisements().List(context.TODO(), metav1.ListOptions{})
+	if err != nil {
+		// a deployment without the RouteAdvertisements CRD has no
+		// RouteAdvertisements configured
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	for i := range raList.Items {
+		if util.RAAdvertisesDefaultNetwork(&raList.Items[i]) {
+			return false, nil
+		}
+	}
+	return true, nil
 }

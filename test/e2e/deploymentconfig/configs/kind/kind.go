@@ -111,6 +111,12 @@ func (k *kind) IsConfigurationEnabled(config api.Config) bool {
 		return os.Getenv("OVN_OBSERV_ENABLE") == "true"
 	case api.NetworkSegmentationConfig:
 		return os.Getenv("ENABLE_NETWORK_SEGMENTATION") == "true"
+	case api.RouteAdvertisementsConfig:
+		// the CRD is installed with the chart regardless, so the feature flag
+		// is the only signal that the RouteAdvertisements controller runs
+		return os.Getenv("ENABLE_ROUTE_ADVERTISEMENTS") == "true"
+	case api.LoadBalancerProviderConfig:
+		return os.Getenv("KIND_INSTALL_METALLB") == "true"
 	default:
 		return false
 	}
