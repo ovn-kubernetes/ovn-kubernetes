@@ -451,10 +451,14 @@ func previousReleaseNodes(ctx context.Context, fr *framework.Framework) []string
 			continue
 		}
 		for _, status := range pod.Status.ContainerStatuses {
-			if status.Name == "nb-ovsdb" && status.ImageID != "" {
-				imageByNode[pod.Spec.NodeName] = status.ImageID
-				nodesByImage[status.ImageID] = append(nodesByImage[status.ImageID], pod.Spec.NodeName)
+			if status.Name != "nb-ovsdb" || status.ImageID == "" {
+				continue
 			}
+			// kind records an imported image as import-<date>@sha256:<digest>.
+			// The same digest with another name prefix is still one release.
+			digest := imageDigest(status.ImageID)
+			imageByNode[pod.Spec.NodeName] = digest
+			nodesByImage[digest] = append(nodesByImage[digest], pod.Spec.NodeName)
 		}
 	}
 	if len(nodesByImage) < 2 {
@@ -482,6 +486,20 @@ func previousReleaseNodes(ctx context.Context, fr *framework.Framework) []string
 		return nil
 	}
 	return nodesByImage[minorityImage]
+}
+
+// imageDigest is the content id of a container status image ID. A sha256
+// digest is the same release whatever name prefix the runtime put in front
+// of it. An ID with no digest is returned unchanged, so two such IDs stay
+// distinct.
+func imageDigest(imageID string) string {
+	if at := strings.LastIndex(imageID, "@"); at >= 0 {
+		imageID = imageID[at+1:]
+	}
+	if i := strings.LastIndex(imageID, "sha256:"); i >= 0 {
+		return imageID[i:]
+	}
+	return imageID
 }
 
 func expectNodeMcastQuerier(ctx context.Context, fr *framework.Framework, nodes []string, want string, timeout time.Duration) {
