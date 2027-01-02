@@ -70,7 +70,7 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 			expectNodeMcastQuerier(ctx, fr, nodesWithGatedQuerier(ctx, fr, nodes), "false", pollTimeout)
 
 			ginkgo.By("enabling multicast on the namespace")
-			enableMulticastForNamespace(fr)
+			setNamespaceMulticast(ctx, fr, "true")
 			expectNodeMcastQuerier(ctx, fr, nodes, "true", pollTimeout)
 
 			ginkgo.By("disabling multicast on the namespace")
