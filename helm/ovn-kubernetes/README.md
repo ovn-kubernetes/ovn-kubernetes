@@ -723,7 +723,8 @@ false
     "release": "kube-prometheus-stack"
   },
   "enablePrometheusRule": false,
-  "enableServiceMonitor": false
+  "enableServiceMonitor": false,
+  "ksmHonorLabels": true
 }
 </pre>
 </td>
@@ -757,6 +758,15 @@ false
 </pre>
 </td>
 			<td>deploy ServiceMonitors for service discovery using the Prometheus Operator</td>
+		</tr>
+		<tr>
+			<td>monitoring.ksmHonorLabels</td>
+			<td>bool</td>
+			<td><pre lang="json">
+true
+</pre>
+</td>
+			<td>whether kube-state-metrics is scraped with honorLabels=true. When false, the alert rules use exported_namespace/exported_pod/exported_container label names to match against relabeled series from kube-state-metrics.</td>
 		</tr>
 		<tr>
 			<td>mtu</td>
@@ -809,4 +819,3 @@ false
 		</tr>
 	</tbody>
 </table>
-
