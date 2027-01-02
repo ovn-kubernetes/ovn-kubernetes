@@ -21,6 +21,7 @@ import (
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/networkmanager"
 	addressset "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/address_set"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/ovn/addresssetmanager"
 	ovntest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing"
@@ -1299,6 +1300,83 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 			}
 			Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
 				"failed to run namespace deletion querier test")
+		})
+
+		It("leaves the default-network querier off for a multicast-enabled primary UDN namespace", func() {
+			app.Action = func(*cli.Context) error {
+				config.IPv4Mode = true
+				const ns = namespaceName1
+				node := newNode(nodeName, "192.168.126.202/24")
+				udn, err := util.ParseNADInfo(ovntest.GenerateNAD("bluenet", "rednad", ns,
+					types.Layer3Topology, "100.128.0.0/16", types.NetworkRolePrimary))
+				Expect(err).NotTo(HaveOccurred(), "failed to parse primary UDN")
+				nadKey := util.GetNADName(ns, "rednad")
+				fakeNM := &networkmanager.FakeNetworkManager{
+					PrimaryNetworks: map[string]util.NetInfo{ns: udn},
+					NADNetworks:     map[string]util.NetInfo{nadKey: udn},
+				}
+				fakeOvn.networkManager = fakeNM
+
+				sw := &nbdb.LogicalSwitch{
+					Name: nodeName,
+					OtherConfig: map[string]string{
+						"mcast_snoop":   "true",
+						"mcast_querier": "false",
+						"mcast_eth_src": "0a:58:0a:80:00:01",
+						"mcast_ip4_src": "10.128.0.1",
+					},
+				}
+				rtrPG := newNetworkRouterPortGroup(getNetInfoFromNAD(nil))
+				fakeOvn.startWithDBSetup(libovsdb.TestSetup{NBData: []libovsdb.TestData{sw, rtrPG}},
+					&corev1.NodeList{Items: []corev1.Node{*node}})
+				bnc := startBaseNetworkController(fakeOvn, nil)
+
+				mcastACL := newMcastACL(ns)
+				pgName := bnc.getClusterPortGroupName(types.ClusterRtrPortGroupNameBase)
+				createMcastACLs(fakeOvn.nbClient, pgName, mcastACL)
+				Eventually(fakeOvn.nbClient, 5).Should(
+					libovsdb.HaveDataSubset(mcastACL),
+					"multicast ACL did not appear in cache")
+
+				enabled, err := bnc.isAnyNamespaceMulticastEnabled()
+				Expect(err).NotTo(HaveOccurred(), "failed to query multicast ACLs")
+				Expect(enabled).To(BeFalse(),
+					"a primary UDN namespace must not enable the default-network querier")
+				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers")
+				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
+					"default-network querier stays off while the namespace primary network is a UDN")
+
+				fakeNM.Lock()
+				delete(fakeNM.PrimaryNetworks, ns)
+				delete(fakeNM.NADNetworks, nadKey)
+				fakeNM.Unlock()
+				Expect(bnc.reconcileMcastQuerierForNAD(nadKey)).To(Succeed(),
+					"failed to reevaluate querier after the namespace returned to the default network")
+				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("true"),
+					"querier turns on when the namespace primary network is the default network")
+
+				fakeNM.Lock()
+				fakeNM.PrimaryNetworks[ns] = udn
+				fakeNM.NADNetworks[nadKey] = udn
+				fakeNM.Unlock()
+				Expect(bnc.reconcileMcastQuerierForNAD(nadKey)).To(Succeed(),
+					"failed to reevaluate querier after the namespace moved to a primary UDN")
+				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
+					"querier turns off when the namespace primary network changes to a UDN")
+
+				fakeNM.Lock()
+				fakeNM.PrimaryNetworks[ns] = nil
+				fakeNM.Unlock()
+				err = bnc.syncNodeLogicalSwitchQueriers()
+				Expect(err).To(HaveOccurred(), "a failed primary-network lookup must not clear the pending sync")
+				Expect(bnc.mcastQuerierSynced).To(BeFalse(), "querier sync stays pending after a primary-network lookup failure")
+				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
+					"querier is left unchanged when the primary network cannot be looked up")
+
+				return nil
+			}
+			Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+				"failed to run primary UDN querier test")
 		})
 	})
 })

@@ -250,6 +250,9 @@ func (o *FakeOVN) startWithDBSetup(dbSetup libovsdbtest.TestSetup, objects ...ru
 }
 
 func (o *FakeOVN) shutdown() {
+	if o.controller != nil {
+		o.controller.stopMcastQuerierNADReconciler()
+	}
 	if o.udnNodeController != nil {
 		o.udnNodeController.Stop()
 	}

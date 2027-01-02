@@ -357,6 +357,7 @@ func (oc *DefaultNetworkController) Start(ctx context.Context) error {
 
 // Stop gracefully stops the controller
 func (oc *DefaultNetworkController) Stop() {
+	oc.stopMcastQuerierNADReconciler()
 	oc.DeregisterNodeHandler()
 	if oc.dnsNameResolver != nil {
 		oc.dnsNameResolver.Shutdown()
@@ -670,6 +671,9 @@ func (oc *DefaultNetworkController) run(ctx context.Context) error {
 	// WatchNamespaces() should be started first because it has no other
 	// dependencies, and node startup depends on it.
 	if err := WithSyncDurationMetric("namespace", oc.WatchNamespaces); err != nil {
+		return err
+	}
+	if err := oc.startMcastQuerierNADReconciler(); err != nil {
 		return err
 	}
 

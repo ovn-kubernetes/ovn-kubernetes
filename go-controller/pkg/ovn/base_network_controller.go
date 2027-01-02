@@ -141,6 +141,10 @@ type BaseNetworkController struct {
 	// mcastQuerierSynced is true after a successful querier sync. The zero value
 	// leaves a startup reconciliation pending.
 	mcastQuerierSynced bool
+	// mcastNADReconciler recomputes the default-network querier when a namespace's
+	// primary network changes. Namespace updates do not carry that change.
+	mcastNADReconciler   networkmanager.NADReconciler
+	mcastNADReconcilerID uint64
 
 	// An address set factory that creates address sets
 	addressSetFactory addressset.AddressSetFactory
@@ -1299,8 +1303,10 @@ func (bnc *BaseNetworkController) ensureDHCP(pod *corev1.Pod, podAnnotation *uti
 
 // isAnyNamespaceMulticastEnabled reports whether at least one namespace managed
 // by this controller currently has multicast enabled, based on namespace-scoped
-// multicast ACLs in the OVN Northbound DB cache. A lookup error is returned to
-// the caller so it can keep the current querier setting and retry.
+// multicast ACLs in the OVN Northbound DB cache. On the default network, a
+// namespace counts only when its primary network is the default network.
+// Multicast ACL creation is unchanged. A primary-network lookup error is
+// returned so the caller can keep the current querier setting and retry.
 func (bnc *BaseNetworkController) isAnyNamespaceMulticastEnabled() (bool, error) {
 	predicateIDs := libovsdbops.NewDbObjectIDs(libovsdbops.ACLMulticastNamespace, bnc.controllerName, nil)
 	p := libovsdbops.GetPredicate[*nbdb.ACL](predicateIDs, nil)
@@ -1308,7 +1314,33 @@ func (bnc *BaseNetworkController) isAnyNamespaceMulticastEnabled() (bool, error)
 	if err != nil {
 		return false, fmt.Errorf("failed to query multicast ACLs for querier check: %w", err)
 	}
-	return len(acls) > 0, nil
+	namespaces := sets.New[string]()
+	for _, acl := range acls {
+		ns := acl.ExternalIDs[libovsdbops.ObjectNameKey.String()]
+		if ns == "" {
+			return false, fmt.Errorf("multicast ACL %s is missing a namespace name", acl.UUID)
+		}
+		namespaces.Insert(ns)
+	}
+	if namespaces.Len() == 0 {
+		return false, nil
+	}
+	// User-defined network controllers already own only the ACLs for namespaces
+	// they serve. The default network still creates those ACLs for every
+	// multicast namespace, including ones whose pods are on a primary UDN.
+	if !bnc.IsDefault() || bnc.networkManager == nil || !util.IsNetworkSegmentationSupportEnabled() {
+		return true, nil
+	}
+	for ns := range namespaces {
+		nadKey, err := bnc.networkManager.GetPrimaryNADForNamespace(ns)
+		if err != nil {
+			return false, fmt.Errorf("failed to look up primary network for namespace %s: %w", ns, err)
+		}
+		if nadKey == types.DefaultNetworkName {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (bnc *BaseNetworkController) markMcastQuerierSyncPending() {
