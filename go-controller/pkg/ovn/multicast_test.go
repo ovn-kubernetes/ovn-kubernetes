@@ -1091,12 +1091,11 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 				"failed to run foreign-controller ACL isolation test")
 		})
 
-		It("toggles mcast_querier on and off via sync", func() {
-			app.Action = func(*cli.Context) error {
-				config.IPv4Mode = true
-				node := newNode(nodeName, "192.168.126.202/24")
+		Context("syncing the querier from multicast ACLs", func() {
+			var sw *nbdb.LogicalSwitch
 
-				sw := &nbdb.LogicalSwitch{
+			BeforeEach(func() {
+				sw = &nbdb.LogicalSwitch{
 					Name: nodeName,
 					OtherConfig: map[string]string{
 						"mcast_snoop":   "true",
@@ -1106,6 +1105,11 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 						"exclude_ips":   "192.168.126.202",
 					},
 				}
+			})
+
+			start := func() (*BaseNetworkController, string, *nbdb.ACL, *nbdb.ACL) {
+				config.IPv4Mode = true
+				node := newNode(nodeName, "192.168.126.202/24")
 				rtrPG := newNetworkRouterPortGroup(getNetInfoFromNAD(nil))
 				fakeOvn.startWithDBSetup(libovsdb.TestSetup{NBData: []libovsdb.TestData{sw, rtrPG}},
 					&corev1.NodeList{Items: []corev1.Node{*node}},
@@ -1114,22 +1118,6 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 						*ovntest.NewNamespace("ns2"),
 					}})
 				bnc := startBaseNetworkController(fakeOvn, nil)
-
-				expectQuerierConfig := func(wantQuerier string) {
-					otherConfig := findSwitch(fakeOvn.nbClient).OtherConfig
-					Expect(otherConfig["mcast_querier"]).To(Equal(wantQuerier),
-						"mcast_querier should be %s", wantQuerier)
-					Expect(otherConfig["mcast_snoop"]).To(Equal("true"),
-						"mcast_snoop should stay set while toggling the querier")
-					Expect(otherConfig["mcast_eth_src"]).To(Equal("0a:58:0a:80:00:01"),
-						"mcast_eth_src should stay set while toggling the querier")
-					Expect(otherConfig["mcast_ip4_src"]).To(Equal("10.128.0.1"),
-						"mcast_ip4_src should stay set while toggling the querier")
-					Expect(otherConfig["exclude_ips"]).To(Equal("192.168.126.202"),
-						"unrelated other_config key should stay set while toggling the querier")
-				}
-
-				// Enable: add ACLs for two namespaces, wait for cache, then sync
 				mcastACL1 := newMcastACL("ns1")
 				mcastACL2 := newMcastACL("ns2")
 				pgName := bnc.getClusterPortGroupName(types.ClusterRtrPortGroupNameBase)
@@ -1137,46 +1125,82 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 				Eventually(fakeOvn.nbClient, 5).Should(
 					libovsdb.HaveDataSubset(mcastACL1, mcastACL2),
 					"multicast ACLs did not appear in cache")
-
-				enabled, err := bnc.isAnyNamespaceMulticastEnabled()
-				Expect(err).NotTo(HaveOccurred(), "failed to query multicast ACLs")
-				Expect(enabled).To(BeTrue(),
-					"multicast should be enabled after ACLs are added")
-				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers on")
-				expectQuerierConfig("true")
-
-				// Partial removal: delete only ns1 ACL, querier must stay on
-				Expect(libovsdbops.DeleteACLsFromPortGroups(fakeOvn.nbClient, []string{pgName}, mcastACL1)).
-					To(Succeed(), "failed to delete ns1 ACL from port group")
-				Eventually(fakeOvn.nbClient, 5).ShouldNot(
-					libovsdb.HaveDataSubset(mcastACL1),
-					"ns1 ACL should be removed from cache")
-
-				enabled, err = bnc.isAnyNamespaceMulticastEnabled()
-				Expect(err).NotTo(HaveOccurred(), "failed to query multicast ACLs")
-				Expect(enabled).To(BeTrue(),
-					"multicast should still be enabled with ns2 ACL remaining")
-				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers after partial removal")
-				expectQuerierConfig("true")
-
-				// Full removal: delete ns2 ACL, querier must turn off
-				Expect(libovsdbops.DeleteACLsFromPortGroups(fakeOvn.nbClient, []string{pgName}, mcastACL2)).
-					To(Succeed(), "failed to delete ns2 ACL from port group")
-				Eventually(fakeOvn.nbClient, 5).ShouldNot(
-					libovsdb.HaveDataSubset(mcastACL2),
-					"ns2 ACL should be removed from cache")
-
-				enabled, err = bnc.isAnyNamespaceMulticastEnabled()
-				Expect(err).NotTo(HaveOccurred(), "failed to query multicast ACLs")
-				Expect(enabled).To(BeFalse(),
-					"multicast should be disabled after all ACLs are removed")
-				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers off")
-				expectQuerierConfig("false")
-
-				return nil
+				return bnc, pgName, mcastACL1, mcastACL2
 			}
-			Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
-				"failed to run querier sync toggle test")
+
+			expectQuerierConfig := func(wantQuerier string) {
+				otherConfig := findSwitch(fakeOvn.nbClient).OtherConfig
+				Expect(otherConfig["mcast_querier"]).To(Equal(wantQuerier),
+					"mcast_querier should be %s", wantQuerier)
+				Expect(otherConfig["mcast_snoop"]).To(Equal("true"),
+					"mcast_snoop should stay set while toggling the querier")
+				Expect(otherConfig["mcast_eth_src"]).To(Equal("0a:58:0a:80:00:01"),
+					"mcast_eth_src should stay set while toggling the querier")
+				Expect(otherConfig["mcast_ip4_src"]).To(Equal("10.128.0.1"),
+					"mcast_ip4_src should stay set while toggling the querier")
+				Expect(otherConfig["exclude_ips"]).To(Equal("192.168.126.202"),
+					"unrelated other_config key should stay set while toggling the querier")
+			}
+
+			It("enables the querier after multicast ACLs are added", func() {
+				app.Action = func(*cli.Context) error {
+					bnc, _, _, _ := start()
+					enabled, err := bnc.isAnyNamespaceMulticastEnabled()
+					Expect(err).NotTo(HaveOccurred(), "failed to query multicast ACLs")
+					Expect(enabled).To(BeTrue(),
+						"multicast should be enabled after ACLs are added")
+					Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers after enabling ACLs")
+					expectQuerierConfig("true")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run querier sync after enabling ACLs")
+			})
+
+			It("keeps the querier on after one multicast ACL is removed", func() {
+				app.Action = func(*cli.Context) error {
+					bnc, pgName, mcastACL1, _ := start()
+					Expect(libovsdbops.DeleteACLsFromPortGroups(fakeOvn.nbClient, []string{pgName}, mcastACL1)).
+						To(Succeed(), "failed to delete ns1 ACL from port group")
+					Eventually(fakeOvn.nbClient, 5).ShouldNot(
+						libovsdb.HaveDataSubset(mcastACL1),
+						"ns1 ACL should be removed from cache")
+
+					enabled, err := bnc.isAnyNamespaceMulticastEnabled()
+					Expect(err).NotTo(HaveOccurred(), "failed to query multicast ACLs")
+					Expect(enabled).To(BeTrue(),
+						"multicast should still be enabled with ns2 ACL remaining")
+					Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers after removing one ACL")
+					expectQuerierConfig("true")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run querier sync after removing one ACL")
+			})
+
+			It("turns the querier off after every multicast ACL is removed", func() {
+				app.Action = func(*cli.Context) error {
+					bnc, pgName, mcastACL1, mcastACL2 := start()
+					Expect(libovsdbops.DeleteACLsFromPortGroups(fakeOvn.nbClient, []string{pgName}, mcastACL1, mcastACL2)).
+						To(Succeed(), "failed to delete multicast ACLs from port group")
+					Eventually(fakeOvn.nbClient, 5).ShouldNot(
+						libovsdb.HaveDataSubset(mcastACL1),
+						"ns1 ACL should be removed from cache")
+					Eventually(fakeOvn.nbClient, 5).ShouldNot(
+						libovsdb.HaveDataSubset(mcastACL2),
+						"ns2 ACL should be removed from cache")
+
+					enabled, err := bnc.isAnyNamespaceMulticastEnabled()
+					Expect(err).NotTo(HaveOccurred(), "failed to query multicast ACLs")
+					Expect(enabled).To(BeFalse(),
+						"multicast should be disabled after all ACLs are removed")
+					Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers after removing every ACL")
+					expectQuerierConfig("false")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run querier sync after removing every ACL")
+			})
 		})
 
 		It("does not modify switches owned by a different network during sync", func() {
@@ -1234,12 +1258,11 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 				"failed to run foreign-network isolation test")
 		})
 
-		It("toggles mcast_querier when namespace multicast is enabled and disabled", func() {
-			app.Action = func(*cli.Context) error {
-				config.IPv4Mode = true
-				node := newNode(nodeName, "192.168.126.202/24")
-				namespace1 := *ovntest.NewNamespace(namespaceName1)
-				sw := &nbdb.LogicalSwitch{
+		Context("namespace multicast annotation", func() {
+			var sw *nbdb.LogicalSwitch
+
+			BeforeEach(func() {
+				sw = &nbdb.LogicalSwitch{
 					Name: nodeName,
 					OtherConfig: map[string]string{
 						"mcast_snoop":   "true",
@@ -1248,29 +1271,51 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 						"mcast_ip4_src": "10.128.0.1",
 					},
 				}
+			})
+
+			start := func() *corev1.Namespace {
+				config.IPv4Mode = true
+				node := newNode(nodeName, "192.168.126.202/24")
+				namespace1 := *ovntest.NewNamespace(namespaceName1)
 				fakeOvn.startWithDBSetup(libovsdb.TestSetup{NBData: []libovsdb.TestData{sw}},
 					&corev1.NodeList{Items: []corev1.Node{*node}},
 					&corev1.NamespaceList{Items: []corev1.Namespace{namespace1}})
 				bnc := startBaseNetworkController(fakeOvn, nil)
-				Expect(bnc.WatchNamespaces()).To(Succeed(), "failed to start namespace watch for querier toggle test")
-
+				Expect(bnc.WatchNamespaces()).To(Succeed(), "failed to start namespace watch for querier annotation test")
 				ns, err := fakeOvn.fakeClient.KubeClient.CoreV1().Namespaces().Get(context.TODO(), namespace1.Name, metav1.GetOptions{})
 				Expect(err).NotTo(HaveOccurred(), "failed to get namespace")
-
-				updateMulticast(fakeOvn, ns, true)
-				Eventually(func() string {
-					return findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]
-				}, 5).Should(Equal("true"), "querier should be on after multicast is enabled")
-
-				updateMulticast(fakeOvn, ns, false)
-				Eventually(func() string {
-					return findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]
-				}, 5).Should(Equal("false"), "querier should be off after multicast is disabled")
-
-				return nil
+				return ns
 			}
-			Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
-				"failed to run namespace annotation querier toggle test")
+
+			It("enables the querier when namespace multicast is enabled", func() {
+				app.Action = func(*cli.Context) error {
+					ns := start()
+					updateMulticast(fakeOvn, ns, true)
+					Eventually(func() string {
+						return findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]
+					}, 5).Should(Equal("true"), "querier should be on after multicast is enabled")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run namespace annotation querier enable test")
+			})
+
+			It("disables the querier when namespace multicast is disabled", func() {
+				app.Action = func(*cli.Context) error {
+					ns := start()
+					updateMulticast(fakeOvn, ns, true)
+					Eventually(func() string {
+						return findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]
+					}, 5).Should(Equal("true"), "querier should be on before multicast is disabled")
+					updateMulticast(fakeOvn, ns, false)
+					Eventually(func() string {
+						return findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]
+					}, 5).Should(Equal("false"), "querier should be off after multicast is disabled")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run namespace annotation querier disable test")
+			})
 		})
 
 		It("turns mcast_querier off when the last multicast namespace is deleted", func() {
@@ -1313,22 +1358,27 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 				"failed to run namespace deletion querier test")
 		})
 
-		It("leaves the default-network querier off for a multicast-enabled primary UDN namespace", func() {
-			app.Action = func(*cli.Context) error {
-				config.IPv4Mode = true
-				const ns = namespaceName1
-				node := newNode(nodeName, "192.168.126.202/24")
-				udn, err := util.ParseNADInfo(ovntest.GenerateNAD("bluenet", "rednad", ns,
+		Context("a primary UDN namespace on the default network", func() {
+			const ns = namespaceName1
+			var (
+				sw     *nbdb.LogicalSwitch
+				fakeNM *networkmanager.FakeNetworkManager
+				udn    util.NetInfo
+				nadKey string
+			)
+
+			BeforeEach(func() {
+				var err error
+				udn, err = util.ParseNADInfo(ovntest.GenerateNAD("bluenet", "rednad", ns,
 					types.Layer3Topology, "100.128.0.0/16", types.NetworkRolePrimary))
 				Expect(err).NotTo(HaveOccurred(), "failed to parse primary UDN")
-				nadKey := util.GetNADName(ns, "rednad")
-				fakeNM := &networkmanager.FakeNetworkManager{
+				nadKey = util.GetNADName(ns, "rednad")
+				fakeNM = &networkmanager.FakeNetworkManager{
 					PrimaryNetworks: map[string]util.NetInfo{ns: udn},
 					NADNetworks:     map[string]util.NetInfo{nadKey: udn},
 				}
 				fakeOvn.networkManager = fakeNM
-
-				sw := &nbdb.LogicalSwitch{
+				sw = &nbdb.LogicalSwitch{
 					Name: nodeName,
 					OtherConfig: map[string]string{
 						"mcast_snoop":   "true",
@@ -1337,153 +1387,216 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 						"mcast_ip4_src": "10.128.0.1",
 					},
 				}
+			})
+
+			start := func() *BaseNetworkController {
+				config.IPv4Mode = true
+				node := newNode(nodeName, "192.168.126.202/24")
 				rtrPG := newNetworkRouterPortGroup(getNetInfoFromNAD(nil))
 				fakeOvn.startWithDBSetup(libovsdb.TestSetup{NBData: []libovsdb.TestData{sw, rtrPG}},
 					&corev1.NodeList{Items: []corev1.Node{*node}})
 				bnc := startBaseNetworkController(fakeOvn, nil)
-
 				mcastACL := newMcastACL(ns)
 				pgName := bnc.getClusterPortGroupName(types.ClusterRtrPortGroupNameBase)
 				createMcastACLs(fakeOvn.nbClient, pgName, mcastACL)
 				Eventually(fakeOvn.nbClient, 5).Should(
 					libovsdb.HaveDataSubset(mcastACL),
 					"multicast ACL did not appear in cache")
-
-				enabled, err := bnc.isAnyNamespaceMulticastEnabled()
-				Expect(err).NotTo(HaveOccurred(), "failed to query multicast ACLs")
-				Expect(enabled).To(BeFalse(),
-					"a primary UDN namespace must not enable the default-network querier")
-				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
-					"default-network querier stays off while the namespace primary network is a UDN")
-
-				fakeNM.Lock()
-				delete(fakeNM.PrimaryNetworks, ns)
-				delete(fakeNM.NADNetworks, nadKey)
-				fakeNM.Unlock()
-				Expect(bnc.reconcileMcastQuerierForNAD(nadKey)).To(Succeed(),
-					"failed to reevaluate querier after the namespace returned to the default network")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("true"),
-					"querier turns on when the namespace primary network is the default network")
-
-				fakeNM.Lock()
-				fakeNM.PrimaryNetworks[ns] = udn
-				fakeNM.NADNetworks[nadKey] = udn
-				fakeNM.Unlock()
-				Expect(bnc.reconcileMcastQuerierForNAD(nadKey)).To(Succeed(),
-					"failed to reevaluate querier after the namespace moved to a primary UDN")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
-					"querier turns off when the namespace primary network changes to a UDN")
-
-				fakeNM.Lock()
-				fakeNM.PrimaryNetworks[ns] = nil
-				fakeNM.Unlock()
-				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(),
-					"a namespace waiting for its primary UDN must not block querier sync")
-				Expect(bnc.mcastQuerierSynced).To(BeTrue(),
-					"querier sync completes while the namespace waits for its UDN")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
-					"a namespace waiting for its UDN does not enable the default-network querier")
-
-				fakeNM.Lock()
-				fakeNM.PrimaryNetworks[ns] = udn
-				fakeNM.NADNetworks[nadKey] = udn
-				fakeNM.Unlock()
-				Expect(bnc.reconcileMcastQuerierForNAD(nadKey)).To(Succeed(),
-					"NAD reconciler recomputes the querier when the UDN appears")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
-					"default-network querier stays off after the UDN appears")
-
-				return nil
+				return bnc
 			}
-			Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
-				"failed to run primary UDN querier test")
+
+			It("leaves the default-network querier off for a multicast-enabled primary UDN namespace", func() {
+				app.Action = func(*cli.Context) error {
+					bnc := start()
+					enabled, err := bnc.isAnyNamespaceMulticastEnabled()
+					Expect(err).NotTo(HaveOccurred(), "failed to query multicast ACLs")
+					Expect(enabled).To(BeFalse(),
+						"a primary UDN namespace must not enable the default-network querier")
+					Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers")
+					Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
+						"default-network querier stays off while the namespace primary network is a UDN")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run primary UDN querier test")
+			})
+
+			It("enables the querier when the namespace returns to the default network", func() {
+				app.Action = func(*cli.Context) error {
+					bnc := start()
+					fakeNM.Lock()
+					delete(fakeNM.PrimaryNetworks, ns)
+					delete(fakeNM.NADNetworks, nadKey)
+					fakeNM.Unlock()
+					Expect(bnc.reconcileMcastQuerierForNAD(nadKey)).To(Succeed(),
+						"failed to reevaluate querier after the namespace returned to the default network")
+					Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("true"),
+						"querier turns on when the namespace primary network is the default network")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run querier test for a namespace returning to the default network")
+			})
+
+			It("turns the querier off when the namespace moves to a primary UDN", func() {
+				app.Action = func(*cli.Context) error {
+					bnc := start()
+					fakeNM.Lock()
+					delete(fakeNM.PrimaryNetworks, ns)
+					delete(fakeNM.NADNetworks, nadKey)
+					fakeNM.Unlock()
+					Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(),
+						"failed to sync queriers while the namespace uses the default network")
+					Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("true"),
+						"querier is on while the namespace primary network is the default network")
+
+					fakeNM.Lock()
+					fakeNM.PrimaryNetworks[ns] = udn
+					fakeNM.NADNetworks[nadKey] = udn
+					fakeNM.Unlock()
+					Expect(bnc.reconcileMcastQuerierForNAD(nadKey)).To(Succeed(),
+						"failed to reevaluate querier after the namespace moved to a primary UDN")
+					Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
+						"querier turns off when the namespace primary network changes to a UDN")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run querier test for a namespace moving to a primary UDN")
+			})
 		})
 
-		It("syncs and creates a node switch while a namespace waits for its UDN", func() {
-			app.Action = func(*cli.Context) error {
-				config.IPv4Mode = true
-				const waitingNS = "waiting"
-				const defaultNS = "namespace1"
-				node := testNode(true, false)
-				hostSubnets, err := util.ParseNodeHostSubnetAnnotation(node, types.DefaultNetworkName)
-				Expect(err).NotTo(HaveOccurred(), "failed to parse host subnet annotation")
-				fakeNM := &networkmanager.FakeNetworkManager{
+		Context("a namespace waiting for its primary UDN", func() {
+			const (
+				waitingNS = "waiting"
+				defaultNS = "namespace1"
+			)
+			var fakeNM *networkmanager.FakeNetworkManager
+
+			BeforeEach(func() {
+				fakeNM = &networkmanager.FakeNetworkManager{
 					PrimaryNetworks: map[string]util.NetInfo{waitingNS: nil},
 				}
 				fakeOvn.networkManager = fakeNM
+			})
 
-				sw := &nbdb.LogicalSwitch{Name: nodeName}
+			start := func(sw *nbdb.LogicalSwitch) (*BaseNetworkController, string) {
+				config.IPv4Mode = true
+				node := testNode(true, false)
 				rtrPG := newNetworkRouterPortGroup(getNetInfoFromNAD(nil))
 				fakeOvn.startWithDBSetup(libovsdb.TestSetup{NBData: []libovsdb.TestData{sw, rtrPG}},
 					&corev1.NodeList{Items: []corev1.Node{*node}})
 				bnc := startBaseNetworkController(fakeOvn, nil)
-
 				waitingACL := newMcastACL(waitingNS)
 				pgName := bnc.getClusterPortGroupName(types.ClusterRtrPortGroupNameBase)
 				createMcastACLs(fakeOvn.nbClient, pgName, waitingACL)
 				Eventually(fakeOvn.nbClient, 5).Should(
 					libovsdb.HaveDataSubset(waitingACL),
 					"multicast ACL did not appear in cache")
-
-				Expect(bnc.createNodeLogicalSwitch(nodeName, hostSubnets, "", "")).To(Succeed(),
-					"node switch creation must succeed while a namespace waits for its UDN")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
-					"a new node switch leaves the querier off while the namespace waits for its UDN")
-
-				defaultACL := newMcastACL(defaultNS)
-				createMcastACLs(fakeOvn.nbClient, pgName, defaultACL)
-				Eventually(fakeOvn.nbClient, 5).Should(
-					libovsdb.HaveDataSubset(defaultACL),
-					"default-network multicast ACL did not appear in cache")
-				enabled, err := bnc.isAnyNamespaceMulticastEnabled()
-				Expect(err).NotTo(HaveOccurred(), "a namespace waiting for its UDN must not fail the querier check")
-				Expect(enabled).To(BeTrue(),
-					"a default-network namespace still enables the querier while another namespace waits for its UDN")
-				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers at startup")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("true"),
-					"startup sync enables the querier for the default-network namespace")
-
-				Expect(libovsdbops.DeleteACLsFromPortGroups(fakeOvn.nbClient, []string{pgName}, defaultACL)).
-					To(Succeed(), "failed to delete the default-network multicast ACL")
-				Eventually(fakeOvn.nbClient, 5).ShouldNot(
-					libovsdb.HaveDataSubset(defaultACL),
-					"default-network ACL should be removed from cache")
-				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(),
-					"startup sync must succeed when the only multicast namespace is waiting for its UDN")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
-					"querier stays off when every multicast namespace is waiting for a UDN")
-
-				fakeNM.Lock()
-				fakeNM.NotFoundNamespaces = sets.New[string](waitingNS)
-				fakeNM.Unlock()
-				err = bnc.syncNodeLogicalSwitchQueriers()
-				Expect(err).To(HaveOccurred(), "a missing namespace must keep querier sync pending")
-				Expect(bnc.mcastQuerierSynced).To(BeFalse(), "querier sync stays pending after a namespace lookup failure")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
-					"querier is left unchanged when the namespace lookup fails")
-
-				udn, err := util.ParseNADInfo(ovntest.GenerateNAD("bluenet", "rednad", waitingNS,
-					types.Layer3Topology, "100.128.0.0/16", types.NetworkRolePrimary))
-				Expect(err).NotTo(HaveOccurred(), "failed to parse primary UDN")
-				nadKey := util.GetNADName(waitingNS, "rednad")
-				fakeNM.Lock()
-				fakeNM.NotFoundNamespaces = nil
-				fakeNM.PrimaryNetworks[waitingNS] = udn
-				if fakeNM.NADNetworks == nil {
-					fakeNM.NADNetworks = map[string]util.NetInfo{}
-				}
-				fakeNM.NADNetworks[nadKey] = udn
-				fakeNM.Unlock()
-				Expect(bnc.reconcileMcastQuerierForNAD(nadKey)).To(Succeed(),
-					"NAD reconciler recomputes the querier when the UDN appears")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
-					"default-network querier stays off once the waiting namespace gets its UDN")
-
-				return nil
+				return bnc, pgName
 			}
-			Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
-				"failed to run querier sync while a namespace waits for its UDN")
+
+			gatedSwitch := func(querier string) *nbdb.LogicalSwitch {
+				return &nbdb.LogicalSwitch{
+					Name: nodeName,
+					OtherConfig: map[string]string{
+						"mcast_snoop":   "true",
+						"mcast_querier": querier,
+						"mcast_eth_src": "0a:58:0a:80:00:01",
+						"mcast_ip4_src": "10.128.0.1",
+					},
+				}
+			}
+
+			It("creates a node switch with the querier off while a namespace waits for its UDN", func() {
+				app.Action = func(*cli.Context) error {
+					node := testNode(true, false)
+					hostSubnets, err := util.ParseNodeHostSubnetAnnotation(node, types.DefaultNetworkName)
+					Expect(err).NotTo(HaveOccurred(), "failed to parse host subnet annotation")
+					bnc, _ := start(&nbdb.LogicalSwitch{Name: nodeName})
+					Expect(bnc.createNodeLogicalSwitch(nodeName, hostSubnets, "", "")).To(Succeed(),
+						"node switch creation must succeed while a namespace waits for its UDN")
+					Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
+						"a new node switch leaves the querier off while the namespace waits for its UDN")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run node switch creation while a namespace waits for its UDN")
+			})
+
+			It("enables the querier at startup for a default-network namespace while another waits", func() {
+				app.Action = func(*cli.Context) error {
+					bnc, pgName := start(gatedSwitch("false"))
+					defaultACL := newMcastACL(defaultNS)
+					createMcastACLs(fakeOvn.nbClient, pgName, defaultACL)
+					Eventually(fakeOvn.nbClient, 5).Should(
+						libovsdb.HaveDataSubset(defaultACL),
+						"default-network multicast ACL did not appear in cache")
+					enabled, err := bnc.isAnyNamespaceMulticastEnabled()
+					Expect(err).NotTo(HaveOccurred(), "a namespace waiting for its UDN must not fail the querier check")
+					Expect(enabled).To(BeTrue(),
+						"a default-network namespace still enables the querier while another namespace waits for its UDN")
+					Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers at startup")
+					Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("true"),
+						"startup sync enables the querier for the default-network namespace")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run startup querier sync with a default-network namespace")
+			})
+
+			It("leaves the querier off at startup when every multicast namespace is waiting for a UDN", func() {
+				app.Action = func(*cli.Context) error {
+					bnc, _ := start(gatedSwitch("true"))
+					Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(),
+						"startup sync must succeed when the only multicast namespace is waiting for its UDN")
+					Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
+						"querier stays off when every multicast namespace is waiting for a UDN")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run startup querier sync with only a waiting namespace")
+			})
+
+			It("keeps querier sync pending when the namespace lookup fails", func() {
+				app.Action = func(*cli.Context) error {
+					bnc, _ := start(gatedSwitch("false"))
+					fakeNM.Lock()
+					fakeNM.NotFoundNamespaces = sets.New[string](waitingNS)
+					fakeNM.Unlock()
+					err := bnc.syncNodeLogicalSwitchQueriers()
+					Expect(err).To(HaveOccurred(), "a missing namespace must keep querier sync pending")
+					Expect(bnc.mcastQuerierSynced).To(BeFalse(), "querier sync stays pending after a namespace lookup failure")
+					Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
+						"querier is left unchanged when the namespace lookup fails")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run querier sync after a namespace lookup failure")
+			})
+
+			It("leaves the querier off when the NAD reconciler runs after the UDN appears", func() {
+				app.Action = func(*cli.Context) error {
+					bnc, _ := start(gatedSwitch("false"))
+					udn, err := util.ParseNADInfo(ovntest.GenerateNAD("bluenet", "rednad", waitingNS,
+						types.Layer3Topology, "100.128.0.0/16", types.NetworkRolePrimary))
+					Expect(err).NotTo(HaveOccurred(), "failed to parse primary UDN")
+					nadKey := util.GetNADName(waitingNS, "rednad")
+					fakeNM.Lock()
+					fakeNM.PrimaryNetworks[waitingNS] = udn
+					if fakeNM.NADNetworks == nil {
+						fakeNM.NADNetworks = map[string]util.NetInfo{}
+					}
+					fakeNM.NADNetworks[nadKey] = udn
+					fakeNM.Unlock()
+					Expect(bnc.reconcileMcastQuerierForNAD(nadKey)).To(Succeed(),
+						"NAD reconciler recomputes the querier when the UDN appears")
+					Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
+						"default-network querier stays off once the waiting namespace gets its UDN")
+					return nil
+				}
+				Expect(app.Run([]string{app.Name})).NotTo(HaveOccurred(),
+					"failed to run NAD reconciler after the waiting namespace gets its UDN")
+			})
 		})
 	})
 })
