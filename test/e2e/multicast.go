@@ -6,7 +6,7 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"sort"
+	"os"
 	"strings"
 	"time"
 
@@ -395,20 +395,24 @@ func skipIfUnrelatedMulticastEnabled(ctx context.Context, fr *framework.Framewor
 	}
 }
 
-// nodesWithGatedQuerier drops a node that a nodes-first upgrade left on the
-// previous release. That release always sets mcast_querier, so the "off"
-// assertions apply only to nodes already running this release. Once every
-// ovnkube-node image matches, including after control-plane-last, every node
-// is checked.
+// nodesWithGatedQuerier drops nodes that a nodes-first upgrade left on the
+// previous ovnkube-node image. That release always sets mcast_querier, so the
+// "off" assertions apply only to nodes already running this release. Once
+// every image matches, including after control-plane-last and in lanes that
+// do not set HOLDBACK_NODE, every node is checked.
 func nodesWithGatedQuerier(ctx context.Context, fr *framework.Framework, nodes []string) []string {
 	ginkgo.GinkgoHelper()
-	previous := previousReleaseNode(ctx, fr)
-	if previous == "" {
+	previous := previousReleaseNodes(ctx, fr)
+	if len(previous) == 0 {
 		return nodes
+	}
+	skip := map[string]struct{}{}
+	for _, name := range previous {
+		skip[name] = struct{}{}
 	}
 	upgraded := make([]string, 0, len(nodes))
 	for _, name := range nodes {
-		if name == previous {
+		if _, old := skip[name]; old {
 			framework.Logf("node %s is still on the previous release; its mcast_querier stays true", name)
 			continue
 		}
@@ -418,10 +422,12 @@ func nodesWithGatedQuerier(ctx context.Context, fr *framework.Framework, nodes [
 	return upgraded
 }
 
-// previousReleaseNode is the worker staged-upgrade-ovn.sh holds back: the
-// alphabetically last node without the control-plane role, and only while its
-// ovnkube-node image ID differs from the nodes that have already rolled.
-func previousReleaseNode(ctx context.Context, fr *framework.Framework) string {
+// previousReleaseNodes returns the nodes still running the previous
+// ovnkube-node image. The image ID identifies them: the upgrade loads the old
+// image onto one node under the new tag, so that node is the minority image.
+// HOLDBACK_NODE, when set, names that node and its image is used instead of
+// guessing. Uniform images mean there is nothing to exclude.
+func previousReleaseNodes(ctx context.Context, fr *framework.Framework) []string {
 	ginkgo.GinkgoHelper()
 	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -431,6 +437,7 @@ func previousReleaseNode(ctx context.Context, fr *framework.Framework) string {
 	framework.ExpectNoError(err, "list ovnkube-node pods to find the pre-upgrade node")
 
 	imageByNode := map[string]string{}
+	nodesByImage := map[string][]string{}
 	for _, pod := range pods.Items {
 		if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" {
 			continue
@@ -438,60 +445,35 @@ func previousReleaseNode(ctx context.Context, fr *framework.Framework) string {
 		for _, status := range pod.Status.ContainerStatuses {
 			if status.Name == "nb-ovsdb" && status.ImageID != "" {
 				imageByNode[pod.Spec.NodeName] = status.ImageID
+				nodesByImage[status.ImageID] = append(nodesByImage[status.ImageID], pod.Spec.NodeName)
 			}
 		}
 	}
-	if len(imageByNode) < 2 {
-		return ""
+	if len(nodesByImage) < 2 {
+		return nil
 	}
-	var baseline string
-	uniform := true
-	for _, imageID := range imageByNode {
-		if baseline == "" {
-			baseline = imageID
-			continue
-		}
-		if imageID != baseline {
-			uniform = false
-			break
+	if holdback := os.Getenv("HOLDBACK_NODE"); holdback != "" {
+		if imageID, ok := imageByNode[holdback]; ok && len(nodesByImage[imageID]) < len(imageByNode) {
+			return nodesByImage[imageID]
 		}
 	}
-	if uniform {
-		return ""
-	}
-
-	nodeCtx, nodeCancel := context.WithTimeout(ctx, 10*time.Second)
-	defer nodeCancel()
-	nodeList, err := fr.ClientSet.CoreV1().Nodes().List(nodeCtx, metav1.ListOptions{})
-	framework.ExpectNoError(err, "list nodes to find the upgrade holdback")
-	workers := make([]string, 0, len(nodeList.Items))
-	for _, node := range nodeList.Items {
-		if _, controlPlane := node.Labels["node-role.kubernetes.io/control-plane"]; controlPlane {
-			continue
-		}
-		workers = append(workers, node.Name)
-	}
-	sort.Strings(workers)
-	if len(workers) == 0 {
-		return ""
-	}
-	holdback := workers[len(workers)-1]
-	holdbackImage, ok := imageByNode[holdback]
-	if !ok {
-		return ""
-	}
-	same := 0
-	for _, imageID := range imageByNode {
-		if imageID == holdbackImage {
-			same++
+	minorityCount := len(imageByNode)
+	minorityImage := ""
+	tied := false
+	for imageID, names := range nodesByImage {
+		switch {
+		case len(names) < minorityCount:
+			minorityCount = len(names)
+			minorityImage = imageID
+			tied = false
+		case len(names) == minorityCount:
+			tied = true
 		}
 	}
-	// The node held back by the upgrade is the minority image. When its image
-	// is as common as the rest, every node is checked.
-	if same >= len(imageByNode)-same {
-		return ""
+	if tied || minorityImage == "" || minorityCount >= len(imageByNode)-minorityCount {
+		return nil
 	}
-	return holdback
+	return nodesByImage[minorityImage]
 }
 
 func expectNodeMcastQuerier(ctx context.Context, fr *framework.Framework, nodes []string, want string, timeout time.Duration) {
