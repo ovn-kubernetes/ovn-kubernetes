@@ -62,6 +62,7 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 		ginkgo.It("toggles mcast_querier with the namespace multicast annotation", ginkgo.Serial, func(ctx ginkgo.SpecContext) {
 			const pollTimeout = 60 * time.Second
 			nodes := []string{clientNodeInfo.name, serverNodeInfo.name}
+			skipUnlessMulticastSupported(ctx, fr, clientNodeInfo.name)
 
 			ginkgo.By("checking queriers are off while the namespace is not annotated")
 			skipIfUnrelatedMulticastEnabled(ctx, fr)
@@ -341,6 +342,37 @@ func setNamespaceMulticast(fr *framework.Framework, enabled string) {
 	framework.ExpectNoError(err, "Error updating Namespace %v: %v", fr.Namespace.Name, err)
 }
 
+func skipUnlessMulticastSupported(ctx context.Context, fr *framework.Framework, nodeName string) {
+	ginkgo.GinkgoHelper()
+	dbPod, err := ovnNodeDBPod(ctx, fr, nodeName)
+	framework.ExpectNoError(err, "find the NBDB on node %s", nodeName)
+	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err = runOVNNBCTLOnPod(queryCtx, fr, dbPod,
+		"--timeout=10", "--data=bare", "--no-heading",
+		"get", "Logical_Switch", nodeName, "other_config:mcast_snoop")
+	if err != nil && strings.Contains(err.Error(), `no key "mcast_snoop"`) {
+		e2eskipper.Skipf("multicast support is disabled; node %s has no mcast_snoop", nodeName)
+	}
+	framework.ExpectNoError(err, "read mcast_snoop on node %s", nodeName)
+}
+
+func ovnNodeDBPod(ctx context.Context, fr *framework.Framework, nodeName string) (*v1.Pod, error) {
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	dbPods, err := fr.ClientSet.CoreV1().Pods(deploymentconfig.Get().OVNKubernetesNamespace()).List(listCtx, metav1.ListOptions{
+		LabelSelector: "app=ovnkube-node",
+		FieldSelector: "spec.nodeName=" + nodeName,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(dbPods.Items) == 0 {
+		return nil, fmt.Errorf("no ovnkube-node pod on %s", nodeName)
+	}
+	return &dbPods.Items[0], nil
+}
+
 func skipIfUnrelatedMulticastEnabled(ctx context.Context, fr *framework.Framework) {
 	ginkgo.GinkgoHelper()
 	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -364,17 +396,9 @@ func skipIfUnrelatedMulticastEnabled(ctx context.Context, fr *framework.Framewor
 
 func expectNodeMcastQuerier(ctx context.Context, fr *framework.Framework, nodes []string, want string, timeout time.Duration) {
 	ginkgo.GinkgoHelper()
-	ovnNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
 	for _, nodeName := range nodes {
-		listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		dbPods, err := fr.ClientSet.CoreV1().Pods(ovnNamespace).List(listCtx, metav1.ListOptions{
-			LabelSelector: "app=ovnkube-node",
-			FieldSelector: "spec.nodeName=" + nodeName,
-		})
-		cancel()
+		dbPod, err := ovnNodeDBPod(ctx, fr, nodeName)
 		framework.ExpectNoError(err, "find the NBDB on node %s", nodeName)
-		gomega.Expect(dbPods.Items).NotTo(gomega.BeEmpty(), "expected an ovnkube-node pod on %s", nodeName)
-		dbPod := &dbPods.Items[0]
 		gomega.Eventually(func() (string, error) {
 			queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()

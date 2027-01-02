@@ -1228,7 +1228,7 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 					&corev1.NodeList{Items: []corev1.Node{*node}},
 					&corev1.NamespaceList{Items: []corev1.Namespace{namespace1}})
 				bnc := startBaseNetworkController(fakeOvn, nil)
-				Expect(bnc.WatchNamespaces()).To(Succeed())
+				Expect(bnc.WatchNamespaces()).To(Succeed(), "failed to start namespace watch for querier toggle test")
 
 				ns, err := fakeOvn.fakeClient.KubeClient.CoreV1().Namespaces().Get(context.TODO(), namespace1.Name, metav1.GetOptions{})
 				Expect(err).NotTo(HaveOccurred(), "failed to get namespace")
@@ -1267,7 +1267,7 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 					&corev1.NodeList{Items: []corev1.Node{*node}},
 					&corev1.NamespaceList{Items: []corev1.Namespace{namespace1}})
 				bnc := startBaseNetworkController(fakeOvn, nil)
-				Expect(bnc.WatchNamespaces()).To(Succeed())
+				Expect(bnc.WatchNamespaces()).To(Succeed(), "failed to start namespace watch for querier deletion test")
 
 				ns, err := fakeOvn.fakeClient.KubeClient.CoreV1().Namespaces().Get(context.TODO(), namespace1.Name, metav1.GetOptions{})
 				Expect(err).NotTo(HaveOccurred(), "failed to get namespace")

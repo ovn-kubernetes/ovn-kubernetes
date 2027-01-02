@@ -141,8 +141,10 @@ switches must declare themselves "multicast queriers", by using the
 To optimize control plane performance and avoid hitting OVS scale limits (such
 as the 4096 resubmit limit), `mcast_querier` is enabled dynamically only when
 at least one namespace managed by the controller has multicast enabled via the
-`k8s.ovn.org/multicast-enabled=true` annotation. OVN-Kubernetes synchronizes
-this setting across all node logical switches as namespaces are updated.
+`k8s.ovn.org/multicast-enabled=true` annotation. Each network controller
+synchronizes that setting on the eligible node logical switches that belong to
+its own network. A namespace update does not change switches owned by another
+network.
 
 The `other_config:mcast_snoop=true` option remains always enabled when
 multicast support is on, allowing logical switches to passively snoop IGMP/MLD
