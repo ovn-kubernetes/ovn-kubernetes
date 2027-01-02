@@ -163,6 +163,7 @@ func (bnc *BaseNetworkController) createMulticastAllowPolicy(ns string, nsInfo *
 	if err != nil {
 		return err
 	}
+	bnc.markMcastQuerierSyncPending()
 
 	return nil
 }
@@ -187,6 +188,7 @@ func (bnc *BaseNetworkController) deleteMulticastAllowPolicy(ns string, nsInfo *
 	if err != nil {
 		return fmt.Errorf("unable to delete multicast acls for namespace %s: %w", ns, err)
 	}
+	bnc.markMcastQuerierSyncPending()
 	// nsInfo is nil on initial sync, there is no need to cleanup address set in that case
 	if nsInfo != nil {
 		if err := bnc.addressSetManager.DeleteAddressSet(nsInfo.addrSetOwnerBackref, getMulticastAddrsetBackref(ns)); err != nil {

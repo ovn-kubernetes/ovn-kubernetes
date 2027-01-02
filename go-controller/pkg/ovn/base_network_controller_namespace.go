@@ -175,6 +175,9 @@ func (bnc *BaseNetworkController) syncNamespaces(_ context.Context, namespaces [
 		if err = bnc.syncNsMulticast(nsWithMulticast); err != nil {
 			return fmt.Errorf("error in syncing multicast for namespaces: %v", err)
 		}
+		if err = bnc.syncNodeLogicalSwitchQueriers(); err != nil {
+			return fmt.Errorf("error in syncing multicast queriers: %w", err)
+		}
 	}
 	// clean up deprecated namespace-owned address sets
 	predicateIDs = libovsdbops.NewDbObjectIDs(libovsdbops.AddressSetNamespace, bnc.controllerName, nil)
@@ -192,6 +195,9 @@ func (bnc *BaseNetworkController) multicastUpdateNamespace(ns *corev1.Namespace,
 	enabled := isNamespaceMulticastEnabled(ns.Annotations)
 	enabledOld := nsInfo.multicastEnabled
 	if enabledOld == enabled {
+		if err := bnc.syncMcastQueriersIfNeeded(); err != nil {
+			return fmt.Errorf("failed to synchronize querier state for namespace %s: %w", ns.Name, err)
+		}
 		return nil
 	}
 
@@ -202,8 +208,16 @@ func (bnc *BaseNetworkController) multicastUpdateNamespace(ns *corev1.Namespace,
 	} else {
 		err = bnc.deleteMulticastAllowPolicy(ns.Name, nsInfo)
 	}
+	syncErr := bnc.syncMcastQueriersIfNeeded()
 	if err != nil {
+		// create/delete may already have committed ACL or port-group changes
+		// and then failed on a later cleanup step. Re-arm pending after the
+		// sync so that sync cannot clear it before the retry observes the commit.
+		bnc.markMcastQuerierSyncPending()
 		return err
+	}
+	if syncErr != nil {
+		return fmt.Errorf("failed to synchronize querier state for namespace %s: %w", ns.Name, syncErr)
 	}
 	return nil
 }
@@ -211,11 +225,18 @@ func (bnc *BaseNetworkController) multicastUpdateNamespace(ns *corev1.Namespace,
 // Cleans up the multicast policy for this namespace if multicast was
 // previously allowed.
 func (bnc *BaseNetworkController) multicastDeleteNamespace(ns *corev1.Namespace, nsInfo *namespaceInfo) error {
+	var err error
 	if nsInfo.multicastEnabled {
 		nsInfo.multicastEnabled = false
-		if err := bnc.deleteMulticastAllowPolicy(ns.Name, nsInfo); err != nil {
-			return err
-		}
+		err = bnc.deleteMulticastAllowPolicy(ns.Name, nsInfo)
+	}
+	syncErr := bnc.syncMcastQueriersIfNeeded()
+	if err != nil {
+		bnc.markMcastQuerierSyncPending()
+		return err
+	}
+	if syncErr != nil {
+		return fmt.Errorf("failed to synchronize querier state after deleting namespace %s: %w", ns.Name, syncErr)
 	}
 	return nil
 }

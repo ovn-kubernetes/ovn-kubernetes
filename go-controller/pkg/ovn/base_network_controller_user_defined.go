@@ -1260,6 +1260,9 @@ func (bsnc *BaseUserDefinedNetworkController) deleteNamespaceForUserDefinedNetwo
 		return err
 	}
 	if nsInfo == nil {
+		if err := bsnc.syncMcastQueriersIfNeeded(); err != nil {
+			return fmt.Errorf("failed to synchronize querier state after deleting namespace %s: %w", ns.Name, err)
+		}
 		return nil
 	}
 	defer nsInfo.Unlock()

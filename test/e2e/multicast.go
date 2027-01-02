@@ -58,6 +58,24 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 			nodeIP: ips[1],
 		}
 	})
+	ginkgo.Context("IGMP querier gating", func() {
+		ginkgo.It("toggles mcast_querier with the namespace multicast annotation", func(ctx ginkgo.SpecContext) {
+			const pollTimeout = 60 * time.Second
+			nodes := []string{clientNodeInfo.name, serverNodeInfo.name}
+
+			ginkgo.By("checking queriers are off while the namespace is not annotated")
+			expectNodeMcastQuerier(ctx, fr, nodes, "false", pollTimeout)
+
+			ginkgo.By("enabling multicast on the namespace")
+			enableMulticastForNamespace(fr)
+			expectNodeMcastQuerier(ctx, fr, nodes, "true", pollTimeout)
+
+			ginkgo.By("disabling multicast on the namespace")
+			setNamespaceMulticast(fr, "false")
+			expectNodeMcastQuerier(ctx, fr, nodes, "false", pollTimeout)
+		})
+	})
+
 	ginkgo.Context("when multicast enabled for namespace", func() {
 		ginkgo.BeforeEach(func() {
 			enableMulticastForNamespace(fr)
@@ -306,13 +324,39 @@ func testMulticastIGMPQuery(f *framework.Framework, clientNodeInfo, serverNodeIn
 
 func enableMulticastForNamespace(fr *framework.Framework) {
 	ginkgo.GinkgoHelper()
-	// annotate namespace to enable multicast
+	setNamespaceMulticast(fr, "true")
+}
+
+func setNamespaceMulticast(fr *framework.Framework, enabled string) {
+	ginkgo.GinkgoHelper()
 	namespace, err := fr.ClientSet.CoreV1().Namespaces().Get(context.Background(), fr.Namespace.Name, metav1.GetOptions{})
 	framework.ExpectNoError(err, "Error getting Namespace %v: %v", fr.Namespace.Name, err)
 	if namespace.ObjectMeta.Annotations == nil {
 		namespace.ObjectMeta.Annotations = map[string]string{}
 	}
-	namespace.ObjectMeta.Annotations["k8s.ovn.org/multicast-enabled"] = "true"
+	namespace.ObjectMeta.Annotations["k8s.ovn.org/multicast-enabled"] = enabled
 	_, err = fr.ClientSet.CoreV1().Namespaces().Update(context.Background(), namespace, metav1.UpdateOptions{})
 	framework.ExpectNoError(err, "Error updating Namespace %v: %v", fr.Namespace.Name, err)
+}
+
+func expectNodeMcastQuerier(ctx context.Context, fr *framework.Framework, nodes []string, want string, timeout time.Duration) {
+	ginkgo.GinkgoHelper()
+	ovnNamespace := deploymentconfig.Get().OVNKubernetesNamespace()
+	for _, nodeName := range nodes {
+		dbPods, err := fr.ClientSet.CoreV1().Pods(ovnNamespace).List(ctx, metav1.ListOptions{
+			LabelSelector: "app=ovnkube-node",
+			FieldSelector: "spec.nodeName=" + nodeName,
+		})
+		framework.ExpectNoError(err, "find the NBDB on node %s", nodeName)
+		gomega.Expect(dbPods.Items).NotTo(gomega.BeEmpty(), "expected an ovnkube-node pod on %s", nodeName)
+		dbPod := &dbPods.Items[0]
+		gomega.Eventually(func() (string, error) {
+			queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			out, err := runOVNNBCTLOnPod(queryCtx, fr, dbPod,
+				"--timeout=10", "--data=bare", "--no-heading",
+				"get", "Logical_Switch", nodeName, "other_config:mcast_querier")
+			return strings.Trim(out, "\" \n"), err
+		}, timeout, time.Second).Should(gomega.Equal(want), "mcast_querier on node %s", nodeName)
+	}
 }
