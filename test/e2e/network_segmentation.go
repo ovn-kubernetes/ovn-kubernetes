@@ -896,6 +896,17 @@ var _ = Describe("Network Segmentation", feature.NetworkSegmentation, func() {
 					metav1.CreateOptions{},
 				)
 				framework.ExpectNoError(err)
+				// Dual-stack skips the IGMP query spec. A primary layer3 UDN
+				// still has to enable mcast_querier on its own node switches.
+				// A layer2 primary UDN does not, so this check stays on layer3.
+				if netConfigParams.topology == "layer3" {
+					ginkgo.By("checking the primary layer3 UDN enables mcast_querier on its node switches")
+					for _, nodeName := range []string{clientNodeInfo.name, serverNodeInfo.name} {
+						expectSwitchMcastQuerier(context.Background(), f, nodeName,
+							ovnkubeutil.GetNetworkScopedNameForNetwork(netConfig.networkName, nodeName),
+							"true", 60*time.Second)
+					}
+				}
 				testMulticastUDPTraffic(f, clientNodeInfo, serverNodeInfo, udnPodInterface)
 			},
 				ginkgo.Entry("with primary layer3 UDN", networkAttachmentConfigParams{

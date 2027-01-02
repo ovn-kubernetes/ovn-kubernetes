@@ -495,15 +495,20 @@ func imageDigest(imageID string) string {
 func expectNodeMcastQuerier(ctx context.Context, fr *framework.Framework, nodes []string, want string, timeout time.Duration) {
 	ginkgo.GinkgoHelper()
 	for _, nodeName := range nodes {
-		dbPod, err := ovnNodeDBPod(ctx, fr, nodeName)
-		framework.ExpectNoError(err, "find the NBDB on node %s", nodeName)
-		gomega.Eventually(func() (string, error) {
-			queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			out, err := runOVNNBCTLOnPod(queryCtx, fr, dbPod,
-				"--timeout=10", "--data=bare", "--no-heading",
-				"get", "Logical_Switch", nodeName, "other_config:mcast_querier")
-			return strings.Trim(out, "\" \n"), err
-		}, timeout, time.Second).Should(gomega.Equal(want), "mcast_querier on node %s", nodeName)
+		expectSwitchMcastQuerier(ctx, fr, nodeName, nodeName, want, timeout)
 	}
+}
+
+func expectSwitchMcastQuerier(ctx context.Context, fr *framework.Framework, nodeName, switchName, want string, timeout time.Duration) {
+	ginkgo.GinkgoHelper()
+	dbPod, err := ovnNodeDBPod(ctx, fr, nodeName)
+	framework.ExpectNoError(err, "find the NBDB on node %s", nodeName)
+	gomega.Eventually(func() (string, error) {
+		queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		out, err := runOVNNBCTLOnPod(queryCtx, fr, dbPod,
+			"--timeout=10", "--data=bare", "--no-heading",
+			"get", "Logical_Switch", switchName, "other_config:mcast_querier")
+		return strings.Trim(out, "\" \n"), err
+	}, timeout, time.Second).Should(gomega.Equal(want), "mcast_querier on switch %s", switchName)
 }
