@@ -74,7 +74,7 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 			expectNodeMcastQuerier(ctx, fr, nodes, "true", pollTimeout)
 
 			ginkgo.By("disabling multicast on the namespace")
-			setNamespaceMulticast(fr, "false")
+			setNamespaceMulticast(ctx, fr, "false")
 			skipIfUnrelatedMulticastEnabled(ctx, fr)
 			expectNodeMcastQuerier(ctx, fr, nodesWithGatedQuerier(ctx, fr, nodes), "false", pollTimeout)
 		})
@@ -328,18 +328,26 @@ func testMulticastIGMPQuery(f *framework.Framework, clientNodeInfo, serverNodeIn
 
 func enableMulticastForNamespace(fr *framework.Framework) {
 	ginkgo.GinkgoHelper()
-	setNamespaceMulticast(fr, "true")
+	setNamespaceMulticast(context.Background(), fr, "true")
 }
 
-func setNamespaceMulticast(fr *framework.Framework, enabled string) {
+func setNamespaceMulticast(ctx context.Context, fr *framework.Framework, enabled string) {
 	ginkgo.GinkgoHelper()
-	namespace, err := fr.ClientSet.CoreV1().Namespaces().Get(context.Background(), fr.Namespace.Name, metav1.GetOptions{})
+	apiCtx := ctx
+	cancel := func() {}
+	// The querier spec passes its context on disable. Bound those API calls.
+	// The enable path passes a background context and stays unbounded.
+	if ctx.Done() != nil {
+		apiCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+	}
+	defer cancel()
+	namespace, err := fr.ClientSet.CoreV1().Namespaces().Get(apiCtx, fr.Namespace.Name, metav1.GetOptions{})
 	framework.ExpectNoError(err, "Error getting Namespace %v: %v", fr.Namespace.Name, err)
 	if namespace.ObjectMeta.Annotations == nil {
 		namespace.ObjectMeta.Annotations = map[string]string{}
 	}
 	namespace.ObjectMeta.Annotations["k8s.ovn.org/multicast-enabled"] = enabled
-	_, err = fr.ClientSet.CoreV1().Namespaces().Update(context.Background(), namespace, metav1.UpdateOptions{})
+	_, err = fr.ClientSet.CoreV1().Namespaces().Update(apiCtx, namespace, metav1.UpdateOptions{})
 	framework.ExpectNoError(err, "Error updating Namespace %v: %v", fr.Namespace.Name, err)
 }
 
