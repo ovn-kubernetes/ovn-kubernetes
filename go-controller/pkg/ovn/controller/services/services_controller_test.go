@@ -20,10 +20,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	utilnet "k8s.io/utils/net"
 	"k8s.io/utils/ptr"
+
+	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -2076,6 +2079,62 @@ func temporarilyEnableGomegaMaxLengthFormat() {
 
 func restoreGomegaMaxLengthFormat(originalLength int) {
 	format.MaxLength = originalLength
+}
+
+type missingSecondRouteClient struct {
+	libovsdbclient.Client
+	reads       int
+	missingUUID string
+}
+
+func (c *missingSecondRouteClient) WhereCacheByUUIDs(predicate any, uuids ...string) libovsdbclient.ConditionalAPI {
+	// Repair iterates a map. Hide the second route whichever gateway comes first.
+	if _, ok := predicate.(func(*nbdb.LogicalRouterStaticRoute) bool); ok && len(uuids) == 1 {
+		c.reads++
+		if c.reads == 2 {
+			c.missingUUID = uuids[0]
+			return c.Client.WhereCacheByUUIDs(predicate, "missing-route")
+		}
+	}
+	return c.Client.WhereCacheByUUIDs(predicate, uuids...)
+}
+
+func TestServiceRepairKeepsEarlierGatewayDeletes(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed(), "prepare the service repair configuration")
+	netInfo, err := getSampleUDNNetInfo("test", types.Layer2Topology)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "create the primary Layer 2 network")
+
+	nodes := map[string]nodeInfo{nodeA: {name: nodeA}, nodeB: {name: nodeB}}
+	var data []libovsdbtest.TestData
+	for name := range nodes {
+		route := &nbdb.LogicalRouterStaticRoute{
+			UUID:     "route-" + name,
+			IPPrefix: "10.96.0.10",
+			Nexthop:  "10.0.0.2",
+			ExternalIDs: map[string]string{
+				types.NetworkExternalID:           netInfo.GetNetworkName(),
+				types.TopologyExternalID:          types.Layer2Topology,
+				types.UDNEnabledServiceExternalID: "test/deleted",
+			},
+		}
+		router := &nbdb.LogicalRouter{Name: netInfo.GetNetworkScopedGWRouterName(name), StaticRoutes: []string{route.UUID}}
+		data = append(data, router, route)
+	}
+	nb, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{NBData: data}, nil)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "seed both gateway routers with stale service routes")
+	t.Cleanup(cleanup.Cleanup)
+
+	client := &missingSecondRouteClient{Client: nb}
+	services := corelisters.NewServiceLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+	newRepair(services, client).runBeforeSync(false, netInfo, nodes)
+	g.Expect(client.missingUUID).NotTo(gomega.BeEmpty(), "simulate a missing route on the second gateway")
+	g.Eventually(func() ([]nbdb.LogicalRouterStaticRoute, error) {
+		var routes []nbdb.LogicalRouterStaticRoute
+		err := nb.List(t.Context(), &routes)
+		return routes, err
+	}, 3).Should(gomega.ConsistOf(gomega.HaveField("UUID", client.missingUUID)),
+		"only the gateway whose route read failed should retain its stale route")
 }
 
 // TestConfigureUDNEnabledServiceRoute verifies that a UDN enabled service

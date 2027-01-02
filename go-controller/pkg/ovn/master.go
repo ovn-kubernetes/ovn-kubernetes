@@ -558,7 +558,9 @@ func (oc *DefaultNetworkController) addUpdateLocalNodeEvent(ctx context.Context,
 			oc.nodeClusterRouterPortFailed.Store(node.Name, true)
 			oc.mgmtPortFailed.Store(node.Name, true)
 			oc.gatewaysFailed.Store(node.Name, true)
-			oc.hybridOverlayFailed.Store(node.Name, config.HybridOverlay.Enabled)
+			if nSyncs.syncHo {
+				oc.hybridOverlayFailed.Store(node.Name, true)
+			}
 			if nSyncs.syncZoneIC {
 				oc.syncZoneICFailed.Store(node.Name, true)
 			}
@@ -568,10 +570,11 @@ func (oc *DefaultNetworkController) addUpdateLocalNodeEvent(ctx context.Context,
 	}
 
 	// since the nodeSync objects are created knowing if hybridOverlay is enabled this should work
+	hybridOverlayFailed := false
 	if nSyncs.syncHo && config.HybridOverlay.Enabled {
 		if err = oc.allocateHybridOverlayDRIP(ctx, node); err != nil {
 			errs = append(errs, err)
-			oc.hybridOverlayFailed.Store(node.Name, true)
+			hybridOverlayFailed = true
 		}
 	}
 
@@ -585,6 +588,7 @@ func (oc *DefaultNetworkController) addUpdateLocalNodeEvent(ctx context.Context,
 		// delete stale chassis in SBDB if any
 		if err := oc.deleteStaleNodeChassis(node); err != nil {
 			errs = append(errs, err)
+			oc.nodeClusterRouterPortFailed.Store(node.Name, true)
 		}
 	}
 
@@ -613,18 +617,14 @@ func (oc *DefaultNetworkController) addUpdateLocalNodeEvent(ctx context.Context,
 		if config.HybridOverlay.Enabled {
 			if err := oc.handleHybridOverlayPort(node, annotator); err != nil {
 				errs = append(errs, fmt.Errorf("failed to set up hybrid overlay logical switch port for %s: %v", node.Name, err))
-				oc.hybridOverlayFailed.Store(node.Name, true)
-			} else {
-				oc.hybridOverlayFailed.Delete(node.Name)
+				hybridOverlayFailed = true
 			}
 		} else {
-			// pedantic - node should never be stored in hybridOverlayFailed if HO is not enabled
-			oc.hybridOverlayFailed.Delete(node.Name)
-
 			// the node needs to cleanup Hybrid overlay annotations LogicalRouterPolicies and Hybrid overlay port
 			// if it has them and hybrid overlay is not enabled
 			if err := oc.deleteHybridOverlayPort(node); err != nil {
 				errs = append(errs, err)
+				hybridOverlayFailed = true
 			} else {
 				// only clear annotations if tear down was successful
 				if _, exist := node.Annotations[hotypes.HybridOverlayDRMAC]; exist {
@@ -637,6 +637,14 @@ func (oc *DefaultNetworkController) addUpdateLocalNodeEvent(ctx context.Context,
 		}
 		if err := annotator.Run(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("failed to set hybrid overlay annotations for node %s: %v", node.Name, err))
+			hybridOverlayFailed = true
+		}
+		// Port reconciliation can succeed after allocation fails. Keep the retry
+		// flag until every hybrid-overlay stage, including annotation writes, succeeds.
+		if hybridOverlayFailed {
+			oc.hybridOverlayFailed.Store(node.Name, true)
+		} else {
+			oc.hybridOverlayFailed.Delete(node.Name)
 		}
 	}
 
@@ -675,9 +683,8 @@ func (oc *DefaultNetworkController) addUpdateLocalNodeEvent(ctx context.Context,
 	// ensure pods that already exist on this node have their logical ports created
 	// if per pod SNAT is being used, then l3 gateway config is required to be able to add pods
 	if _, gwFailed := oc.gatewaysFailed.Load(node.Name); !gwFailed || !config.Gateway.DisableSNATMultipleGWs {
-		if nSyncs.syncNode || nSyncs.syncGw { // do this only if it is a new node add or a gateway sync happened
-			errors := oc.addAllPodsOnNode(node.Name)
-			errs = append(errs, errors...)
+		if nSyncs.syncNode || nSyncs.syncGw {
+			errs = append(errs, oc.addAllPodsOnNode(node.Name)...)
 		}
 	}
 
@@ -758,12 +765,11 @@ func (oc *DefaultNetworkController) addUpdateRemoteNodeEvent(node *corev1.Node, 
 func (oc *DefaultNetworkController) deleteNodeEvent(node *corev1.Node) error {
 	klog.V(5).Infof("Deleting Node %q. Removing the node from "+
 		"various caches", node.Name)
-	if config.HybridOverlay.Enabled && util.NoHostSubnet(node) {
-		if err := oc.deleteHoNodeEvent(node); err != nil {
-			return err
-		}
+	var hybridErr error
+	if config.HybridOverlay.Enabled {
+		hybridErr = oc.deleteHoNodeEvent(node)
 	}
-	return oc.deleteOVNNodeEvent(node)
+	return utilerrors.Join(hybridErr, oc.deleteOVNNodeEvent(node))
 }
 
 func (oc *DefaultNetworkController) deleteOVNNodeEvent(node *corev1.Node) error {
@@ -792,13 +798,16 @@ func (oc *DefaultNetworkController) deleteOVNNodeEvent(node *corev1.Node) error 
 	oc.mgmtPortFailed.Delete(node.Name)
 	oc.gatewaysFailed.Delete(node.Name)
 	oc.nodeClusterRouterPortFailed.Delete(node.Name)
+	oc.hybridOverlayFailed.Delete(node.Name)
+	oc.hybridTransitionFailed.Delete(node.Name)
 	return nil
 }
 
-// addUpdateHoNodeEvent reconsile ovn nodes when a hybrid overlay node is added.
-func (oc *DefaultNetworkController) addUpdateHoNodeEvent(node *corev1.Node) error {
-	if subnets, _ := util.ParseNodeHostSubnetAnnotation(node, oc.GetNetworkName()); len(subnets) > 0 {
-		klog.Infof("Node %q is used to be a OVN-K managed node, deleting it from OVN topology", node.Name)
+// addUpdateHoNodeEvent removes the former OVN topology before installing
+// the no-host-subnet switch and routes from the local OVN node.
+func (oc *DefaultNetworkController) addUpdateHoNodeEvent(node *corev1.Node, cleanupOVN bool) error {
+	wasHybrid := oc.lsManager.IsNonHostSubnetSwitch(node.Name)
+	if !wasHybrid && (cleanupOVN || util.HasNodeHostSubnetAnnotation(node, oc.GetNetworkName())) {
 		if err := oc.deleteOVNNodeEvent(node); err != nil {
 			return err
 		}
@@ -809,10 +818,16 @@ func (oc *DefaultNetworkController) addUpdateHoNodeEvent(node *corev1.Node) erro
 		return fmt.Errorf("nodeAdd: error adding no hostsubnet for switch %s: %w", node.Name, err)
 	}
 
-	// Parse the hybrid overlay host subnet annotation of the node to
-	// make sure that the subnet is allocated.
-	if _, err := houtil.ParseHybridOverlayHostSubnet(node); err != nil {
+	subnet, err := houtil.ParseHybridOverlayHostSubnet(node)
+	if err != nil {
 		return err
+	}
+	previous, known := oc.hybridOverlaySubnets[node.Name]
+	changed := known && (subnet == nil || previous != subnet.String())
+	if len(config.HybridOverlay.ClusterSubnets) == 0 && (changed || wasHybrid || cleanupOVN) {
+		if err := oc.removeStaleRoutesToHONode(node.Name, subnet); err != nil {
+			return err
+		}
 	}
 
 	nodes, err := oc.watchFactory.GetNodes()
@@ -838,18 +853,11 @@ func (oc *DefaultNetworkController) deleteHoNodeEvent(node *corev1.Node) error {
 		klog.Infof("Delete hybrid overlay node switch %s", node.Name)
 		oc.lsManager.DeleteSwitch(node.Name)
 	}
-	if subnet, ok := node.Annotations[hotypes.HybridOverlayNodeSubnet]; ok {
-		// Delete the routes and policies for this HO node
-		_, nodeSubnet, err := net.ParseCIDR(subnet)
-		if err != nil {
-			return fmt.Errorf("failed to parse hybridOverlay node subnet for node %s: %w", node.Name, err)
-		}
-		err = oc.removeRoutesToHONodeSubnet(node.Name, nodeSubnet)
-		if err != nil {
-			return fmt.Errorf("failed to remove hybrid overlay static routes and route policy: %w", err)
-		}
+	// Configured cluster subnets are shared by all hybrid destinations.
+	if len(config.HybridOverlay.ClusterSubnets) != 0 {
+		return nil
 	}
-	return nil
+	return oc.removeStaleRoutesToHONode(node.Name, nil)
 }
 
 func (oc *DefaultNetworkController) newGatewayManager(nodeName string) *GatewayManager {

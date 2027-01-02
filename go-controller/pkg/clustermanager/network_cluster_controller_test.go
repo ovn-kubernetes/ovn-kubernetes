@@ -17,6 +17,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	ovncnitypes "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
@@ -347,7 +350,8 @@ func TestHandleNetworkRefChangeAllocatesOnActivation(t *testing.T) {
 	}).Should(gomega.BeTrue())
 }
 
-func TestReconcileNodeCleansUpOnNoHostSubnetTransition(t *testing.T) {
+func setupNoHostSubnetTransition(t *testing.T, extraNodes ...runtime.Object) (*networkClusterController, *networkmanager.FakeNetworkManager, *corev1.Node, *corev1.Node) {
+	t.Helper()
 	ctx := context.Background()
 	g := gomega.NewWithT(t)
 
@@ -373,7 +377,7 @@ func TestReconcileNodeCleansUpOnNoHostSubnetTransition(t *testing.T) {
 		},
 		Topology: types.Layer3Topology,
 		Role:     types.NetworkRolePrimary,
-		Subnets:  "10.20.0.0/16",
+		Subnets:  "10.20.0.0/23/24",
 	}
 	netInfo, err := util.NewNetInfo(netConf)
 	g.Expect(err).ToNot(gomega.HaveOccurred())
@@ -394,17 +398,17 @@ func TestReconcileNodeCleansUpOnNoHostSubnetTransition(t *testing.T) {
 	newNode := oldNode.DeepCopy()
 	newNode.Labels = map[string]string{"no-host-subnet": "true"}
 
-	fakeClient := util.GetOVNClientset(newNode).GetClusterManagerClientset()
+	fakeClient := util.GetOVNClientset(append(extraNodes, newNode)...).GetClusterManagerClientset()
 	wf, err := factory.NewClusterManagerWatchFactory(fakeClient)
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	g.Expect(wf.Start()).To(gomega.Succeed())
-	defer wf.Shutdown()
+	t.Cleanup(wf.Shutdown)
 
 	nm := &networkmanager.FakeNetworkManager{}
 	nm.SetNodeActive(networkName, newNode.Name, false)
 	nodeController := nodecontroller.NewController(wf, "clustermanager-node", nm)
 	g.Expect(nodeController.Start()).To(gomega.Succeed())
-	defer nodeController.Stop()
+	t.Cleanup(nodeController.Stop)
 
 	ncc := newNetworkClusterController(
 		netInfo,
@@ -416,14 +420,75 @@ func TestReconcileNodeCleansUpOnNoHostSubnetTransition(t *testing.T) {
 		nodeController,
 	)
 	g.Expect(ncc.init(ctx)).To(gomega.Succeed())
+	return ncc, nm, oldNode, newNode
+}
 
-	g.Expect(ncc.ReconcileNode(ctx, oldNode, newNode, nil, nil)).To(gomega.Succeed())
+func TestReconcileNodeCleansUpOnNoHostSubnetTransition(t *testing.T) {
+	ctx := context.Background()
+	g := gomega.NewWithT(t)
+	ncc, _, oldNode, newNode := setupNoHostSubnetTransition(t)
+	networkName := ncc.GetNetworkName()
 
-	updatedNode, err := fakeClient.KubeClient.CoreV1().Nodes().Get(ctx, newNode.Name, metav1.GetOptions{})
+	// The informer can report the same NoHostSubnet node on retry, after
+	// the original managed node has already dropped out of the shared cache.
+	broken := newNode.DeepCopy()
+	delete(broken.Annotations, types.NodeSubnetsAnnotation)
+	broken.Annotations[util.OvnNetworkIDs] = "{broken-json"
+	g.Expect(ncc.ReconcileNode(ctx, oldNode, broken, nil, nil)).To(gomega.MatchError(gomega.ContainSubstring("network id annotation")),
+		"the invalid network ID should block the first cleanup attempt")
+	g.Expect(ncc.ReconcileNode(ctx, broken, newNode, nil, nil)).To(gomega.Succeed(), "retry cleanup with both node snapshots labeled NoHostSubnet")
+
+	updatedNode, err := ncc.nodeClient.CoreV1().Nodes().Get(ctx, newNode.Name, metav1.GetOptions{})
 	g.Expect(err).ToNot(gomega.HaveOccurred())
 	g.Expect(util.HasNodeHostSubnetAnnotation(updatedNode, networkName)).To(gomega.BeFalse())
 	_, err = util.ParseNetworkIDAnnotation(updatedNode, networkName)
 	g.Expect(util.IsAnnotationNotSetError(err)).To(gomega.BeTrue())
+}
+
+func TestReconcileNodeRetriesNoHostSubnetCleanupAfterWithdrawal(t *testing.T) {
+	ctx := context.Background()
+	g := gomega.NewWithT(t)
+	next := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node3"}}
+	ncc, nm, oldNode, newNode := setupNoHostSubnetTransition(t, next)
+	networkName := ncc.GetNetworkName()
+	nm.SetNodeActive(networkName, newNode.Name, true)
+
+	// Fill both /24s so the next node can only use the subnet released by node1.
+	other := oldNode.DeepCopy()
+	other.Name = "node2"
+	var err error
+	other.Annotations, err = util.UpdateNodeHostSubnetAnnotation(other.Annotations, []*net.IPNet{ovntest.MustParseIPNet("10.20.1.0/24")}, networkName)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "prepare the second node's subnet")
+	g.Expect(ncc.SyncNodes([]*corev1.Node{oldNode, other})).To(gomega.Succeed(), "reserve both subnets")
+
+	failPatch := true
+	ncc.nodeClient.(*fake.Clientset).PrependReactor("patch", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failPatch {
+			return true, nil, fmt.Errorf("injected node patch failure")
+		}
+		return false, nil, nil
+	})
+	patchError := gomega.MatchError(gomega.ContainSubstring("injected node patch failure"))
+	g.Expect(ncc.ReconcileNode(ctx, oldNode, newNode, nil, nil)).To(patchError, "fail cleanup on the NoHostSubnet transition")
+	nm.SetNodeActive(networkName, newNode.Name, false)
+	g.Expect(ncc.ReconcileNode(ctx, newNode, nil, nil, nil)).To(patchError, "retry pending cleanup when the network withdraws")
+
+	failPatch = false
+	g.Expect(ncc.ReconcileNode(ctx, newNode, nil, nil, nil)).To(gomega.Succeed(), "finish cleanup after the API recovers")
+	nodes := ncc.nodeClient.CoreV1().Nodes()
+	updated, err := nodes.Get(ctx, newNode.Name, metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "read the node after withdrawal")
+	g.Expect(util.HasNodeHostSubnetAnnotation(updated, networkName)).To(gomega.BeFalse(), "clear the withdrawn network's subnet")
+	_, pending := ncc.noHostSubnetCleanupFailed.Load(newNode.Name)
+	g.Expect(pending).To(gomega.BeFalse(), "clear the retry marker after successful cleanup")
+
+	nm.SetNodeActive(networkName, next.Name, true)
+	g.Expect(ncc.ReconcileNode(ctx, nil, next, nil, nil)).To(gomega.Succeed(), "allocate the released subnet to the next node")
+	allocated, err := nodes.Get(ctx, next.Name, metav1.GetOptions{})
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "read the next node's allocation")
+	subnets, err := util.ParseNodeHostSubnetAnnotation(allocated, networkName)
+	g.Expect(err).NotTo(gomega.HaveOccurred(), "parse the next node's subnet")
+	g.Expect(subnets).To(gomega.ConsistOf(ovntest.MustParseIPNet("10.20.0.0/24")), "reuse node1's subnet")
 }
 
 func TestReconcileNodeMarksNodeSyncFailedOnCleanupError(t *testing.T) {

@@ -83,6 +83,8 @@ type networkClusterController struct {
 	nodeErrors     map[string]string
 	nodeErrorsLock sync.Mutex
 	nodeSyncFailed sync.Map
+	// Cleanup may still be pending after both node snapshots have the NoHostSubnet label.
+	noHostSubnetCleanupFailed sync.Map
 	// Error condition only reports one of the failed nodes.
 	// To avoid changing that error report with every update, we store reported error node.
 	reportedErrorNode string
@@ -587,20 +589,28 @@ func (ncc *networkClusterController) SyncNodes(nodes []*corev1.Node) error {
 }
 
 func (ncc *networkClusterController) ReconcileNode(ctx context.Context, oldNode, newNode *corev1.Node, oldState, newState *sharednode.NodeAnnotationState) error {
-	var (
-		nodeName string
-		err      error
-	)
-
+	var err error
+	var nodeName string
+	if newNode != nil {
+		nodeName = newNode.Name
+	} else {
+		nodeName = oldNode.Name
+	}
+	_, retryCleanup := ncc.noHostSubnetCleanupFailed.Load(nodeName)
 	switch {
 	case newNode == nil:
-		// delete case
-		nodeName = oldNode.Name
 		if ncc.isDynamicUDNEnabled() {
 			// check if went inactive, not a true node delete
 			currentNode, getErr := ncc.watchFactory.GetNode(nodeName)
 			if getErr == nil {
-				err = ncc.cleanupDynamicUDNNodeIfEligible(ctx, currentNode)
+				// The network can withdraw while cleanup of a NoHostSubnet
+				// transition is pending. Normal inactivity cleanup skips
+				// these nodes, leaving their old subnets reserved.
+				if retryCleanup && util.NoHostSubnet(currentNode) {
+					err = ncc.cleanupNode(ctx, nodeName, currentNode)
+				} else {
+					err = ncc.cleanupDynamicUDNNodeIfEligible(ctx, currentNode)
+				}
 				break
 			}
 			if !apierrors.IsNotFound(getErr) {
@@ -610,20 +620,20 @@ func (ncc *networkClusterController) ReconcileNode(ctx context.Context, oldNode,
 			ncc.clearScheduledNodeCleanup(nodeName)
 		}
 		err = ncc.cleanupNode(ctx, nodeName, nil)
-	case oldNode != nil && !util.NoHostSubnet(oldNode) && util.NoHostSubnet(newNode):
+	case util.NoHostSubnet(newNode) && (retryCleanup || (oldNode != nil && !util.NoHostSubnet(oldNode))):
 		// managed -> NoHostSubnet transition: clean up immediately
-		nodeName = newNode.Name
 		if ncc.isDynamicUDNEnabled() {
 			ncc.clearScheduledNodeCleanup(nodeName)
 		}
 		err = ncc.cleanupNode(ctx, nodeName, newNode)
+		if err != nil {
+			ncc.noHostSubnetCleanupFailed.Store(nodeName, true)
+		}
 	case ncc.isDynamicUDNEnabled() && !ncc.nodeIsActive(newNode.Name):
 		// Dynamic UDN inactive add/update path: clean up now or after grace period
-		nodeName = newNode.Name
 		err = ncc.cleanupDynamicUDNNodeIfEligible(ctx, newNode)
 	case oldNode == nil:
 		// add case
-		nodeName = newNode.Name
 		if ncc.isDynamicUDNEnabled() {
 			ncc.clearScheduledNodeCleanup(nodeName)
 		}
@@ -631,7 +641,6 @@ func (ncc *networkClusterController) ReconcileNode(ctx context.Context, oldNode,
 		ncc.handleAddUpdateNodeResult(ctx, newNode, err)
 	default:
 		// update case
-		nodeName = newNode.Name
 		if ncc.isDynamicUDNEnabled() {
 			ncc.clearScheduledNodeCleanup(nodeName)
 		}
@@ -645,7 +654,13 @@ func (ncc *networkClusterController) ReconcileNode(ctx context.Context, oldNode,
 		ncc.handleAddUpdateNodeResult(ctx, newNode, err)
 	}
 
+	if retryCleanup && err == nil {
+		ncc.noHostSubnetCleanupFailed.Delete(nodeName)
+	}
 	statusErr := ncc.updateNetworkStatus(ctx, nodeName, err)
+	if statusErr != nil {
+		ncc.nodeSyncFailed.Store(nodeName, true)
+	}
 	return errors.Join(err, statusErr)
 }
 

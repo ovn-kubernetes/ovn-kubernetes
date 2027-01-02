@@ -4,6 +4,7 @@
 package ops
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -211,6 +212,18 @@ func TestGetRouterLogicalRouterStaticRoutesWithPredicate(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("discard cached routes when canceled during lookup", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		routes, err := GetRouterStaticRoutesWithContext(ctx, nbClient, &nbdb.LogicalRouter{Name: router.Name}, func(*nbdb.LogicalRouterStaticRoute) bool {
+			cancel()
+			return true
+		})
+		if !errors.Is(err, context.Canceled) || len(routes) != 0 {
+			t.Fatalf("expected cancellation without routes, got %v, error %v", routes, err)
+		}
+	})
 }
 
 func TestGetRouterLogicalRouterStaticRoutesWithPredicateEmptyRouter(t *testing.T) {
@@ -279,8 +292,7 @@ func TestGetRouterLogicalRouterStaticRoutesWithPredicateReturnsErrorForMissingRe
 	t.Cleanup(cleanup.Cleanup)
 
 	// Strong references prevent this state in a healthy NBDB. Inject it only in
-	// the client cache to verify that the batched lookup preserves the previous
-	// per-UUID lookup's error behavior for a stale reference.
+	// the client cache to simulate a route disappearing after the router lookup.
 	cachedRouter, err := GetLogicalRouter(nbClient, &nbdb.LogicalRouter{Name: router.Name})
 	if err != nil {
 		t.Fatalf("failed to get router: %v", err)
@@ -295,11 +307,19 @@ func TestGetRouterLogicalRouterStaticRoutesWithPredicateReturnsErrorForMissingRe
 		predicateCalls++
 		return true
 	})
-	if !errors.Is(err, libovsdbclient.ErrNotFound) {
-		t.Fatalf("GetRouterLogicalRouterStaticRoutesWithPredicate() error = %v, want %v", err, libovsdbclient.ErrNotFound)
+	if err == nil || errors.Is(err, libovsdbclient.ErrNotFound) {
+		t.Fatalf("expected an incomplete route lookup distinct from an absent router, got %v", err)
 	}
 	if predicateCalls != 1 {
 		t.Fatalf("GetRouterLogicalRouterStaticRoutesWithPredicate() predicate calls = %d, want 1", predicateCalls)
+	}
+
+	all := func(*nbdb.LogicalRouterStaticRoute) bool { return true }
+	if _, err := DeleteLogicalRouterStaticRoutesWithPredicateOps(nbClient, nil, router.Name, all); err == nil {
+		t.Fatal("deleting routes with incomplete references must return an error")
+	}
+	if ops, err := DeleteLogicalRouterStaticRoutesWithPredicateOps(nbClient, nil, "absent-router", all); err != nil || len(ops) != 0 {
+		t.Fatalf("deleting routes from an absent router should be a no-op, got ops %v, error %v", ops, err)
 	}
 }
 

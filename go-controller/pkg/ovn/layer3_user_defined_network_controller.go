@@ -674,30 +674,13 @@ func (oc *Layer3UserDefinedNetworkController) ReconcileNode(ctx context.Context,
 	if oc.isLocalNode(newNode) {
 		var nodeParams *nodeSyncs
 		if oldNode == nil {
-			_, nodeSync := oc.addNodeFailed.Load(newNode.Name)
-			_, clusterRtrSync := oc.nodeClusterRouterPortFailed.Load(newNode.Name)
-			_, syncMgmtPort := oc.mgmtPortFailed.Load(newNode.Name)
-			_, syncGw := oc.gatewaysFailed.Load(newNode.Name)
-			_, syncZoneIC := oc.syncZoneICFailed.Load(newNode.Name)
-			_, syncReRoute := oc.syncEIPNodeRerouteFailed.Load(newNode.Name)
-			if nodeSync || clusterRtrSync || syncMgmtPort || syncGw || syncZoneIC || syncReRoute {
-				nodeParams = &nodeSyncs{
-					syncNode:              nodeSync,
-					syncClusterRouterPort: clusterRtrSync,
-					syncMgmtPort:          syncMgmtPort,
-					syncZoneIC:            syncZoneIC,
-					syncGw:                syncGw,
-					syncReroute:           syncReRoute,
-				}
-			} else {
-				nodeParams = &nodeSyncs{
-					syncNode:              true,
-					syncClusterRouterPort: true,
-					syncMgmtPort:          true,
-					syncZoneIC:            true,
-					syncGw:                true,
-					syncReroute:           true,
-				}
+			nodeParams = &nodeSyncs{
+				syncNode:              true,
+				syncClusterRouterPort: true,
+				syncMgmtPort:          true,
+				syncZoneIC:            true,
+				syncGw:                true,
+				syncReroute:           true,
 			}
 		} else {
 			zoneClusterChanged := oc.nodeZoneClusterChanged(oldNode, newNode)
@@ -871,9 +854,19 @@ func (oc *Layer3UserDefinedNetworkController) addUpdateLocalNodeEvent(_ context.
 		if err != nil {
 			if nSyncs.syncNode {
 				oc.addNodeFailed.Store(node.Name, true)
+			}
+			// No node components have run yet; retain every requested sync,
+			// including work selected by annotation changes on an existing node.
+			if nSyncs.syncClusterRouterPort {
 				oc.nodeClusterRouterPortFailed.Store(node.Name, true)
+			}
+			if nSyncs.syncMgmtPort {
 				oc.mgmtPortFailed.Store(node.Name, true)
+			}
+			if nSyncs.syncZoneIC {
 				oc.syncZoneICFailed.Store(node.Name, true)
+			}
+			if nSyncs.syncReroute {
 				oc.syncEIPNodeRerouteFailed.Store(node.Name, true)
 			}
 			oc.gatewaysFailed.Store(node.Name, true)
@@ -926,45 +919,36 @@ func (oc *Layer3UserDefinedNetworkController) addUpdateLocalNodeEvent(_ context.
 		}
 	}
 
-	// ensure pods that already exist on this node have their logical ports created
-	if nSyncs.syncNode { // do this only if it is a new node add
-		errors := oc.addAllPodsOnNode(node.Name)
-		errs = append(errs, errors...)
-	}
+	// Primary UDNs use subnet SNAT, so pods can get their logical ports
+	// as soon as the switch exists, even if gateway setup fails.
+	queuePods := nSyncs.syncNode
+	if util.IsNetworkSegmentationSupportEnabled() && oc.IsPrimaryNetwork() && nSyncs.syncGw {
+		gwManager := oc.gatewayManagerForNode(node.Name)
+		oc.gatewayManagers.Store(node.Name, gwManager)
 
-	if util.IsNetworkSegmentationSupportEnabled() && oc.IsPrimaryNetwork() {
-		if nSyncs.syncGw {
-			gwManager := oc.gatewayManagerForNode(node.Name)
-			oc.gatewayManagers.Store(node.Name, gwManager)
-
-			gwConfig, err := oc.nodeGatewayConfig(node, isUDNAdvertised)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("failed to generate node GW configuration: %v", err))
+		gwConfig, err := oc.nodeGatewayConfig(node, isUDNAdvertised)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to generate node GW configuration: %v", err))
+			oc.gatewaysFailed.Store(node.Name, true)
+		} else {
+			if err := gwManager.SyncGateway(node,
+				gwConfig,
+			); err != nil {
+				errs = append(errs, fmt.Errorf(
+					"failed to sync node GW for network %q: %v",
+					gwManager.netInfo.GetNetworkName(),
+					err,
+				))
 				oc.gatewaysFailed.Store(node.Name, true)
 			} else {
-				if err := gwManager.SyncGateway(node,
-					gwConfig,
-				); err != nil {
-					errs = append(errs, fmt.Errorf(
-						"failed to sync node GW for network %q: %v",
-						gwManager.netInfo.GetNetworkName(),
-						err,
-					))
-					oc.gatewaysFailed.Store(node.Name, true)
-				} else {
-					oc.gatewaysFailed.Delete(node.Name)
-				}
+				oc.gatewaysFailed.Delete(node.Name)
+				queuePods = true
 			}
 		}
+	}
 
-		// if per pod SNAT is being used, then l3 gateway config is required to be able to add pods
-		_, gwFailed := oc.gatewaysFailed.Load(node.Name)
-		if !gwFailed || !config.Gateway.DisableSNATMultipleGWs {
-			if nSyncs.syncNode || nSyncs.syncGw { // do this only if it is a new node add or a gateway sync happened
-				errors := oc.addAllPodsOnNode(node.Name)
-				errs = append(errs, errors...)
-			}
-		}
+	if queuePods {
+		errs = append(errs, oc.addAllPodsOnNode(node.Name)...)
 	}
 
 	if oc.hasInterconnectTransport() && nSyncs.syncZoneIC {

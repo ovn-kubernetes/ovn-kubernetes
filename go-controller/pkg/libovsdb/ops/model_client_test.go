@@ -4,10 +4,13 @@
 package ops
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
 	"testing"
+	"testing/synctest"
 
 	"github.com/onsi/gomega/types"
 
@@ -33,6 +36,24 @@ var (
 	logicalSwitchPortAddress  = "test-switch-port-address"
 	logicalSwitchPortAddress2 = "test-switch-port-address2"
 )
+
+type expiredCacheRead struct {
+	client.ConditionalAPI
+}
+
+func (expiredCacheRead) List(ctx context.Context, _ any) error {
+	// libovsdb can return cached results after its consistency wait expires.
+	<-ctx.Done()
+	return nil
+}
+
+func TestListWithTimeoutRejectsExpiredRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		if err := listWithTimeout(t.Context(), expiredCacheRead{}, nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected the read deadline to expire with the caller still active, got %v", err)
+		}
+	})
+}
 
 type OperationModelTestCase struct {
 	name           string
