@@ -138,11 +138,25 @@ For these membership requests to be allowed in the network, each node's logical
 switches must declare themselves "multicast queriers", by using the
 `other_config:mcast_querier=true` option.
 
-The `other_config:mcast_snoop=true` is also used so the logical switches can
-passively snoop IGMP query / report / leave packets transferred between the
-multicast hosts and switches to compute group membership.
+To optimize control plane performance and avoid hitting OVS scale limits (such
+as the 4096 resubmit limit), `mcast_querier` is enabled dynamically only when
+at least one namespace managed by the controller has multicast enabled via the
+`k8s.ovn.org/multicast-enabled=true` annotation. On the default network, the
+namespace must also use the default network as its primary network. A primary
+user-defined network namespace still gets multicast ACLs from the default
+controller, and the default-network querier stays off. A Layer3 primary
+user-defined network enables the querier on its own eligible node switches.
+A Layer2 primary user-defined network does not enable its own querier, so
+that switch having no `mcast_querier` is the expected state and not a
+configuration failure. Each network controller synchronizes its querier
+setting on the eligible node logical switches that belong to its own network.
+A namespace update does not change switches owned by another network.
 
-Without these two options, multicast traffic would be treated as broadcast
+The `other_config:mcast_snoop=true` option remains always enabled when
+multicast support is on, allowing logical switches to passively snoop IGMP/MLD
+query, report, and leave packets to compute group membership.
+
+Without these options, multicast traffic would be treated as broadcast
 traffic, which forwards packets to all ports on the network.
 
 Please refer to the following snippet featuring the node's logical switches

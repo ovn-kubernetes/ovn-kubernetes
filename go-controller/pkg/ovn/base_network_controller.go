@@ -135,6 +135,17 @@ type BaseNetworkController struct {
 	namespaces      map[string]*namespaceInfo
 	namespacesMutex sync.Mutex
 
+	// mcastQuerierMutex serializes multicast querier sync operations to prevent race conditions
+	// during concurrent namespace updates.
+	mcastQuerierMutex sync.Mutex
+	// mcastQuerierSynced is true after a successful querier sync. The zero value
+	// leaves a startup reconciliation pending.
+	mcastQuerierSynced bool
+	// mcastNADReconciler recomputes the default-network querier when a namespace's
+	// primary network changes. Namespace updates do not carry that change.
+	mcastNADReconciler   networkmanager.NADReconciler
+	mcastNADReconcilerID uint64
+
 	// An address set factory that creates address sets
 	addressSetFactory addressset.AddressSetFactory
 
@@ -603,19 +614,30 @@ func (bnc *BaseNetworkController) createNodeLogicalSwitch(nodeName string, hostS
 	}
 
 	// If supported, enable IGMP/MLD snooping and querier on the node.
+	// Lock mcastQuerierMutex across the state check and switch write so that a
+	// concurrent syncNodeLogicalSwitchQueriers cannot complete between the two.
 	if bnc.multicastSupport {
 		logicalSwitch.OtherConfig["mcast_snoop"] = "true"
 
-		// Configure IGMP/MLD querier if the gateway IP address is known.
-		// Otherwise disable it.
+		bnc.mcastQuerierMutex.Lock()
 		if v4Gateway != nil || v6Gateway != nil {
-			logicalSwitch.OtherConfig["mcast_querier"] = "true"
 			logicalSwitch.OtherConfig["mcast_eth_src"] = nodeLRPMAC.String()
 			if v4Gateway != nil {
 				logicalSwitch.OtherConfig["mcast_ip4_src"] = v4Gateway.String()
 			}
 			if v6Gateway != nil {
 				logicalSwitch.OtherConfig["mcast_ip6_src"] = util.HWAddrToIPv6LLA(nodeLRPMAC).String()
+			}
+
+			enabled, err := bnc.isAnyNamespaceMulticastEnabled()
+			if err != nil {
+				bnc.mcastQuerierMutex.Unlock()
+				return fmt.Errorf("failed to query multicast ACLs when creating switch %s: %w", nodeName, err)
+			}
+			if enabled {
+				logicalSwitch.OtherConfig["mcast_querier"] = "true"
+			} else {
+				logicalSwitch.OtherConfig["mcast_querier"] = "false"
 			}
 		} else {
 			logicalSwitch.OtherConfig["mcast_querier"] = "false"
@@ -624,6 +646,9 @@ func (bnc *BaseNetworkController) createNodeLogicalSwitch(nodeName string, hostS
 
 	err := libovsdbops.CreateOrUpdateLogicalSwitch(bnc.nbClient, &logicalSwitch, &logicalSwitch.OtherConfig,
 		&logicalSwitch.LoadBalancerGroup, &logicalSwitch.ExternalIDs)
+	if bnc.multicastSupport {
+		bnc.mcastQuerierMutex.Unlock()
+	}
 	if err != nil {
 		return fmt.Errorf("failed to add logical switch %+v: %v", logicalSwitch, err)
 	}
@@ -804,6 +829,10 @@ func (bnc *BaseNetworkController) deleteNamespaceLocked(ns string) (*namespaceIn
 			nsInfo.Unlock()
 			return nil, err
 		}
+		// Namespace multicast ACLs live on this port group. Once it is gone they
+		// are garbage-collected, so querier sync must still run on retry even
+		// if nsInfo is no longer in the cache.
+		bnc.markMcastQuerierSyncPending()
 	}
 	delete(bnc.namespaces, ns)
 
@@ -1270,4 +1299,144 @@ func (bnc *BaseNetworkController) ensureDHCP(pod *corev1.Pod, podAnnotation *uti
 	opts = append(opts, kubevirt.WithIPv4DNSServer(ipv4DNSServer), kubevirt.WithIPv6DNSServer(ipv6DNSServer))
 
 	return kubevirt.EnsureDHCPOptionsForLSP(bnc.controllerName, bnc.nbClient, pod, podAnnotation.IPs, lsp, opts...)
+}
+
+// isAnyNamespaceMulticastEnabled reports whether at least one namespace managed
+// by this controller currently has multicast enabled, based on namespace-scoped
+// multicast ACLs in the OVN Northbound DB cache. On the default network, a
+// namespace counts only when its primary network is the default network.
+// A namespace still waiting for its primary UDN is skipped so it cannot block
+// that decision. Any other primary-network lookup error is returned so the
+// caller can keep the current querier setting and retry. Multicast ACL
+// creation is unchanged.
+func (bnc *BaseNetworkController) isAnyNamespaceMulticastEnabled() (bool, error) {
+	predicateIDs := libovsdbops.NewDbObjectIDs(libovsdbops.ACLMulticastNamespace, bnc.controllerName, nil)
+	p := libovsdbops.GetPredicate[*nbdb.ACL](predicateIDs, nil)
+	acls, err := libovsdbops.FindACLsWithPredicate(bnc.nbClient, p)
+	if err != nil {
+		return false, fmt.Errorf("failed to query multicast ACLs for querier check: %w", err)
+	}
+	namespaces := sets.New[string]()
+	for _, acl := range acls {
+		ns := acl.ExternalIDs[libovsdbops.ObjectNameKey.String()]
+		if ns == "" {
+			return false, fmt.Errorf("multicast ACL %s is missing a namespace name", acl.UUID)
+		}
+		namespaces.Insert(ns)
+	}
+	if namespaces.Len() == 0 {
+		return false, nil
+	}
+	// User-defined network controllers already own only the ACLs for namespaces
+	// they serve. The default network still creates those ACLs for every
+	// multicast namespace, including ones whose pods are on a primary UDN.
+	if !bnc.IsDefault() || bnc.networkManager == nil || !util.IsNetworkSegmentationSupportEnabled() {
+		return true, nil
+	}
+	for ns := range namespaces {
+		nadKey, err := bnc.networkManager.GetPrimaryNADForNamespace(ns)
+		if err != nil {
+			// The namespace requires a primary UDN that is not ready. It is not
+			// on the default network, so it must not fail the decision for
+			// namespaces that are. The NAD reconciler recomputes this when the
+			// UDN appears.
+			if util.IsInvalidPrimaryNetworkError(err) {
+				continue
+			}
+			return false, fmt.Errorf("failed to look up primary network for namespace %s: %w", ns, err)
+		}
+		if nadKey == types.DefaultNetworkName {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (bnc *BaseNetworkController) markMcastQuerierSyncPending() {
+	if !bnc.multicastSupport {
+		return
+	}
+	bnc.mcastQuerierMutex.Lock()
+	bnc.mcastQuerierSynced = false
+	bnc.mcastQuerierMutex.Unlock()
+}
+
+func (bnc *BaseNetworkController) mcastQuerierNeedsSync() bool {
+	if !bnc.multicastSupport {
+		return false
+	}
+	bnc.mcastQuerierMutex.Lock()
+	defer bnc.mcastQuerierMutex.Unlock()
+	return !bnc.mcastQuerierSynced
+}
+
+func (bnc *BaseNetworkController) syncMcastQueriersIfNeeded() error {
+	if !bnc.mcastQuerierNeedsSync() {
+		return nil
+	}
+	return bnc.syncNodeLogicalSwitchQueriers()
+}
+
+// syncNodeLogicalSwitchQueriers updates mcast_querier on this network's node logical
+// switches based on whether any namespace managed by this controller has multicast enabled.
+func (bnc *BaseNetworkController) syncNodeLogicalSwitchQueriers() error {
+	if !bnc.multicastSupport {
+		return nil
+	}
+
+	bnc.mcastQuerierMutex.Lock()
+	defer bnc.mcastQuerierMutex.Unlock()
+
+	enabled, err := bnc.isAnyNamespaceMulticastEnabled()
+	if err != nil {
+		bnc.mcastQuerierSynced = false
+		return err
+	}
+	mcastQuerier := "false"
+	if enabled {
+		mcastQuerier = "true"
+	}
+
+	// Find all node switches belonging to this network
+	networkName := bnc.GetNetworkName()
+	p := func(item *nbdb.LogicalSwitch) bool {
+		if item.OtherConfig["mcast_snoop"] != "true" {
+			return false
+		}
+		swNetwork := item.ExternalIDs[types.NetworkExternalID]
+		if bnc.IsUserDefinedNetwork() {
+			return swNetwork == networkName
+		}
+		return swNetwork == ""
+	}
+	switches, err := libovsdbops.FindLogicalSwitchesWithPredicate(bnc.nbClient, p)
+	if err != nil {
+		bnc.mcastQuerierSynced = false
+		return fmt.Errorf("failed to find logical switches for querier sync: %w", err)
+	}
+
+	var updateErrs []error
+	for _, sw := range switches {
+		if sw.OtherConfig["mcast_querier"] == mcastQuerier {
+			continue
+		}
+		// Skip if missing source config (will be handled by createNodeLogicalSwitch later)
+		if enabled && sw.OtherConfig["mcast_eth_src"] == "" {
+			continue
+		}
+		if enabled && sw.OtherConfig["mcast_ip4_src"] == "" && sw.OtherConfig["mcast_ip6_src"] == "" {
+			continue
+		}
+
+		sw.OtherConfig = map[string]string{"mcast_querier": mcastQuerier}
+		if err := libovsdbops.UpdateLogicalSwitchSetOtherConfig(bnc.nbClient, sw); err != nil {
+			updateErrs = append(updateErrs, fmt.Errorf("switch %s: %w", sw.Name, err))
+		}
+	}
+	if err := errors.Join(updateErrs...); err != nil {
+		bnc.mcastQuerierSynced = false
+		return err
+	}
+	bnc.mcastQuerierSynced = true
+	return nil
 }

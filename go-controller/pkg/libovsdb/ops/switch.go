@@ -305,37 +305,55 @@ func RemoveACLsFromLogicalSwitchesWithPredicate(nbClient libovsdbclient.Client, 
 	return err
 }
 
-// UpdateLogicalSwitchSetOtherConfig sets other config on the provided logical
-// switch adding any missing, removing the ones set to an empty value and
-// updating existing
+// UpdateLogicalSwitchSetOtherConfig mutates other_config on the provided logical
+// switch: missing keys are added, empty values remove keys, and existing keys
+// are updated. Only the provided keys are changed.
 func UpdateLogicalSwitchSetOtherConfig(nbClient libovsdbclient.Client, sw *nbdb.LogicalSwitch) error {
-	otherConfig := sw.OtherConfig
-	sw, err := GetLogicalSwitch(nbClient, sw)
-	if err != nil {
-		return err
+	if len(sw.OtherConfig) == 0 {
+		return nil
 	}
 
-	if sw.OtherConfig == nil {
-		sw.OtherConfig = map[string]string{}
-	}
-
-	for k, v := range otherConfig {
+	toSet := make(map[string]string, len(sw.OtherConfig))
+	toDelete := make(map[string]string)
+	for k, v := range sw.OtherConfig {
 		if v == "" {
-			delete(sw.OtherConfig, k)
+			toDelete[k] = ""
 		} else {
-			sw.OtherConfig[k] = v
+			toSet[k] = v
 		}
 	}
 
-	opModel := operationModel{
-		Model:          sw,
-		OnModelUpdates: []interface{}{&sw.OtherConfig},
-		ErrNotFound:    true,
-		BulkOp:         false,
-	}
-
 	m := newModelClient(nbClient)
-	_, err = m.CreateOrUpdate(opModel)
+	var ops []ovsdb.Operation
+	var err error
+	if len(toSet) > 0 {
+		setSW := &nbdb.LogicalSwitch{Name: sw.Name, UUID: sw.UUID, OtherConfig: toSet}
+		ops, err = m.CreateOrUpdateOps(ops, operationModel{
+			Model:            setSW,
+			OnModelMutations: []interface{}{&setSW.OtherConfig},
+			ErrNotFound:      true,
+			BulkOp:           false,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if len(toDelete) > 0 {
+		delSW := &nbdb.LogicalSwitch{Name: sw.Name, UUID: sw.UUID, OtherConfig: toDelete}
+		ops, err = m.DeleteOps(ops, operationModel{
+			Model:            delSW,
+			OnModelMutations: []interface{}{&delSW.OtherConfig},
+			ErrNotFound:      true,
+			BulkOp:           false,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+	_, err = TransactAndCheck(nbClient, ops)
 	return err
 }
 

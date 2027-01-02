@@ -4,16 +4,22 @@
 package ovn
 
 import (
+	"context"
 	"fmt"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/controller"
 	libovsdbops "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/ops"
 	libovsdbutil "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/libovsdb/util"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/types"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 )
 
 type defaultMcastACLTypeID string
@@ -163,6 +169,7 @@ func (bnc *BaseNetworkController) createMulticastAllowPolicy(ns string, nsInfo *
 	if err != nil {
 		return err
 	}
+	bnc.markMcastQuerierSyncPending()
 
 	return nil
 }
@@ -187,6 +194,7 @@ func (bnc *BaseNetworkController) deleteMulticastAllowPolicy(ns string, nsInfo *
 	if err != nil {
 		return fmt.Errorf("unable to delete multicast acls for namespace %s: %w", ns, err)
 	}
+	bnc.markMcastQuerierSyncPending()
 	// nsInfo is nil on initial sync, there is no need to cleanup address set in that case
 	if nsInfo != nil {
 		if err := bnc.addressSetManager.DeleteAddressSet(nsInfo.addrSetOwnerBackref, getMulticastAddrsetBackref(ns)); err != nil {
@@ -380,4 +388,63 @@ func (bnc *BaseNetworkController) syncDefaultMulticastPolicies() error {
 		}
 	}
 	return nil
+}
+
+// startMcastQuerierNADReconciler watches primary-network changes for the
+// default network. A namespace moving onto or off a primary UDN does not
+// update the namespace object, so the querier has to be recomputed from the
+// NAD event. ACL rows are left as they are.
+func (bnc *BaseNetworkController) startMcastQuerierNADReconciler() error {
+	if !bnc.multicastSupport || !bnc.IsDefault() || bnc.networkManager == nil || !util.IsNetworkSegmentationSupportEnabled() {
+		return nil
+	}
+	if bnc.mcastNADReconciler != nil {
+		return nil
+	}
+	bnc.mcastNADReconciler = controller.NewReconciler(
+		bnc.controllerName+"-mcast-querier-nad",
+		&controller.ReconcilerConfig{
+			RateLimiter: workqueue.DefaultTypedControllerRateLimiter[string](),
+			Reconcile: func(_ context.Context, key string) error {
+				return bnc.reconcileMcastQuerierForNAD(key)
+			},
+			Threadiness: 1,
+			MaxAttempts: controller.InfiniteAttempts,
+		},
+	)
+	bnc.mcastNADReconcilerID = bnc.networkManager.RegisterNADReconciler(bnc.mcastNADReconciler)
+	return controller.Start(bnc.mcastNADReconciler)
+}
+
+func (bnc *BaseNetworkController) stopMcastQuerierNADReconciler() {
+	if bnc.mcastNADReconciler == nil {
+		return
+	}
+	if bnc.networkManager != nil && bnc.mcastNADReconcilerID != 0 {
+		bnc.networkManager.DeRegisterNADReconciler(bnc.mcastNADReconcilerID)
+	}
+	bnc.mcastNADReconcilerID = 0
+	controller.Stop(bnc.mcastNADReconciler)
+	bnc.mcastNADReconciler = nil
+}
+
+// reconcileMcastQuerierForNAD reruns the querier decision after a NAD change.
+// A primary network that is not ready yet stays pending instead of being
+// treated as "no multicast namespaces".
+func (bnc *BaseNetworkController) reconcileMcastQuerierForNAD(key string) error {
+	namespace, _, err := cache.SplitMetaNamespaceKey(key)
+	if err != nil || namespace == "" {
+		return nil
+	}
+	bnc.markMcastQuerierSyncPending()
+	err = bnc.syncMcastQueriersIfNeeded()
+	if err == nil {
+		return nil
+	}
+	if util.IsInvalidPrimaryNetworkError(err) || apierrors.IsNotFound(err) {
+		bnc.markMcastQuerierSyncPending()
+		klog.V(5).Infof("Querier sync for namespace %s is waiting for its primary network: %v", namespace, err)
+		return nil
+	}
+	return fmt.Errorf("failed to sync queriers after primary network change for %s: %w", namespace, err)
 }

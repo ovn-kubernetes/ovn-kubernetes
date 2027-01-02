@@ -5,8 +5,11 @@ package ops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
+
+	libovsdbclient "github.com/ovn-kubernetes/libovsdb/client"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/nbdb"
 	libovsdbtest "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/testing/libovsdb"
@@ -196,6 +199,114 @@ func TestDeleteSwitchesWithPredicateOps(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(fmt.Errorf("test: \"%s\" encountered error: %v", tt.desc, err))
+			}
+		})
+	}
+}
+
+func TestUpdateLogicalSwitchSetOtherConfig(t *testing.T) {
+	swUUID := buildNamedUUID()
+	initial := nbdb.LogicalSwitch{
+		Name: "sw1",
+		UUID: swUUID,
+		OtherConfig: map[string]string{
+			"mcast_querier": "false",
+			"mcast_snoop":   "true",
+			"exclude_ips":   "192.168.126.202",
+		},
+	}
+
+	tests := []struct {
+		desc        string
+		name        string
+		otherConfig map[string]string
+		expectErr   error
+		expected    *nbdb.LogicalSwitch
+	}{
+		{
+			desc: "updates one key and keeps unrelated keys",
+			name: initial.Name,
+			otherConfig: map[string]string{
+				"mcast_querier": "true",
+			},
+			expected: &nbdb.LogicalSwitch{
+				Name: initial.Name,
+				UUID: swUUID,
+				OtherConfig: map[string]string{
+					"mcast_querier": "true",
+					"mcast_snoop":   "true",
+					"exclude_ips":   "192.168.126.202",
+				},
+			},
+		},
+		{
+			desc: "removes a key and keeps unrelated keys",
+			name: initial.Name,
+			otherConfig: map[string]string{
+				"mcast_querier": "",
+			},
+			expected: &nbdb.LogicalSwitch{
+				Name: initial.Name,
+				UUID: swUUID,
+				OtherConfig: map[string]string{
+					"mcast_snoop": "true",
+					"exclude_ips": "192.168.126.202",
+				},
+			},
+		},
+		{
+			desc: "sets one key and removes another",
+			name: initial.Name,
+			otherConfig: map[string]string{
+				"mcast_querier": "true",
+				"mcast_snoop":   "",
+			},
+			expected: &nbdb.LogicalSwitch{
+				Name: initial.Name,
+				UUID: swUUID,
+				OtherConfig: map[string]string{
+					"mcast_querier": "true",
+					"exclude_ips":   "192.168.126.202",
+				},
+			},
+		},
+		{
+			desc:        "returns ErrNotFound when the switch is missing",
+			name:        "missing",
+			otherConfig: map[string]string{"mcast_querier": "true"},
+			expectErr:   libovsdbclient.ErrNotFound,
+			expected:    initial.DeepCopy(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			nbClient, cleanup, err := libovsdbtest.NewNBTestHarness(libovsdbtest.TestSetup{
+				NBData: []libovsdbtest.TestData{initial.DeepCopy()},
+			}, nil)
+			if err != nil {
+				t.Fatalf("test: %q failed to set up test harness: %v", tt.desc, err)
+			}
+			t.Cleanup(cleanup.Cleanup)
+
+			err = UpdateLogicalSwitchSetOtherConfig(nbClient, &nbdb.LogicalSwitch{
+				Name:        tt.name,
+				OtherConfig: tt.otherConfig,
+			})
+			if tt.expectErr != nil {
+				if !errors.Is(err, tt.expectErr) {
+					t.Fatalf("test: %q error = %v, want %v", tt.desc, err, tt.expectErr)
+				}
+			} else if err != nil {
+				t.Fatalf("test: %q UpdateLogicalSwitchSetOtherConfig() error = %v", tt.desc, err)
+			}
+
+			matcher := libovsdbtest.HaveData([]libovsdbtest.TestData{tt.expected})
+			success, err := matcher.Match(nbClient)
+			if !success {
+				t.Fatal(fmt.Errorf("test: %q didn't match expected with actual, err: %v", tt.desc, matcher.FailureMessage(nbClient)))
+			}
+			if err != nil {
+				t.Fatal(fmt.Errorf("test: %q encountered error: %v", tt.desc, err))
 			}
 		})
 	}

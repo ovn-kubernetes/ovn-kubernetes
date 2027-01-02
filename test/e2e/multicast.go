@@ -6,6 +6,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -58,6 +59,27 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 			nodeIP: ips[1],
 		}
 	})
+	ginkgo.Context("IGMP querier gating", func() {
+		ginkgo.It("toggles mcast_querier with the namespace multicast annotation", ginkgo.Serial, func(ctx ginkgo.SpecContext) {
+			const pollTimeout = 60 * time.Second
+			nodes := []string{clientNodeInfo.name, serverNodeInfo.name}
+			skipUnlessMulticastSupported(ctx, fr, clientNodeInfo.name)
+
+			ginkgo.By("checking queriers are off while the namespace is not annotated")
+			skipIfUnrelatedMulticastEnabled(ctx, fr)
+			expectNodeMcastQuerier(ctx, fr, nodesWithGatedQuerier(ctx, fr, nodes), "false", pollTimeout)
+
+			ginkgo.By("enabling multicast on the namespace")
+			setNamespaceMulticast(ctx, fr, "true")
+			expectNodeMcastQuerier(ctx, fr, nodes, "true", pollTimeout)
+
+			ginkgo.By("disabling multicast on the namespace")
+			setNamespaceMulticast(ctx, fr, "false")
+			skipIfUnrelatedMulticastEnabled(ctx, fr)
+			expectNodeMcastQuerier(ctx, fr, nodesWithGatedQuerier(ctx, fr, nodes), "false", pollTimeout)
+		})
+	})
+
 	ginkgo.Context("when multicast enabled for namespace", func() {
 		ginkgo.BeforeEach(func() {
 			enableMulticastForNamespace(fr)
@@ -306,13 +328,187 @@ func testMulticastIGMPQuery(f *framework.Framework, clientNodeInfo, serverNodeIn
 
 func enableMulticastForNamespace(fr *framework.Framework) {
 	ginkgo.GinkgoHelper()
-	// annotate namespace to enable multicast
-	namespace, err := fr.ClientSet.CoreV1().Namespaces().Get(context.Background(), fr.Namespace.Name, metav1.GetOptions{})
+	setNamespaceMulticast(context.Background(), fr, "true")
+}
+
+func setNamespaceMulticast(ctx context.Context, fr *framework.Framework, enabled string) {
+	ginkgo.GinkgoHelper()
+	apiCtx := ctx
+	cancel := func() {}
+	// The querier spec passes its context on disable. Bound those API calls.
+	// The enable path passes a background context and stays unbounded.
+	if ctx.Done() != nil {
+		apiCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+	}
+	defer cancel()
+	namespace, err := fr.ClientSet.CoreV1().Namespaces().Get(apiCtx, fr.Namespace.Name, metav1.GetOptions{})
 	framework.ExpectNoError(err, "Error getting Namespace %v: %v", fr.Namespace.Name, err)
 	if namespace.ObjectMeta.Annotations == nil {
 		namespace.ObjectMeta.Annotations = map[string]string{}
 	}
-	namespace.ObjectMeta.Annotations["k8s.ovn.org/multicast-enabled"] = "true"
-	_, err = fr.ClientSet.CoreV1().Namespaces().Update(context.Background(), namespace, metav1.UpdateOptions{})
+	namespace.ObjectMeta.Annotations["k8s.ovn.org/multicast-enabled"] = enabled
+	_, err = fr.ClientSet.CoreV1().Namespaces().Update(apiCtx, namespace, metav1.UpdateOptions{})
 	framework.ExpectNoError(err, "Error updating Namespace %v: %v", fr.Namespace.Name, err)
+}
+
+func skipUnlessMulticastSupported(ctx context.Context, fr *framework.Framework, nodeName string) {
+	ginkgo.GinkgoHelper()
+	dbPod, err := ovnNodeDBPod(ctx, fr, nodeName)
+	framework.ExpectNoError(err, "find the NBDB on node %s", nodeName)
+	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err = runOVNNBCTLOnPod(queryCtx, fr, dbPod,
+		"--timeout=10", "--data=bare", "--no-heading",
+		"get", "Logical_Switch", nodeName, "other_config:mcast_snoop")
+	if err != nil && strings.Contains(err.Error(), `no key "mcast_snoop"`) {
+		e2eskipper.Skipf("multicast support is disabled; node %s has no mcast_snoop", nodeName)
+	}
+	framework.ExpectNoError(err, "read mcast_snoop on node %s", nodeName)
+}
+
+func ovnNodeDBPod(ctx context.Context, fr *framework.Framework, nodeName string) (*v1.Pod, error) {
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return findOVNKubeNodePod(listCtx, fr.ClientSet, deploymentconfig.Get().OVNKubernetesNamespace(), nodeName)
+}
+
+func skipIfUnrelatedMulticastEnabled(ctx context.Context, fr *framework.Framework) {
+	ginkgo.GinkgoHelper()
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	nsList, err := fr.ClientSet.CoreV1().Namespaces().List(listCtx, metav1.ListOptions{})
+	cancel()
+	framework.ExpectNoError(err, "list namespaces before querier-off check")
+
+	var enabled []string
+	for _, ns := range nsList.Items {
+		if ns.Name == fr.Namespace.Name {
+			continue
+		}
+		if ns.Annotations["k8s.ovn.org/multicast-enabled"] == "true" {
+			enabled = append(enabled, ns.Name)
+		}
+	}
+	if len(enabled) > 0 {
+		e2eskipper.Skipf("skipping querier-off check; unrelated namespaces have multicast enabled: %s", strings.Join(enabled, ", "))
+	}
+}
+
+// nodesWithGatedQuerier drops nodes that a nodes-first upgrade left on the
+// previous ovnkube-node image. That release always sets mcast_querier, so the
+// "off" assertions apply only to nodes already running this release. Once
+// every image matches, including after control-plane-last and in lanes that
+// do not set HOLDBACK_NODE, every node is checked.
+func nodesWithGatedQuerier(ctx context.Context, fr *framework.Framework, nodes []string) []string {
+	ginkgo.GinkgoHelper()
+	previous := previousReleaseNodes(ctx, fr)
+	if len(previous) == 0 {
+		return nodes
+	}
+	skip := map[string]struct{}{}
+	for _, name := range previous {
+		skip[name] = struct{}{}
+	}
+	upgraded := make([]string, 0, len(nodes))
+	for _, name := range nodes {
+		if _, old := skip[name]; old {
+			framework.Logf("node %s is still on the previous release; its mcast_querier stays true", name)
+			continue
+		}
+		upgraded = append(upgraded, name)
+	}
+	gomega.Expect(upgraded).NotTo(gomega.BeEmpty(), "expected an upgraded node for the querier-off check")
+	return upgraded
+}
+
+// previousReleaseNodes returns the nodes still running the previous
+// ovnkube-node image. The image ID identifies them: the upgrade loads the old
+// image onto one node under the new tag, so that node is the minority image.
+// HOLDBACK_NODE, when set, names that node and its image is used instead of
+// guessing. Uniform images mean there is nothing to exclude.
+func previousReleaseNodes(ctx context.Context, fr *framework.Framework) []string {
+	ginkgo.GinkgoHelper()
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	pods, err := fr.ClientSet.CoreV1().Pods(deploymentconfig.Get().OVNKubernetesNamespace()).List(listCtx, metav1.ListOptions{
+		LabelSelector: "app=ovnkube-node",
+	})
+	framework.ExpectNoError(err, "list ovnkube-node pods to find the pre-upgrade node")
+
+	imageByNode := map[string]string{}
+	nodesByImage := map[string][]string{}
+	for _, pod := range pods.Items {
+		if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" {
+			continue
+		}
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.Name != "nb-ovsdb" || status.ImageID == "" {
+				continue
+			}
+			// kind records an imported image as import-<date>@sha256:<digest>.
+			// The same digest with another name prefix is still one release.
+			digest := imageDigest(status.ImageID)
+			imageByNode[pod.Spec.NodeName] = digest
+			nodesByImage[digest] = append(nodesByImage[digest], pod.Spec.NodeName)
+		}
+	}
+	if len(nodesByImage) < 2 {
+		return nil
+	}
+	if holdback := os.Getenv("HOLDBACK_NODE"); holdback != "" {
+		if imageID, ok := imageByNode[holdback]; ok && len(nodesByImage[imageID]) < len(imageByNode) {
+			return nodesByImage[imageID]
+		}
+	}
+	minorityCount := len(imageByNode)
+	minorityImage := ""
+	tied := false
+	for imageID, names := range nodesByImage {
+		switch {
+		case len(names) < minorityCount:
+			minorityCount = len(names)
+			minorityImage = imageID
+			tied = false
+		case len(names) == minorityCount:
+			tied = true
+		}
+	}
+	if tied || minorityImage == "" || minorityCount >= len(imageByNode)-minorityCount {
+		return nil
+	}
+	return nodesByImage[minorityImage]
+}
+
+// imageDigest is the content id of a container status image ID. A sha256
+// digest is the same release whatever name prefix the runtime put in front
+// of it. An ID with no digest is returned unchanged, so two such IDs stay
+// distinct.
+func imageDigest(imageID string) string {
+	if at := strings.LastIndex(imageID, "@"); at >= 0 {
+		imageID = imageID[at+1:]
+	}
+	if i := strings.LastIndex(imageID, "sha256:"); i >= 0 {
+		return imageID[i:]
+	}
+	return imageID
+}
+
+func expectNodeMcastQuerier(ctx context.Context, fr *framework.Framework, nodes []string, want string, timeout time.Duration) {
+	ginkgo.GinkgoHelper()
+	for _, nodeName := range nodes {
+		expectSwitchMcastQuerier(ctx, fr, nodeName, nodeName, want, timeout)
+	}
+}
+
+func expectSwitchMcastQuerier(ctx context.Context, fr *framework.Framework, nodeName, switchName, want string, timeout time.Duration) {
+	ginkgo.GinkgoHelper()
+	dbPod, err := ovnNodeDBPod(ctx, fr, nodeName)
+	framework.ExpectNoError(err, "find the NBDB on node %s", nodeName)
+	gomega.Eventually(func() (string, error) {
+		queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		out, err := runOVNNBCTLOnPod(queryCtx, fr, dbPod,
+			"--timeout=10", "--data=bare", "--no-heading",
+			"get", "Logical_Switch", switchName, "other_config:mcast_querier")
+		return strings.Trim(out, "\" \n"), err
+	}, timeout, time.Second).Should(gomega.Equal(want), "mcast_querier on switch %s", switchName)
 }
