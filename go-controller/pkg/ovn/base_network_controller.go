@@ -1305,8 +1305,10 @@ func (bnc *BaseNetworkController) ensureDHCP(pod *corev1.Pod, podAnnotation *uti
 // by this controller currently has multicast enabled, based on namespace-scoped
 // multicast ACLs in the OVN Northbound DB cache. On the default network, a
 // namespace counts only when its primary network is the default network.
-// Multicast ACL creation is unchanged. A primary-network lookup error is
-// returned so the caller can keep the current querier setting and retry.
+// A namespace still waiting for its primary UDN is skipped so it cannot block
+// that decision. Any other primary-network lookup error is returned so the
+// caller can keep the current querier setting and retry. Multicast ACL
+// creation is unchanged.
 func (bnc *BaseNetworkController) isAnyNamespaceMulticastEnabled() (bool, error) {
 	predicateIDs := libovsdbops.NewDbObjectIDs(libovsdbops.ACLMulticastNamespace, bnc.controllerName, nil)
 	p := libovsdbops.GetPredicate[*nbdb.ACL](predicateIDs, nil)
@@ -1334,6 +1336,13 @@ func (bnc *BaseNetworkController) isAnyNamespaceMulticastEnabled() (bool, error)
 	for ns := range namespaces {
 		nadKey, err := bnc.networkManager.GetPrimaryNADForNamespace(ns)
 		if err != nil {
+			// The namespace requires a primary UDN that is not ready. It is not
+			// on the default network, so it must not fail the decision for
+			// namespaces that are. The NAD reconciler recomputes this when the
+			// UDN appears.
+			if util.IsInvalidPrimaryNetworkError(err) {
+				continue
+			}
 			return false, fmt.Errorf("failed to look up primary network for namespace %s: %w", ns, err)
 		}
 		if nadKey == types.DefaultNetworkName {
