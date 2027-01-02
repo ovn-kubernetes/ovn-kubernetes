@@ -1096,12 +1096,27 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 						"mcast_querier": "false",
 						"mcast_eth_src": "0a:58:0a:80:00:01",
 						"mcast_ip4_src": "10.128.0.1",
+						"exclude_ips":   "192.168.126.202",
 					},
 				}
 				rtrPG := newNetworkRouterPortGroup(getNetInfoFromNAD(nil))
 				fakeOvn.startWithDBSetup(libovsdb.TestSetup{NBData: []libovsdb.TestData{sw, rtrPG}},
 					&corev1.NodeList{Items: []corev1.Node{*node}})
 				bnc := startBaseNetworkController(fakeOvn, nil)
+
+				expectQuerierConfig := func(wantQuerier string) {
+					otherConfig := findSwitch(fakeOvn.nbClient).OtherConfig
+					Expect(otherConfig["mcast_querier"]).To(Equal(wantQuerier),
+						"mcast_querier should be %s", wantQuerier)
+					Expect(otherConfig["mcast_snoop"]).To(Equal("true"),
+						"mcast_snoop should stay set while toggling the querier")
+					Expect(otherConfig["mcast_eth_src"]).To(Equal("0a:58:0a:80:00:01"),
+						"mcast_eth_src should stay set while toggling the querier")
+					Expect(otherConfig["mcast_ip4_src"]).To(Equal("10.128.0.1"),
+						"mcast_ip4_src should stay set while toggling the querier")
+					Expect(otherConfig["exclude_ips"]).To(Equal("192.168.126.202"),
+						"unrelated other_config key should stay set while toggling the querier")
+				}
 
 				// Enable: add ACLs for two namespaces, wait for cache, then sync
 				mcastACL1 := newMcastACL("ns1")
@@ -1117,8 +1132,7 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 				Expect(enabled).To(BeTrue(),
 					"multicast should be enabled after ACLs are added")
 				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers on")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("true"),
-					"querier should be on after ACL is added")
+				expectQuerierConfig("true")
 
 				// Partial removal: delete only ns1 ACL, querier must stay on
 				Expect(libovsdbops.DeleteACLsFromPortGroups(fakeOvn.nbClient, []string{pgName}, mcastACL1)).
@@ -1132,8 +1146,7 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 				Expect(enabled).To(BeTrue(),
 					"multicast should still be enabled with ns2 ACL remaining")
 				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers after partial removal")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("true"),
-					"querier should stay on when at least one namespace ACL remains")
+				expectQuerierConfig("true")
 
 				// Full removal: delete ns2 ACL, querier must turn off
 				Expect(libovsdbops.DeleteACLsFromPortGroups(fakeOvn.nbClient, []string{pgName}, mcastACL2)).
@@ -1147,8 +1160,7 @@ var _ = Describe("OVN Multicast with IP Address Family", func() {
 				Expect(enabled).To(BeFalse(),
 					"multicast should be disabled after all ACLs are removed")
 				Expect(bnc.syncNodeLogicalSwitchQueriers()).To(Succeed(), "failed to sync queriers off")
-				Expect(findSwitch(fakeOvn.nbClient).OtherConfig["mcast_querier"]).To(Equal("false"),
-					"querier should be off after all ACLs are removed")
+				expectQuerierConfig("false")
 
 				return nil
 			}
