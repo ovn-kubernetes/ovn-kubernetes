@@ -144,11 +144,13 @@ at least one namespace managed by the controller has multicast enabled via the
 `k8s.ovn.org/multicast-enabled=true` annotation. On the default network, the
 namespace must also use the default network as its primary network. A primary
 user-defined network namespace still gets multicast ACLs from the default
-controller, and that user-defined network enables the querier on its own
-switches. The default-network querier stays off. Each network controller
-synchronizes its querier setting on the eligible node logical switches that
-belong to its own network. A namespace update does not change switches owned
-by another network.
+controller, and the default-network querier stays off. A Layer3 primary
+user-defined network enables the querier on its own eligible node switches.
+A Layer2 primary user-defined network does not enable its own querier, so
+that switch having no `mcast_querier` is the expected state and not a
+configuration failure. Each network controller synchronizes its querier
+setting on the eligible node logical switches that belong to its own network.
+A namespace update does not change switches owned by another network.
 
 The `other_config:mcast_snoop=true` option remains always enabled when
 multicast support is on, allowing logical switches to passively snoop IGMP/MLD
