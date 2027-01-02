@@ -120,7 +120,7 @@ func TestParseMsg(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			r := NewSampleReader(false, false, tt.printFullPacket, false, tt.srcIP, tt.dstIP, "")
+			r := NewSampleReader(false, false, tt.printFullPacket, false, 1, 123, tt.srcIP, tt.dstIP, "")
 			var printed []string
 			err := r.parseMsg(sampleMsg(tt.frame), func(a ...any) {
 				printed = append(printed, fmt.Sprint(a...))

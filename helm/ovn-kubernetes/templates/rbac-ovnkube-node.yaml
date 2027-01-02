@@ -183,6 +183,7 @@ rules:
           - clusteruserdefinednetworks
           - networkqoses
           - clusternetworkconnects
+          - observabilityconfigs
           - uplinks
           - uplinkstates
           - vteps

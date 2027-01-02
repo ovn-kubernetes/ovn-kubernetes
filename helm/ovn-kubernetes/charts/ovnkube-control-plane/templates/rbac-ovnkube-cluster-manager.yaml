@@ -76,6 +76,7 @@ rules:
           - networkqoses
           - userdefinednetworks
           - clusteruserdefinednetworks
+          - observabilityconfigs
           - uplinks
           - uplinkstates
           - vteps

@@ -46,8 +46,14 @@ var _ = Describe("OVN Observability psample e2e", feature.Observability, func() 
 			if !has611 {
 				Skip("psample requires kernel 6.11+")
 			}
-		})
 
+			// Sampling is opt-in with the ObservabilityConfig CRD: without a config no
+			// ACL is ever sampled. Enable every feature these specs generate traffic for,
+			// on collector set 1, which is what ovnkube-observ's --ovs-collector-id
+			// default expects.
+			DeferCleanup(createObservabilityConfig(
+				"NetworkPolicy", "AdminNetworkPolicy", "EgressFirewall", "MulticastIsolation", "UDNIsolation"))
+		})
 		It("should receive samples for NetworkPolicy deny traffic", func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
@@ -498,7 +504,186 @@ spec:
 		})
 
 	})
+
+	// Unlike the psample specs, these only assert OVN NBDB state, so they do not
+	// need kernel psample support nor ovnkube-observ.
+	Context("ObservabilityConfig lifecycle", func() {
+		It("should sample the namespace default-deny ACLs only while an ObservabilityConfig exists", func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+
+			nsName := fr.Namespace.Name
+
+			By("creating a deny-all NetworkPolicy")
+			policy := &knet.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "observ-lifecycle-deny"},
+				Spec: knet.NetworkPolicySpec{
+					PodSelector: metav1.LabelSelector{},
+					PolicyTypes: []knet.PolicyType{knet.PolicyTypeIngress},
+					Ingress:     []knet.NetworkPolicyIngressRule{},
+				},
+			}
+			_, err := fr.ClientSet.NetworkingV1().NetworkPolicies(nsName).Create(ctx, policy, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred(), "creating deny-all NetworkPolicy")
+
+			// The namespace's default-deny ACLs are what the NetworkPolicy feature samples.
+			findNetpolACLs := func(columns string) (string, error) {
+				// --format=table keeps each row's columns on one line for per-ACL assertions.
+				return runOVNNBCTL(fr, fr.ClientSet,
+					"--data=bare", "--no-heading", "--format=table", "--columns="+columns,
+					"find", "ACL",
+					"external_ids:k8s.ovn.org/owner-type=NetpolNamespace",
+					fmt.Sprintf("external_ids:k8s.ovn.org/name=%s", nsName),
+				)
+			}
+			findCollectors := func() (string, error) {
+				return runOVNNBCTL(fr, fr.ClientSet,
+					"--data=bare", "--no-heading", "--columns=_uuid",
+					"find", "Sample_Collector", "set_id=1",
+				)
+			}
+
+			By("waiting for the namespace default-deny ACLs")
+			// Keep one ACL's identity across the lifecycle: later assertions must see
+			// this same ACL gain and lose its samples.
+			var aclUUID string
+			Eventually(func(g Gomega) {
+				acls, err := findNetpolACLs("_uuid")
+				g.Expect(err).NotTo(HaveOccurred())
+				fields := strings.Fields(acls)
+				g.Expect(fields).NotTo(BeEmpty(), "expected namespace default-deny ACLs to exist")
+				aclUUID = fields[0]
+			}, 60*time.Second, 2*time.Second).Should(Succeed())
+
+			By("checking no ACL is sampled before an ObservabilityConfig exists")
+			// A preceding psample spec deletes its ObservabilityConfig at the API
+			// level only; the reconciler clears it asynchronously, so these ACLs
+			// may briefly still be sampled. Establish the baseline first.
+			expectUnsampled := func(g Gomega) {
+				aclRows, err := findNetpolACLs("_uuid,sample_new,sample_est")
+				g.Expect(err).NotTo(HaveOccurred())
+				for _, row := range strings.Split(aclRows, "\n") {
+					g.Expect(strings.Fields(row)).To(HaveLen(1),
+						"sampling is opt-in: no ACL must be sampled without an ObservabilityConfig")
+				}
+			}
+			Eventually(expectUnsampled, 30*time.Second, 2*time.Second).Should(Succeed())
+			Consistently(expectUnsampled, 10*time.Second, 2*time.Second).Should(Succeed())
+
+			By("creating an ObservabilityConfig")
+			cleanup := createObservabilityConfig("NetworkPolicy")
+			defer cleanup()
+
+			By("waiting for the ACLs to be sampled and the collector to be created")
+			Eventually(func(g Gomega) {
+				collectors, err := findCollectors()
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(collectors).NotTo(BeEmpty(),
+					"expected a Sample_Collector with set_id 1 to be created")
+
+				// Every ACL must reference a Sample in both sample columns, and that Sample
+				// must reference the configured collector. _uuid keeps every row non-empty,
+				// so a partially sampled ACL set cannot pass.
+				aclRows, err := findNetpolACLs("_uuid,sample_new,sample_est")
+				g.Expect(err).NotTo(HaveOccurred())
+				sampleUUIDs := map[string]struct{}{}
+				aclUUIDs := []string{}
+				for _, row := range strings.Split(aclRows, "\n") {
+					fields := strings.Fields(row)
+					g.Expect(fields).To(HaveLen(3),
+						"each default-deny ACL must reference a Sample in sample_new and sample_est")
+					aclUUIDs = append(aclUUIDs, fields[0])
+					sampleUUIDs[fields[1]] = struct{}{}
+					sampleUUIDs[fields[2]] = struct{}{}
+				}
+				g.Expect(aclUUIDs).To(ContainElement(aclUUID),
+					"the ACL captured before must still exist and be sampled")
+				collectorUUIDs := map[string]struct{}{}
+				for _, uuid := range strings.Fields(collectors) {
+					collectorUUIDs[uuid] = struct{}{}
+				}
+				sampleRows, err := runOVNNBCTL(fr, fr.ClientSet, "--data=bare", "--no-heading",
+					"--format=table", "--columns=_uuid,collectors", "find", "Sample")
+				g.Expect(err).NotTo(HaveOccurred())
+				sampleCollectors := map[string][]string{}
+				for _, row := range strings.Split(sampleRows, "\n") {
+					if fields := strings.Fields(row); len(fields) > 0 {
+						sampleCollectors[fields[0]] = fields[1:]
+					}
+				}
+				for sampleUUID := range sampleUUIDs {
+					found := false
+					for _, uuid := range sampleCollectors[sampleUUID] {
+						if _, ok := collectorUUIDs[uuid]; ok {
+							found = true
+							break
+						}
+					}
+					g.Expect(found).To(BeTrue(),
+						"the ACLs' Sample must reference the collector of the ObservabilityConfig")
+				}
+			}, 60*time.Second, 2*time.Second).Should(Succeed())
+
+			By("deleting the ObservabilityConfig")
+			cleanup()
+
+			By("waiting for the samples to be detached and the collector removed")
+			Eventually(func(g Gomega) {
+				aclRows, err := findNetpolACLs("_uuid,sample_new,sample_est")
+				g.Expect(err).NotTo(HaveOccurred())
+				aclUUIDs := []string{}
+				for _, row := range strings.Split(aclRows, "\n") {
+					fields := strings.Fields(row)
+					g.Expect(fields).To(HaveLen(1),
+						"expected the ACLs to keep existing without Sample references")
+					aclUUIDs = append(aclUUIDs, fields[0])
+				}
+				g.Expect(aclUUIDs).To(ContainElement(aclUUID),
+					"the ACL captured before must still exist after the samples are detached")
+				collectors, err := findCollectors()
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(collectors).To(BeEmpty(),
+					"expected the Sample_Collector to be removed once unreferenced")
+			}, 60*time.Second, 2*time.Second).Should(Succeed())
+		})
+	})
 })
+
+// createObservabilityConfig creates a cluster-wide ObservabilityConfig enabling the given
+// features at 100% probability, using collector set 1 (the ID ovnkube-observ's
+// --ovs-collector-id default expects). The returned function deletes the config.
+func createObservabilityConfig(features ...string) func() {
+	featureLines := make([]string, 0, len(features))
+	for _, feature := range features {
+		featureLines = append(featureLines, fmt.Sprintf("  - feature: %s\n    probability: 100", feature))
+	}
+	manifest := fmt.Sprintf(`apiVersion: k8s.ovn.org/v1alpha1
+kind: ObservabilityConfig
+metadata:
+  name: e2e-observability
+spec:
+  collectorID: 1
+  features:
+%s
+`, strings.Join(featureLines, "\n"))
+
+	// apply is idempotent, so a config left behind by an aborted run cannot fail the setup.
+	_, err := e2ekubectl.NewKubectlCommand("default", "apply", "-f", "-").
+		WithStdinData(manifest).
+		WithTimeout(time.After(time.Minute)).
+		Exec()
+	Expect(err).NotTo(HaveOccurred(), "creating ObservabilityConfig")
+
+	return func() {
+		// Fresh deadline: the cleanup runs after the spec body, so a deadline
+		// captured at creation time may already have elapsed.
+		_, err := e2ekubectl.NewKubectlCommand("default", "delete", "observabilityconfig",
+			"e2e-observability", "--ignore-not-found=true").
+			WithTimeout(time.After(time.Minute)).
+			Exec()
+		Expect(err).NotTo(HaveOccurred(), "deleting ObservabilityConfig")
+	}
+}
 
 // isKernel611OrNewer checks if the kernel version is 6.11 or newer (required for psample).
 // Runs uname -r inside an ovnkube-node pod to check the host kernel version.
