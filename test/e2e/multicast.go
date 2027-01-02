@@ -6,6 +6,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -66,7 +67,7 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 
 			ginkgo.By("checking queriers are off while the namespace is not annotated")
 			skipIfUnrelatedMulticastEnabled(ctx, fr)
-			expectNodeMcastQuerier(ctx, fr, nodes, "false", pollTimeout)
+			expectNodeMcastQuerier(ctx, fr, nodesWithGatedQuerier(ctx, fr, nodes), "false", pollTimeout)
 
 			ginkgo.By("enabling multicast on the namespace")
 			enableMulticastForNamespace(fr)
@@ -75,7 +76,7 @@ var _ = ginkgo.Describe("Multicast", feature.Multicast, func() {
 			ginkgo.By("disabling multicast on the namespace")
 			setNamespaceMulticast(fr, "false")
 			skipIfUnrelatedMulticastEnabled(ctx, fr)
-			expectNodeMcastQuerier(ctx, fr, nodes, "false", pollTimeout)
+			expectNodeMcastQuerier(ctx, fr, nodesWithGatedQuerier(ctx, fr, nodes), "false", pollTimeout)
 		})
 	})
 
@@ -392,6 +393,105 @@ func skipIfUnrelatedMulticastEnabled(ctx context.Context, fr *framework.Framewor
 	if len(enabled) > 0 {
 		e2eskipper.Skipf("skipping querier-off check; unrelated namespaces have multicast enabled: %s", strings.Join(enabled, ", "))
 	}
+}
+
+// nodesWithGatedQuerier drops a node that a nodes-first upgrade left on the
+// previous release. That release always sets mcast_querier, so the "off"
+// assertions apply only to nodes already running this release. Once every
+// ovnkube-node image matches, including after control-plane-last, every node
+// is checked.
+func nodesWithGatedQuerier(ctx context.Context, fr *framework.Framework, nodes []string) []string {
+	ginkgo.GinkgoHelper()
+	previous := previousReleaseNode(ctx, fr)
+	if previous == "" {
+		return nodes
+	}
+	upgraded := make([]string, 0, len(nodes))
+	for _, name := range nodes {
+		if name == previous {
+			framework.Logf("node %s is still on the previous release; its mcast_querier stays true", name)
+			continue
+		}
+		upgraded = append(upgraded, name)
+	}
+	gomega.Expect(upgraded).NotTo(gomega.BeEmpty(), "expected an upgraded node for the querier-off check")
+	return upgraded
+}
+
+// previousReleaseNode is the worker staged-upgrade-ovn.sh holds back: the
+// alphabetically last node without the control-plane role, and only while its
+// ovnkube-node image ID differs from the nodes that have already rolled.
+func previousReleaseNode(ctx context.Context, fr *framework.Framework) string {
+	ginkgo.GinkgoHelper()
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	pods, err := fr.ClientSet.CoreV1().Pods(deploymentconfig.Get().OVNKubernetesNamespace()).List(listCtx, metav1.ListOptions{
+		LabelSelector: "app=ovnkube-node",
+	})
+	framework.ExpectNoError(err, "list ovnkube-node pods to find the pre-upgrade node")
+
+	imageByNode := map[string]string{}
+	for _, pod := range pods.Items {
+		if pod.DeletionTimestamp != nil || pod.Spec.NodeName == "" {
+			continue
+		}
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.Name == "nb-ovsdb" && status.ImageID != "" {
+				imageByNode[pod.Spec.NodeName] = status.ImageID
+			}
+		}
+	}
+	if len(imageByNode) < 2 {
+		return ""
+	}
+	var baseline string
+	uniform := true
+	for _, imageID := range imageByNode {
+		if baseline == "" {
+			baseline = imageID
+			continue
+		}
+		if imageID != baseline {
+			uniform = false
+			break
+		}
+	}
+	if uniform {
+		return ""
+	}
+
+	nodeCtx, nodeCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer nodeCancel()
+	nodeList, err := fr.ClientSet.CoreV1().Nodes().List(nodeCtx, metav1.ListOptions{})
+	framework.ExpectNoError(err, "list nodes to find the upgrade holdback")
+	workers := make([]string, 0, len(nodeList.Items))
+	for _, node := range nodeList.Items {
+		if _, controlPlane := node.Labels["node-role.kubernetes.io/control-plane"]; controlPlane {
+			continue
+		}
+		workers = append(workers, node.Name)
+	}
+	sort.Strings(workers)
+	if len(workers) == 0 {
+		return ""
+	}
+	holdback := workers[len(workers)-1]
+	holdbackImage, ok := imageByNode[holdback]
+	if !ok {
+		return ""
+	}
+	same := 0
+	for _, imageID := range imageByNode {
+		if imageID == holdbackImage {
+			same++
+		}
+	}
+	// The node held back by the upgrade is the minority image. When its image
+	// is as common as the rest, every node is checked.
+	if same >= len(imageByNode)-same {
+		return ""
+	}
+	return holdback
 }
 
 func expectNodeMcastQuerier(ctx context.Context, fr *framework.Framework, nodes []string, want string, timeout time.Duration) {

@@ -558,7 +558,16 @@ jobs:
       run: |
         JOB_NAME="${JOB_NAME}-nodes-first-cp" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/control-plane-skew" \
-          WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass|toggles mcast_querier with the namespace multicast annotation|should be able to send multicast UDP traffic between nodes"
+          WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass|should be able to send multicast UDP traffic between nodes"
+
+    # The querier spec is ginkgo.Serial, so a focus string in the suite above
+    # does not select it. Run it on its own, without PARALLEL, while one node
+    # is still on the previous release.
+    - name: Run multicast querier gating after nodes-first
+      run: |
+        JOB_NAME="${JOB_NAME}-nodes-first-mcast-querier" PARALLEL=false make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/nodes-first/multicast-querier" \
+          WHAT="toggles mcast_querier with the namespace multicast annotation"
 
     - name: ovn upgrade stage 2 (control-plane-last)
       run: |
@@ -584,7 +593,13 @@ jobs:
       run: |
         JOB_NAME="${JOB_NAME}-control-plane-last-cp" make -C test control-plane \
           E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/control-plane-skew" \
-          WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass|toggles mcast_querier with the namespace multicast annotation|should be able to send multicast UDP traffic between nodes"
+          WHAT="Should validate the egress IP functionality against remote hosts|Should re-assign egress IPs when node readiness / reachability goes down/up|Should validate the egress firewall policy functionality for allowed IP|Should validate the egress firewall policy functionality for allowed CIDR and port|should provide Internet connection continuously when|Validating ingress traffic|queries to the nodePort service shall work|Creates a host-network service|session-affinity|Maintains service connectivity during rolling update|e2e network policy hairpinning validation|Network Policy: ICMP bypass|should be able to send multicast UDP traffic between nodes"
+
+    - name: Run multicast querier gating after control-plane-last
+      run: |
+        JOB_NAME="${JOB_NAME}-control-plane-last-mcast-querier" PARALLEL=false make -C test control-plane \
+          E2E_REPORT_DIR="${GITHUB_WORKSPACE}/test/_artifacts/junit/control-plane-last/multicast-querier" \
+          WHAT="toggles mcast_querier with the namespace multicast annotation"
 
     - name: Upload E2E JUnit reports
       if: always()
