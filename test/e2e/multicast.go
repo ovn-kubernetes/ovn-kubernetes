@@ -369,17 +369,7 @@ func skipUnlessMulticastSupported(ctx context.Context, fr *framework.Framework, 
 func ovnNodeDBPod(ctx context.Context, fr *framework.Framework, nodeName string) (*v1.Pod, error) {
 	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	dbPods, err := fr.ClientSet.CoreV1().Pods(deploymentconfig.Get().OVNKubernetesNamespace()).List(listCtx, metav1.ListOptions{
-		LabelSelector: "app=ovnkube-node",
-		FieldSelector: "spec.nodeName=" + nodeName,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if len(dbPods.Items) == 0 {
-		return nil, fmt.Errorf("no ovnkube-node pod on %s", nodeName)
-	}
-	return &dbPods.Items[0], nil
+	return findOVNKubeNodePod(listCtx, fr.ClientSet, deploymentconfig.Get().OVNKubernetesNamespace(), nodeName)
 }
 
 func skipIfUnrelatedMulticastEnabled(ctx context.Context, fr *framework.Framework) {
